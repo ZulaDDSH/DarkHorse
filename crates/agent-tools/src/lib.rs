@@ -4,6 +4,7 @@ pub mod error;
 pub mod fs;
 pub mod git;
 pub mod mcp;
+pub mod memory;
 pub mod registry;
 pub mod shell;
 
@@ -14,5 +15,9 @@ pub use fs::{
 };
 pub use git::{GitDiffTool, GitStatusTool, GitWorktreeHelper};
 pub use mcp::{McpCallResult, McpClient, McpContentBlock, McpManager, McpToolAdapter, McpToolInfo};
+pub use memory::{
+    DEFAULT_MEMORY_OUTPUT_BYTES, DEFAULT_MEMORY_OUTPUT_LINES, DEFAULT_MEMORY_SEARCH_LIMIT,
+    MemoryDeleteTool, MemoryPinTool, MemorySaveTool, MemorySearchTool,
+};
 pub use registry::register_builtin_tools;
 pub use shell::{DEFAULT_SHELL_TIMEOUT_MS, ShellExecTool};

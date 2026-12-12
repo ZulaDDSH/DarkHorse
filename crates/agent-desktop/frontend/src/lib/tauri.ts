@@ -1,10 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  BrowserTab,
+  BrowserTabList,
+  BrowserViewportBounds,
   DesktopConfig,
   HealthResponse,
   JsonRpcError,
   JsonRpcResponse,
+  MemoryEntry,
+  MemoryScope,
+  MemorySearchHit,
   StudioSnapshot,
   ThreadInfo,
   ThreadRewindResult,
@@ -300,4 +306,221 @@ export async function gitRevertFile(
     path,
     untracked,
   });
+}
+
+export async function browserListTabs(): Promise<BrowserTabList> {
+  if (!isTauriRuntime()) {
+    return { tabs: [], active_tab_id: null };
+  }
+  const res = await invoke<BrowserTabList | BrowserTab[]>("browser_list_tabs");
+  if (Array.isArray(res)) {
+    return { tabs: res, active_tab_id: res[0]?.id ?? null };
+  }
+  return { tabs: res?.tabs ?? [], active_tab_id: res?.active_tab_id ?? null };
+}
+
+export async function browserOpenTab(
+  url: string,
+  title?: string,
+): Promise<BrowserTab> {
+  if (!isTauriRuntime()) {
+    return {
+      id: `tab-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      title: title?.trim() || url,
+      url,
+      is_muted: false,
+      is_playing_audio: false,
+    };
+  }
+  return invoke<BrowserTab>("browser_open_tab", { url, title: title ?? null });
+}
+
+export async function browserCloseTab(id: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("browser_close_tab", { id });
+}
+
+export async function browserFocusTab(id: string): Promise<BrowserTab | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<BrowserTab>("browser_focus_tab", { id });
+}
+
+export async function browserNavigateTab(
+  id: string,
+  url: string,
+): Promise<BrowserTab | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<BrowserTab>("browser_navigate_tab", { id, url });
+}
+
+export async function browserReloadTab(id: string): Promise<BrowserTab> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      "Native WebView reload is unavailable outside the DarkHorse desktop runtime.",
+    );
+  }
+  return invoke<BrowserTab>("browser_reload_tab", { id });
+}
+
+export async function browserDockActiveTab(
+  bounds: BrowserViewportBounds,
+): Promise<BrowserTab> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      "Native WebView docking is unavailable outside the DarkHorse desktop runtime.",
+    );
+  }
+  return invoke<BrowserTab>("browser_dock_active_tab", { bounds });
+}
+
+export const browserSetBounds = browserDockActiveTab;
+
+export async function browserSetMuted(
+  id: string,
+  muted: boolean,
+): Promise<BrowserTab> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      "Native WebView audio mute is unavailable outside the DarkHorse desktop runtime.",
+    );
+  }
+  return invoke<BrowserTab>("browser_set_muted", { id, muted });
+}
+
+// ---------------------------------------------------------------------------
+// Memory Store Commands
+// ---------------------------------------------------------------------------
+
+function unwrapRpcResult<T>(res: JsonRpcResponse): T {
+  if (res.error) {
+    throw new Error(res.error.message || `RPC error (${res.error.code})`);
+  }
+  return res.result as T;
+}
+
+export async function memoryList(
+  scope: MemoryScope,
+  projectId?: string | null,
+): Promise<MemoryEntry[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  const args = {
+    scope,
+    project_id: scope === "project" ? (projectId ?? null) : null,
+  };
+  try {
+    const res = await invoke<JsonRpcResponse | MemoryEntry[]>("memory_list", args);
+    if (Array.isArray(res)) return res;
+    const result = unwrapRpcResult<{ entries?: MemoryEntry[] } | MemoryEntry[] | undefined>(res);
+    if (Array.isArray(result)) return result;
+    return result?.entries ?? [];
+  } catch (invokeErr) {
+    if (invokeErr instanceof Error && invokeErr.message.startsWith("RPC error")) {
+      throw invokeErr;
+    }
+    const res = await sendRpc("memory/list", args);
+    const result = res.result as { entries?: MemoryEntry[] } | MemoryEntry[] | undefined;
+    if (Array.isArray(result)) return result;
+    return result?.entries ?? [];
+  }
+}
+
+export async function memorySearch(
+  scope: MemoryScope,
+  query: string,
+  projectId?: string | null,
+): Promise<MemorySearchHit[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  const args = {
+    scope,
+    query,
+    project_id: scope === "project" ? (projectId ?? null) : null,
+  };
+  try {
+    const res = await invoke<JsonRpcResponse | MemorySearchHit[]>("memory_search", args);
+    if (Array.isArray(res)) return res;
+    const result = unwrapRpcResult<{ hits?: MemorySearchHit[] } | MemorySearchHit[] | undefined>(
+      res,
+    );
+    if (Array.isArray(result)) return result;
+    return result?.hits ?? [];
+  } catch (invokeErr) {
+    if (invokeErr instanceof Error && invokeErr.message.startsWith("RPC error")) {
+      throw invokeErr;
+    }
+    const res = await sendRpc("memory/search", args);
+    const result = res.result as { hits?: MemorySearchHit[] } | MemorySearchHit[] | undefined;
+    if (Array.isArray(result)) return result;
+    return result?.hits ?? [];
+  }
+}
+
+export async function memorySave(params: {
+  id?: string;
+  scope: MemoryScope;
+  project_id?: string | null;
+  title: string;
+  content: string;
+  tags: string[];
+  pinned: boolean;
+}): Promise<MemoryEntry | null> {
+  if (!isTauriRuntime()) {
+    throw new Error("Harness Offline / Disconnected: cannot save memory in browser preview mode.");
+  }
+  const args = {
+    ...params,
+    project_id: params.scope === "project" ? (params.project_id ?? null) : null,
+  };
+  const res = await invoke<JsonRpcResponse | MemoryEntry>("memory_save", args);
+  if (res && "id" in res && "title" in res) return res as MemoryEntry;
+  const result = unwrapRpcResult<{ entry?: MemoryEntry } | MemoryEntry | undefined>(
+    res as JsonRpcResponse,
+  );
+  if (result && "id" in result) return result as MemoryEntry;
+  return (result as { entry?: MemoryEntry } | undefined)?.entry ?? null;
+}
+
+export async function memoryDelete(
+  scope: MemoryScope,
+  id: string,
+  projectId?: string | null,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      "Harness Offline / Disconnected: cannot delete memory in browser preview mode.",
+    );
+  }
+  const args = {
+    scope,
+    id,
+    project_id: scope === "project" ? (projectId ?? null) : null,
+  };
+  const res = await invoke<JsonRpcResponse>("memory_delete", args);
+  if (res && typeof res === "object" && "error" in res && res.error) {
+    throw new Error(res.error.message || `RPC error (${res.error.code})`);
+  }
+}
+
+export async function memoryPin(
+  scope: MemoryScope,
+  id: string,
+  pinned: boolean,
+  projectId?: string | null,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error("Harness Offline / Disconnected: cannot pin memory in browser preview mode.");
+  }
+  const args = {
+    scope,
+    id,
+    pinned,
+    project_id: scope === "project" ? (projectId ?? null) : null,
+  };
+  const res = await invoke<JsonRpcResponse>("memory_pin", args);
+  if (res && typeof res === "object" && "error" in res && res.error) {
+    throw new Error(res.error.message || `RPC error (${res.error.code})`);
+  }
 }

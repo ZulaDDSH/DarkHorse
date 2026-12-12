@@ -10,11 +10,14 @@ use agent_protocol::{
     ApprovalRespondResult, AuthMode, ConnectorStatus, ConnectorStatusParams, ConnectorStatusResult,
     FrameStatus, HarnessEvent, InterruptedToolInfo, ItemId, JSONRPC_VERSION, JsonRpcError,
     JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpListParams, McpListResult,
-    McpServerConfig, McpToggleParams, McpToggleResult, McpTransport, ProjectId, ProtocolError,
-    ProviderKind, RequestId, RpcMessage, SessionId, SessionRecoverySummary, StdioCodec, SubAgentId,
-    SwarmRunParams, SwarmRunResult, ThreadCreateParams, ThreadCreateResult, ThreadForkParams,
-    ThreadForkResult, ThreadId, ThreadInfo, ThreadListParams, ThreadListResult,
-    ThreadRecoveryState, ThreadRecoverySummary, ThreadResumeParams, ThreadResumeResult, ThreadRole,
+    McpServerConfig, McpToggleParams, McpToggleResult, McpTransport, MemoryDeleteParams,
+    MemoryDeleteResult, MemoryEntry, MemoryListParams, MemoryListResult, MemoryPinParams,
+    MemoryPinResult, MemorySaveParams, MemorySaveResult, MemoryScope, MemorySearchHit,
+    MemorySearchParams, MemorySearchResult, ProjectId, ProtocolError, ProviderKind, RequestId,
+    RpcMessage, SessionId, SessionRecoverySummary, StdioCodec, SubAgentId, SwarmRunParams,
+    SwarmRunResult, ThreadCreateParams, ThreadCreateResult, ThreadForkParams, ThreadForkResult,
+    ThreadId, ThreadInfo, ThreadListParams, ThreadListResult, ThreadRecoveryState,
+    ThreadRecoverySummary, ThreadResumeParams, ThreadResumeResult, ThreadRole,
     ThreadSetModelParams, ThreadSetModelResult, ThreadSummary, ToolOutputEnvelope,
     TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams, TurnStartResult, error_codes,
 };
@@ -622,6 +625,75 @@ fn recovery_events_and_statuses_round_trip() -> TestResult {
         let decoded: HarnessEvent = serde_json::from_value(encoded)?;
         assert_eq!(decoded, event);
     }
+
+    Ok(())
+}
+
+#[test]
+fn memory_types_and_rpc_contracts_round_trip() -> TestResult {
+    assert_eq!(names::MEMORY_LIST, "memory/list");
+    assert_eq!(names::MEMORY_SEARCH, "memory/search");
+    assert_eq!(names::MEMORY_SAVE, "memory/save");
+    assert_eq!(names::MEMORY_DELETE, "memory/delete");
+    assert_eq!(names::MEMORY_PIN, "memory/pin");
+
+    let project_id = ProjectId::new_v4();
+    let entry = MemoryEntry::new(
+        MemoryScope::Project,
+        "Architecture note",
+        "Keep agent-protocol zero-async.",
+    )
+    .with_tags(["protocol".to_owned()])
+    .with_pinned(true);
+
+    round_trip(&MemoryListParams {
+        scope: Some(MemoryScope::Project),
+        project_id: Some(project_id.clone()),
+        tag: Some("protocol".to_owned()),
+        pinned_only: true,
+        limit: Some(25),
+    })?;
+    round_trip(&MemoryListResult {
+        entries: vec![entry.clone()],
+    })?;
+    round_trip(&MemorySearchParams {
+        query: "zero-async".to_owned(),
+        scope: Some(MemoryScope::Global),
+        project_id: None,
+        limit: Some(10),
+    })?;
+    round_trip(&MemorySearchResult {
+        hits: vec![MemorySearchHit {
+            entry: entry.clone(),
+            score: 0.95,
+            snippet: "Keep agent-protocol zero-async.".to_owned(),
+        }],
+    })?;
+    round_trip(&MemorySaveParams {
+        id: Some(entry.id.clone()),
+        scope: MemoryScope::Project,
+        project_id: Some(project_id.clone()),
+        title: entry.title.clone(),
+        content: entry.content.clone(),
+        tags: entry.tags.clone(),
+        pinned: true,
+    })?;
+    round_trip(&MemorySaveResult {
+        entry: entry.clone(),
+    })?;
+    round_trip(&MemoryDeleteParams {
+        id: entry.id.clone(),
+        scope: Some(MemoryScope::Project),
+        project_id: Some(project_id.clone()),
+    })?;
+    round_trip(&MemoryDeleteResult { deleted: true })?;
+    round_trip(&MemoryPinParams {
+        id: entry.id.clone(),
+        pinned: false,
+        scope: Some(MemoryScope::Project),
+        project_id: Some(project_id),
+    })?;
+    round_trip(&MemoryPinResult { entry })?;
 
     Ok(())
 }

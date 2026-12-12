@@ -1,6 +1,7 @@
 mod checkpoint;
 mod connectors;
 mod fork_model;
+mod memory;
 mod recovery;
 
 pub use fork_model::ThreadModelState;
@@ -12,8 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use agent_core::{
     AuthResolver, ChatMessage, CheckpointStore, CompletionRequest, ContextCompactor,
-    JsonlSessionStore, LlmProvider, SessionRecord, SkillLoader, StreamEvent, ToolCallRequest,
-    ToolContext, ToolRegistry, truncate_head_tail,
+    JsonlSessionStore, LlmProvider, MemoryStore, SessionRecord, SkillLoader, StreamEvent,
+    ToolCallRequest, ToolContext, ToolRegistry, truncate_head_tail,
 };
 use agent_protocol::{
     ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent, ItemId,
@@ -60,6 +61,7 @@ pub struct HarnessRuntime {
     checkpoints: CheckpointStore,
     startup_recovered: AtomicBool,
     compactor: ContextCompactor,
+    memory: MemoryStore,
     auth_resolver: Option<Arc<AuthResolver>>,
     mcp_servers: Mutex<Vec<McpServerConfig>>,
     active_turns: Mutex<HashMap<TurnId, (ThreadId, watch::Sender<bool>)>>,
@@ -90,6 +92,7 @@ impl HarnessRuntime {
     ) -> Self {
         let (event_tx, _) = broadcast::channel(512);
         let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let memory = MemoryStore::for_workspace(&config.workspace_dir);
         Self {
             provider,
             tools,
@@ -99,6 +102,7 @@ impl HarnessRuntime {
             checkpoints,
             startup_recovered: AtomicBool::new(false),
             compactor,
+            memory,
             auth_resolver: None,
             mcp_servers: Mutex::new(Vec::new()),
             active_turns: Mutex::new(HashMap::new()),
@@ -107,6 +111,15 @@ impl HarnessRuntime {
             event_tx,
             config,
         }
+    }
+
+    pub fn with_memory_store(mut self, memory: MemoryStore) -> Self {
+        self.memory = memory;
+        self
+    }
+
+    pub fn memory(&self) -> &MemoryStore {
+        &self.memory
     }
 
     pub fn with_hierarchy_store(mut self, store: agent_core::HierarchyStore) -> Self {
@@ -576,10 +589,12 @@ impl HarnessRuntime {
         }
 
         let rules = SkillLoader::load_workspace_rules(&self.config.workspace_dir)?;
-        let system_prompt = if rules.is_empty() {
-            None
-        } else {
-            Some(rules.combined())
+        let pinned_memory = self.pinned_memory_prefix_for_thread(thread_id);
+        let system_prompt = match (rules.is_empty(), pinned_memory) {
+            (true, None) => None,
+            (false, None) => Some(rules.combined()),
+            (true, Some(pinned)) => Some(pinned),
+            (false, Some(pinned)) => Some(format!("{pinned}\n\n{}", rules.combined())),
         };
 
         let tool_specs = self.tools.list_specs();
@@ -688,6 +703,22 @@ impl HarnessRuntime {
         tool_name: &str,
         arguments: &Value,
     ) -> PolicyDecision {
+        match tool_name {
+            "memory_search" => return self.policy.evaluate_memory_read(),
+            "memory_save" | "memory_delete" | "memory_pin" => {
+                let scope = arguments.get("scope").and_then(Value::as_str).map_or(
+                    agent_protocol::MemoryScope::Project,
+                    |s| match s {
+                        "global" => agent_protocol::MemoryScope::Global,
+                        _ => agent_protocol::MemoryScope::Project,
+                    },
+                );
+                return self
+                    .policy
+                    .evaluate_memory_write(tool_name, scope, arguments);
+            }
+            _ => {}
+        }
         match approval_kind {
             Some(ApprovalKind::FileWrite) => {
                 let path = arguments

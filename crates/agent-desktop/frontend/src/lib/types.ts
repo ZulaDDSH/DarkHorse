@@ -6,7 +6,9 @@ export type StudioViewId =
   | "diffs"
   | "approvals"
   | "connectors"
-  | "settings";
+  | "settings"
+  | "memory"
+  | "browser";
 
 export type FrameStatus =
   | "completed"
@@ -35,6 +37,45 @@ export interface AppSettingsState {
   chat_show_jump_pills: boolean;
   mute: boolean;
   harness_ws_url: string;
+}
+
+export type MemoryScope = "global" | "project";
+
+export interface MemoryEntry {
+  id: string;
+  scope: MemoryScope;
+  title: string;
+  content: string;
+  tags: string[];
+  pinned: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MemorySearchHit {
+  entry: MemoryEntry;
+  score: number;
+  snippet: string;
+}
+
+export interface BrowserTab {
+  id: string;
+  title: string;
+  url: string;
+  is_muted: boolean;
+  is_playing_audio: boolean;
+}
+
+export interface BrowserTabList {
+  tabs: BrowserTab[];
+  active_tab_id: string | null;
+}
+
+export interface BrowserViewportBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface DesktopConfig {

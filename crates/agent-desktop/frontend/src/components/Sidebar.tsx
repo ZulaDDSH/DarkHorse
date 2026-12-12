@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  Brain,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -9,6 +10,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Globe,
   KeyRound,
   MessageSquare,
   Network,
@@ -33,6 +35,7 @@ interface SidebarProps {
   selectedProjectId: string | null;
   selectedThreadId: string | null;
   showForkTree: boolean;
+  browserTabCount: number;
   canGoBack: boolean;
   canGoForward: boolean;
   onGoBack: () => void;
@@ -179,6 +182,7 @@ export function Sidebar({
   selectedProjectId,
   selectedThreadId,
   showForkTree,
+  browserTabCount,
   canGoBack,
   canGoForward,
   onGoBack,
@@ -265,6 +269,17 @@ export function Sidebar({
       id: "settings",
       label: "Settings",
       icon: <Settings className="h-4 w-4" />,
+    },
+    {
+      id: "memory",
+      label: "Memory",
+      icon: <Brain className="h-4 w-4" />,
+    },
+    {
+      id: "browser",
+      label: "Browser",
+      icon: <Globe className="h-4 w-4" />,
+      badge: browserTabCount,
     },
   ];
 

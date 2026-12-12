@@ -7,12 +7,13 @@ use agent_protocol::{
     ConnectorOAuthStartParams, ConnectorStatusParams, ConnectorStatusResult, ControlStatusParams,
     HierarchySnapshotParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     McpAddParams, McpAddResult, McpListParams, McpListResult, McpRemoveParams, McpRemoveResult,
-    McpToggleParams, McpToggleResult, ProjectCreateParams, ProjectCreateResult, ProjectListParams,
-    ProjectListResult, RpcMessage, SessionCreateParams, SessionCreateResult, SessionListParams,
-    SessionListResult, StdioCodec, ThreadCreateParams, ThreadCreateResult, ThreadForkParams,
-    ThreadInfoParams, ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams,
-    ThreadResumeResult, ThreadRewindParams, ThreadSetModelParams, TurnCancelParams,
-    TurnCancelResult, TurnId, TurnStartParams, TurnStartResult,
+    McpToggleParams, McpToggleResult, MemoryDeleteParams, MemoryListParams, MemoryPinParams,
+    MemorySaveParams, MemorySearchParams, ProjectCreateParams, ProjectCreateResult,
+    ProjectListParams, ProjectListResult, RpcMessage, SessionCreateParams, SessionCreateResult,
+    SessionListParams, SessionListResult, StdioCodec, ThreadCreateParams, ThreadCreateResult,
+    ThreadForkParams, ThreadInfoParams, ThreadInfoResult, ThreadListParams, ThreadListResult,
+    ThreadResumeParams, ThreadResumeResult, ThreadRewindParams, ThreadSetModelParams,
+    TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams, TurnStartResult,
 };
 use agent_protocol::{error_codes, methods::names};
 use axum::extract::State;
@@ -319,6 +320,51 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                 },
                 Err(err) => JsonRpcResponse::err(Some(id), err),
             },
+        },
+        names::MEMORY_LIST => match parse_params::<MemoryListParams>(params_val) {
+            Ok(params) => match runtime.memory_list(&params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_SEARCH => match parse_params::<MemorySearchParams>(params_val) {
+            Ok(params) => match runtime.memory_search(&params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_SAVE => match parse_params::<MemorySaveParams>(params_val) {
+            Ok(params) => match runtime.memory_save(params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_DELETE => match parse_params::<MemoryDeleteParams>(params_val) {
+            Ok(params) => match runtime.memory_delete(&params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_PIN => match parse_params::<MemoryPinParams>(params_val) {
+            Ok(params) => match runtime.memory_pin(&params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::SWARM_RUN => JsonRpcResponse::err(
             Some(id),
