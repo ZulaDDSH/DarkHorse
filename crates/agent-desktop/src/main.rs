@@ -84,6 +84,7 @@ fn main() -> anyhow::Result<()> {
                 .min_inner_size(960.0, 640.0)
                 .center()
                 .visible(true)
+                .decorations(false)
                 .build()?,
             };
             main_win.set_title("DarkHorse Studio")?;
