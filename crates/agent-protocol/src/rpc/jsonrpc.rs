@@ -13,6 +13,7 @@ pub mod error_codes {
     pub const METHOD_NOT_FOUND: i32 = -32601;
     pub const INVALID_PARAMS: i32 = -32602;
     pub const INTERNAL_ERROR: i32 = -32603;
+    pub const DIRTY_WORKSPACE_CONFLICT: i32 = -32010;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +62,20 @@ impl JsonRpcError {
 
     pub fn internal_error(message: impl Into<String>) -> Self {
         Self::new(error_codes::INTERNAL_ERROR, message)
+    }
+
+    pub fn dirty_workspace_conflict(
+        message: impl Into<String>,
+        conflicting_files: &[String],
+    ) -> Self {
+        Self::with_data(
+            error_codes::DIRTY_WORKSPACE_CONFLICT,
+            message,
+            serde_json::json!({
+                "code": "dirty_workspace_conflict",
+                "conflicting_files": conflicting_files,
+            }),
+        )
     }
 }
 

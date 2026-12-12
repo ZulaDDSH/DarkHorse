@@ -33,22 +33,19 @@ impl ApprovalBroker {
         }
     }
 
-    pub async fn request_approval(
+    pub fn create_pending(
         &self,
-        thread_id: &ThreadId,
-        turn_id: &TurnId,
         kind: ApprovalKind,
         summary: String,
         details: Value,
-        event_tx: &broadcast::Sender<HarnessEvent>,
-    ) -> Result<ApprovalDecision, HarnessError> {
+    ) -> Result<Option<(ApprovalRequest, oneshot::Receiver<ApprovalDecision>)>, HarnessError> {
         let already_approved = self
             .session_approved
             .lock()
             .is_ok_and(|guard| guard.contains(&kind));
 
         if already_approved {
-            return Ok(ApprovalDecision::ApproveForSession);
+            return Ok(None);
         }
 
         let approval_id = ApprovalId::new_v4();
@@ -62,18 +59,41 @@ impl ApprovalBroker {
         }
 
         let request = ApprovalRequest {
-            id: approval_id.clone(),
+            id: approval_id,
             kind,
             summary,
             details,
             created_at: Utc::now(),
         };
 
-        let _ = event_tx.send(HarnessEvent::ApprovalRequested {
-            thread_id: thread_id.clone(),
-            turn_id: turn_id.clone(),
-            request,
-        });
+        Ok(Some((request, rx)))
+    }
+
+    /// Re-hydrates an unresolved approval from the execution journal into the broker
+    /// so the user can approve or deny it after a restart.
+    pub fn rehydrate_pending(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<oneshot::Receiver<ApprovalDecision>, HarnessError> {
+        let (tx, rx) = oneshot::channel();
+        let mut guard = self
+            .pending
+            .lock()
+            .map_err(|_| HarnessError::InvalidState("approval broker lock poisoned".to_owned()))?;
+        guard.insert(request.id.clone(), tx);
+        Ok(rx)
+    }
+
+    pub async fn await_pending(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        request: ApprovalRequest,
+        rx: oneshot::Receiver<ApprovalDecision>,
+        event_tx: &broadcast::Sender<HarnessEvent>,
+    ) -> Result<ApprovalDecision, HarnessError> {
+        let approval_id = request.id.clone();
+        let kind = request.kind;
 
         let decision = match tokio::time::timeout(self.default_timeout, rx).await {
             Ok(Ok(decision)) => decision,
@@ -105,6 +125,29 @@ impl ApprovalBroker {
         });
 
         Ok(decision)
+    }
+
+    pub async fn request_approval(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        kind: ApprovalKind,
+        summary: String,
+        details: Value,
+        event_tx: &broadcast::Sender<HarnessEvent>,
+    ) -> Result<ApprovalDecision, HarnessError> {
+        let Some((request, rx)) = self.create_pending(kind, summary, details)? else {
+            return Ok(ApprovalDecision::ApproveForSession);
+        };
+
+        let _ = event_tx.send(HarnessEvent::ApprovalRequested {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            request: request.clone(),
+        });
+
+        self.await_pending(thread_id, turn_id, request, rx, event_tx)
+            .await
     }
 
     pub fn resolve(&self, approval_id: &ApprovalId, decision: ApprovalDecision) -> bool {

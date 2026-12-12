@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
-use agent_protocol::{ConnectorStatus, HierarchySnapshotResult, McpServerConfig};
+use agent_protocol::{
+    ConnectorStatus, HierarchySnapshotResult, McpServerConfig, SessionRecoverySummary,
+};
 
 use super::types::{
     BoardMessage, DesktopConfig, DiffEntry, GoalSummary, HarnessConnectionState, PendingApproval,
@@ -24,6 +26,7 @@ pub struct StudioStore {
     pub(crate) diffs: VecDeque<DiffEntry>,
     pub(crate) plan_markdown: String,
     pub(crate) hierarchy: HierarchySnapshotResult,
+    pub(crate) recovery_summary: Option<SessionRecoverySummary>,
     pub(crate) next_board_seq: u64,
 }
 
@@ -34,10 +37,19 @@ impl StudioStore {
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned());
 
+        let embedded = config.is_embedded();
         Self {
             harness_url: config.harness_url.clone(),
-            harness_status: HarnessConnectionState::Disconnected,
-            last_error: Some("Not connected to agent-harness yet".to_owned()),
+            harness_status: if embedded {
+                HarnessConnectionState::Connected
+            } else {
+                HarnessConnectionState::Disconnected
+            },
+            last_error: if embedded {
+                None
+            } else {
+                Some("Not connected to agent-harness yet".to_owned())
+            },
             workspace,
             goal: GoalSummary::default(),
             threads: BTreeMap::new(),
@@ -50,6 +62,7 @@ impl StudioStore {
             diffs: VecDeque::new(),
             plan_markdown: String::new(),
             hierarchy: HierarchySnapshotResult::default(),
+            recovery_summary: None,
             next_board_seq: 1,
         }
     }
@@ -90,6 +103,7 @@ impl StudioStore {
             diffs: self.diffs.iter().cloned().collect(),
             plan_markdown: self.plan_markdown.clone(),
             hierarchy: self.hierarchy.clone(),
+            recovery_summary: self.recovery_summary.clone(),
         }
     }
 }

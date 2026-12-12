@@ -1,8 +1,10 @@
 import { useState } from "react";
 import {
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ChevronsUpDown,
+  CornerDownRight,
   FileDiff,
   Folder,
   FolderOpen,
@@ -12,6 +14,8 @@ import {
   Network,
   PanelLeftClose,
   Plus,
+  Search,
+  Settings,
   ShieldAlert,
 } from "lucide-react";
 import { deduplicateProjects, folderBasename } from "./NewThreadModal";
@@ -28,14 +32,22 @@ interface SidebarProps {
   activeView: StudioViewId;
   selectedProjectId: string | null;
   selectedThreadId: string | null;
+  showForkTree: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  onGoBack: () => void;
+  onGoForward: () => void;
   onToggleCollapse: () => void;
   onSelectProject: (projectId: string) => void;
   onSelectSession: (projectId: string, sessionId: string) => void;
   onSelectThread: (threadId: string) => void;
-  onOpenNewThread: () => void;
+  onOpenCreateThread: () => void;
+  onOpenProjectFolder: () => void;
   onOpenNewProject: () => void;
   onNewThreadInProject: (projectId: string) => void;
+  onNewConversationInProject: (projectId: string) => void;
   onNavigateView: (view: StudioViewId) => void;
+  onSearchThreads?: () => void;
 }
 
 export function deriveThreadTitle(thread: ThreadView): string {
@@ -53,7 +65,68 @@ export function deriveThreadTitle(thread: ThreadView): string {
     const line = firstUser.text.trim().split("\n")[0];
     return line.length > 44 ? `${line.slice(0, 44)}…` : line;
   }
-  return explicit ? "Untitled" : "Untitled";
+  return "Untitled";
+}
+
+interface ThreadTreeEntry<T> {
+  item: T;
+  id: string;
+  parentId: string | null;
+  depth: number;
+}
+
+function flattenThreadTree<T>(
+  items: T[],
+  getId: (item: T) => string,
+  getParentId: (item: T) => string | null | undefined,
+  enableTree: boolean,
+): ThreadTreeEntry<T>[] {
+  if (!enableTree) {
+    return items.map((item) => ({
+      item,
+      id: getId(item),
+      parentId: getParentId(item) ?? null,
+      depth: 0,
+    }));
+  }
+  const byId = new Map<string, T>();
+  for (const item of items) {
+    byId.set(getId(item), item);
+  }
+  const childrenMap = new Map<string, T[]>();
+  const roots: T[] = [];
+  for (const item of items) {
+    const id = getId(item);
+    const parentId = getParentId(item) ?? null;
+    if (parentId && parentId !== id && byId.has(parentId)) {
+      const list = childrenMap.get(parentId) ?? [];
+      list.push(item);
+      childrenMap.set(parentId, list);
+    } else {
+      roots.push(item);
+    }
+  }
+  const out: ThreadTreeEntry<T>[] = [];
+  const visited = new Set<string>();
+  const walk = (item: T, depth: number) => {
+    const id = getId(item);
+    if (visited.has(id)) return;
+    visited.add(id);
+    out.push({ item, id, parentId: getParentId(item) ?? null, depth });
+    const children = childrenMap.get(id) ?? [];
+    for (const child of children) {
+      walk(child, Math.min(depth + 1, 4));
+    }
+  };
+  for (const root of roots) {
+    walk(root, 0);
+  }
+  for (const item of items) {
+    if (!visited.has(getId(item))) {
+      walk(item, 0);
+    }
+  }
+  return out;
 }
 
 function formatRelativeTime(iso: string): string {
@@ -105,14 +178,22 @@ export function Sidebar({
   activeView,
   selectedProjectId,
   selectedThreadId,
+  showForkTree,
+  canGoBack,
+  canGoForward,
+  onGoBack,
+  onGoForward,
   onToggleCollapse,
   onSelectProject,
   onSelectSession,
   onSelectThread,
-  onOpenNewThread,
+  onOpenCreateThread,
+  onOpenProjectFolder,
   onOpenNewProject,
   onNewThreadInProject,
+  onNewConversationInProject,
   onNavigateView,
+  onSearchThreads,
 }: SidebarProps) {
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
 
@@ -180,11 +261,16 @@ export function Sidebar({
       label: "Connectors & MCP",
       icon: <KeyRound className="h-4 w-4" />,
     },
+    {
+      id: "settings",
+      label: "Settings",
+      icon: <Settings className="h-4 w-4" />,
+    },
   ];
 
   return (
     <aside className="flex h-full w-[260px] shrink-0 flex-col border-r border-[#2D313A] bg-[#191B1F]">
-      <div className="flex h-[44px] items-center justify-between border-b border-[#2D313A] px-3">
+      <div className="flex h-[44px] shrink-0 items-center justify-between border-b border-[#2D313A] px-3">
         <div className="flex items-center gap-2">
           <img
             src="/darkhorse-logo.jpeg"
@@ -199,24 +285,62 @@ export function Sidebar({
             title={`Harness: ${snapshot.harness_status}`}
           />
         </div>
-        <button
-          type="button"
-          onClick={onToggleCollapse}
-          title="Collapse sidebar"
-          className="rounded-md p-1.5 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
-        >
-          <PanelLeftClose className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={onGoBack}
+            disabled={!canGoBack}
+            title="Back"
+            className="rounded-md p-1.5 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2] disabled:cursor-not-allowed disabled:opacity-35"
+          >
+            <ChevronLeft className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={onGoForward}
+            disabled={!canGoForward}
+            title="Forward"
+            className="rounded-md p-1.5 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2] disabled:cursor-not-allowed disabled:opacity-35"
+          >
+            <ChevronRight className="h-4 w-4" />
+          </button>
+          {onSearchThreads ? (
+            <button
+              type="button"
+              onClick={onSearchThreads}
+              title="Search threads (Ctrl+K)"
+              className="rounded-md p-1.5 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+            >
+              <Search className="h-4 w-4" />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            title="Collapse sidebar"
+            className="rounded-md p-1.5 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+          >
+            <PanelLeftClose className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       <div className="p-3 pb-2">
         <button
           type="button"
-          onClick={onOpenNewThread}
+          onClick={onOpenCreateThread}
           className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#2D313A] bg-[#202329] px-3 py-2 text-[14px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
         >
           <Plus className="h-4 w-4 text-[#9AA2B1]" />
           <span>New Thread</span>
+        </button>
+        <button
+          type="button"
+          onClick={onOpenProjectFolder}
+          className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 py-2 text-[13px] text-[#9AA2B1] transition hover:bg-[#202329] hover:text-[#ECEEF2]"
+        >
+          <FolderOpen className="h-3.5 w-3.5" />
+          <span>Open Project Folder</span>
         </button>
       </div>
 
@@ -329,11 +453,24 @@ export function Sidebar({
                     >
                       <Plus className="h-3.5 w-3.5" />
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => onNewConversationInProject(pv.project.id)}
+                      title={`New conversation in ${displayName}`}
+                      className="rounded p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-[#ECEEF2] group-hover:opacity-100"
+                    >
+                      <MessageSquare className="h-3 w-3" />
+                    </button>
                   </div>
 
                   {open && projThreads.length > 0 && (
-                    <div className="mt-0.5 space-y-0.5 pl-6">
-                      {projThreads.map(({ thread, sessionId }) => {
+                    <div className="mt-0.5 space-y-0.5 pl-4">
+                      {flattenThreadTree(
+                        projThreads,
+                        (x) => x.thread.id,
+                        (x) => x.thread.parent_thread_id,
+                        showForkTree,
+                      ).map(({ item: { thread, sessionId }, depth }) => {
                         const active = selectedThreadId === thread.id;
                         const fullView = threadById.get(thread.id);
                         const label = fullView
@@ -343,18 +480,24 @@ export function Sidebar({
                           <button
                             key={thread.id}
                             type="button"
+                            style={{ paddingLeft: `${10 + depth * 14}px` }}
                             onClick={() => {
                               onSelectSession(pv.project.id, sessionId);
                               onSelectThread(thread.id);
                               onNavigateView("chat");
                             }}
-                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition ${
+                            className={`flex w-full items-center justify-between gap-2 rounded-lg py-1.5 pr-2.5 text-left text-[13px] transition ${
                               active
                                 ? "bg-[#262A32] font-medium text-[#ECEEF2]"
                                 : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
                             }`}
                           >
-                            <span className="truncate">{label}</span>
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              {depth > 0 && (
+                                <CornerDownRight className="h-3 w-3 shrink-0 text-indigo-400/75" />
+                              )}
+                              <span className="truncate">{label}</span>
+                            </span>
                             <span className="shrink-0 font-mono text-[11px] text-[#687080]">
                               {formatRelativeTime(thread.updated_at)}
                             </span>
@@ -377,24 +520,35 @@ export function Sidebar({
           {standaloneThreads.length === 0 ? (
             <div className="px-2.5 py-1.5 text-[13px] text-[#687080]">No standalone threads</div>
           ) : (
-            standaloneThreads.map((th) => {
+            flattenThreadTree(
+              standaloneThreads,
+              (t) => t.summary.thread_id,
+              (t) => t.summary.parent_thread_id,
+              showForkTree,
+            ).map(({ item: th, depth }) => {
               const id = th.summary.thread_id;
               const active = selectedThreadId === id;
               return (
                 <button
                   key={id}
                   type="button"
+                  style={{ paddingLeft: `${10 + depth * 14}px` }}
                   onClick={() => {
                     onSelectThread(id);
                     onNavigateView("chat");
                   }}
-                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition ${
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg py-1.5 pr-2.5 text-left text-[13px] transition ${
                     active
                       ? "bg-[#262A32] font-medium text-[#ECEEF2]"
                       : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
                   }`}
                 >
-                  <span className="truncate">{deriveThreadTitle(th)}</span>
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    {depth > 0 && (
+                      <CornerDownRight className="h-3 w-3 shrink-0 text-indigo-400/75" />
+                    )}
+                    <span className="truncate">{deriveThreadTitle(th)}</span>
+                  </span>
                   <span className="shrink-0 font-mono text-[11px] text-[#687080]">
                     {formatRelativeTime(th.summary.updated_at)}
                   </span>

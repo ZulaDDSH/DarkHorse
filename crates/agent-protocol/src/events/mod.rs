@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::approval::{ApprovalDecision, ApprovalRequest};
 use crate::hierarchy::{SessionStatus, TaskDag};
 use crate::ids::{ApprovalId, ItemId, ProjectId, SessionId, SubAgentId, ThreadId, TurnId};
+use crate::recovery::{FrameStatus, SessionRecoverySummary};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolOutputEnvelope {
@@ -133,5 +134,52 @@ pub enum HarnessEvent {
         session_id: SessionId,
         status: SessionStatus,
         task_dag: TaskDag,
+    },
+
+    ThreadUpdated {
+        thread_id: ThreadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_thread_id: Option<ThreadId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork_from_frame_id: Option<String>,
+        updated_at: DateTime<Utc>,
+    },
+
+    TurnInterrupted {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        status: FrameStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        interrupted_at: DateTime<Utc>,
+    },
+
+    ToolInterruptedByRestart {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        item_id: ItemId,
+        tool_name: String,
+        status: FrameStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        interrupted_at: DateTime<Utc>,
+    },
+
+    SessionRecovered {
+        summary: SessionRecoverySummary,
+    },
+
+    ThreadRewound {
+        thread_id: ThreadId,
+        frame_id: u64,
+        restored_files: usize,
+        truncated_frames: usize,
+        rewound_at: DateTime<Utc>,
     },
 }

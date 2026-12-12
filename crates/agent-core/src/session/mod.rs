@@ -1,3 +1,7 @@
+pub mod checkpoint;
+pub mod fork;
+pub mod recovery;
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,6 +12,15 @@ use tracing::warn;
 
 use crate::error::CoreError;
 use crate::provider::ChatMessage;
+
+pub use checkpoint::{
+    CheckpointStore, MAX_CHECKPOINT_FILE_BYTES, MAX_CHECKPOINT_FILES, RewindOutcome,
+};
+pub use fork::{ForkResult, MAX_FORK_BYTES, copy_jsonl_frames_byte_for_byte};
+pub use recovery::{
+    InFlightToolRecord, IncompleteTurnKind, IncompleteTurnScan, PendingApprovalRecord,
+    scan_records_for_incomplete_turn,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
@@ -118,6 +131,97 @@ impl JsonlSessionStore {
         Ok(summaries)
     }
 
+    pub fn frame_count(&self, thread_id: &ThreadId) -> Result<u64, CoreError> {
+        let path = self.thread_path(thread_id);
+        if !path.is_file() {
+            return Err(CoreError::SessionNotFound(thread_id.clone()));
+        }
+        let content = fs::read_to_string(&path)?;
+        let count = content
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+        Ok(count as u64)
+    }
+
+    pub fn validate_frame_range(
+        &self,
+        thread_id: &ThreadId,
+        frame_id: u64,
+    ) -> Result<u64, CoreError> {
+        let path = self.thread_path(thread_id);
+        if !path.is_file() {
+            return Err(CoreError::SessionNotFound(thread_id.clone()));
+        }
+        let raw = fs::read(&path)?;
+        let mut frame_index = 0u64;
+        for line_bytes in raw.split_inclusive(|&b| b == b'\n') {
+            if line_bytes.iter().any(|b| !b.is_ascii_whitespace()) {
+                frame_index = frame_index.saturating_add(1);
+            }
+        }
+        if frame_id >= frame_index {
+            return Err(CoreError::InvalidConfig(format!(
+                "frame_id {frame_id} out of range for thread `{thread_id}` (total frames: {frame_index})"
+            )));
+        }
+        Ok(frame_index)
+    }
+
+    pub fn truncate_after_frame(
+        &self,
+        thread_id: &ThreadId,
+        frame_id: u64,
+    ) -> Result<usize, CoreError> {
+        let path = self.thread_path(thread_id);
+        if !path.is_file() {
+            return Err(CoreError::SessionNotFound(thread_id.clone()));
+        }
+        let raw = fs::read(&path)?;
+        let raw_lines: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
+
+        let mut kept = Vec::with_capacity(raw.len());
+        let mut frame_index = 0u64;
+        let mut truncated = 0usize;
+        let mut found_target = false;
+
+        for line_bytes in raw_lines {
+            let is_non_empty = line_bytes.iter().any(|b| !b.is_ascii_whitespace());
+            if !is_non_empty {
+                if !found_target {
+                    kept.extend_from_slice(line_bytes);
+                }
+                continue;
+            }
+
+            if frame_index <= frame_id {
+                kept.extend_from_slice(line_bytes);
+                if frame_index == frame_id {
+                    found_target = true;
+                }
+            } else {
+                truncated = truncated.saturating_add(1);
+            }
+            frame_index = frame_index.saturating_add(1);
+        }
+
+        if !found_target {
+            return Err(CoreError::InvalidConfig(format!(
+                "frame_id {frame_id} out of range for thread `{thread_id}` (total frames: {frame_index})"
+            )));
+        }
+
+        if !kept.is_empty() && !kept.ends_with(b"\n") {
+            kept.push(b'\n');
+        }
+        write_file_atomic(&path, &kept)?;
+        Ok(truncated)
+    }
+
+    pub(crate) fn load_path(path: &Path) -> Result<Vec<SessionRecord>, CoreError> {
+        Self::load_from_path(path)
+    }
+
     fn load_from_path(path: &Path) -> Result<Vec<SessionRecord>, CoreError> {
         let content = fs::read_to_string(path)?;
         let raw_lines: Vec<&str> = content.lines().collect();
@@ -157,4 +261,27 @@ impl JsonlSessionStore {
 
         Ok(records)
     }
+}
+
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .map_or_else(|| "frame".to_owned(), |n| n.to_string_lossy().into_owned()),
+        uuid::Uuid::new_v4()
+    ));
+    let write_result = (|| -> Result<(), CoreError> {
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_result
 }

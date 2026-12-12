@@ -1,6 +1,41 @@
 export type HarnessConnectionState = "connecting" | "connected" | "disconnected";
 
-export type StudioViewId = "chat" | "swarm" | "diffs" | "approvals" | "connectors";
+export type StudioViewId =
+  | "chat"
+  | "swarm"
+  | "diffs"
+  | "approvals"
+  | "connectors"
+  | "settings";
+
+export type FrameStatus =
+  | "completed"
+  | "streaming"
+  | "interrupted"
+  | "interrupted_by_restart";
+
+export interface ThreadRecoveryState {
+  rehydrated_approvals: number;
+  auto_resumed_turns: number;
+  interrupted_tools: number;
+  summary?: string | null;
+}
+
+export interface AppSettingsState {
+  default_model: string;
+  allow_mid_turn_model_switch: boolean;
+  prompt_cache_static_pinned_only: boolean;
+  auto_resume_mid_stream_turns: boolean;
+  block_auto_rerun_mutating_tools: boolean;
+  restore_workspace_on_launch: boolean;
+  fork_copy_full_prefix: boolean;
+  fork_show_tree_in_sidebar: boolean;
+  mcp_auto_connect_on_startup: boolean;
+  chat_virtualize_threshold: number;
+  chat_show_jump_pills: boolean;
+  mute: boolean;
+  harness_ws_url: string;
+}
 
 export interface DesktopConfig {
   harness_url: string;
@@ -63,6 +98,8 @@ export type ThreadItem =
       item_id: string;
       text: string;
       timestamp: string;
+      frame_id?: number | null;
+      status?: FrameStatus | string | null;
     }
   | {
       kind: "assistant_text";
@@ -70,6 +107,8 @@ export type ThreadItem =
       turn_id: string;
       text: string;
       timestamp: string;
+      frame_id?: number | null;
+      status?: FrameStatus | string | null;
     }
   | {
       kind: "tool_call";
@@ -81,12 +120,16 @@ export type ThreadItem =
       is_error: boolean;
       completed: boolean;
       timestamp: string;
+      frame_id?: number | null;
+      status?: FrameStatus | string | null;
     }
   | {
       kind: "system_note";
       item_id: string;
       text: string;
       timestamp: string;
+      frame_id?: number | null;
+      status?: FrameStatus | string | null;
     };
 
 export interface ThreadSummary {
@@ -96,13 +139,49 @@ export interface ThreadSummary {
   created_at: string;
   updated_at: string;
   turn_count: number;
+  parent_thread_id?: string | null;
+  fork_from_frame_id?: string | null;
+  active_model?: string | null;
+  pending_model?: string | null;
+}
+
+export interface ThreadTelemetry {
+  context_tokens: number;
+  max_context_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  cost_micro_usd?: number | null;
+  tool_calls: number;
+  total_tool_duration_ms: number;
 }
 
 export interface ThreadView {
   summary: ThreadSummary;
   status_label: string;
   active_turn_id?: string | null;
+  active_model?: string | null;
+  pending_model?: string | null;
+  recovery?: ThreadRecoveryState | null;
+  telemetry?: ThreadTelemetry | null;
   items: ThreadItem[];
+}
+
+export interface WorkspaceDiffFile {
+  path: string;
+  status: string;
+  staged: boolean;
+  untracked: boolean;
+  additions: number;
+  deletions: number;
+  unified_diff: string;
+}
+
+export interface ThreadRewindResult {
+  thread_id: string;
+  frame_id: number;
+  restored_files: number;
+  truncated_frames: number;
 }
 
 export interface DiffEntry {
@@ -259,6 +338,10 @@ export interface ThreadInfo {
   role: ThreadRole;
   title: string;
   task_id?: string | null;
+  parent_thread_id?: string | null;
+  fork_from_frame_id?: string | null;
+  active_model?: string | null;
+  pending_model?: string | null;
   created_at: string;
   updated_at: string;
   turn_count: number;
@@ -306,6 +389,7 @@ export interface StudioSnapshot {
   diffs: DiffEntry[];
   plan_markdown: string;
   hierarchy: HierarchySnapshotResult;
+  recovery_summary?: ThreadRecoveryState | null;
 }
 
 export interface JsonRpcError {

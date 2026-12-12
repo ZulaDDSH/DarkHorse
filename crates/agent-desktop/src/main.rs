@@ -18,12 +18,8 @@ use tracing_subscriber::EnvFilter;
     about = "DarkHorse Studio — Tauri v2 desktop client for agent-harness"
 )]
 struct Cli {
-    #[arg(
-        long,
-        default_value = "ws://127.0.0.1:7878/ws",
-        env = "DARKHORSE_HARNESS_URL"
-    )]
-    harness_url: String,
+    #[arg(long, env = "DARKHORSE_HARNESS_URL")]
+    harness_url: Option<String>,
 
     #[arg(long, env = "DARKHORSE_WORKSPACE")]
     workspace: Option<PathBuf>,
@@ -38,13 +34,22 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
     let cli = Cli::parse();
-    let config = DesktopConfig {
-        harness_url: cli.harness_url,
-        workspace: cli.workspace,
-        spawn_harness: cli.spawn_harness,
+    let config = match cli.harness_url.clone() {
+        Some(url) => DesktopConfig {
+            remote_harness_url: Some(url.clone()),
+            harness_url: url,
+            workspace: cli.workspace.clone(),
+            spawn_harness: cli.spawn_harness,
+        },
+        None => DesktopConfig {
+            harness_url: agent_desktop::EMBEDDED_HARNESS_URL.to_owned(),
+            workspace: cli.workspace.clone(),
+            spawn_harness: false,
+            remote_harness_url: None,
+        },
     };
 
-    let _local_harness = if config.spawn_harness {
+    let _local_harness = if config.spawn_harness && config.remote_harness_url.is_some() {
         Some(LocalHarness::spawn(
             &config.harness_url,
             config.workspace.as_deref(),
@@ -66,7 +71,13 @@ fn main() -> anyhow::Result<()> {
             commands::send_rpc,
             commands::get_config,
             commands::pick_folder,
-            commands::open_external_url
+            commands::open_external_url,
+            commands::thread_fork,
+            commands::thread_set_model,
+            commands::thread_rewind,
+            commands::git_workspace_diffs,
+            commands::git_accept_file,
+            commands::git_revert_file
         ])
         .setup(move |app| {
             let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
@@ -100,8 +111,17 @@ fn main() -> anyhow::Result<()> {
 
             let app_handle = app.handle().clone();
             let bridge_for_ws = setup_bridge.clone();
+            let embedded_config = config.clone();
             tauri::async_runtime::spawn(async move {
-                bridge_for_ws.spawn_upstream_bridge(shutdown_rx);
+                if embedded_config.is_embedded() {
+                    if let Err(err) =
+                        bridge_for_ws.boot_embedded_harness(embedded_config.workspace.as_deref())
+                    {
+                        tracing::warn!(error = %err, "embedded harness boot failed");
+                    }
+                } else {
+                    bridge_for_ws.spawn_upstream_bridge(shutdown_rx);
+                }
                 drop(spawn_tauri_event_bridge(setup_bridge, app_handle));
             });
             Ok(())
