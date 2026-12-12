@@ -96,6 +96,20 @@ pub(crate) fn evaluate_tool_decision(
     tool_name: &str,
     arguments: &Value,
 ) -> PolicyDecision {
+    match tool_name {
+        "memory_search" => return policy.evaluate_memory_read(),
+        "memory_save" | "memory_delete" | "memory_pin" => {
+            let scope = arguments.get("scope").and_then(Value::as_str).map_or(
+                agent_protocol::MemoryScope::Project,
+                |s| match s {
+                    "global" => agent_protocol::MemoryScope::Global,
+                    _ => agent_protocol::MemoryScope::Project,
+                },
+            );
+            return policy.evaluate_memory_write(tool_name, scope, arguments);
+        }
+        _ => {}
+    }
     match approval_kind {
         Some(ApprovalKind::FileWrite) => {
             let path = arguments

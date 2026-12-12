@@ -5,6 +5,7 @@ pub mod codec;
 pub mod compaction;
 pub mod error;
 pub mod hierarchy;
+pub mod memory;
 pub mod provider;
 pub mod session;
 pub mod skill;
@@ -19,6 +20,11 @@ pub use codec::{read_message_async, write_message_async};
 pub use compaction::{CompactionResult, ContextCompactor};
 pub use error::CoreError;
 pub use hierarchy::{HierarchyStore, MAX_LIST_LIMIT, ThreadRecord};
+pub use memory::{
+    DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_LIST_LIMIT, DEFAULT_MAX_PINNED_BLOCK_BYTES,
+    DEFAULT_MAX_SEARCH_RESULTS, DEFAULT_MAX_SNIPPET_BYTES, MAX_MEMORY_FILES, MemoryError,
+    MemoryStore, SaveMemoryRequest, default_global_memory_dir, project_memory_dir,
+};
 pub use provider::{
     AnthropicProvider, ChatMessage, CompletionRequest, LlmProvider, MessageRole, MockProvider,
     OpenAiCompatibleProvider, OpenAiProvider, ProviderEventStream, StreamEvent, TokenUsage,

@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use agent_desktop::{
-    DesktopApp, DesktopConfig, LocalHarness, TauriState, commands, spawn_tauri_event_bridge,
+    BrowserTabManager, DesktopApp, DesktopConfig, LocalHarness, TauriState, commands,
+    spawn_tauri_event_bridge,
 };
 use clap::Parser;
 use tauri::Manager;
@@ -28,6 +29,7 @@ struct Cli {
     spawn_harness: bool,
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> anyhow::Result<()> {
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("agent_desktop=info,darkhorse_desktop=info"));
@@ -64,7 +66,10 @@ fn main() -> anyhow::Result<()> {
     info!(url = %config.harness_url, "launching DarkHorse Studio Tauri v2 shell");
     let setup_bridge = bridge.clone();
     let result = tauri::Builder::default()
-        .manage(TauriState { bridge })
+        .manage(TauriState {
+            bridge,
+            browser: BrowserTabManager::with_default_storage(),
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
             commands::get_health,
@@ -77,7 +82,20 @@ fn main() -> anyhow::Result<()> {
             commands::thread_rewind,
             commands::git_workspace_diffs,
             commands::git_accept_file,
-            commands::git_revert_file
+            commands::git_revert_file,
+            commands::browser_open_tab,
+            commands::browser_close_tab,
+            commands::browser_focus_tab,
+            commands::browser_navigate_tab,
+            commands::browser_reload_tab,
+            commands::browser_dock_active_tab,
+            commands::browser_set_muted,
+            commands::browser_list_tabs,
+            commands::memory_list,
+            commands::memory_search,
+            commands::memory_save,
+            commands::memory_delete,
+            commands::memory_pin
         ])
         .setup(move |app| {
             let labels: Vec<String> = app.webview_windows().keys().cloned().collect();

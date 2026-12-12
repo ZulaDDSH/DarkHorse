@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use agent_protocol::ApprovalKind;
+use agent_protocol::{ApprovalKind, MemoryScope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -281,5 +281,30 @@ impl PolicyEngine {
                 "arguments": arguments,
             }),
         }
+    }
+
+    pub fn evaluate_memory_read(&self) -> PolicyDecision {
+        PolicyDecision::Allow
+    }
+
+    pub fn evaluate_memory_write(
+        &self,
+        tool_name: &str,
+        scope: MemoryScope,
+        details: &Value,
+    ) -> PolicyDecision {
+        if self.policy.read_only {
+            return PolicyDecision::Deny {
+                reason: format!("sandbox policy is read-only; `{tool_name}` is disabled"),
+            };
+        }
+        if scope == MemoryScope::Global {
+            return PolicyDecision::RequireApproval {
+                kind: ApprovalKind::FileWrite,
+                summary: format!("{tool_name} in global memory scope requires approval"),
+                details: details.clone(),
+            };
+        }
+        PolicyDecision::Allow
     }
 }

@@ -5,6 +5,7 @@ use crate::approval::ApprovalDecision;
 use crate::connectors::{AuthMode, ConnectorStatus, McpServerConfig, ProviderKind};
 use crate::hierarchy::{Project, Session, SessionStatus, TaskDag, ThreadInfo};
 use crate::ids::{ApprovalId, ProjectId, SessionId, SubAgentId, ThreadId, TurnId};
+use crate::memory::{MemoryEntry, MemoryScope, MemorySearchHit};
 
 pub mod names {
     pub const THREAD_CREATE: &str = "thread/create";
@@ -35,6 +36,11 @@ pub mod names {
     pub const THREAD_REWIND: &str = "thread/rewind";
     pub const THREAD_SET_MODEL: &str = "thread/set_model";
     pub const HIERARCHY_SNAPSHOT: &str = "hierarchy/snapshot";
+    pub const MEMORY_LIST: &str = "memory/list";
+    pub const MEMORY_SEARCH: &str = "memory/search";
+    pub const MEMORY_SAVE: &str = "memory/save";
+    pub const MEMORY_DELETE: &str = "memory/delete";
+    pub const MEMORY_PIN: &str = "memory/pin";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -409,4 +415,90 @@ pub struct ThreadRewindResult {
     pub frame_id: u64,
     pub restored_files: usize,
     pub truncated_frames: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<MemoryScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub pinned_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryListResult {
+    #[serde(default)]
+    pub entries: Vec<MemoryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySearchParams {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<MemoryScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MemorySearchResult {
+    #[serde(default)]
+    pub hits: Vec<MemorySearchHit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySaveParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub scope: MemoryScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySaveResult {
+    pub entry: MemoryEntry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryDeleteParams {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<MemoryScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryDeleteResult {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryPinParams {
+    pub id: String,
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<MemoryScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryPinResult {
+    pub entry: MemoryEntry,
 }

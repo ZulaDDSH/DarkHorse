@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react";
 import {
+  Brain,
   FileDiff,
   Folder,
+  Globe,
   KeyRound,
   Layers,
   MessageSquare,
@@ -90,6 +92,20 @@ export function CommandPalette({
         category: "Views",
         icon: <Settings className="h-3.5 w-3.5 text-slate-300" />,
         run: () => onNavigateView("settings"),
+      },
+      {
+        id: "view-memory",
+        label: "Go to Memory Store",
+        category: "Views",
+        icon: <Brain className="h-3.5 w-3.5 text-violet-400" />,
+        run: () => onNavigateView("memory"),
+      },
+      {
+        id: "view-browser",
+        label: "Go to Built-In Browser",
+        category: "Views",
+        icon: <Globe className="h-3.5 w-3.5 text-sky-400" />,
+        run: () => onNavigateView("browser"),
       },
       {
         id: "act-new-thread",

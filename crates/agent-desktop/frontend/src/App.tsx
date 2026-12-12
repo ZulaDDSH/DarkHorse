@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  Brain,
   Copy,
   FileDiff,
   Folder,
   FolderOpen,
+  Globe,
   KeyRound,
   MessageSquare,
   Minus,
@@ -34,10 +36,16 @@ import {
 } from "./components/NewThreadModal";
 import { deriveThreadTitle, Sidebar } from "./components/Sidebar";
 import {
+  browserListTabs,
   createOfflineSnapshot,
   getSnapshot,
   isTauriRuntime,
   listenHarnessEvents,
+  memoryDelete,
+  memoryList,
+  memoryPin,
+  memorySave,
+  memorySearch,
   openExternalUrl,
   sendRpc,
   threadFork,
@@ -49,7 +57,9 @@ import type {
   AppSettingsState,
   ApprovalDecision,
   AuthMode,
+  BrowserTab,
   McpServerConfig,
+  MemoryScope,
   ProviderKind,
   SessionView,
   StudioSnapshot,
@@ -61,9 +71,11 @@ import {
   saveWorkspaceState,
 } from "./lib/workspaceState";
 import { ApprovalsView } from "./views/ApprovalsView";
+import { BrowserView } from "./views/BrowserView";
 import { ChatView } from "./views/ChatView";
 import { ConnectorsView } from "./views/ConnectorsView";
 import { DiffsView } from "./views/DiffsView";
+import { MemoryView } from "./views/MemoryView";
 import { SettingsView } from "./views/SettingsView";
 import { SwarmBoardView } from "./views/SwarmBoardView";
 
@@ -79,6 +91,8 @@ const VIEW_LABELS: Record<StudioViewId, string> = {
   approvals: "Approvals",
   connectors: "Connectors & MCP",
   settings: "Settings",
+  memory: "Memory",
+  browser: "Browser",
 };
 
 export function App() {
@@ -110,6 +124,8 @@ export function App() {
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(
     initialWorkspace.selectedThreadId,
   );
+  const [browserTabs, setBrowserTabs] = useState<BrowserTab[]>([]);
+  const [activeBrowserTabId, setActiveBrowserTabId] = useState<string | null>(null);
   const [draftsByThread, setDraftsByThread] = useState<Record<string, string>>(
     initialWorkspace.draftsByThread,
   );
@@ -224,6 +240,21 @@ export function App() {
     void listenHarnessEvents(applySnapshot).then((fn) => {
       unlisten = fn;
     });
+    if (isTauriRuntime()) {
+      void browserListTabs()
+        .then(({ tabs: restoredTabs, active_tab_id: restoredActiveId }) => {
+          if (restoredTabs.length > 0) {
+            setBrowserTabs(restoredTabs);
+            setActiveBrowserTabId((prev) =>
+              prev ??
+              (restoredActiveId && restoredTabs.some((t) => t.id === restoredActiveId)
+                ? restoredActiveId
+                : (restoredTabs[0]?.id ?? null)),
+            );
+          }
+        })
+        .catch(() => {});
+    }
     return () => {
       if (fadeTimer !== null) window.clearTimeout(fadeTimer);
       if (unlisten) unlisten();
@@ -840,6 +871,51 @@ export function App() {
     [runRpcAction],
   );
 
+  const handleListMemory = useCallback(
+    (scope: MemoryScope) => memoryList(scope, selectedProjectId),
+    [selectedProjectId],
+  );
+
+  const handleSearchMemory = useCallback(
+    (scope: MemoryScope, query: string) => memorySearch(scope, query, selectedProjectId),
+    [selectedProjectId],
+  );
+
+  const handleSaveMemory = useCallback(
+    (entry: {
+      id?: string;
+      scope: MemoryScope;
+      title: string;
+      content: string;
+      tags: string[];
+      pinned: boolean;
+    }) =>
+      memorySave({
+        ...entry,
+        project_id: entry.scope === "project" ? selectedProjectId : null,
+      }),
+    [selectedProjectId],
+  );
+
+  const handleDeleteMemory = useCallback(
+    (scope: MemoryScope, id: string) => memoryDelete(scope, id, selectedProjectId),
+    [selectedProjectId],
+  );
+
+  const handlePinMemory = useCallback(
+    (scope: MemoryScope, id: string, pinned: boolean) =>
+      memoryPin(scope, id, pinned, selectedProjectId),
+    [selectedProjectId],
+  );
+
+  const handleChangeBrowserTabs = useCallback(
+    (nextTabs: BrowserTab[], nextActiveId: string | null) => {
+      setBrowserTabs(nextTabs);
+      setActiveBrowserTabId(nextActiveId);
+    },
+    [],
+  );
+
   const handleMinimize = () => {
     if (inTauri) void getCurrentWindow().minimize();
   };
@@ -904,6 +980,17 @@ export function App() {
       label: "Settings",
       icon: <Settings className="h-3.5 w-3.5" />,
     },
+    {
+      id: "memory",
+      label: "Memory",
+      icon: <Brain className="h-3.5 w-3.5" />,
+    },
+    {
+      id: "browser",
+      label: "Browser",
+      icon: <Globe className="h-3.5 w-3.5" />,
+      badge: browserTabs.length,
+    },
   ];
   void navTabs;
 
@@ -916,6 +1003,7 @@ export function App() {
         selectedProjectId={selectedProjectId}
         selectedThreadId={selectedThreadId}
         showForkTree={appSettings.fork_show_tree_in_sidebar}
+        browserTabCount={browserTabs.length}
         canGoBack={historyIndex > 0}
         canGoForward={historyIndex < viewHistory.length - 1}
         onGoBack={goBack}
@@ -1170,6 +1258,28 @@ export function App() {
               settings={appSettings}
               onUpdateSetting={handleUpdateSetting}
               onResetSettings={handleResetSettings}
+            />
+          )}
+          {activeView === "memory" && (
+            <MemoryView
+              workspacePath={snapshot.workspace}
+              projectId={selectedProjectId}
+              onListMemory={handleListMemory}
+              onSearchMemory={handleSearchMemory}
+              onSaveMemory={handleSaveMemory}
+              onDeleteMemory={handleDeleteMemory}
+              onPinMemory={handlePinMemory}
+              onNotify={showToast}
+            />
+          )}
+          {activeView === "browser" && (
+            <BrowserView
+              tabs={browserTabs}
+              activeTabId={activeBrowserTabId}
+              muteNewTabsByDefault={false}
+              muteShortcutEnabled={activeView === "browser"}
+              onChangeTabs={handleChangeBrowserTabs}
+              onNotify={showToast}
             />
           )}
         </main>

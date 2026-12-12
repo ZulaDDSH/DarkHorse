@@ -1,14 +1,17 @@
 use agent_protocol::methods::names;
 use agent_protocol::{
-    JsonRpcRequest, JsonRpcResponse, RequestId, ThreadForkParams, ThreadId, ThreadRewindParams,
-    ThreadSetModelParams,
+    JsonRpcRequest, JsonRpcResponse, MemoryDeleteParams, MemoryListParams, MemoryPinParams,
+    MemorySaveParams, MemoryScope, MemorySearchParams, ProjectId, RequestId, ThreadForkParams,
+    ThreadId, ThreadRewindParams, ThreadSetModelParams,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
+use tracing::warn;
 
 use crate::bridge::DesktopApp;
+use crate::browser::{self, BrowserTab, BrowserTabList, BrowserTabManager, BrowserViewportBounds};
 use crate::git::{
     WorkspaceDiffFile, accept_workspace_file, list_workspace_diffs, resolve_workspace_root,
     revert_workspace_file,
@@ -20,6 +23,7 @@ pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
 #[derive(Debug, Clone)]
 pub struct TauriState {
     pub bridge: DesktopApp,
+    pub browser: BrowserTabManager,
 }
 
 #[tauri::command]
@@ -97,6 +101,143 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[tauri::command]
+pub async fn browser_open_tab(
+    url: String,
+    title: Option<String>,
+    app: AppHandle,
+    state: State<'_, TauriState>,
+) -> Result<BrowserTab, String> {
+    let tab = state
+        .browser
+        .open_tab(&url, title.as_deref())
+        .await
+        .map_err(|err| err.to_string())?;
+    if let Err(err) = browser::open_webview(&app, &tab) {
+        warn!(tab_id = %tab.id, error = %err, "unable to attach native child webview for browser tab");
+    }
+    Ok(tab)
+}
+
+#[tauri::command]
+pub async fn browser_close_tab(
+    id: String,
+    app: AppHandle,
+    state: State<'_, TauriState>,
+) -> Result<(), String> {
+    state
+        .browser
+        .close_tab(&id)
+        .await
+        .map_err(|err| err.to_string())?;
+    browser::close_webview(&app, &id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn browser_focus_tab(
+    id: String,
+    app: AppHandle,
+    state: State<'_, TauriState>,
+) -> Result<BrowserTab, String> {
+    let tab = state
+        .browser
+        .focus_tab(&id)
+        .await
+        .map_err(|err| err.to_string())?;
+    if let Err(err) = browser::ensure_webview(&app, &tab) {
+        warn!(tab_id = %tab.id, error = %err, "unable to attach native child webview on focus");
+    }
+    browser::focus_webview(&app, &tab.id);
+    Ok(tab)
+}
+
+#[tauri::command]
+pub async fn browser_reload_tab(
+    id: String,
+    app: AppHandle,
+    state: State<'_, TauriState>,
+) -> Result<BrowserTab, String> {
+    let tab = state
+        .browser
+        .get_tab(&id)
+        .await
+        .map_err(|err| err.to_string())?;
+    browser::ensure_webview(&app, &tab).map_err(|err| err.to_string())?;
+    browser::reload_webview(&app, &tab.id).map_err(|err| err.to_string())?;
+    Ok(tab)
+}
+
+#[tauri::command]
+pub async fn browser_dock_active_tab(
+    bounds: BrowserViewportBounds,
+    app: AppHandle,
+    state: State<'_, TauriState>,
+) -> Result<BrowserTab, String> {
+    let list = state.browser.list_tab_state().await;
+    let active_id = list
+        .active_tab_id
+        .filter(|id| list.tabs.iter().any(|t| &t.id == id))
+        .or_else(|| list.tabs.first().map(|t| t.id.clone()))
+        .ok_or_else(|| "no browser tab to dock".to_owned())?;
+    let tab = state
+        .browser
+        .get_tab(&active_id)
+        .await
+        .map_err(|err| err.to_string())?;
+    for other in &list.tabs {
+        if other.id != tab.id {
+            browser::hide_webview(&app, &other.id);
+        }
+    }
+    browser::ensure_webview_at(&app, &tab, Some(bounds)).map_err(|err| err.to_string())?;
+    browser::dock_webview(&app, &tab.id, bounds).map_err(|err| err.to_string())?;
+    Ok(tab)
+}
+
+#[tauri::command]
+pub async fn browser_navigate_tab(
+    id: String,
+    url: String,
+    app: AppHandle,
+    state: State<'_, TauriState>,
+) -> Result<BrowserTab, String> {
+    let tab = state
+        .browser
+        .navigate_tab(&id, &url)
+        .await
+        .map_err(|err| err.to_string())?;
+    browser::ensure_webview(&app, &tab).map_err(|err| err.to_string())?;
+    browser::navigate_webview(&app, &tab).map_err(|err| err.to_string())?;
+    Ok(tab)
+}
+
+#[tauri::command]
+pub async fn browser_set_muted(
+    id: String,
+    muted: bool,
+    app: AppHandle,
+    state: State<'_, TauriState>,
+) -> Result<BrowserTab, String> {
+    let existing = state
+        .browser
+        .get_tab(&id)
+        .await
+        .map_err(|err| err.to_string())?;
+    browser::ensure_webview(&app, &existing).map_err(|err| err.to_string())?;
+    browser::apply_webview_mute(&app, &existing.id, muted).map_err(|err| err.to_string())?;
+    state
+        .browser
+        .set_muted(&id, muted)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn browser_list_tabs(state: State<'_, TauriState>) -> Result<BrowserTabList, String> {
+    Ok(state.browser.list_tab_state().await)
 }
 
 async fn forward_typed_rpc<P: serde::Serialize>(
@@ -188,6 +329,98 @@ pub async fn git_revert_file(
     let fallback = state.bridge.snapshot().await.workspace;
     let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
     revert_workspace_file(&root, &path, untracked).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_list(
+    scope: Option<MemoryScope>,
+    project_id: Option<ProjectId>,
+    tag: Option<String>,
+    pinned_only: Option<bool>,
+    limit: Option<usize>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryListParams {
+        scope,
+        project_id,
+        tag,
+        pinned_only: pinned_only.unwrap_or(false),
+        limit,
+    };
+    forward_typed_rpc(&state, names::MEMORY_LIST, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_search(
+    query: String,
+    scope: Option<MemoryScope>,
+    project_id: Option<ProjectId>,
+    limit: Option<usize>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemorySearchParams {
+        query,
+        scope,
+        project_id,
+        limit,
+    };
+    forward_typed_rpc(&state, names::MEMORY_SEARCH, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
+pub async fn memory_save(
+    id: Option<String>,
+    scope: MemoryScope,
+    project_id: Option<ProjectId>,
+    title: String,
+    content: String,
+    tags: Option<Vec<String>>,
+    pinned: Option<bool>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemorySaveParams {
+        id,
+        scope,
+        project_id,
+        title,
+        content,
+        tags: tags.unwrap_or_default(),
+        pinned: pinned.unwrap_or(false),
+    };
+    forward_typed_rpc(&state, names::MEMORY_SAVE, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_delete(
+    id: String,
+    scope: Option<MemoryScope>,
+    project_id: Option<ProjectId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryDeleteParams {
+        id,
+        scope,
+        project_id,
+    };
+    forward_typed_rpc(&state, names::MEMORY_DELETE, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_pin(
+    id: String,
+    pinned: bool,
+    scope: Option<MemoryScope>,
+    project_id: Option<ProjectId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryPinParams {
+        id,
+        pinned,
+        scope,
+        project_id,
+    };
+    forward_typed_rpc(&state, names::MEMORY_PIN, &params).await
 }
 
 pub fn spawn_event_forwarder<F>(bridge: DesktopApp, emit_snapshot: F) -> JoinHandle<()>
