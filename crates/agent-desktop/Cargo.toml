@@ -5,8 +5,36 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "agent_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "darkhorse-desktop"
+path = "src/main.rs"
+
 [dependencies]
 agent-protocol.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+agent-core.workspace = true
+agent-harness.workspace = true
+agent-tools.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

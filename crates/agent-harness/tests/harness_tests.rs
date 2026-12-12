@@ -1,0 +1,534 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_core::{
+    ContextCompactor, CoreError, JsonlSessionStore, MockProvider, StreamEvent, Tool,
+    ToolCallRequest, ToolContext, ToolRegistry,
+};
+use agent_harness::{
+    ApprovalBroker, HarnessConfig, HarnessError, HarnessRuntime, PolicyDecision, PolicyEngine,
+    SandboxPolicy, StdioServer, WsServer,
+};
+use agent_protocol::methods::names;
+use agent_protocol::{
+    ApprovalDecision, ApprovalKind, HarnessEvent, JsonRpcRequest, McpServerConfig, McpTransport,
+    RequestId, RpcMessage, StdioCodec, ThreadCreateParams, ThreadCreateResult, ThreadId,
+    ThreadListParams, ToolOutputEnvelope, TurnId, TurnStartParams, TurnStartResult,
+};
+use async_trait::async_trait;
+use futures_util::{SinkExt as _, StreamExt as _};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+struct WriteStubTool;
+
+#[async_trait]
+impl Tool for WriteStubTool {
+    fn name(&self) -> &'static str {
+        "write_file"
+    }
+
+    fn description(&self) -> &'static str {
+        "Writes text to a file"
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}})
+    }
+
+    fn approval_kind(&self) -> Option<ApprovalKind> {
+        Some(ApprovalKind::FileWrite)
+    }
+
+    async fn execute(
+        &self,
+        input: Value,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutputEnvelope, CoreError> {
+        let rel = input
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("out.txt");
+        let content = input
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let target = ctx.workspace_dir.join(rel);
+        fs::write(&target, content)?;
+        Ok(ToolOutputEnvelope::from_output(
+            Some(0),
+            2,
+            format!("wrote {}", target.display()),
+            String::new(),
+        ))
+    }
+}
+
+#[test]
+fn policy_blocks_path_traversal_and_enforces_read_only() -> TestResult {
+    let outer = tempdir()?;
+    let workspace = outer.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let outside_file = outer.path().join("secret.txt");
+    fs::write(&outside_file, "top-secret")?;
+
+    let engine = PolicyEngine::new(SandboxPolicy::workspace_default(workspace.clone()))?;
+
+    assert!(matches!(
+        engine.evaluate_file_read(Path::new("nested/file.rs")),
+        PolicyDecision::Allow
+    ));
+    assert!(matches!(
+        engine.evaluate_file_read(&outside_file),
+        PolicyDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        engine.evaluate_file_write(Path::new("../escape.txt")),
+        PolicyDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        engine.evaluate_file_write(Path::new("subdir/new_file.rs")),
+        PolicyDecision::RequireApproval {
+            kind: ApprovalKind::FileWrite,
+            ..
+        }
+    ));
+    assert!(matches!(
+        engine.evaluate_network("https://example.com"),
+        PolicyDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        engine.evaluate_shell("rm -rf /"),
+        PolicyDecision::Deny { .. }
+    ));
+
+    let mut ro_policy = SandboxPolicy::workspace_default(workspace);
+    ro_policy.read_only = true;
+    ro_policy.allowed_commands = vec!["git status".to_owned()];
+    let ro_engine = PolicyEngine::new(ro_policy)?;
+
+    assert!(matches!(
+        ro_engine.evaluate_file_write(Path::new("inside.txt")),
+        PolicyDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        ro_engine.evaluate_shell("cargo build"),
+        PolicyDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        ro_engine.evaluate_shell("git status"),
+        PolicyDecision::Allow
+    ));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn approval_broker_pause_resume_session_cache_deny_and_timeout() -> TestResult {
+    let broker = Arc::new(ApprovalBroker::new(Duration::from_secs(5)));
+    let (tx, mut rx) = broadcast::channel(32);
+    let thread_id = ThreadId::new_v4();
+    let turn_id = TurnId::new_v4();
+
+    let b1 = Arc::clone(&broker);
+    let tx1 = tx.clone();
+    let tid1 = thread_id.clone();
+    let turn1 = turn_id.clone();
+    let waiter = tokio::spawn(async move {
+        b1.request_approval(
+            &tid1,
+            &turn1,
+            ApprovalKind::ShellCommand,
+            "Run cargo test".to_owned(),
+            json!({"command": "cargo test"}),
+            &tx1,
+        )
+        .await
+    });
+
+    let requested = rx.recv().await?;
+    let approval_id = match requested {
+        HarnessEvent::ApprovalRequested { request, .. } => request.id,
+        other => return Err(format!("expected ApprovalRequested, got {other:?}").into()),
+    };
+    assert!(broker.resolve(&approval_id, ApprovalDecision::ApproveForSession));
+
+    let decision = waiter.await??;
+    assert_eq!(decision, ApprovalDecision::ApproveForSession);
+
+    let resolved = rx.recv().await?;
+    assert!(matches!(resolved, HarnessEvent::ApprovalResolved { .. }));
+
+    let cached = broker
+        .request_approval(
+            &thread_id,
+            &turn_id,
+            ApprovalKind::ShellCommand,
+            "Second shell cmd".to_owned(),
+            json!({}),
+            &tx,
+        )
+        .await?;
+    assert_eq!(cached, ApprovalDecision::ApproveForSession);
+
+    let b2 = Arc::clone(&broker);
+    let tx2 = tx.clone();
+    let tid2 = thread_id.clone();
+    let turn2 = turn_id.clone();
+    let deny_waiter = tokio::spawn(async move {
+        b2.request_approval(
+            &tid2,
+            &turn2,
+            ApprovalKind::FileWrite,
+            "Write file".to_owned(),
+            json!({}),
+            &tx2,
+        )
+        .await
+    });
+    let deny_req = rx.recv().await?;
+    let deny_id = match deny_req {
+        HarnessEvent::ApprovalRequested { request, .. } => request.id,
+        other => return Err(format!("expected ApprovalRequested, got {other:?}").into()),
+    };
+    assert!(broker.resolve(
+        &deny_id,
+        ApprovalDecision::Deny {
+            reason: Some("nope".to_owned())
+        }
+    ));
+    let deny_dec = deny_waiter.await??;
+    assert_eq!(
+        deny_dec,
+        ApprovalDecision::Deny {
+            reason: Some("nope".to_owned())
+        }
+    );
+
+    let fast_broker = ApprovalBroker::new(Duration::from_millis(30));
+    let timed_out = fast_broker
+        .request_approval(
+            &thread_id,
+            &turn_id,
+            ApprovalKind::NetworkAccess,
+            "Fetch URL".to_owned(),
+            json!({}),
+            &tx,
+        )
+        .await;
+    assert!(matches!(
+        timed_out,
+        Err(HarnessError::ApprovalTimedOut { .. })
+    ));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_turn_tool_loop_approval_and_jsonl_persistence() -> TestResult {
+    let dir = tempdir()?;
+    let workspace = dir.path().join("ws");
+    let sessions_dir = dir.path().join("sessions");
+    fs::create_dir_all(&workspace)?;
+    fs::write(
+        workspace.join("AGENTS.md"),
+        "Follow strict workspace rules.",
+    )?;
+
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            Ok(StreamEvent::TextDelta("Creating file...".to_owned())),
+            Ok(StreamEvent::ToolCall(ToolCallRequest {
+                id: "tc_1".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: json!({"path": "hello.txt", "content": "darkhorse"}),
+            })),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("tool_use".to_owned()),
+            }),
+        ],
+        vec![
+            Ok(StreamEvent::TextDelta("All done!".to_owned())),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("stop".to_owned()),
+            }),
+        ],
+    ]));
+
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(WriteStubTool));
+
+    let policy = Arc::new(PolicyEngine::new(SandboxPolicy::workspace_default(
+        workspace.clone(),
+    ))?);
+    let approvals = Arc::new(ApprovalBroker::new(Duration::from_secs(5)));
+    let sessions = JsonlSessionStore::new(sessions_dir);
+    let compactor = ContextCompactor::new(100_000, 4);
+    let config = HarnessConfig::new(workspace.clone(), "mock-model");
+
+    let runtime = Arc::new(HarnessRuntime::new(
+        provider.clone(),
+        Arc::new(registry),
+        policy,
+        approvals,
+        sessions,
+        compactor,
+        config,
+    ));
+
+    let thread = runtime.create_thread(ThreadCreateParams {
+        title: Some("Integration".to_owned()),
+        workspace_dir: None,
+        model: None,
+    })?;
+    assert_eq!(runtime.list_threads(&ThreadListParams::default())?.len(), 1);
+
+    let mut events = runtime.subscribe();
+    let rt_approver = Arc::clone(&runtime);
+    let approver = tokio::spawn(async move {
+        let mut saw_delta = false;
+        let mut saw_completed = false;
+        while let Ok(ev) = events.recv().await {
+            match ev {
+                HarnessEvent::ApprovalRequested { request, .. } => {
+                    rt_approver.resolve_approval(&request.id, ApprovalDecision::ApproveOnce);
+                }
+                HarnessEvent::TextDelta { .. } => saw_delta = true,
+                HarnessEvent::TurnCompleted { .. } => {
+                    saw_completed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (saw_delta, saw_completed)
+    });
+
+    let turn_id = TurnId::new_v4();
+    let output = runtime
+        .run_turn(
+            &thread.thread_id,
+            &turn_id,
+            "Write hello.txt".to_owned(),
+            None,
+        )
+        .await?;
+    assert_eq!(output, "All done!");
+    assert_eq!(
+        fs::read_to_string(workspace.join("hello.txt"))?,
+        "darkhorse"
+    );
+
+    let (saw_delta, saw_completed) = approver.await?;
+    assert!(saw_delta);
+    assert!(saw_completed);
+
+    let recorded = provider.recorded_requests().await;
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded[0]
+            .system
+            .as_deref()
+            .is_some_and(|s| s.contains("Follow strict workspace rules."))
+    );
+
+    let (resumed, history) = runtime.resume_thread(&thread.thread_id)?;
+    assert_eq!(resumed.thread_id, thread.thread_id);
+    assert!(history.len() >= 5);
+
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn websocket_and_stdio_servers_round_trip_jsonrpc() -> TestResult {
+    let dir = tempdir()?;
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace)?;
+
+    let provider = Arc::new(MockProvider::new(vec![vec![
+        Ok(StreamEvent::TextDelta("Hello over WS".to_owned())),
+        Ok(StreamEvent::Finished {
+            stop_reason: Some("stop".to_owned()),
+        }),
+    ]]));
+
+    let policy = Arc::new(PolicyEngine::new(SandboxPolicy::workspace_default(
+        workspace.clone(),
+    ))?);
+    let runtime = Arc::new(
+        HarnessRuntime::new(
+            provider,
+            Arc::new(ToolRegistry::new()),
+            policy,
+            Arc::new(ApprovalBroker::default()),
+            JsonlSessionStore::new(dir.path().join("sessions")),
+            ContextCompactor::new(64_000, 4),
+            HarnessConfig::new(workspace, "mock-model"),
+        )
+        .with_mcp_servers(vec![McpServerConfig {
+            name: "docs".to_owned(),
+            enabled: false,
+            transport: McpTransport::StreamableHttp {
+                url: "https://mcp.example.com".to_owned(),
+                headers: BTreeMap::new(),
+            },
+        }]),
+    );
+
+    let (addr, _server_handle) = WsServer::bind("127.0.0.1:0", Arc::clone(&runtime)).await?;
+
+    let health = reqwest::get(format!("http://{addr}/health")).await?;
+    assert!(health.status().is_success());
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+
+    let create_req = JsonRpcRequest::typed(
+        RequestId::new("1"),
+        names::THREAD_CREATE,
+        &ThreadCreateParams {
+            title: Some("WS Thread".to_owned()),
+            workspace_dir: None,
+            model: None,
+        },
+    )?;
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&RpcMessage::Request(create_req))?.into(),
+    ))
+    .await?;
+
+    let mut created_thread_id = None;
+    for _ in 0..4 {
+        let Some(Ok(WsMessage::Text(txt))) = ws.next().await else {
+            break;
+        };
+        let msg: RpcMessage = serde_json::from_str(txt.as_str())?;
+        if let RpcMessage::Response(resp) = msg
+            && resp.id == Some(RequestId::new("1"))
+            && let Some(val) = resp.result
+        {
+            let parsed: ThreadCreateResult = serde_json::from_value(val)?;
+            created_thread_id = Some(parsed.thread.thread_id);
+            break;
+        }
+    }
+    let thread_id = created_thread_id.ok_or("did not receive thread/create response")?;
+
+    let start_req = JsonRpcRequest::typed(
+        RequestId::new("2"),
+        names::TURN_START,
+        &TurnStartParams {
+            thread_id: thread_id.clone(),
+            input: "Say hi".to_owned(),
+            model: None,
+        },
+    )?;
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&RpcMessage::Request(start_req))?.into(),
+    ))
+    .await?;
+
+    let mut saw_start_resp = false;
+    let mut saw_ws_delta = false;
+    let mut saw_ws_completed = false;
+    for _ in 0..16 {
+        let next_frame = tokio::time::timeout(Duration::from_secs(3), ws.next()).await?;
+        let Some(Ok(WsMessage::Text(txt))) = next_frame else {
+            break;
+        };
+        let msg: RpcMessage = serde_json::from_str(txt.as_str())?;
+        match msg {
+            RpcMessage::Response(resp) if resp.id == Some(RequestId::new("2")) => {
+                let val = resp.result.ok_or("missing turn/start result")?;
+                let parsed: TurnStartResult = serde_json::from_value(val)?;
+                assert_eq!(parsed.thread_id, thread_id);
+                saw_start_resp = true;
+            }
+            RpcMessage::Notification(notif) if notif.method == names::HARNESS_EVENT => {
+                if let Some(params) = notif.params {
+                    let ev: HarnessEvent = serde_json::from_value(params)?;
+                    match ev {
+                        HarnessEvent::TextDelta { delta, .. } if delta == "Hello over WS" => {
+                            saw_ws_delta = true;
+                        }
+                        HarnessEvent::TurnCompleted { .. } => {
+                            saw_ws_completed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if saw_start_resp && saw_ws_delta && saw_ws_completed {
+            break;
+        }
+    }
+    assert!(saw_start_resp);
+    assert!(saw_ws_delta);
+    assert!(saw_ws_completed);
+
+    let stdio_req = JsonRpcRequest::new(
+        RequestId::new("s1"),
+        names::MCP_TOGGLE,
+        Some(json!({"name": "docs", "enabled": true})),
+    );
+    let codec = StdioCodec::default();
+    let input_line = codec.encode_line(&RpcMessage::Request(stdio_req))?;
+    let mut output_buf = Vec::new();
+    let stdio_server = StdioServer::new(codec);
+    stdio_server
+        .run(
+            Arc::clone(&runtime),
+            tokio::io::BufReader::new(input_line.as_bytes()),
+            &mut output_buf,
+        )
+        .await?;
+    let output_str = String::from_utf8(output_buf)?;
+    let first_line = output_str.lines().next().ok_or("empty stdio output")?;
+    let decoded: RpcMessage = codec.decode_line(first_line)?;
+    assert!(matches!(decoded, RpcMessage::Response(r) if !r.is_error()));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn async_stdio_framing_round_trips_and_enforces_bounds() -> TestResult {
+    let codec = StdioCodec::new(256);
+    let msg = RpcMessage::Response(agent_protocol::JsonRpcResponse::ok(
+        RequestId::new("async-1"),
+        json!({ "status": "ok" }),
+    ));
+
+    let mut wire = Vec::new();
+    agent_core::codec::write_message_async(&codec, &mut wire, &msg).await?;
+
+    let mut reader = tokio::io::BufReader::new(wire.as_slice());
+    let decoded: Option<RpcMessage> =
+        agent_core::codec::read_message_async(&codec, &mut reader).await?;
+    let eof: Option<RpcMessage> =
+        agent_core::codec::read_message_async(&codec, &mut reader).await?;
+    assert_eq!(decoded, Some(msg));
+    assert_eq!(eof, None);
+
+    let tiny = StdioCodec::new(10);
+    let oversized = b"0123456789abcdef\n";
+    let mut oversized_reader = tokio::io::BufReader::new(oversized.as_slice());
+    let err =
+        agent_core::codec::read_message_async::<_, RpcMessage>(&tiny, &mut oversized_reader).await;
+    assert!(matches!(
+        err,
+        Err(agent_protocol::ProtocolError::LineTooLong { max_bytes: 10, .. })
+    ));
+
+    Ok(())
+}

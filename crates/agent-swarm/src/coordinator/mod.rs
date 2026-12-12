@@ -1,0 +1,485 @@
+mod policy;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use agent_core::{
+    ChatMessage, CompletionRequest, ContextCompactor, CoreError, LlmProvider, StreamEvent,
+    ToolCallRequest, ToolContext, ToolRegistry, truncate_head_tail,
+};
+use agent_harness::{ApprovalBroker, HarnessError, PolicyDecision, PolicyEngine};
+use agent_protocol::{
+    ApprovalDecision, ApprovalId, HarnessEvent, ItemId, ThreadId, ToolOutputEnvelope, TurnId,
+};
+use futures_util::StreamExt as _;
+use serde_json::Value;
+use tokio::sync::{Semaphore, broadcast};
+use tokio::task::JoinSet;
+
+use crate::coordinator::policy::{evaluate_tool_decision, synthesize_explorer_findings};
+use crate::error::SwarmError;
+use crate::types::{AgentRole, SubAgentResult, SubAgentTask, SwarmBudget, SwarmPlan, SwarmReport};
+
+pub use policy::derive_child_policy;
+
+#[derive(Clone)]
+pub struct SwarmCoordinator {
+    provider: Arc<dyn LlmProvider>,
+    tools: Arc<ToolRegistry>,
+    parent_policy: Arc<PolicyEngine>,
+    approvals: Arc<ApprovalBroker>,
+    event_tx: broadcast::Sender<HarnessEvent>,
+    default_model: String,
+    max_output_bytes: usize,
+    max_output_lines: usize,
+}
+
+impl std::fmt::Debug for SwarmCoordinator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SwarmCoordinator")
+            .field("default_model", &self.default_model)
+            .field("tools", &self.tools)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SwarmCoordinator {
+    pub fn new(
+        provider: Arc<dyn LlmProvider>,
+        tools: Arc<ToolRegistry>,
+        parent_policy: Arc<PolicyEngine>,
+        approvals: Arc<ApprovalBroker>,
+        event_tx: broadcast::Sender<HarnessEvent>,
+        default_model: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider,
+            tools,
+            parent_policy,
+            approvals,
+            event_tx,
+            default_model: default_model.into(),
+            max_output_bytes: 32 * 1024,
+            max_output_lines: 400,
+        }
+    }
+
+    pub async fn run_plan(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        plan: SwarmPlan,
+    ) -> Result<SwarmReport, SwarmError> {
+        plan.budget.validate()?;
+        let timeout_ms = plan.budget.timeout_ms;
+
+        tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            self.run_plan_inner(thread_id, turn_id, plan),
+        )
+        .await
+        .map_err(|_| SwarmError::Timeout { timeout_ms })?
+    }
+
+    async fn run_plan_inner(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        plan: SwarmPlan,
+    ) -> Result<SwarmReport, SwarmError> {
+        let total_tokens = Arc::new(AtomicU64::new(0));
+        let budget = plan.budget;
+
+        let explorer_results = self
+            .run_explorers(
+                thread_id,
+                turn_id,
+                &plan.objective,
+                plan.explorers,
+                budget,
+                Arc::clone(&total_tokens),
+            )
+            .await?;
+
+        let synthesis = synthesize_explorer_findings(&plan.objective, &explorer_results);
+
+        let implementer_result = if let Some(task) = plan.implementer {
+            let res = self
+                .run_single_agent(
+                    thread_id,
+                    turn_id,
+                    task,
+                    synthesis.clone(),
+                    budget,
+                    Arc::clone(&total_tokens),
+                )
+                .await?;
+            Some(res)
+        } else {
+            None
+        };
+
+        let verifier_result = if let Some(task) = plan.verifier {
+            let mut verify_ctx = synthesis;
+            if let Some(imp) = &implementer_result {
+                verify_ctx.push_str("\n\nImplementer summary:\n");
+                verify_ctx.push_str(&imp.summary);
+            }
+            let res = self
+                .run_single_agent(
+                    thread_id,
+                    turn_id,
+                    task,
+                    verify_ctx,
+                    budget,
+                    Arc::clone(&total_tokens),
+                )
+                .await?;
+            Some(res)
+        } else {
+            None
+        };
+
+        let succeeded = explorer_results.iter().all(|r| r.succeeded)
+            && implementer_result.as_ref().is_none_or(|r| r.succeeded)
+            && verifier_result.as_ref().is_none_or(|r| r.succeeded);
+
+        Ok(SwarmReport {
+            objective: plan.objective,
+            explorer_results,
+            implementer_result,
+            verifier_result,
+            total_tokens: total_tokens.load(Ordering::Relaxed),
+            succeeded,
+        })
+    }
+
+    async fn run_explorers(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        objective: &str,
+        tasks: Vec<SubAgentTask>,
+        budget: SwarmBudget,
+        total_tokens: Arc<AtomicU64>,
+    ) -> Result<Vec<SubAgentResult>, SwarmError> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let semaphore = Arc::new(Semaphore::new(budget.max_concurrency));
+        let mut join_set: JoinSet<Result<(usize, SubAgentResult), SwarmError>> = JoinSet::new();
+
+        for (idx, mut task) in tasks.into_iter().enumerate() {
+            task.role = AgentRole::Explorer;
+            let coordinator = self.clone();
+            let sem = Arc::clone(&semaphore);
+            let tid = thread_id.clone();
+            let turn = turn_id.clone();
+            let shared_ctx = format!("Swarm objective: {objective}");
+            let tokens = Arc::clone(&total_tokens);
+
+            join_set.spawn(async move {
+                let _permit =
+                    sem.acquire_owned()
+                        .await
+                        .map_err(|_| SwarmError::ConcurrencyLimit {
+                            max_concurrency: budget.max_concurrency,
+                        })?;
+                let res = coordinator
+                    .run_single_agent(&tid, &turn, task, shared_ctx, budget, tokens)
+                    .await?;
+                Ok((idx, res))
+            });
+        }
+
+        let mut indexed = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(pair)) => indexed.push(pair),
+                Ok(Err(err)) => {
+                    join_set.abort_all();
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    join_set.abort_all();
+                    return Err(SwarmError::TaskJoin(join_err.to_string()));
+                }
+            }
+        }
+
+        indexed.sort_by_key(|(idx, _)| *idx);
+        Ok(indexed.into_iter().map(|(_, res)| res).collect())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn run_single_agent(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        task: SubAgentTask,
+        context_prefix: String,
+        budget: SwarmBudget,
+        total_tokens: Arc<AtomicU64>,
+    ) -> Result<SubAgentResult, SwarmError> {
+        let child_policy_cfg =
+            derive_child_policy(self.parent_policy.policy(), task.role, &task.scope)?;
+        let child_policy = PolicyEngine::new(child_policy_cfg)?;
+
+        self.emit_progress(
+            thread_id,
+            turn_id,
+            &task,
+            "running",
+            Some(task.objective.clone()),
+        );
+
+        let system_prompt = format!(
+            "You are a {} sub-agent in DarkHorse.\n{}\nStay strictly within your assigned scope.",
+            task.role.as_str(),
+            context_prefix
+        );
+        let mut messages = vec![ChatMessage::user(task.objective.clone())];
+        let model = task
+            .model
+            .clone()
+            .unwrap_or_else(|| self.default_model.clone());
+        let tool_specs = self.tools.list_specs();
+
+        let mut steps_used = 0usize;
+        let mut agent_tokens = 0u64;
+
+        for _ in 0..budget.max_steps_per_agent {
+            steps_used += 1;
+
+            let req = CompletionRequest {
+                model: model.clone(),
+                system: Some(system_prompt.clone()),
+                messages: messages.clone(),
+                tools: tool_specs.clone(),
+                max_tokens: None,
+                temperature: None,
+            };
+
+            let mut stream = self.provider.stream_completion(req).await?;
+            let mut text_buf = String::new();
+            let mut tool_calls: Vec<ToolCallRequest> = Vec::new();
+            let mut reported_usage = 0u64;
+
+            while let Some(item) = stream.next().await {
+                match item? {
+                    StreamEvent::TextDelta(delta) => text_buf.push_str(&delta),
+                    StreamEvent::ToolCall(call) => tool_calls.push(call),
+                    StreamEvent::Usage(usage) => {
+                        reported_usage = reported_usage.max(usage.total_tokens);
+                    }
+                    StreamEvent::Finished { .. } | _ => {}
+                }
+            }
+
+            let step_tokens = if reported_usage > 0 {
+                reported_usage
+            } else {
+                u64::try_from(ContextCompactor::estimate_tokens(&text_buf)).unwrap_or(u64::MAX)
+            };
+
+            agent_tokens = agent_tokens.saturating_add(step_tokens);
+            let new_total = total_tokens
+                .fetch_add(step_tokens, Ordering::Relaxed)
+                .saturating_add(step_tokens);
+            if new_total > budget.max_total_tokens {
+                self.emit_progress(
+                    thread_id,
+                    turn_id,
+                    &task,
+                    "failed",
+                    Some("token budget exceeded".to_owned()),
+                );
+                return Err(SwarmError::BudgetExceeded {
+                    kind: "tokens".to_owned(),
+                    limit: budget.max_total_tokens,
+                    observed: new_total,
+                });
+            }
+
+            let mut assistant_msg = ChatMessage::assistant(text_buf.clone());
+            assistant_msg.tool_calls.clone_from(&tool_calls);
+            messages.push(assistant_msg);
+
+            if tool_calls.is_empty() {
+                self.emit_progress(
+                    thread_id,
+                    turn_id,
+                    &task,
+                    "completed",
+                    Some(truncate_head_tail(&text_buf, 160, 2).content),
+                );
+                return Ok(SubAgentResult {
+                    id: task.id,
+                    role: task.role,
+                    summary: text_buf,
+                    steps_used,
+                    tokens_used: agent_tokens,
+                    succeeded: true,
+                });
+            }
+
+            for call in tool_calls {
+                let envelope = self
+                    .execute_sub_agent_tool(
+                        thread_id,
+                        turn_id,
+                        &task,
+                        &child_policy,
+                        &call.id,
+                        &call.name,
+                        call.arguments,
+                    )
+                    .await?;
+                let content = serde_json::to_string(&envelope)?;
+                messages.push(ChatMessage::tool_result(call.id, call.name, content));
+            }
+        }
+
+        self.emit_progress(
+            thread_id,
+            turn_id,
+            &task,
+            "failed",
+            Some("step budget exceeded".to_owned()),
+        );
+        Err(SwarmError::BudgetExceeded {
+            kind: "steps_per_agent".to_owned(),
+            limit: u64::try_from(budget.max_steps_per_agent).unwrap_or(u64::MAX),
+            observed: u64::try_from(steps_used).unwrap_or(u64::MAX),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_sub_agent_tool(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        task: &SubAgentTask,
+        child_policy: &PolicyEngine,
+        call_id: &str,
+        tool_name: &str,
+        arguments: Value,
+    ) -> Result<ToolOutputEnvelope, SwarmError> {
+        let tool = self
+            .tools
+            .get(tool_name)
+            .ok_or_else(|| CoreError::ToolNotFound(tool_name.to_owned()))?;
+
+        let decision =
+            evaluate_tool_decision(child_policy, tool.approval_kind(), tool_name, &arguments);
+
+        match decision {
+            PolicyDecision::Allow => {}
+            PolicyDecision::Deny { reason } => {
+                return Err(SwarmError::PolicyViolation {
+                    role: task.role.as_str().to_owned(),
+                    reason,
+                });
+            }
+            PolicyDecision::RequireApproval {
+                kind,
+                summary,
+                details,
+            } => {
+                let approval_decision = self
+                    .approvals
+                    .request_approval(
+                        thread_id,
+                        turn_id,
+                        kind,
+                        format!("[{}] {summary}", task.role.as_str()),
+                        details,
+                        &self.event_tx,
+                    )
+                    .await?;
+                if let ApprovalDecision::Deny { reason } = approval_decision {
+                    return Err(SwarmError::Harness(HarnessError::ApprovalDenied {
+                        approval_id: ApprovalId::new_v4(),
+                        reason,
+                    }));
+                }
+            }
+            _ => {
+                return Err(SwarmError::PolicyViolation {
+                    role: task.role.as_str().to_owned(),
+                    reason: "unrecognized policy decision".to_owned(),
+                });
+            }
+        }
+
+        let item_id = ItemId::new(call_id);
+        let _ = self.event_tx.send(HarnessEvent::ToolCallStarted {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: item_id.clone(),
+            tool_name: tool_name.to_owned(),
+            arguments: arguments.clone(),
+        });
+
+        let ctx = ToolContext::new(
+            child_policy.canonical_root().to_path_buf(),
+            thread_id.clone(),
+            turn_id.clone(),
+        );
+
+        let (mut envelope, is_error) = match tool.execute(arguments, &ctx).await {
+            Ok(out) => (out, false),
+            Err(err) => (
+                ToolOutputEnvelope::from_output(Some(1), 0, String::new(), err.to_string()),
+                true,
+            ),
+        };
+
+        let out_t = truncate_head_tail(
+            &envelope.stdout,
+            self.max_output_bytes,
+            self.max_output_lines,
+        );
+        let err_t = truncate_head_tail(
+            &envelope.stderr,
+            self.max_output_bytes,
+            self.max_output_lines,
+        );
+        envelope.truncated = envelope.truncated || out_t.truncated || err_t.truncated;
+        envelope.total_bytes = out_t.total_bytes.saturating_add(err_t.total_bytes);
+        envelope.total_lines = out_t.total_lines.saturating_add(err_t.total_lines);
+        envelope.stdout = out_t.content;
+        envelope.stderr = err_t.content;
+
+        let _ = self.event_tx.send(HarnessEvent::ToolCallCompleted {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id,
+            tool_name: tool_name.to_owned(),
+            output: envelope.clone(),
+            is_error,
+        });
+
+        Ok(envelope)
+    }
+
+    fn emit_progress(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        task: &SubAgentTask,
+        status: &str,
+        message: Option<String>,
+    ) {
+        let _ = self.event_tx.send(HarnessEvent::SwarmProgress {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            sub_agent_id: task.id.clone(),
+            role: task.role.as_str().to_owned(),
+            status: status.to_owned(),
+            message,
+        });
+    }
+}

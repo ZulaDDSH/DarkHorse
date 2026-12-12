@@ -6,7 +6,20 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+agent-core.workspace = true
+agent-harness.workspace = true
 agent-protocol.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

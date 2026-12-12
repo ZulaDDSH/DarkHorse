@@ -1,0 +1,357 @@
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use crate::error::CoreError;
+use crate::provider::{StreamEvent, TokenUsage, ToolCallRequest};
+
+#[derive(Debug, Default)]
+pub struct AnthropicSseParser {
+    buffer: String,
+    current_event: Option<String>,
+    active_tool: Option<(String, String, String)>,
+    input_tokens: u64,
+}
+
+impl AnthropicSseParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_chunk(&mut self, chunk: &str) -> Result<Vec<StreamEvent>, CoreError> {
+        self.buffer.push_str(&chunk.replace("\r\n", "\n"));
+        let mut out = Vec::new();
+
+        while let Some(pos) = self.buffer.find("\n\n") {
+            let block = self.buffer[..pos].to_owned();
+            self.buffer.drain(..pos + 2);
+            self.parse_block(&block, &mut out)?;
+        }
+
+        Ok(out)
+    }
+
+    pub fn finish(&mut self) -> Result<Vec<StreamEvent>, CoreError> {
+        let mut out = Vec::new();
+        if !self.buffer.trim().is_empty() {
+            let block = std::mem::take(&mut self.buffer);
+            self.parse_block(&block, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn parse_block(&mut self, block: &str, out: &mut Vec<StreamEvent>) -> Result<(), CoreError> {
+        let mut event_name = None;
+        let mut data_lines = Vec::new();
+
+        for line in block.lines() {
+            if let Some(ev) = line.strip_prefix("event:") {
+                event_name = Some(ev.trim().to_owned());
+            } else if let Some(data) = line.strip_prefix("data:") {
+                data_lines.push(data.trim_start());
+            }
+        }
+
+        if event_name.is_some() {
+            self.current_event = event_name;
+        }
+        if data_lines.is_empty() {
+            return Ok(());
+        }
+
+        let payload_str = data_lines.join("\n");
+        let payload: Value = serde_json::from_str(&payload_str)
+            .map_err(|e| CoreError::StreamParse(format!("invalid anthropic SSE JSON: {e}")))?;
+
+        let event_type = payload
+            .get("type")
+            .and_then(Value::as_str)
+            .or(self.current_event.as_deref())
+            .unwrap_or_default();
+
+        match event_type {
+            "message_start" => {
+                if let Some(input) = payload
+                    .pointer("/message/usage/input_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    self.input_tokens = input;
+                }
+            }
+            "content_block_start" => {
+                if payload
+                    .pointer("/content_block/type")
+                    .and_then(Value::as_str)
+                    == Some("tool_use")
+                {
+                    let id = payload
+                        .pointer("/content_block/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let name = payload
+                        .pointer("/content_block/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    self.active_tool = Some((id, name, String::new()));
+                }
+            }
+            "content_block_delta" => {
+                let delta_type = payload.pointer("/delta/type").and_then(Value::as_str);
+                match delta_type {
+                    Some("text_delta") => {
+                        if let Some(text) = payload.pointer("/delta/text").and_then(Value::as_str) {
+                            out.push(StreamEvent::TextDelta(text.to_owned()));
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let (Some(partial), Some((_, _, args_buf))) = (
+                            payload
+                                .pointer("/delta/partial_json")
+                                .and_then(Value::as_str),
+                            self.active_tool.as_mut(),
+                        ) {
+                            args_buf.push_str(partial);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                if let Some((id, name, raw_args)) = self.active_tool.take() {
+                    let arguments = if raw_args.trim().is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(&raw_args).map_err(|e| {
+                            CoreError::StreamParse(format!("invalid tool_use JSON arguments: {e}"))
+                        })?
+                    };
+                    out.push(StreamEvent::ToolCall(ToolCallRequest {
+                        id,
+                        name,
+                        arguments,
+                    }));
+                }
+            }
+            "message_delta" => {
+                if let Some(output_tokens) = payload
+                    .pointer("/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    let input_tokens = self.input_tokens;
+                    out.push(StreamEvent::Usage(TokenUsage {
+                        input_tokens,
+                        output_tokens,
+                        total_tokens: input_tokens.saturating_add(output_tokens),
+                    }));
+                }
+                if let Some(reason) = payload
+                    .pointer("/delta/stop_reason")
+                    .and_then(Value::as_str)
+                {
+                    out.push(StreamEvent::Finished {
+                        stop_reason: Some(reason.to_owned()),
+                    });
+                }
+            }
+            "error" => {
+                let msg = payload
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("anthropic stream error");
+                return Err(CoreError::StreamParse(msg.to_owned()));
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct OpenAiSseParser {
+    buffer: String,
+    pending_tools: BTreeMap<usize, (String, String, String)>,
+    finished_emitted: bool,
+}
+
+impl OpenAiSseParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_chunk(&mut self, chunk: &str) -> Result<Vec<StreamEvent>, CoreError> {
+        self.buffer.push_str(&chunk.replace("\r\n", "\n"));
+        let mut out = Vec::new();
+
+        while let Some(pos) = self.buffer.find("\n\n") {
+            let block = self.buffer[..pos].to_owned();
+            self.buffer.drain(..pos + 2);
+            self.parse_block(&block, &mut out)?;
+        }
+
+        Ok(out)
+    }
+
+    pub fn finish(&mut self) -> Result<Vec<StreamEvent>, CoreError> {
+        let mut out = Vec::new();
+        if !self.buffer.trim().is_empty() {
+            let block = std::mem::take(&mut self.buffer);
+            self.parse_block(&block, &mut out)?;
+        }
+        self.flush_pending_tools(&mut out)?;
+        Ok(out)
+    }
+
+    fn flush_pending_tools(&mut self, out: &mut Vec<StreamEvent>) -> Result<(), CoreError> {
+        let pending = std::mem::take(&mut self.pending_tools);
+        for (_, (id, name, raw_args)) in pending {
+            let arguments = if raw_args.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(&raw_args).map_err(|e| {
+                    CoreError::StreamParse(format!("invalid openai tool call JSON: {e}"))
+                })?
+            };
+            out.push(StreamEvent::ToolCall(ToolCallRequest {
+                id,
+                name,
+                arguments,
+            }));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn parse_block(&mut self, block: &str, out: &mut Vec<StreamEvent>) -> Result<(), CoreError> {
+        let mut data_lines = Vec::new();
+        for line in block.lines() {
+            if let Some(data) = line.strip_prefix("data:") {
+                data_lines.push(data.trim_start());
+            }
+        }
+        if data_lines.is_empty() {
+            return Ok(());
+        }
+
+        let payload_str = data_lines.join("\n");
+        if payload_str.trim() == "[DONE]" {
+            self.flush_pending_tools(out)?;
+            if !self.finished_emitted {
+                self.finished_emitted = true;
+                out.push(StreamEvent::Finished { stop_reason: None });
+            }
+            return Ok(());
+        }
+
+        let payload: Value = serde_json::from_str(&payload_str)
+            .map_err(|e| CoreError::StreamParse(format!("invalid openai SSE JSON: {e}")))?;
+
+        if let Some(event_type) = payload.get("type").and_then(Value::as_str) {
+            match event_type {
+                "response.output_text.delta" => {
+                    if let Some(delta) = payload.get("delta").and_then(Value::as_str) {
+                        out.push(StreamEvent::TextDelta(delta.to_owned()));
+                    }
+                    return Ok(());
+                }
+                "response.completed" => {
+                    if let Some(usage) = payload.pointer("/response/usage") {
+                        let input = usage
+                            .get("input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let output = usage
+                            .get("output_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let total = usage
+                            .get("total_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or_else(|| input.saturating_add(output));
+                        out.push(StreamEvent::Usage(TokenUsage {
+                            input_tokens: input,
+                            output_tokens: output,
+                            total_tokens: total,
+                        }));
+                    }
+                    self.finished_emitted = true;
+                    out.push(StreamEvent::Finished {
+                        stop_reason: Some("completed".to_owned()),
+                    });
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(usage) = payload.get("usage").filter(|v| !v.is_null()) {
+            let input = usage
+                .get("prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output = usage
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let total = usage
+                .get("total_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| input.saturating_add(output));
+            out.push(StreamEvent::Usage(TokenUsage {
+                input_tokens: input,
+                output_tokens: output,
+                total_tokens: total,
+            }));
+        }
+
+        if let Some(choices) = payload.get("choices").and_then(Value::as_array) {
+            for choice in choices {
+                if let Some(content) = choice
+                    .pointer("/delta/content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push(StreamEvent::TextDelta(content.to_owned()));
+                }
+
+                if let Some(tool_calls) = choice
+                    .pointer("/delta/tool_calls")
+                    .and_then(Value::as_array)
+                {
+                    for tc in tool_calls {
+                        let idx = tc
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(0);
+                        let entry = self.pending_tools.entry(idx).or_default();
+                        if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                            id.clone_into(&mut entry.0);
+                        }
+                        if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str) {
+                            name.clone_into(&mut entry.1);
+                        }
+                        if let Some(args) =
+                            tc.pointer("/function/arguments").and_then(Value::as_str)
+                        {
+                            entry.2.push_str(args);
+                        }
+                    }
+                }
+
+                if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                    self.flush_pending_tools(out)?;
+                    self.finished_emitted = true;
+                    out.push(StreamEvent::Finished {
+                        stop_reason: Some(reason.to_owned()),
+                    });
+                }
+            }
+        }
+
+        Ok(())
+    }
+}

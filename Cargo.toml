@@ -6,6 +6,7 @@ members = [
     "crates/agent-harness",
     "crates/agent-tools",
     "crates/agent-swarm",
+    "crates/agent-control",
     "crates/agent-cli",
     "crates/agent-desktop",
 ]
@@ -43,6 +44,7 @@ agent-core = { path = "crates/agent-core" }
 agent-harness = { path = "crates/agent-harness" }
 agent-tools = { path = "crates/agent-tools" }
 agent-swarm = { path = "crates/agent-swarm" }
+agent-control = { path = "crates/agent-control" }
 
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"

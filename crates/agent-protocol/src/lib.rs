@@ -2,27 +2,37 @@
 
 pub mod approval;
 pub mod codec;
-pub mod connector;
+pub mod connectors;
 pub mod error;
 pub mod events;
+pub mod hierarchy;
 pub mod ids;
-pub mod jsonrpc;
-pub mod methods;
+pub mod rpc;
 
 pub use approval::{ApprovalDecision, ApprovalKind, ApprovalRequest};
 pub use codec::{DEFAULT_MAX_LINE_BYTES, StdioCodec};
-pub use connector::{AuthMode, ConnectorStatus, McpServerConfig, McpTransport, ProviderKind};
+pub use connectors::{AuthMode, ConnectorStatus, McpServerConfig, McpTransport, ProviderKind};
 pub use error::ProtocolError;
 pub use events::{HarnessEvent, ToolOutputEnvelope};
-pub use ids::{ApprovalId, ItemId, RequestId, SubAgentId, ThreadId, TurnId};
-pub use jsonrpc::{
-    JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    RpcMessage, error_codes,
+pub use hierarchy::{
+    BaselineSandbox, HierarchyError, Project, Session, SessionBudget, SessionStatus, TaskDag,
+    TaskNode, TaskScope, TaskStatus, ThreadInfo, ThreadRole, WorkerMapping, WorkerRole,
 };
-pub use methods::{
+pub use ids::{
+    ApprovalId, ItemId, ProjectId, RequestId, SessionId, SubAgentId, TaskNodeId, ThreadId, TurnId,
+};
+pub use rpc::methods::{
     ApprovalRespondParams, ApprovalRespondResult, ConnectorStatusParams, ConnectorStatusResult,
-    McpListParams, McpListResult, McpToggleParams, McpToggleResult, SwarmRunParams, SwarmRunResult,
-    ThreadCreateParams, ThreadCreateResult, ThreadListParams, ThreadListResult, ThreadResumeParams,
-    ThreadResumeResult, ThreadSummary, TurnCancelParams, TurnCancelResult, TurnStartParams,
-    TurnStartResult,
+    ControlPlanParams, ControlPlanResult, ControlRunParams, ControlRunResult, ControlStatusParams,
+    ControlStatusResult, HierarchySnapshotParams, HierarchySnapshotResult, McpListParams,
+    McpListResult, McpToggleParams, McpToggleResult, ProjectCreateParams, ProjectCreateResult,
+    ProjectListParams, ProjectListResult, ProjectView, SessionCreateParams, SessionCreateResult,
+    SessionListParams, SessionListResult, SessionView, SwarmRunParams, SwarmRunResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
+    ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadSummary, TurnCancelParams,
+    TurnCancelResult, TurnStartParams, TurnStartResult,
+};
+pub use rpc::{
+    JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    RpcMessage, error_codes, methods,
 };

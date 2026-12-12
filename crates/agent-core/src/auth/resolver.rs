@@ -1,0 +1,309 @@
+use std::collections::BTreeMap;
+
+use agent_protocol::{AuthMode, ConnectorStatus, ProviderKind};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+
+use crate::auth::oauth::{OAuthConfig, OAuthFlow};
+use crate::auth::store::{CredentialStore, provider_key};
+use crate::error::CoreError;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthOverrides {
+    pub auth_mode: Option<AuthMode>,
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub oauth_client_id: Option<String>,
+    pub oauth_auth_url: Option<String>,
+    pub oauth_token_url: Option<String>,
+    pub cli_binary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCredential {
+    pub provider: ProviderKind,
+    pub auth_mode: AuthMode,
+    pub secret: String,
+    pub base_url: Option<String>,
+    pub account_label: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthResolver {
+    store: CredentialStore,
+    overrides: AuthOverrides,
+    oauth_configs: BTreeMap<String, OAuthConfig>,
+    http: Client,
+    env_override: Option<BTreeMap<String, String>>,
+}
+
+impl AuthResolver {
+    pub fn new(store: CredentialStore, overrides: AuthOverrides) -> Self {
+        Self {
+            store,
+            overrides,
+            oauth_configs: BTreeMap::new(),
+            http: Client::new(),
+            env_override: None,
+        }
+    }
+
+    pub fn with_oauth_config(mut self, provider: &ProviderKind, config: OAuthConfig) -> Self {
+        self.oauth_configs.insert(provider_key(provider), config);
+        self
+    }
+
+    pub fn with_env_override(mut self, env: BTreeMap<String, String>) -> Self {
+        self.env_override = Some(env);
+        self
+    }
+
+    pub fn store(&self) -> &CredentialStore {
+        &self.store
+    }
+
+    fn read_env(&self, key: &str) -> Option<String> {
+        if let Some(map) = &self.env_override {
+            return map.get(key).filter(|v| !v.trim().is_empty()).cloned();
+        }
+        std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+    }
+
+    fn effective_oauth_config(&self, provider: &ProviderKind) -> Option<OAuthConfig> {
+        let mut cfg = self.oauth_configs.get(&provider_key(provider)).cloned();
+        if let (Some(client_id), Some(auth_url), Some(token_url)) = (
+            self.overrides.oauth_client_id.clone(),
+            self.overrides.oauth_auth_url.clone(),
+            self.overrides.oauth_token_url.clone(),
+        ) {
+            cfg = Some(OAuthConfig {
+                client_id,
+                auth_url,
+                token_url,
+                device_auth_url: None,
+                redirect_uri: "http://127.0.0.1/callback".to_owned(),
+                scopes: Vec::new(),
+                extra_params: BTreeMap::new(),
+            });
+        }
+        cfg
+    }
+
+    fn env_api_key(&self, provider: &ProviderKind) -> Option<String> {
+        match provider {
+            ProviderKind::Anthropic => self
+                .read_env("ANTHROPIC_API_KEY")
+                .or_else(|| self.read_env("DARKHORSE_API_KEY")),
+            ProviderKind::OpenAi => self
+                .read_env("OPENAI_API_KEY")
+                .or_else(|| self.read_env("DARKHORSE_API_KEY")),
+            ProviderKind::OpenAiCompatible | ProviderKind::Custom(_) => {
+                self.read_env("DARKHORSE_API_KEY")
+            }
+            _ => self.read_env("DARKHORSE_API_KEY"),
+        }
+    }
+
+    pub async fn resolve(&self, provider: &ProviderKind) -> Result<ResolvedCredential, CoreError> {
+        if let Some(key) = self
+            .overrides
+            .api_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+        {
+            return Ok(ResolvedCredential {
+                provider: provider.clone(),
+                auth_mode: self.overrides.auth_mode.unwrap_or(AuthMode::ApiKey),
+                secret: key.to_owned(),
+                base_url: self.overrides.base_url.clone(),
+                account_label: Some("cli-override".to_owned()),
+            });
+        }
+
+        if self.overrides.auth_mode == Some(AuthMode::Cli)
+            && let Some(bin) = self
+                .overrides
+                .cli_binary
+                .as_deref()
+                .filter(|b| !b.trim().is_empty())
+        {
+            return Ok(ResolvedCredential {
+                provider: provider.clone(),
+                auth_mode: AuthMode::Cli,
+                secret: bin.to_owned(),
+                base_url: self.overrides.base_url.clone(),
+                account_label: Some(bin.to_owned()),
+            });
+        }
+
+        if self.overrides.auth_mode != Some(AuthMode::ApiKey)
+            && let Some(stored) = self.store.get(provider)?
+        {
+            if !stored.is_expired() {
+                return Ok(ResolvedCredential {
+                    provider: provider.clone(),
+                    auth_mode: AuthMode::OAuth,
+                    secret: stored.access_token,
+                    base_url: self.overrides.base_url.clone(),
+                    account_label: stored.account_label,
+                });
+            }
+
+            if let (Some(refresh), Some(cfg)) = (
+                stored.refresh_token.as_deref(),
+                self.effective_oauth_config(provider),
+            ) {
+                let flow = OAuthFlow::with_client(cfg, self.http.clone());
+                let mut refreshed = flow.refresh_token(refresh).await?;
+                if refreshed.account_label.is_none() {
+                    refreshed.account_label.clone_from(&stored.account_label);
+                }
+                if refreshed.model.is_none() {
+                    refreshed.model.clone_from(&stored.model);
+                }
+                self.store.set(provider, refreshed.clone())?;
+                return Ok(ResolvedCredential {
+                    provider: provider.clone(),
+                    auth_mode: AuthMode::OAuth,
+                    secret: refreshed.access_token,
+                    base_url: self.overrides.base_url.clone(),
+                    account_label: refreshed.account_label,
+                });
+            }
+        }
+
+        if let Some(env_key) = self.env_api_key(provider) {
+            return Ok(ResolvedCredential {
+                provider: provider.clone(),
+                auth_mode: AuthMode::ApiKey,
+                secret: env_key,
+                base_url: self.overrides.base_url.clone(),
+                account_label: Some("env".to_owned()),
+            });
+        }
+
+        if let Some(bin) = self
+            .overrides
+            .cli_binary
+            .as_deref()
+            .filter(|b| !b.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.read_env("DARKHORSE_CLI_BINARY"))
+        {
+            return Ok(ResolvedCredential {
+                provider: provider.clone(),
+                auth_mode: AuthMode::Cli,
+                secret: bin.clone(),
+                base_url: self.overrides.base_url.clone(),
+                account_label: Some(bin),
+            });
+        }
+
+        Err(CoreError::Unauthenticated {
+            provider: provider_key(provider),
+            hint: "sign in with OAuth, pass --api-key, set provider API key env var, or configure --cli-binary".to_owned(),
+        })
+    }
+
+    pub fn connector_statuses(&self) -> Vec<ConnectorStatus> {
+        let providers = [
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAi,
+            ProviderKind::OpenAiCompatible,
+        ];
+
+        providers
+            .into_iter()
+            .map(|provider| self.status_for_provider(&provider))
+            .collect()
+    }
+
+    fn status_for_provider(&self, provider: &ProviderKind) -> ConnectorStatus {
+        if self
+            .overrides
+            .api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+        {
+            return ConnectorStatus {
+                provider: provider.clone(),
+                auth_mode: self.overrides.auth_mode.unwrap_or(AuthMode::ApiKey),
+                connected: true,
+                account_label: Some("cli-override".to_owned()),
+                model: None,
+                error: None,
+            };
+        }
+
+        match self.store.get(provider) {
+            Ok(Some(token)) if !token.is_expired() => {
+                return ConnectorStatus {
+                    provider: provider.clone(),
+                    auth_mode: AuthMode::OAuth,
+                    connected: true,
+                    account_label: token.account_label,
+                    model: token.model,
+                    error: None,
+                };
+            }
+            Ok(Some(token)) => {
+                return ConnectorStatus {
+                    provider: provider.clone(),
+                    auth_mode: AuthMode::OAuth,
+                    connected: false,
+                    account_label: token.account_label,
+                    model: token.model,
+                    error: Some("stored OAuth token expired".to_owned()),
+                };
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return ConnectorStatus {
+                    provider: provider.clone(),
+                    auth_mode: AuthMode::OAuth,
+                    connected: false,
+                    account_label: None,
+                    model: None,
+                    error: Some(err.to_string()),
+                };
+            }
+        }
+
+        if self.env_api_key(provider).is_some() {
+            return ConnectorStatus {
+                provider: provider.clone(),
+                auth_mode: AuthMode::ApiKey,
+                connected: true,
+                account_label: Some("env".to_owned()),
+                model: None,
+                error: None,
+            };
+        }
+
+        if let Some(bin) = self
+            .overrides
+            .cli_binary
+            .clone()
+            .filter(|b| !b.trim().is_empty())
+            .or_else(|| self.read_env("DARKHORSE_CLI_BINARY"))
+        {
+            return ConnectorStatus {
+                provider: provider.clone(),
+                auth_mode: AuthMode::Cli,
+                connected: true,
+                account_label: Some(bin),
+                model: None,
+                error: None,
+            };
+        }
+
+        ConnectorStatus {
+            provider: provider.clone(),
+            auth_mode: AuthMode::OAuth,
+            connected: false,
+            account_label: None,
+            model: None,
+            error: Some("not authenticated".to_owned()),
+        }
+    }
+}

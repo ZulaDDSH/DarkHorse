@@ -1,0 +1,422 @@
+use std::collections::BTreeMap;
+use std::process::Stdio;
+use std::time::Duration;
+
+use agent_core::auth::CredentialStore;
+use agent_core::codec::{read_message_async, write_message_async};
+use agent_protocol::{
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpServerConfig, McpTransport,
+    ProviderKind, RequestId, RpcMessage, StdioCodec,
+};
+use reqwest::Client;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::BufReader;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+
+use crate::error::ToolsError;
+
+const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const DEFAULT_MCP_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_object_schema", rename = "inputSchema")]
+    pub input_schema: Value,
+}
+
+fn default_object_schema() -> Value {
+    json!({ "type": "object" })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpContentBlock {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpCallResult {
+    #[serde(default)]
+    pub content: Vec<McpContentBlock>,
+    #[serde(default, rename = "isError")]
+    pub is_error: bool,
+    #[serde(skip)]
+    pub raw: Value,
+}
+
+impl McpCallResult {
+    pub fn render_text(&self) -> String {
+        let mut parts = Vec::new();
+        for block in &self.content {
+            if let Some(ref text) = block.text {
+                parts.push(text.clone());
+            } else {
+                parts.push(format!("[{}]", block.kind));
+            }
+        }
+        if parts.is_empty() && !self.raw.is_null() {
+            return self.raw.to_string();
+        }
+        parts.join("\n")
+    }
+}
+
+#[derive(Debug)]
+struct StdioSession {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+#[derive(Debug)]
+pub struct McpClient {
+    config: McpServerConfig,
+    http: Client,
+    codec: StdioCodec,
+    timeout: Duration,
+    credential_store: Option<CredentialStore>,
+    oauth_provider: ProviderKind,
+    cli_headers: BTreeMap<String, String>,
+    stdio_session: Mutex<Option<StdioSession>>,
+}
+
+impl McpClient {
+    pub fn new(config: McpServerConfig) -> Self {
+        let oauth_provider = ProviderKind::Custom(format!("mcp:{}", config.name));
+        Self {
+            config,
+            http: Client::new(),
+            codec: StdioCodec::default(),
+            timeout: DEFAULT_MCP_TIMEOUT,
+            credential_store: None,
+            oauth_provider,
+            cli_headers: BTreeMap::new(),
+            stdio_session: Mutex::new(None),
+        }
+    }
+
+    pub fn with_http_client(mut self, http: Client) -> Self {
+        self.http = http;
+        self
+    }
+
+    pub fn with_credential_store(mut self, store: CredentialStore) -> Self {
+        self.credential_store = Some(store);
+        self
+    }
+
+    pub fn with_oauth_provider(mut self, provider: ProviderKind) -> Self {
+        self.oauth_provider = provider;
+        self
+    }
+
+    pub fn with_cli_headers(mut self, headers: BTreeMap<String, String>) -> Self {
+        self.cli_headers = headers;
+        self
+    }
+
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn config(&self) -> &McpServerConfig {
+        &self.config
+    }
+
+    pub async fn initialize(&self) -> Result<Value, ToolsError> {
+        let params = json!({
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {
+                "name": "darkhorse",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        });
+        let result = self.rpc_request("initialize", Some(params)).await?;
+
+        if matches!(self.config.transport, McpTransport::Stdio { .. }) {
+            let notif = JsonRpcNotification::new("notifications/initialized", Some(json!({})));
+            self.send_stdio_notification(&notif).await?;
+        }
+
+        Ok(result)
+    }
+
+    pub async fn list_tools(&self) -> Result<Vec<McpToolInfo>, ToolsError> {
+        let result = self.rpc_request("tools/list", Some(json!({}))).await?;
+        let tools_val = result.get("tools").cloned().unwrap_or_else(|| json!([]));
+        let tools: Vec<McpToolInfo> =
+            serde_json::from_value(tools_val).map_err(|err| ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: format!("invalid tools/list response: {err}"),
+            })?;
+        Ok(tools)
+    }
+
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<McpCallResult, ToolsError> {
+        let params = json!({
+            "name": name,
+            "arguments": arguments,
+        });
+        let raw = self.rpc_request("tools/call", Some(params)).await?;
+        let mut parsed: McpCallResult =
+            serde_json::from_value(raw.clone()).map_err(|err| ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: format!("invalid tools/call response: {err}"),
+            })?;
+        parsed.raw = raw;
+        Ok(parsed)
+    }
+
+    async fn rpc_request(&self, method: &str, params: Option<Value>) -> Result<Value, ToolsError> {
+        let request = JsonRpcRequest::new(RequestId::new_v4(), method, params);
+        let response = match &self.config.transport {
+            McpTransport::Stdio { command, args, env } => {
+                self.send_stdio_request(command, args, env, &request)
+                    .await?
+            }
+            McpTransport::StreamableHttp { url, headers } => {
+                self.send_http_request(url, headers, &request).await?
+            }
+            _ => {
+                return Err(ToolsError::Mcp {
+                    server: self.config.name.clone(),
+                    message: "unsupported MCP transport variant".to_owned(),
+                });
+            }
+        };
+
+        if let Some(err) = response.error {
+            return Err(ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: format!("JSON-RPC error {}: {}", err.code, err.message),
+            });
+        }
+
+        Ok(response.result.unwrap_or(Value::Null))
+    }
+
+    fn ensure_stdio_session<'a>(
+        &'a self,
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        guard: &'a mut Option<StdioSession>,
+    ) -> Result<&'a mut StdioSession, ToolsError> {
+        if guard.is_none() {
+            let mut cmd = Command::new(command);
+            cmd.args(args)
+                .envs(env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+
+            let mut child = cmd.spawn().map_err(|err| ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: format!("failed to spawn stdio server `{command}`: {err}"),
+            })?;
+
+            let stdin = child.stdin.take().ok_or_else(|| ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: "stdio server child missing stdin pipe".to_owned(),
+            })?;
+            let stdout = child.stdout.take().ok_or_else(|| ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: "stdio server child missing stdout pipe".to_owned(),
+            })?;
+
+            *guard = Some(StdioSession {
+                _child: child,
+                stdin,
+                stdout: BufReader::new(stdout),
+            });
+        }
+
+        guard.as_mut().ok_or_else(|| ToolsError::Mcp {
+            server: self.config.name.clone(),
+            message: "stdio session unavailable".to_owned(),
+        })
+    }
+
+    async fn send_stdio_notification(
+        &self,
+        notification: &JsonRpcNotification,
+    ) -> Result<(), ToolsError> {
+        let mut guard = self.stdio_session.lock().await;
+        if let Some(session) = guard.as_mut() {
+            write_message_async(&self.codec, &mut session.stdin, notification).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_stdio_request(
+        &self,
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        request: &JsonRpcRequest,
+    ) -> Result<JsonRpcResponse, ToolsError> {
+        let mut guard = self.stdio_session.lock().await;
+        let session = self.ensure_stdio_session(command, args, env, &mut guard)?;
+
+        write_message_async(&self.codec, &mut session.stdin, request).await?;
+
+        let expected_id = request.id.clone();
+        let read_fut = async {
+            loop {
+                let maybe_msg: Option<RpcMessage> =
+                    read_message_async(&self.codec, &mut session.stdout).await?;
+                let Some(msg) = maybe_msg else {
+                    return Err(ToolsError::Mcp {
+                        server: self.config.name.clone(),
+                        message: "stdio server closed stdout before responding".to_owned(),
+                    });
+                };
+                if let RpcMessage::Response(resp) = msg
+                    && resp.id.as_ref() == Some(&expected_id)
+                {
+                    return Ok(resp);
+                }
+            }
+        };
+
+        timeout(self.timeout, read_fut)
+            .await
+            .map_err(|_| ToolsError::Timeout {
+                command: format!("mcp:{}:{}", self.config.name, request.method),
+                timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
+            })?
+    }
+
+    async fn send_http_request(
+        &self,
+        url: &str,
+        transport_headers: &BTreeMap<String, String>,
+        request: &JsonRpcRequest,
+    ) -> Result<JsonRpcResponse, ToolsError> {
+        let header_map = self.build_http_headers(transport_headers)?;
+
+        let resp = timeout(
+            self.timeout,
+            self.http.post(url).headers(header_map).json(request).send(),
+        )
+        .await
+        .map_err(|_| ToolsError::Timeout {
+            command: format!("mcp:{}:{}", self.config.name, request.method),
+            timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
+        })??;
+
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let body = resp.text().await?;
+
+        if !status.is_success() {
+            return Err(ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: format!("HTTP {}: {}", status.as_u16(), body.trim()),
+            });
+        }
+
+        if content_type.contains("text/event-stream") {
+            return parse_sse_jsonrpc(&self.config.name, &body);
+        }
+
+        let parsed: JsonRpcResponse =
+            serde_json::from_str(&body).map_err(|err| ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: format!("failed to parse JSON-RPC response: {err}"),
+            })?;
+        Ok(parsed)
+    }
+
+    fn build_http_headers(
+        &self,
+        transport_headers: &BTreeMap<String, String>,
+    ) -> Result<HeaderMap, ToolsError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+
+        let mut has_authorization = false;
+
+        for (key, value) in transport_headers.iter().chain(self.cli_headers.iter()) {
+            let name = HeaderName::from_bytes(key.as_bytes()).map_err(|err| ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: format!("invalid header name `{key}`: {err}"),
+            })?;
+            let val = HeaderValue::from_str(value).map_err(|err| ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: format!("invalid header value for `{key}`: {err}"),
+            })?;
+            if name == AUTHORIZATION {
+                has_authorization = true;
+            }
+            headers.insert(name, val);
+        }
+
+        if !has_authorization
+            && let Some(ref store) = self.credential_store
+            && let Some(token) = store.get(&self.oauth_provider)?
+            && !token.is_expired()
+        {
+            let scheme = if token.token_type.trim().is_empty() {
+                "Bearer"
+            } else {
+                token.token_type.as_str()
+            };
+            let auth_value = format!("{scheme} {}", token.access_token);
+            let header_val = HeaderValue::from_str(&auth_value).map_err(|err| ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: format!("invalid OAuth token header: {err}"),
+            })?;
+            headers.insert(AUTHORIZATION, header_val);
+        }
+
+        Ok(headers)
+    }
+}
+
+fn parse_sse_jsonrpc(server: &str, body: &str) -> Result<JsonRpcResponse, ToolsError> {
+    let mut last_data: Option<String> = None;
+    for line in body.lines() {
+        if let Some(payload) = line.strip_prefix("data:") {
+            let trimmed = payload.trim();
+            if !trimmed.is_empty() && trimmed != "[DONE]" {
+                last_data = Some(trimmed.to_owned());
+            }
+        }
+    }
+
+    let raw = last_data.ok_or_else(|| ToolsError::Mcp {
+        server: server.to_owned(),
+        message: "empty SSE stream from MCP server".to_owned(),
+    })?;
+
+    serde_json::from_str(&raw).map_err(|err| ToolsError::Mcp {
+        server: server.to_owned(),
+        message: format!("invalid SSE JSON-RPC frame: {err}"),
+    })
+}

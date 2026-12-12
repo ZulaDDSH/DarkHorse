@@ -1,0 +1,189 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use agent_core::{
+    AnthropicProvider, AuthOverrides, AuthResolver, CredentialStore, HierarchyStore,
+    JsonlSessionStore, LlmProvider, MockProvider, OpenAiCompatibleProvider, OpenAiProvider,
+    StreamEvent, TokenUsage,
+};
+use agent_protocol::{McpServerConfig, ProviderKind};
+use anyhow::{Context, Result, bail};
+use directories::ProjectDirs;
+
+use crate::cli::{ProviderArg, ProviderFlags};
+
+#[derive(Debug, Clone)]
+pub struct CliPaths {
+    config_dir: PathBuf,
+}
+
+impl CliPaths {
+    pub fn resolve(override_dir: Option<PathBuf>) -> Result<Self> {
+        let config_dir = if let Some(dir) = override_dir {
+            dir
+        } else {
+            let dirs = ProjectDirs::from("dev", "darkhorse", "DarkHorse")
+                .context("unable to resolve OS config directory")?;
+            dirs.config_dir().to_path_buf()
+        };
+        Ok(Self { config_dir })
+    }
+
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
+    pub fn credentials_path(&self) -> PathBuf {
+        self.config_dir.join("credentials.json")
+    }
+
+    pub fn mcp_config_path(&self) -> PathBuf {
+        self.config_dir.join("mcp_servers.json")
+    }
+
+    pub fn credential_store(&self) -> CredentialStore {
+        CredentialStore::new(self.credentials_path())
+    }
+
+    pub fn session_store(&self, workspace: &Path) -> JsonlSessionStore {
+        JsonlSessionStore::new(workspace.join(".darkhorse").join("sessions"))
+    }
+
+    pub fn hierarchy_store(&self) -> HierarchyStore {
+        HierarchyStore::new(self.config_dir.join("projects"))
+    }
+
+    pub fn load_mcp_servers(&self) -> Result<Vec<McpServerConfig>> {
+        let path = self.mcp_config_path();
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read MCP config at {}", path.display()))?;
+        if raw.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let servers: Vec<McpServerConfig> = serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse MCP config at {}", path.display()))?;
+        Ok(servers)
+    }
+
+    pub fn save_mcp_servers(&self, servers: &[McpServerConfig]) -> Result<()> {
+        let path = self.mcp_config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create config directory {}", parent.display())
+            })?;
+        }
+        let serialized = serde_json::to_string_pretty(servers)?;
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, serialized)?;
+        fs::rename(&tmp_path, &path)?;
+        Ok(())
+    }
+}
+
+pub fn parse_provider_kind(raw: &str) -> ProviderKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "anthropic" | "claude" => ProviderKind::Anthropic,
+        "openai" | "codex" => ProviderKind::OpenAi,
+        "openai-compatible" | "openai_compatible" | "local" => ProviderKind::OpenAiCompatible,
+        other => ProviderKind::Custom(other.to_owned()),
+    }
+}
+
+pub fn provider_arg_to_kind(arg: ProviderArg) -> ProviderKind {
+    match arg {
+        ProviderArg::Anthropic => ProviderKind::Anthropic,
+        ProviderArg::OpenAi => ProviderKind::OpenAi,
+        ProviderArg::OpenAiCompatible => ProviderKind::OpenAiCompatible,
+        ProviderArg::Mock => ProviderKind::Custom("mock".to_owned()),
+    }
+}
+
+pub const fn default_model_for(arg: ProviderArg) -> &'static str {
+    match arg {
+        ProviderArg::Anthropic => "claude-sonnet-4-20250514",
+        ProviderArg::OpenAi => "gpt-4.1",
+        ProviderArg::OpenAiCompatible => "local-model",
+        ProviderArg::Mock => "mock-v1",
+    }
+}
+
+pub fn build_auth_resolver(flags: &ProviderFlags, paths: &CliPaths) -> AuthResolver {
+    let overrides = AuthOverrides {
+        auth_mode: flags.auth_mode.map(Into::into),
+        api_key: flags.api_key.clone(),
+        base_url: flags.base_url.clone(),
+        oauth_client_id: None,
+        oauth_auth_url: None,
+        oauth_token_url: None,
+        cli_binary: None,
+    };
+    AuthResolver::new(paths.credential_store(), overrides)
+}
+
+pub async fn build_provider(
+    flags: &ProviderFlags,
+    paths: &CliPaths,
+    mock_turns: usize,
+) -> Result<Arc<dyn LlmProvider>> {
+    if flags.provider == ProviderArg::Mock {
+        let turns = (0..mock_turns.max(1))
+            .map(|idx| {
+                vec![
+                    Ok(StreamEvent::TextDelta(format!(
+                        "[mock response #{}] completed successfully.",
+                        idx + 1
+                    ))),
+                    Ok(StreamEvent::Usage(TokenUsage {
+                        input_tokens: 12,
+                        output_tokens: 8,
+                        total_tokens: 20,
+                    })),
+                    Ok(StreamEvent::Finished {
+                        stop_reason: Some("end_turn".to_owned()),
+                    }),
+                ]
+            })
+            .collect();
+        return Ok(Arc::new(MockProvider::new(turns)));
+    }
+
+    let resolver = build_auth_resolver(flags, paths);
+    let kind = provider_arg_to_kind(flags.provider);
+    let cred = resolver.resolve(&kind).await.with_context(|| {
+        format!("failed to authenticate provider `{kind:?}`; run `darkhorse auth login` or pass --api-key")
+    })?;
+
+    match flags.provider {
+        ProviderArg::Anthropic => {
+            let mut p = AnthropicProvider::new(cred.secret, cred.auth_mode);
+            if let Some(url) = cred.base_url {
+                p = p.with_base_url(url);
+            }
+            Ok(Arc::new(p))
+        }
+        ProviderArg::OpenAi => {
+            let mut p = OpenAiProvider::new(cred.secret);
+            if let Some(url) = cred.base_url {
+                p = p.with_base_url(url);
+            }
+            Ok(Arc::new(p))
+        }
+        ProviderArg::OpenAiCompatible => {
+            let base_url = cred
+                .base_url
+                .or_else(|| flags.base_url.clone())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("--base-url is required for openai-compatible provider")
+                })?;
+            Ok(Arc::new(OpenAiCompatibleProvider::new(
+                base_url,
+                cred.secret,
+            )))
+        }
+        ProviderArg::Mock => bail!("unreachable mock branch"),
+    }
+}
