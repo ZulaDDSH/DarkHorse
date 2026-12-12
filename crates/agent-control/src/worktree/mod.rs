@@ -1,0 +1,202 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use agent_protocol::{TaskNodeId, WorkerMapping};
+use tokio::process::Command;
+
+use crate::error::ControlError;
+
+const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const BRANCH_PREFIX: &str = "darkhorse";
+
+#[derive(Debug, Clone)]
+pub struct WorktreeManager {
+    repo_root: PathBuf,
+    worktree_root: PathBuf,
+    timeout: Duration,
+}
+
+impl WorktreeManager {
+    pub fn new(repo_root: PathBuf, worktree_root: PathBuf) -> Self {
+        Self {
+            repo_root,
+            worktree_root,
+            timeout: DEFAULT_GIT_TIMEOUT,
+        }
+    }
+
+    pub fn repo_root(&self) -> &Path {
+        &self.repo_root
+    }
+
+    pub fn worktree_root(&self) -> &Path {
+        &self.worktree_root
+    }
+
+    pub fn branch_for(task_id: &TaskNodeId) -> String {
+        let safe: String = task_id
+            .as_str()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let trimmed = safe.trim_matches('-');
+        let suffix = if trimmed.is_empty() { "task" } else { trimmed };
+        format!("{BRANCH_PREFIX}/{suffix}")
+    }
+
+    pub fn path_for(&self, task_id: &TaskNodeId) -> PathBuf {
+        let safe: String = task_id
+            .as_str()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        self.worktree_root.join(if safe.is_empty() {
+            "task".to_owned()
+        } else {
+            safe
+        })
+    }
+
+    pub async fn create(&self, task_id: &TaskNodeId) -> Result<WorkerMapping, ControlError> {
+        let branch = Self::branch_for(task_id);
+        let path = self.path_for(task_id);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        self.run_git(
+            &self.repo_root,
+            "worktree add",
+            &[
+                "worktree".to_owned(),
+                "add".to_owned(),
+                "-b".to_owned(),
+                branch.clone(),
+                path.to_string_lossy().into_owned(),
+                "HEAD".to_owned(),
+            ],
+        )
+        .await?;
+
+        Ok(WorkerMapping {
+            task_id: task_id.clone(),
+            path: path.to_string_lossy().into_owned(),
+            branch,
+        })
+    }
+
+    pub async fn commit_all(
+        &self,
+        mapping: &WorkerMapping,
+        message: &str,
+    ) -> Result<bool, ControlError> {
+        let worktree = PathBuf::from(&mapping.path);
+        self.run_git(&worktree, "add", &["add".to_owned(), "-A".to_owned()])
+            .await?;
+
+        let status = self
+            .run_git(
+                &worktree,
+                "status",
+                &["status".to_owned(), "--porcelain".to_owned()],
+            )
+            .await?;
+        if status.trim().is_empty() {
+            return Ok(false);
+        }
+
+        self.run_git(
+            &worktree,
+            "commit",
+            &["commit".to_owned(), "-m".to_owned(), message.to_owned()],
+        )
+        .await?;
+        Ok(true)
+    }
+
+    pub async fn merge(&self, mapping: &WorkerMapping) -> Result<(), ControlError> {
+        self.run_git(
+            &self.repo_root,
+            "merge",
+            &[
+                "merge".to_owned(),
+                "--no-ff".to_owned(),
+                "-m".to_owned(),
+                format!("merge worker branch {}", mapping.branch),
+                mapping.branch.clone(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove(&self, mapping: &WorkerMapping) -> Result<(), ControlError> {
+        self.run_git(
+            &self.repo_root,
+            "worktree remove",
+            &[
+                "worktree".to_owned(),
+                "remove".to_owned(),
+                "--force".to_owned(),
+                mapping.path.clone(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn run_git(
+        &self,
+        cwd: &Path,
+        operation: &str,
+        args: &[String],
+    ) -> Result<String, ControlError> {
+        let mut builder = Command::new("git");
+        builder
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let output = tokio::time::timeout(self.timeout, builder.output())
+            .await
+            .map_err(|_| ControlError::Git {
+                operation: operation.to_owned(),
+                cwd: cwd.display().to_string(),
+                message: "git command timed out".to_owned(),
+            })??;
+
+        if !output.status.success() {
+            return Err(ControlError::Git {
+                operation: operation.to_owned(),
+                cwd: cwd.display().to_string(),
+                message: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_names_are_deterministic_and_git_safe() {
+        let id = TaskNodeId::new("abc/123 def");
+        assert_eq!(WorktreeManager::branch_for(&id), "darkhorse/abc-123-def");
+        let manager = WorktreeManager::new(PathBuf::from("."), PathBuf::from("/tmp/wt"));
+        assert!(manager.path_for(&id).ends_with("abc123def"));
+    }
+}

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use agent_protocol::{ProtocolError, ThreadId};
+use agent_protocol::{ProjectId, ProtocolError, SessionId, ThreadId};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -42,6 +42,15 @@ pub enum CoreError {
 
     #[error("session not found: {0}")]
     SessionNotFound(ThreadId),
+
+    #[error("project not found: {0}")]
+    ProjectNotFound(ProjectId),
+
+    #[error("hierarchy session not found: {0}")]
+    HierarchySessionNotFound(SessionId),
+
+    #[error("thread not found: {0}")]
+    ThreadNotFound(ThreadId),
 
     #[error("corrupted session file `{path}` at line {line}: {reason}")]
     SessionCorrupted {

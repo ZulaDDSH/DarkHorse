@@ -495,33 +495,3 @@ fn stdio_codec_sync_framing_and_bounds() -> TestResult {
 
     Ok(())
 }
-
-#[tokio::test]
-async fn stdio_codec_async_framing_and_bounds() -> TestResult {
-    let codec = StdioCodec::new(256);
-    let msg = RpcMessage::Response(JsonRpcResponse::ok(
-        RequestId::new("async-1"),
-        json!({ "status": "ok" }),
-    ));
-
-    let mut wire = Vec::new();
-    codec.write_message_async(&mut wire, &msg).await?;
-
-    let mut reader = tokio::io::BufReader::new(wire.as_slice());
-    let decoded: Option<RpcMessage> = codec.read_message_async(&mut reader).await?;
-    let eof: Option<RpcMessage> = codec.read_message_async(&mut reader).await?;
-    assert_eq!(decoded, Some(msg));
-    assert_eq!(eof, None);
-
-    let tiny = StdioCodec::new(10);
-    let oversized = b"0123456789abcdef\n";
-    let mut oversized_reader = tokio::io::BufReader::new(oversized.as_slice());
-    let err: Result<Option<RpcMessage>, ProtocolError> =
-        tiny.read_message_async(&mut oversized_reader).await;
-    assert!(matches!(
-        err,
-        Err(ProtocolError::LineTooLong { max_bytes: 10, .. })
-    ));
-
-    Ok(())
-}

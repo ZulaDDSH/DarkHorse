@@ -6,6 +6,7 @@
 - **Bidirectional Harness & Sandbox (`agent-harness`)** — a single canonicalized `PolicyEngine` chokepoint, interactive `ApprovalBroker` interrupts, workspace rules injection (`AGENTS.md` / `CLAUDE.md`), and JSON-RPC 2.0 `stdio` + WebSocket (`/ws`) app-servers.
 - **Repo, Shell & MCP Tools (`agent-tools`)** — workspace-confined file read/write/edit, `.gitignore`-aware glob & regex search, git status/diff/worktree helpers, bounded shell execution, and an MCP client/manager supporting both `stdio` and Streamable HTTP transports.
 - **Bounded Multi-Agent Swarm (`agent-swarm`)** — parallel read-only `Explorer` scouts (`JoinSet` + `Semaphore`) feeding a single write-gated `Implementer` and optional `Verifier`, strictly narrowing parent sandbox policies and enforcing step, token, concurrency, and timeout budgets.
+- **Hierarchy & Master Control (`agent-control`)** — a `Project -> Session -> Thread` state model with typed `TaskDag` planning, a single `MasterController` orchestration authority per session, isolated git worktree workers, and a verification gate (`cargo fmt`/`clippy`/`test`) before changes merge back.
 - **Desktop Studio & Swarm Board (`agent-desktop`)** — an embedded dark-mode studio UI (`darkhorse-desktop`) connected to `agent-harness` over WebSocket with live Overview, Swarm Board, Members, Dependency Graph, Chat & Threads, Diffs, Approvals, and Connectors & MCP tabs.
 
 Track roadmap progress on the [DarkHorse Roadmap Kanban Board](https://github.com/orgs/ZulaDDSH/projects/1).
@@ -16,13 +17,14 @@ Track roadmap progress on the [DarkHorse Roadmap Kanban Board](https://github.co
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/agent-protocol` | Newtype IDs, bidirectional JSON-RPC 2.0 framing, `HarnessEvent` lifecycle events, approval types, `ToolOutputEnvelope`, connector/MCP wire types, RPC method constants/payloads, and bounded sync/async `StdioCodec`. |
+| `crates/agent-protocol` | Pure synchronous wire types: newtype IDs, bidirectional JSON-RPC 2.0 framing, `HarnessEvent` lifecycle events, approval types, `ToolOutputEnvelope`, connector/MCP wire types, `Project`/`Session`/`Thread` hierarchy state, RPC method payloads, and a bounded sync `StdioCodec` (zero async/runtime dependencies). |
 | `crates/agent-core` | `CredentialStore`, OAuth 2.0 + PKCE (`S256`) loopback/device-code flows, `AuthResolver`, streaming `LlmProvider` clients (`AnthropicProvider`, `OpenAiProvider`, `OpenAiCompatibleProvider`, `MockProvider`), `Tool`/`ToolRegistry`, `SkillLoader`, `JsonlSessionStore`, `truncate_head_tail`, and `ContextCompactor`. |
 | `crates/agent-harness` | Single `PolicyEngine` chokepoint (`SandboxPolicy`), `ApprovalBroker`, `HarnessRuntime` (`execute_tool_with_policy`, thread/turn lifecycle), and `StdioServer` / `WsServer`. |
 | `crates/agent-tools` | Built-in `ReadFileTool`, `WriteFileTool`, `EditFileTool`, `GlobFilesTool`, `GrepSearchTool`, `GitStatusTool`, `GitDiffTool`, `GitWorktreeHelper`, `ShellExecTool`, and `McpClient`/`McpToolAdapter`/`McpManager`. |
 | `crates/agent-swarm` | `SwarmCoordinator`, `derive_child_policy`, bounded parallel `Explorer` -> `Implementer` -> `Verifier` execution, and live `SwarmProgress` reporting. |
-| `crates/agent-cli` | `darkhorse` CLI binary (`run`, `chat`, `serve`, `auth`, `mcp`, `swarm`, `threads`). |
-| `crates/agent-desktop` | `darkhorse-desktop` studio server + embedded dark-mode web UI bridging to `agent-harness`. |
+| `crates/agent-control` | `MasterController` (typed `TaskDag` planning, bounded worker dispatch, approval escalation, verification gate, worktree merge), `HeuristicPlanner`, `VerificationGate`, and `WorktreeManager`. |
+| `crates/agent-cli` | `darkhorse` CLI binary (`run`, `chat`, `serve`, `auth`, `mcp`, `swarm`, `threads`, `project`, `session`, `thread`, `control`). |
+| `crates/agent-desktop` | `darkhorse-desktop` studio server + embedded dark-mode web UI (Overview, Board, Members, Graph, Hierarchy, Chat & Threads, Diffs, Approvals, Connectors & MCP) bridging to `agent-harness`. |
 
 ## Engineering Standards
 
@@ -31,7 +33,8 @@ Track roadmap progress on the [DarkHorse Roadmap Kanban Board](https://github.co
 - Zero `.unwrap()`, `.expect()`, or `panic!()` in production code.
 - No `std::sync::MutexGuard` held across `.await` points.
 - Single `PolicyEngine` + `ApprovalBroker` chokepoint for both single-agent and swarm tool calls.
-- Bounded I/O everywhere: line-length-capped NDJSON codecs, bounded buffers, and deterministic `truncate_head_tail` output envelopes.
+- Bounded I/O everywhere: line-length-capped NDJSON codecs, bounded buffers, bounded hierarchy listings, and deterministic `truncate_head_tail` output envelopes.
+- `agent-protocol` stays pure and synchronous; async framing adapters live in `agent-core::codec` and are shared by the harness server and MCP clients.
 
 ---
 
@@ -104,6 +107,34 @@ cargo run -p agent-cli -- swarm run "Audit error handling across crates" \
 # List persisted threads
 cargo run -p agent-cli -- threads list
 ```
+
+### Project → Session → Thread & Master Control
+
+The three-tier hierarchy persists under the OS config dir:
+`<config>/projects/<project_id>/sessions/<session_id>/threads/<thread_id>.jsonl`.
+
+```bash
+# Create a project (records AGENTS.md / CLAUDE.md rules and the workspace root)
+cargo run -p agent-cli -- project create darkhorse --workspace .
+cargo run -p agent-cli -- project list
+
+# Open a session inside that project
+cargo run -p agent-cli -- session create <project-id> "runtime hardening"
+
+# Plan a typed Task DAG (scout -> coder -> verifier, deterministic and bounded)
+cargo run -p agent-cli -- control plan <session-id> "refactor crates/agent-core"
+
+# Dispatch bounded workers, run the verification gate, then finalize the session
+cargo run -p agent-cli -- control run <session-id> --provider mock --auto-approve --skip-gate
+
+# Inspect session status, plan, threads, and budgets
+cargo run -p agent-cli -- control status <session-id>
+cargo run -p agent-cli -- thread list <session-id>
+```
+
+`control run` without `--auto-approve` denies gated tool calls (it never blocks on stdin);
+add `--use-worktrees` to isolate coder workers in git worktrees that are only merged
+back after the `cargo fmt`/`cargo clippy`/`cargo test` gate passes.
 
 ### Run the App-Server & Desktop Studio UI
 

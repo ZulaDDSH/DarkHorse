@@ -75,3 +75,6 @@ define_id_type!(ItemId);
 define_id_type!(RequestId);
 define_id_type!(ApprovalId);
 define_id_type!(SubAgentId);
+define_id_type!(ProjectId);
+define_id_type!(SessionId);
+define_id_type!(TaskNodeId);

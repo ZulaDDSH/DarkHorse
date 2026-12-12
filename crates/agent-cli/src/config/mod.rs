@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_core::{
-    AnthropicProvider, AuthOverrides, AuthResolver, CredentialStore, JsonlSessionStore,
-    LlmProvider, MockProvider, OpenAiCompatibleProvider, OpenAiProvider, StreamEvent, TokenUsage,
+    AnthropicProvider, AuthOverrides, AuthResolver, CredentialStore, HierarchyStore,
+    JsonlSessionStore, LlmProvider, MockProvider, OpenAiCompatibleProvider, OpenAiProvider,
+    StreamEvent, TokenUsage,
 };
 use agent_protocol::{McpServerConfig, ProviderKind};
 use anyhow::{Context, Result, bail};
@@ -47,6 +48,10 @@ impl CliPaths {
 
     pub fn session_store(&self, workspace: &Path) -> JsonlSessionStore {
         JsonlSessionStore::new(workspace.join(".darkhorse").join("sessions"))
+    }
+
+    pub fn hierarchy_store(&self) -> HierarchyStore {
+        HierarchyStore::new(self.config_dir.join("projects"))
     }
 
     pub fn load_mcp_servers(&self) -> Result<Vec<McpServerConfig>> {

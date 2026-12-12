@@ -6,6 +6,7 @@ version = 4
 name = "agent-cli"
 version = "0.1.0"
 dependencies = [
+ "agent-control",
  "agent-core",
  "agent-harness",
  "agent-protocol",
@@ -21,6 +22,23 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "agent-control"
+version = "0.1.0"
+dependencies = [
+ "agent-core",
+ "agent-harness",
+ "agent-protocol",
+ "agent-swarm",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -51,7 +69,10 @@ dependencies = [
 name = "agent-desktop"
 version = "0.1.0"
 dependencies = [
+ "agent-core",
+ "agent-harness",
  "agent-protocol",
+ "agent-tools",
  "anyhow",
  "axum",
  "chrono",
@@ -60,6 +81,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.26.2",
@@ -97,7 +119,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "tokio",
  "uuid",
 ]
 

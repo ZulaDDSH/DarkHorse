@@ -3,6 +3,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use agent_core::auth::CredentialStore;
+use agent_core::codec::{read_message_async, write_message_async};
 use agent_protocol::{
     JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpServerConfig, McpTransport,
     ProviderKind, RequestId, RpcMessage, StdioCodec,
@@ -258,9 +259,7 @@ impl McpClient {
     ) -> Result<(), ToolsError> {
         let mut guard = self.stdio_session.lock().await;
         if let Some(session) = guard.as_mut() {
-            self.codec
-                .write_message_async(&mut session.stdin, notification)
-                .await?;
+            write_message_async(&self.codec, &mut session.stdin, notification).await?;
         }
         Ok(())
     }
@@ -275,15 +274,13 @@ impl McpClient {
         let mut guard = self.stdio_session.lock().await;
         let session = self.ensure_stdio_session(command, args, env, &mut guard)?;
 
-        self.codec
-            .write_message_async(&mut session.stdin, request)
-            .await?;
+        write_message_async(&self.codec, &mut session.stdin, request).await?;
 
         let expected_id = request.id.clone();
         let read_fut = async {
             loop {
                 let maybe_msg: Option<RpcMessage> =
-                    self.codec.read_message_async(&mut session.stdout).await?;
+                    read_message_async(&self.codec, &mut session.stdout).await?;
                 let Some(msg) = maybe_msg else {
                     return Err(ToolsError::Mcp {
                         server: self.config.name.clone(),

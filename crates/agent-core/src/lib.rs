@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod codec;
 pub mod compaction;
 pub mod error;
+pub mod hierarchy;
 pub mod provider;
 pub mod session;
 pub mod skill;
@@ -13,8 +15,10 @@ pub use auth::{
     AuthOverrides, AuthResolver, CredentialStore, DeviceCodeResponse, OAuthConfig, OAuthFlow,
     PkceChallenge, ResolvedCredential, StoredToken,
 };
+pub use codec::{read_message_async, write_message_async};
 pub use compaction::{CompactionResult, ContextCompactor};
 pub use error::CoreError;
+pub use hierarchy::{HierarchyStore, MAX_LIST_LIMIT, ThreadRecord};
 pub use provider::{
     AnthropicProvider, ChatMessage, CompletionRequest, LlmProvider, MessageRole, MockProvider,
     OpenAiCompatibleProvider, OpenAiProvider, ProviderEventStream, StreamEvent, TokenUsage,

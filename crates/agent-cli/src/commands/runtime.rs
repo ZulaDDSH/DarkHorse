@@ -67,7 +67,8 @@ pub(crate) async fn build_runtime(
         config,
     )
     .with_auth_resolver(auth_resolver)
-    .with_mcp_servers(mcp_servers);
+    .with_mcp_servers(mcp_servers)
+    .with_hierarchy_store(paths.hierarchy_store());
 
     Ok(Arc::new(runtime))
 }

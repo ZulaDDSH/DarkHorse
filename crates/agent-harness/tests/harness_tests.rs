@@ -500,3 +500,35 @@ async fn websocket_and_stdio_servers_round_trip_jsonrpc() -> TestResult {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn async_stdio_framing_round_trips_and_enforces_bounds() -> TestResult {
+    let codec = StdioCodec::new(256);
+    let msg = RpcMessage::Response(agent_protocol::JsonRpcResponse::ok(
+        RequestId::new("async-1"),
+        json!({ "status": "ok" }),
+    ));
+
+    let mut wire = Vec::new();
+    agent_core::codec::write_message_async(&codec, &mut wire, &msg).await?;
+
+    let mut reader = tokio::io::BufReader::new(wire.as_slice());
+    let decoded: Option<RpcMessage> =
+        agent_core::codec::read_message_async(&codec, &mut reader).await?;
+    let eof: Option<RpcMessage> =
+        agent_core::codec::read_message_async(&codec, &mut reader).await?;
+    assert_eq!(decoded, Some(msg));
+    assert_eq!(eof, None);
+
+    let tiny = StdioCodec::new(10);
+    let oversized = b"0123456789abcdef\n";
+    let mut oversized_reader = tokio::io::BufReader::new(oversized.as_slice());
+    let err =
+        agent_core::codec::read_message_async::<_, RpcMessage>(&tiny, &mut oversized_reader).await;
+    assert!(matches!(
+        err,
+        Err(agent_protocol::ProtocolError::LineTooLong { max_bytes: 10, .. })
+    ));
+
+    Ok(())
+}

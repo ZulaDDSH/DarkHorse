@@ -68,6 +68,22 @@ pub enum Commands {
         #[command(subcommand)]
         command: ThreadsCommands,
     },
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommands,
+    },
+    Session {
+        #[command(subcommand)]
+        command: SessionCommands,
+    },
+    Thread {
+        #[command(subcommand)]
+        command: ThreadCommands,
+    },
+    Control {
+        #[command(subcommand)]
+        command: ControlCommands,
+    },
 }
 
 #[derive(Debug, Clone, Args)]
@@ -250,4 +266,79 @@ pub enum ThreadsCommands {
         #[arg(long)]
         limit: Option<usize>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectCommands {
+    Create(ProjectCreateArgs),
+    List {
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ProjectCreateArgs {
+    pub name: String,
+
+    #[arg(long, default_value = ".")]
+    pub workspace: PathBuf,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionCommands {
+    Create(SessionCreateArgs),
+    List {
+        project_id: String,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SessionCreateArgs {
+    pub project_id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ThreadCommands {
+    List {
+        session_id: String,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ControlCommands {
+    Plan(ControlPlanArgs),
+    Run(ControlRunArgs),
+    Status { session_id: String },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ControlPlanArgs {
+    pub session_id: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ControlRunArgs {
+    pub session_id: String,
+
+    #[arg(long)]
+    pub prompt: Option<String>,
+
+    #[arg(long, default_value_t = false)]
+    pub auto_approve: bool,
+
+    #[arg(long, default_value_t = false)]
+    pub skip_gate: bool,
+
+    #[arg(long, default_value_t = false)]
+    pub use_worktrees: bool,
+
+    #[command(flatten)]
+    pub common: ProviderFlags,
 }

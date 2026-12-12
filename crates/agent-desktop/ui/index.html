@@ -648,6 +648,7 @@
       <button class="tab-btn" data-tab="board">Board <span id="badgeBoard" class="tab-badge">0</span></button>
       <button class="tab-btn" data-tab="members">Members <span id="badgeMembers" class="tab-badge">0</span></button>
       <button class="tab-btn" data-tab="graph">Graph</button>
+      <button class="tab-btn" data-tab="hierarchy">Hierarchy</button>
       <button class="tab-btn" data-tab="chat">Chat &amp; Threads <span id="badgeThreads" class="tab-badge">0</span></button>
       <button class="tab-btn" data-tab="diffs">Diffs <span id="badgeDiffs" class="tab-badge">0</span></button>
       <button class="tab-btn" data-tab="approvals">Approvals <span id="badgeApprovals" class="tab-badge">0</span></button>
@@ -838,6 +839,24 @@
           <button id="refreshMcpBtn" class="btn">Refresh MCP</button>
         </div>
         <div id="mcpList"></div>
+      </div>
+    </section>
+
+    <!-- HIERARCHY TAB -->
+    <section id="tab-hierarchy" class="panel">
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Project &rarr; Session &rarr; Thread</h2>
+          <button id="refreshHierarchyBtn" class="btn">Refresh Hierarchy</button>
+        </div>
+        <div id="hierarchyTree"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Session Task DAG</h2>
+        </div>
+        <div id="hierarchyDag"></div>
       </div>
     </section>
   </main>
@@ -1435,6 +1454,68 @@
         });
       }
 
+      function statusPillClass(status) {
+        const s = String(status || "").toLowerCase();
+        if (s === "completed" || s === "succeeded") return "pill pill-verifier";
+        if (s === "failed" || s === "cancelled") return "pill";
+        if (s === "running" || s === "verifying") return "pill pill-implementer";
+        return "pill pill-harness";
+      }
+
+      function renderHierarchy() {
+        const projects = state.snapshot.hierarchy?.projects || [];
+        const tree = document.getElementById("hierarchyTree");
+        const dagEl = document.getElementById("hierarchyDag");
+
+        if (projects.length === 0) {
+          tree.innerHTML = `<div class="empty-state">No projects yet. Create one with <span class="mono">darkhorse project create &lt;name&gt;</span>.</div>`;
+          dagEl.innerHTML = `<div class="empty-state">No session plans yet.</div>`;
+          return;
+        }
+
+        tree.innerHTML = projects.map(p => `
+          <div style="margin-bottom:16px">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <strong>${esc(p.project.name)}</strong>
+              <span class="pill pill-coordinator">project</span>
+              <span class="mono muted" style="font-size:12px">${esc(p.project.workspace_root)}</span>
+            </div>
+            ${(p.sessions || []).map(s => `
+              <div style="margin:10px 0 0 16px">
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <span class="${statusPillClass(s.session.status)}">${esc(s.session.status)}</span>
+                  <strong>${esc(s.session.title)}</strong>
+                  <span class="mono muted" style="font-size:12px">${esc(s.session.id)}</span>
+                </div>
+                <div style="margin-left:16px;font-size:12px" class="muted">
+                  ${(s.threads || []).map(t => `
+                    <div><span class="${t.role === "master" ? "pill pill-coordinator" : "pill pill-harness"}">${esc(t.role)}</span>
+                    <span class="mono">${esc(t.id)}</span> ${esc(t.title)}</div>
+                  `).join("") || "no threads yet"}
+                </div>
+              </div>`).join("") || `<div class="muted" style="margin-left:16px;font-size:12px">no sessions yet</div>`}
+          </div>
+        `).join("");
+
+        const sessions = projects.flatMap(p => p.sessions || []);
+        dagEl.innerHTML = sessions.length === 0
+          ? `<div class="empty-state">No session plans yet.</div>`
+          : sessions.slice(0, 4).map(s => `
+              <div style="margin-bottom:16px">
+                <div class="muted" style="font-size:12px;margin-bottom:6px">
+                  ${esc(s.session.title)} &middot; tokens ${s.session.budget?.tokens_used ?? 0}/${s.session.budget?.max_total_tokens ?? 0}
+                </div>
+                ${(s.session.task_dag?.nodes || []).map(n => `
+                  <div class="mcp-row">
+                    <div>
+                      <strong>${esc(n.title)}</strong>
+                      <div class="mono muted" style="font-size:12px">${esc(n.role)} &middot; ${esc(n.target || "workspace")} &middot; ${(n.depends_on || []).length} dep(s)</div>
+                    </div>
+                    <span class="${statusPillClass(n.status)}">${esc(n.status)}</span>
+                  </div>`).join("") || `<div class="muted" style="font-size:12px">no plan</div>`}
+              </div>`).join("");
+      }
+
       function renderAll() {
         if (!state.snapshot) return;
         renderConnectionStatus();
@@ -1446,6 +1527,7 @@
         renderDiffs();
         renderApprovals();
         renderConnectors();
+        renderHierarchy();
       }
 
       // Navigation tabs
@@ -1461,6 +1543,7 @@
       // Board filters
       document.getElementById("boardAgentFilter").addEventListener("change", renderBoard);
       document.getElementById("boardSearchInput").addEventListener("input", renderBoard);
+      document.getElementById("refreshHierarchyBtn").addEventListener("click", requestSnapshot);
 
       // Diff mode toggle
       document.getElementById("diffUnifiedBtn").addEventListener("click", () => {

@@ -14,6 +14,7 @@ name = "darkhorse"
 path = "src/main.rs"
 
 [dependencies]
+agent-control.workspace = true
 agent-core.workspace = true
 agent-harness.workspace = true
 agent-protocol.workspace = true

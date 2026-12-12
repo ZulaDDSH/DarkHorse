@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use agent_protocol::{
-    AuthMode, ConnectorStatus, HarnessEvent, McpServerConfig, ProviderKind, SubAgentId, ThreadId,
-    ThreadSummary,
+    AuthMode, ConnectorStatus, HarnessEvent, HierarchySnapshotResult, McpServerConfig,
+    ProviderKind, SubAgentId, ThreadId, ThreadSummary,
 };
 use chrono::{DateTime, Utc};
 
@@ -30,6 +30,7 @@ pub struct StudioStore {
     pub mcp_servers: Vec<McpServerConfig>,
     pub diffs: VecDeque<DiffEntry>,
     pub plan_markdown: String,
+    pub hierarchy: HierarchySnapshotResult,
     next_board_seq: u64,
 }
 
@@ -90,8 +91,17 @@ impl StudioStore {
             mcp_servers: Vec::new(),
             diffs: VecDeque::new(),
             plan_markdown: String::new(),
+            hierarchy: HierarchySnapshotResult::default(),
             next_board_seq: 1,
         }
+    }
+
+    pub fn set_hierarchy(&mut self, hierarchy: HierarchySnapshotResult) {
+        self.hierarchy = hierarchy;
+    }
+
+    pub fn hierarchy(&self) -> &HierarchySnapshotResult {
+        &self.hierarchy
     }
 
     pub fn set_harness_status(&mut self, status: HarnessConnectionState, error: Option<String>) {
@@ -126,6 +136,7 @@ impl StudioStore {
             mcp_servers: self.mcp_servers.clone(),
             diffs: self.diffs.iter().cloned().collect(),
             plan_markdown: self.plan_markdown.clone(),
+            hierarchy: self.hierarchy.clone(),
         }
     }
 
@@ -433,6 +444,34 @@ impl StudioStore {
                 "Done".clone_into(&mut thread.status_label);
                 thread.summary.updated_at = *completed_at;
                 self.upsert_member("harness", "harness", "waiting", "Turn completed");
+            }
+            HarnessEvent::SessionUpdated {
+                project_id,
+                session_id,
+                status,
+                task_dag,
+            } => {
+                let mut matched = false;
+                for project in &mut self.hierarchy.projects {
+                    if &project.project.id != project_id {
+                        continue;
+                    }
+                    for view in &mut project.sessions {
+                        if &view.session.id == session_id {
+                            view.session.status = *status;
+                            view.session.task_dag = task_dag.clone();
+                            view.session.updated_at = Utc::now();
+                            matched = true;
+                        }
+                    }
+                }
+                if !matched {
+                    self.push_board_message(
+                        "coordinator",
+                        "coordinator",
+                        format!("Session {session_id} -> {}", status.as_str()),
+                    );
+                }
             }
             HarnessEvent::TurnFailed {
                 thread_id,

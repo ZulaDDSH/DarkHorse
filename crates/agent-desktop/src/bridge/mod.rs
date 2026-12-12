@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use agent_protocol::methods::names;
 use agent_protocol::{
-    ConnectorStatusParams, ConnectorStatusResult, HarnessEvent, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, McpListParams, McpListResult, McpToggleResult, RequestId,
-    RpcMessage, ThreadCreateResult, ThreadListParams, ThreadListResult,
+    ConnectorStatusParams, ConnectorStatusResult, HarnessEvent, HierarchySnapshotParams,
+    HierarchySnapshotResult, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpListParams,
+    McpListResult, McpToggleResult, RequestId, RpcMessage, ThreadCreateResult, ThreadListParams,
+    ThreadListResult,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -387,6 +388,16 @@ impl DesktopApp {
             updated = true;
         }
 
+        if let Ok(req) = JsonRpcRequest::typed(
+            RequestId::new(self.metrics.next_internal_id()),
+            names::HIERARCHY_SNAPSHOT,
+            &HierarchySnapshotParams::default(),
+        ) && let Ok(resp) = self.forward_request(req).await
+            && !resp.is_error()
+        {
+            updated = true;
+        }
+
         if updated {
             let snapshot = self.snapshot().await;
             if let Ok(val) = serde_json::to_value(snapshot) {
@@ -426,6 +437,13 @@ impl DesktopApp {
             names::MCP_TOGGLE => {
                 if let Ok(parsed) = serde_json::from_value::<McpToggleResult>(result.clone()) {
                     store.upsert_mcp_server(parsed.server);
+                }
+            }
+            names::HIERARCHY_SNAPSHOT => {
+                if let Ok(parsed) =
+                    serde_json::from_value::<HierarchySnapshotResult>(result.clone())
+                {
+                    store.set_hierarchy(parsed);
                 }
             }
             _ => {}

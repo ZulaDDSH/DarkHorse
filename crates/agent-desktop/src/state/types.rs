@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use agent_protocol::{
-    ApprovalRequest, ConnectorStatus, ItemId, McpServerConfig, ThreadId, ThreadSummary,
-    ToolOutputEnvelope, TurnId,
+    ApprovalRequest, ConnectorStatus, HierarchySnapshotResult, ItemId, McpServerConfig, ThreadId,
+    ThreadSummary, ToolOutputEnvelope, TurnId,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -197,4 +197,6 @@ pub struct StudioSnapshot {
     pub mcp_servers: Vec<McpServerConfig>,
     pub diffs: Vec<DiffEntry>,
     pub plan_markdown: String,
+    #[serde(default)]
+    pub hierarchy: HierarchySnapshotResult,
 }

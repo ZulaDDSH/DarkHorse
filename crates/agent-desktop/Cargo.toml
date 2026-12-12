@@ -30,7 +30,11 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+agent-core.workspace = true
+agent-harness.workspace = true
+agent-tools.workspace = true
 reqwest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

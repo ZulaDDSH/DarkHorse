@@ -9,8 +9,10 @@ use std::io;
 use anyhow::Result;
 
 pub use cli::{
-    AuthCommands, AuthLoginArgs, AuthModeArg, ChatArgs, Cli, Commands, McpAddArgs, McpCommands,
-    ProviderArg, ProviderFlags, RunArgs, ServeArgs, SwarmCommands, SwarmRunArgs, ThreadsCommands,
+    AuthCommands, AuthLoginArgs, AuthModeArg, ChatArgs, Cli, Commands, ControlCommands,
+    ControlPlanArgs, ControlRunArgs, McpAddArgs, McpCommands, ProjectCommands, ProjectCreateArgs,
+    ProviderArg, ProviderFlags, RunArgs, ServeArgs, SessionCommands, SessionCreateArgs,
+    SwarmCommands, SwarmRunArgs, ThreadCommands, ThreadsCommands,
 };
 pub use config::CliPaths;
 
@@ -29,5 +31,11 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         Commands::Mcp { command } => commands::execute_mcp(&command, &paths, &mut stdout).await,
         Commands::Swarm { command } => commands::execute_swarm(&command, &paths, &mut stdout).await,
         Commands::Threads { command } => commands::execute_threads(&command, &paths, &mut stdout),
+        Commands::Project { command } => commands::execute_project(&command, &paths, &mut stdout),
+        Commands::Session { command } => commands::execute_session(&command, &paths, &mut stdout),
+        Commands::Thread { command } => commands::execute_thread(&command, &paths, &mut stdout),
+        Commands::Control { command } => {
+            commands::execute_control(&command, &paths, &mut stdout).await
+        }
     }
 }

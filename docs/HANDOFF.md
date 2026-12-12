@@ -1,72 +1,75 @@
 # DarkHorse — Session Handoff
 
-## 1. What Is Built & Verified
+## 1. Current State (verified in this session)
 
-All 7 workspace crates in `e:\AI APP` (Cargo workspace, edition 2024, MSRV 1.85, `#![forbid(unsafe_code)]`, `[lints] workspace = true`, zero `.unwrap()`/`.expect()` in production code, zero `std::sync::MutexGuard` across `.await`) are implemented, refactored into domain subdirectories, and verified:
+Workspace root: `e:\AI APP` (Cargo workspace, edition 2024, MSRV 1.85, eight crates,
+`#![forbid(unsafe_code)]`, `[lints] workspace = true`, zero `.unwrap()`/`.expect()` in
+production code, zero `std::sync::MutexGuard` across `.await`).
+
+Mandatory gate — all green:
+
+```bash
+cargo fmt --all -- --check          # pass
+cargo clippy --workspace --all-targets -- -D warnings   # pass
+cargo test --workspace              # pass
+```
 
 | Crate | Highlights |
 | --- | --- |
-| `crates/agent-protocol` | Newtype IDs (`ThreadId`, `TurnId`, `ItemId`, `RequestId`, `ApprovalId`, `SubAgentId`), bidirectional JSON-RPC 2.0 wire types (`RpcMessage`), all 11 `HarnessEvent` variants, `ApprovalRequest`/`ApprovalKind`/`ApprovalDecision`, `ToolOutputEnvelope`, connector/MCP wire types (`AuthMode`, `ProviderKind`, `ConnectorStatus`, `McpServerConfig`, `McpTransport`), 10 RPC method constants/payloads, and bounded sync/async `StdioCodec`. |
-| `crates/agent-core` | `CredentialStore` (OS config dir, restrictive permissions), real OAuth 2.0 + PKCE (`S256`) with loopback callback server (`127.0.0.1:<port>/callback`), token exchange/refresh + Device Code flow, `AuthOverrides` + `AuthResolver` precedence (`CLI override -> OAuth -> Env -> CLI binary -> Unauthenticated`), streaming `AnthropicProvider` / `OpenAiProvider` / `OpenAiCompatibleProvider` / `MockProvider` + SSE parsers, `Tool`/`ToolRegistry`, `SkillLoader` (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`), crash-resilient `JsonlSessionStore`, deterministic `truncate_head_tail`, and `ContextCompactor`. |
-| `crates/agent-tools` | Workspace-confined `ReadFileTool`, `WriteFileTool`, `EditFileTool`, `.gitignore`-aware `GlobFilesTool` & `GrepSearchTool`, `GitStatusTool`, `GitDiffTool`, `GitWorktreeHelper`, bounded `ShellExecTool` (`timeout_ms` + `truncate_head_tail`), and `McpClient` (`Stdio` + `StreamableHttp` with OAuth Bearer injection & CLI headers) + `McpToolAdapter` + `McpManager`. |
-| `crates/agent-harness` | Single `PolicyEngine` chokepoint (`SandboxPolicy` with strict path canonicalization and read-only enforcement), bidirectional `ApprovalBroker` (oneshot pause/resume, `ApproveForSession` cache, timeout), `HarnessRuntime` (`execute_tool_with_policy`, thread/turn loop, rules injection, JSONL persistence), and `StdioServer` + `WsServer` (`/ws`, `/health`). |
-| `crates/agent-swarm` | `derive_child_policy` (strict narrowing, read-only Explorers, no scope widening), `SwarmCoordinator` routing every sub-agent tool call through `PolicyEngine` + `ApprovalBroker`, parallel `JoinSet` + `Semaphore` concurrency cap, hard `timeout_ms` abort, step/token budget enforcement, and Explorer -> Implementer -> Verifier pipeline emitting `HarnessEvent::SwarmProgress`. |
-| `crates/agent-cli` | `darkhorse` CLI (`run`, `chat` REPL with non-blocking stdin, `serve --stdio|--ws`, `auth login|status|logout` with OAuth PKCE / Device Code / API Key / CLI options, `mcp list|add|remove|toggle|test`, `swarm run`, `threads list`). |
-| `crates/agent-desktop` | Thin `darkhorse-desktop` studio server + embedded dark-mode UI (`Overview`, `Board`, `Members`, `Graph`, `Chat & Threads`, `Diffs`, `Approvals`, `Connectors & MCP`) communicating with `agent-harness` over WebSocket (`agent-protocol` only; zero business logic or provider calls). |
+| `crates/agent-protocol` | **Pure synchronous** wire crate: zero async/runtime dependencies (`tokio` removed). Domain subfolders `ids/`, `rpc/` (`jsonrpc` + `methods`), `events/`, `approval/`, `connectors/`, `codec/`, `hierarchy/`, `error/`. Adds `ProjectId`/`SessionId`/`TaskNodeId`, `Project`/`Session`/`ThreadInfo`/`ThreadRole`, `TaskDag` (cycle detection, readiness, node bound) with `HierarchyError`, new hierarchy/control RPC payloads, and `HarnessEvent::SessionUpdated`. |
+| `crates/agent-core` | `agent_core::codec` now owns the async NDJSON framing adapters (used by the harness server and MCP client). Adds `HierarchyStore` + `ThreadRecord` persisting `<root>/projects/<project>/sessions/<session>/threads/<thread>.jsonl` with bounded frames, crash-resilient trailing-frame discard, and atomic JSON writes. Existing auth/OAuth, providers, sessions, truncation, compaction unchanged. |
+| `crates/agent-tools` | Unchanged apart from switching the MCP client to `agent_core::codec` framing. |
+| `crates/agent-harness` | Adds `HierarchyService` (project/session/thread reads, bounded `hierarchy/snapshot`) and the matching JSON-RPC dispatch arms (`project/create`, `project/list`, `session/create`, `session/list`, `control/status`, `thread/info`, `hierarchy/snapshot`); `HarnessRuntime::with_hierarchy_store`. |
+| `crates/agent-swarm` | Unchanged; still the policy/approval chokepoint for worker tool calls. |
+| `crates/agent-control` | **New.** `MasterController` (plan → dispatch → gate → finalize), `HeuristicPlanner` (deterministic Scout → Coder → Verifier DAG), `VerificationGate` (`cargo fmt`/`clippy`/`test`, bounded/timeout-guarded), `WorktreeManager` (git worktree create/commit/merge/remove), `ControlError`. Retries, per-node budgets, session budget accounting, master + worker thread logs. |
+| `crates/agent-cli` | Adds `project create|list`, `session create|list`, `thread list`, `control plan|run|status` (`--auto-approve`, `--skip-gate`, `--use-worktrees`). |
+| `crates/agent-desktop` | Studio snapshot now carries the bounded hierarchy tree; new **Hierarchy** tab renders `Project → Session → Thread` and each session's Task DAG; `SessionUpdated` events update the tree live. |
 
-## 2. Build, Test, and Run
+## 2. Tests Added
 
-Prepend Cargo to `PATH` on Windows PowerShell 5.1 (`$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"`):
+- `agent-protocol`: codec sync framing, hierarchy/thread/budget semantics, `TaskDag` ordering, cycle/unknown-dependency/self-dependency detection, node bound, skip semantics.
+- `agent-core`: hierarchy persistence round-trip, thread replay, trailing partial frame discard, missing project/session/thread errors.
+- `agent-control`: planner determinism/shape/budget, gate failure semantics, worktree branch naming, plus integration tests for plan → dispatch → complete, gate failure blocking completion, budget exhaustion skipping nodes, plan persistence, project reuse.
+- `agent-harness`: async NDJSON framing round-trip and bounds (moved from `agent-protocol`); hierarchy service snapshot nesting.
+- `agent-cli`: project/session/thread/control lifecycle through the CLI command layer.
+- `agent-desktop`: **end-to-end** test — real `agent-harness` WebSocket server + real Studio bridge + `MockProvider`: thread creation, turn streaming, approval interrupt (`approval/respond` resume), tool output in the thread view, hierarchy snapshot/status, connector status, MCP list/toggle errors.
 
-```powershell
+## 3. Build, Test, and Run
+
+On Windows prepend Cargo: `$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"` (PowerShell)
+or `export PATH="/c/Users/<you>/.cargo/bin:$PATH"` (Git Bash).
+
+```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Run the CLI:
+```bash
+# Hierarchy + master control
+cargo run -p agent-cli -- project create darkhorse --workspace .
+cargo run -p agent-cli -- session create <project-id> "runtime hardening"
+cargo run -p agent-cli -- control plan <session-id> "refactor crates/agent-core"
+cargo run -p agent-cli -- control run <session-id> --provider mock --auto-approve --skip-gate
+cargo run -p agent-cli -- control status <session-id>
 
-```powershell
-# Single-turn mock run
-cargo run -p agent-cli -- run "Summarize the workspace" --workspace . --provider mock --auto-approve
-
-# Interactive REPL
-cargo run -p agent-cli -- chat --workspace .
-
-# Bounded swarm run
-cargo run -p agent-cli -- swarm run "Inspect crates" --provider mock --max-concurrency 2
-
-# Bidirectional WebSocket harness server
+# Harness + Studio
 cargo run -p agent-cli -- serve --ws 127.0.0.1:7878 --workspace .
-```
-
-Run the Desktop Studio UI (in a second terminal):
-
-```powershell
 cargo run -p agent-desktop -- --harness-url ws://127.0.0.1:7878/ws --open
 ```
 
-## 3. GitHub Kanban Board & Issues
+## 4. Open Items / Next Session
 
-- **Kanban Board**: <https://github.com/orgs/ZulaDDSH/projects/1>
-- **Issues**:
-  - `#1` Wave 1: Workspace bootstrap, CI, & `agent-protocol` (**Done**)
-  - `#2` Wave 2: `agent-core` (**Done**)
-  - `#3` Wave 2: `agent-desktop` (**Done**)
-  - `#4` Wave 3: `agent-tools` (**Done**)
-  - `#5` Wave 3: `agent-harness` (**Done**)
-  - `#6` Wave 4: `agent-swarm` (**Done**)
-  - `#7` Wave 4: `agent-cli` (**Done**)
-  - `#8` Wave 5: End-to-end integration tests, verification, & release docs (**In Progress**)
-  - `#9` Wave 5: `Project -> Session -> Thread` hierarchy & `MasterController` (`agent-control`) (**In Progress**)
-
-## 4. Remaining Backlog for Next Session
-
-1. **Pure Sync `agent-protocol`**: Remove the `tokio` dependency from `crates/agent-protocol` so it is 100% pure synchronous wire types, and organize `crates/agent-protocol/src/` into structured domain subfolders (`src/ids/`, `src/jsonrpc/`, `src/events/`, `src/approval/`, `src/connector/`, `src/methods/`, `src/codec/`, `src/error/`).
-2. **Issue `#9` — `Project -> Session -> Thread` & `agent-control`**:
-   - Implement the three-tier `Project -> Session -> Thread` (`ThreadRole::Master` vs `ThreadRole::Worker`) state model in `agent-protocol` and `agent-core`.
-   - Create `crates/agent-control` with `MasterController` (typed Task DAG, Scout/Coder/Verifier supervision, approval escalation via `agent-protocol`, and verification merge gate).
-   - Wire `MasterController` into `agent-cli` and `agent-desktop`.
-3. **Issue `#8` — Live E2E Integration & Push**:
-   - Add a live end-to-end integration test exercising `agent-harness` WS server <-> `agent-desktop` Studio bridge.
-   - Push `main` to `origin` (`https://github.com/ZulaDDSH/DarkHorse.git`) once Nomad gives the go-ahead.
+1. **PR #10 (branch `feat/darkhorse-runtime-v1`)** — GitHub Actions failed only on a newer
+   Clippy lint (`assert_is_empty`) in `crates/agent-desktop/tests/studio/integration.rs`.
+   That assertion is fixed in this working tree; the fix still needs to reach the PR branch
+   (commit/push), and merging PR #10 into `main` needs Nomad's explicit go-ahead.
+2. **Control over RPC** — `MasterController` runs through the CLI. The harness intentionally
+   does not depend on `agent-control` (strict crate DAG), so `control/run` is not exposed as
+   a harness RPC; the desktop shows hierarchy/DAG state but cannot start a controlled run.
+   If that is wanted, add a thin `agent-control`-aware app-server (or a `control/run` arm in
+   a new crate that depends on both) rather than widening the harness DAG.
+3. **`swarm/run` RPC** — still unimplemented in `agent-harness` dispatch (returns
+   `method-not-found`); the Studio Swarm button surfaces that error honestly.
+4. **Worktree mode** — implemented and unit-tested for naming; not covered by an end-to-end
+   gateway test yet (needs a disposable git repo fixture).

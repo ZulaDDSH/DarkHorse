@@ -2,14 +2,15 @@
 
 ## Workspace Layout
 
-This repository is a Cargo workspace (edition 2024, MSRV 1.85) with seven crates:
+This repository is a Cargo workspace (edition 2024, MSRV 1.85) with eight crates:
 
-- `crates/agent-protocol`: Wire types, JSON-RPC 2.0 framing, newtype IDs, lifecycle events, approval types, tool envelopes, connector/MCP configs, and stdio codec.
+- `crates/agent-protocol`: Pure synchronous wire types, JSON-RPC 2.0 framing, newtype IDs, lifecycle events, approval types, tool envelopes, connector/MCP configs, hierarchy state, and bounded sync line framing (zero async/runtime dependencies).
 - `crates/agent-core`: Core domain logic, auth/OAuth connectors, streaming LLM providers, tool/skill traits, JSONL session storage, head/tail truncation, and context compaction.
 - `crates/agent-tools`: Built-in tool implementations (filesystem, search, git, shell) and MCP client/manager bridge.
 - `crates/agent-harness`: Single policy chokepoint, approval broker, thread/turn runtime loop, and bidirectional JSON-RPC 2.0 stdio/WebSocket app-servers.
 - `crates/agent-swarm`: Bounded multi-agent coordination (Explorer -> Implementer -> Verifier) with strict policy narrowing and budget enforcement.
-- `crates/agent-cli`: Command-line interface (`darkhorse`) wiring core, tools, harness, and swarm.
+- `crates/agent-control`: `MasterController`, the single orchestration authority for a session (task DAG planning, bounded worker dispatch, verification gate, worktree merge).
+- `crates/agent-cli`: Command-line interface (`darkhorse`) wiring core, tools, harness, swarm, and control.
 - `crates/agent-desktop`: Thin desktop studio UI host (`darkhorse-desktop`) communicating with `agent-harness` over WebSocket.
 
 ## Coding Standards
@@ -40,7 +41,8 @@ Dependencies must form a strict acyclic DAG with zero cycles:
 - `agent-tools` -> `agent-core`, `agent-protocol`
 - `agent-harness` -> `agent-core`, `agent-protocol` (optionally `agent-tools`)
 - `agent-swarm` -> `agent-harness`, `agent-core`, `agent-protocol`
-- `agent-cli` -> `agent-swarm`, `agent-harness`, `agent-tools`, `agent-core`, `agent-protocol`
+- `agent-control` -> `agent-swarm`, `agent-harness`, `agent-core`, `agent-protocol`
+- `agent-cli` -> `agent-control`, `agent-swarm`, `agent-harness`, `agent-tools`, `agent-core`, `agent-protocol`
 - `agent-desktop` -> `agent-protocol` *(thin frontend only: zero business logic, sandboxing, or LLM provider calls)*
 
 Module hygiene:

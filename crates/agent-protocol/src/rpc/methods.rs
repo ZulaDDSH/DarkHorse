@@ -2,8 +2,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::approval::ApprovalDecision;
-use crate::connector::{ConnectorStatus, McpServerConfig, ProviderKind};
-use crate::ids::{ApprovalId, SubAgentId, ThreadId, TurnId};
+use crate::connectors::{ConnectorStatus, McpServerConfig, ProviderKind};
+use crate::hierarchy::{Project, Session, SessionStatus, TaskDag};
+use crate::ids::{ApprovalId, ProjectId, SessionId, SubAgentId, ThreadId, TurnId};
 
 pub mod names {
     pub const THREAD_CREATE: &str = "thread/create";
@@ -17,6 +18,15 @@ pub mod names {
     pub const MCP_TOGGLE: &str = "mcp/toggle";
     pub const SWARM_RUN: &str = "swarm/run";
     pub const HARNESS_EVENT: &str = "harness/event";
+    pub const PROJECT_CREATE: &str = "project/create";
+    pub const PROJECT_LIST: &str = "project/list";
+    pub const SESSION_CREATE: &str = "session/create";
+    pub const SESSION_LIST: &str = "session/list";
+    pub const CONTROL_PLAN: &str = "control/plan";
+    pub const CONTROL_RUN: &str = "control/run";
+    pub const CONTROL_STATUS: &str = "control/status";
+    pub const THREAD_INFO: &str = "thread/info";
+    pub const HIERARCHY_SNAPSHOT: &str = "hierarchy/snapshot";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,4 +163,129 @@ pub struct SwarmRunResult {
     pub thread_id: ThreadId,
     pub turn_id: TurnId,
     pub sub_agents: Vec<SubAgentId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCreateParams {
+    pub name: String,
+    pub workspace_root: String,
+    #[serde(default)]
+    pub rules_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCreateResult {
+    pub project: Project,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectListResult {
+    pub projects: Vec<Project>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCreateParams {
+    pub project_id: ProjectId,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCreateResult {
+    pub session: Session,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListParams {
+    pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListResult {
+    pub sessions: Vec<Session>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadInfoParams {
+    pub thread_id: ThreadId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadInfoResult {
+    pub thread: crate::hierarchy::ThreadInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlPlanParams {
+    pub session_id: SessionId,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tasks: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlPlanResult {
+    pub session_id: SessionId,
+    pub task_dag: TaskDag,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRunParams {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<TaskDag>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlRunResult {
+    pub session_id: SessionId,
+    pub status: SessionStatus,
+    pub task_dag: TaskDag,
+    pub tokens_used: u64,
+    pub succeeded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlStatusParams {
+    pub session_id: SessionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlStatusResult {
+    pub session: Session,
+    #[serde(default)]
+    pub threads: Vec<crate::hierarchy::ThreadInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HierarchySnapshotParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionView {
+    pub session: Session,
+    #[serde(default)]
+    pub threads: Vec<crate::hierarchy::ThreadInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectView {
+    pub project: Project,
+    #[serde(default)]
+    pub sessions: Vec<SessionView>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HierarchySnapshotResult {
+    #[serde(default)]
+    pub projects: Vec<ProjectView>,
 }

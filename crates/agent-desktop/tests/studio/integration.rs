@@ -71,6 +71,8 @@ async fn http_endpoints_and_ui_integrity() {
     assert!(body.contains("data-tab=\"board\""));
     assert!(body.contains("data-tab=\"members\""));
     assert!(body.contains("data-tab=\"graph\""));
+    assert!(body.contains("data-tab=\"hierarchy\""));
+    assert!(body.contains("id=\"hierarchyTree\""));
     assert!(body.contains("data-tab=\"chat\""));
     assert!(body.contains("data-tab=\"diffs\""));
     assert!(body.contains("data-tab=\"approvals\""));
@@ -104,8 +106,8 @@ async fn http_endpoints_and_ui_integrity() {
         .expect("parse snapshot json");
     assert!(!snap.harness_connected);
     assert_eq!(snap.connectors.len(), 4);
-    assert!(snap.threads.is_empty());
-    assert!(snap.pending_approvals.is_empty());
+    assert_eq!(snap.threads.len(), 0);
+    assert_eq!(snap.pending_approvals.len(), 0);
 
     let _ = shutdown_tx.send(true);
 }

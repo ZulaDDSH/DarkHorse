@@ -19,6 +19,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::approval::ApprovalBroker;
 use crate::error::HarnessError;
+use crate::hierarchy::HierarchyService;
 use crate::policy::{PolicyDecision, PolicyEngine};
 
 #[derive(Debug, Clone)]
@@ -52,6 +53,7 @@ pub struct HarnessRuntime {
     auth_resolver: Option<Arc<AuthResolver>>,
     mcp_servers: Mutex<Vec<McpServerConfig>>,
     active_turns: Mutex<HashMap<TurnId, watch::Sender<bool>>>,
+    hierarchy: Option<Arc<HierarchyService>>,
     event_tx: broadcast::Sender<HarnessEvent>,
     config: HarnessConfig,
 }
@@ -86,9 +88,19 @@ impl HarnessRuntime {
             auth_resolver: None,
             mcp_servers: Mutex::new(Vec::new()),
             active_turns: Mutex::new(HashMap::new()),
+            hierarchy: None,
             event_tx,
             config,
         }
+    }
+
+    pub fn with_hierarchy_store(mut self, store: agent_core::HierarchyStore) -> Self {
+        self.hierarchy = Some(Arc::new(HierarchyService::new(store)));
+        self
+    }
+
+    pub fn hierarchy(&self) -> Option<&Arc<HierarchyService>> {
+        self.hierarchy.as_ref()
     }
 
     pub fn with_auth_resolver(mut self, resolver: Arc<AuthResolver>) -> Self {

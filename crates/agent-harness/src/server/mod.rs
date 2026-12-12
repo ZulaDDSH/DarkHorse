@@ -4,9 +4,12 @@ use std::sync::Arc;
 use agent_protocol::methods::names;
 use agent_protocol::{
     ApprovalRespondParams, ApprovalRespondResult, ConnectorStatusParams, ConnectorStatusResult,
-    JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpListParams,
-    McpListResult, McpToggleParams, McpToggleResult, RpcMessage, StdioCodec, ThreadCreateParams,
-    ThreadCreateResult, ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult,
+    ControlStatusParams, HierarchySnapshotParams, JsonRpcError, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, McpListParams, McpListResult, McpToggleParams,
+    McpToggleResult, ProjectCreateParams, ProjectCreateResult, ProjectListParams,
+    ProjectListResult, RpcMessage, SessionCreateParams, SessionCreateResult, SessionListParams,
+    SessionListResult, StdioCodec, ThreadCreateParams, ThreadCreateResult, ThreadInfoParams,
+    ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult,
     TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams, TurnStartResult,
 };
 use axum::extract::State;
@@ -133,8 +136,111 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::PROJECT_CREATE => match runtime.hierarchy() {
+            None => hierarchy_unavailable(id),
+            Some(service) => match parse_params::<ProjectCreateParams>(params_val) {
+                Ok(params) => match service.create_project(params) {
+                    Ok(project) => ok_response(id, &ProjectCreateResult { project }),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            },
+        },
+        names::PROJECT_LIST => match runtime.hierarchy() {
+            None => hierarchy_unavailable(id),
+            Some(service) => match parse_params::<ProjectListParams>(params_val) {
+                Ok(params) => match service.store().list_projects(params.limit) {
+                    Ok(projects) => ok_response(id, &ProjectListResult { projects }),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::internal_error(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            },
+        },
+        names::SESSION_CREATE => match runtime.hierarchy() {
+            None => hierarchy_unavailable(id),
+            Some(service) => match parse_params::<SessionCreateParams>(params_val) {
+                Ok(params) => match service.create_session(params) {
+                    Ok(session) => ok_response(id, &SessionCreateResult { session }),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            },
+        },
+        names::SESSION_LIST => match runtime.hierarchy() {
+            None => hierarchy_unavailable(id),
+            Some(service) => match parse_params::<SessionListParams>(params_val) {
+                Ok(params) => match service
+                    .store()
+                    .list_sessions(&params.project_id, params.limit)
+                {
+                    Ok(sessions) => ok_response(id, &SessionListResult { sessions }),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::internal_error(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            },
+        },
+        names::CONTROL_STATUS => match runtime.hierarchy() {
+            None => hierarchy_unavailable(id),
+            Some(service) => match parse_params::<ControlStatusParams>(params_val) {
+                Ok(params) => match service.session_status(&params.session_id) {
+                    Ok(status) => ok_response(id, &status),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            },
+        },
+        names::THREAD_INFO => match runtime.hierarchy() {
+            None => hierarchy_unavailable(id),
+            Some(service) => match parse_params::<ThreadInfoParams>(params_val) {
+                Ok(params) => match service.thread_info(&params.thread_id) {
+                    Ok(thread) => ok_response(id, &ThreadInfoResult { thread }),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            },
+        },
+        names::HIERARCHY_SNAPSHOT => match runtime.hierarchy() {
+            None => hierarchy_unavailable(id),
+            Some(service) => match parse_params::<HierarchySnapshotParams>(params_val) {
+                Ok(params) => match service.snapshot(params.limit) {
+                    Ok(snapshot) => ok_response(id, &snapshot),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::internal_error(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            },
+        },
         other => JsonRpcResponse::err(Some(id), JsonRpcError::method_not_found(other)),
     }
+}
+
+fn hierarchy_unavailable(id: agent_protocol::RequestId) -> JsonRpcResponse {
+    JsonRpcResponse::err(
+        Some(id),
+        JsonRpcError::internal_error(
+            "hierarchy store is not configured for this harness; start it with --workspace and a config dir",
+        ),
+    )
 }
 
 fn parse_params<T: DeserializeOwned>(value: Value) -> Result<T, JsonRpcError> {
@@ -172,17 +278,17 @@ impl StdioServer {
 
         loop {
             tokio::select! {
-                incoming = self.codec.read_message_async::<_, RpcMessage>(&mut reader) => {
+                incoming = agent_core::codec::read_message_async::<_, RpcMessage>(&self.codec, &mut reader) => {
                     match incoming {
                         Ok(Some(RpcMessage::Request(req))) => {
                             let resp = dispatch_request(&runtime, req);
-                            self.codec.write_message_async(&mut writer, &RpcMessage::Response(resp)).await?;
+                            agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
                         }
                         Ok(Some(_)) => {}
                         Ok(None) => break,
                         Err(err) => {
                             let resp = JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string()));
-                            self.codec.write_message_async(&mut writer, &RpcMessage::Response(resp)).await?;
+                            agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
                         }
                     }
                 }
@@ -190,7 +296,7 @@ impl StdioServer {
                     match event {
                         Ok(ev) => {
                             if let Ok(notif) = JsonRpcNotification::typed(names::HARNESS_EVENT, &ev) {
-                                self.codec.write_message_async(&mut writer, &RpcMessage::Notification(notif)).await?;
+                                agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Notification(notif)).await?;
                             }
                         }
                         Err(RecvError::Lagged(_)) => {}

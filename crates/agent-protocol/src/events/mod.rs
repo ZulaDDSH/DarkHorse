@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::approval::{ApprovalDecision, ApprovalRequest};
-use crate::ids::{ApprovalId, ItemId, SubAgentId, ThreadId, TurnId};
+use crate::hierarchy::{SessionStatus, TaskDag};
+use crate::ids::{ApprovalId, ItemId, ProjectId, SessionId, SubAgentId, ThreadId, TurnId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolOutputEnvelope {
@@ -125,5 +126,12 @@ pub enum HarnessEvent {
         turn_id: TurnId,
         error: String,
         failed_at: DateTime<Utc>,
+    },
+
+    SessionUpdated {
+        project_id: ProjectId,
+        session_id: SessionId,
+        status: SessionStatus,
+        task_dag: TaskDag,
     },
 }
