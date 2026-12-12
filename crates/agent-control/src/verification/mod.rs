@@ -206,6 +206,6 @@ mod tests {
         let gate = VerificationGate::default();
         let report = gate.run(Path::new(".")).await;
         assert!(report.passed);
-        assert!(report.checks.is_empty());
+        assert_eq!(report.checks.len(), 0);
     }
 }

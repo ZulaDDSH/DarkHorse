@@ -470,7 +470,7 @@ fn studio_store_projects_lifecycle_events_and_bounds_board() {
         approval_id: appr_id,
         decision: ApprovalDecision::ApproveOnce,
     });
-    assert!(store.pending_approvals.is_empty());
+    assert_eq!(store.pending_approvals.len(), 0);
 
     store.apply_harness_event(&HarnessEvent::TurnCompleted {
         thread_id: tid,

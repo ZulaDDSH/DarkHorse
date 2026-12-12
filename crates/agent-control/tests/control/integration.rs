@@ -128,7 +128,7 @@ async fn controller_plans_dispatches_and_completes_session() {
         .store()
         .replay_messages(master)
         .expect("replay master");
-    assert!(!messages.is_empty());
+    assert_ne!(messages.len(), 0);
 }
 
 #[tokio::test]

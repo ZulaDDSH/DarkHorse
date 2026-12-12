@@ -270,7 +270,7 @@ mod tests {
         dag.set_status(&scout_id, TaskStatus::Succeeded);
         assert_eq!(dag.ready_ids(), vec![coder_id.clone()]);
         dag.set_status(&coder_id, TaskStatus::Succeeded);
-        assert!(dag.ready_ids().is_empty());
+        assert_eq!(dag.ready_ids().len(), 0);
         assert!(dag.is_complete());
         assert!(dag.all_succeeded());
     }

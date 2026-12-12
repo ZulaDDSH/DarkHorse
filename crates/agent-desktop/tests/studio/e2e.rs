@@ -187,7 +187,7 @@ async fn harness_ws_and_studio_bridge_stream_turns_approvals_and_hierarchy() {
     let status: ControlStatusResult =
         serde_json::from_value(status_resp.result.expect("status result")).expect("status json");
     assert_eq!(status.session.title, "e2e workstream");
-    assert!(status.threads.is_empty());
+    assert_eq!(status.threads.len(), 0);
 
     let thread_resp = desktop
         .forward_request(request(
