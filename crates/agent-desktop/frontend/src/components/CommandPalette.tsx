@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import {
+  Boxes,
   Brain,
   FileDiff,
   Folder,
@@ -106,6 +107,13 @@ export function CommandPalette({
         category: "Views",
         icon: <Globe className="h-3.5 w-3.5 text-sky-400" />,
         run: () => onNavigateView("browser"),
+      },
+      {
+        id: "view-plugins",
+        label: "Go to Plugin Marketplace",
+        category: "Views",
+        icon: <Boxes className="h-3.5 w-3.5 text-indigo-400" />,
+        run: () => onNavigateView("plugins"),
       },
       {
         id: "act-new-thread",

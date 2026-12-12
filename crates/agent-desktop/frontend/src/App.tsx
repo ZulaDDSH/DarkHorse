@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  Boxes,
   Brain,
   Copy,
   FileDiff,
@@ -47,6 +48,12 @@ import {
   memorySave,
   memorySearch,
   openExternalUrl,
+  pluginInstall,
+  pluginListAvailable,
+  pluginListInstalled,
+  pluginRegistrySync,
+  pluginSetEnabled,
+  pluginUninstall,
   sendRpc,
   threadFork,
   threadRewind,
@@ -60,6 +67,7 @@ import type {
   BrowserTab,
   McpServerConfig,
   MemoryScope,
+  PluginKind,
   ProviderKind,
   SessionView,
   StudioSnapshot,
@@ -76,6 +84,7 @@ import { ChatView } from "./views/ChatView";
 import { ConnectorsView } from "./views/ConnectorsView";
 import { DiffsView } from "./views/DiffsView";
 import { MemoryView } from "./views/MemoryView";
+import { PluginsView } from "./views/PluginsView";
 import { SettingsView } from "./views/SettingsView";
 import { SwarmBoardView } from "./views/SwarmBoardView";
 
@@ -93,6 +102,7 @@ const VIEW_LABELS: Record<StudioViewId, string> = {
   settings: "Settings",
   memory: "Memory",
   browser: "Browser",
+  plugins: "Marketplace",
 };
 
 export function App() {
@@ -938,6 +948,94 @@ export function App() {
         : "New Thread"
       : VIEW_LABELS[activeView];
 
+  const handleSyncPluginRegistry = useCallback(
+    async (registryUrl?: string | null) => {
+      try {
+        const res = await pluginRegistrySync(registryUrl);
+        showToast(
+          `Synced ${res.plugin_count} plugin${res.plugin_count === 1 ? "" : "s"} from registry`,
+        );
+        return res;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        return null;
+      }
+    },
+    [showToast],
+  );
+
+  const handleListAvailablePlugins = useCallback(
+    async (kind?: PluginKind | null, query?: string | null) => {
+      try {
+        const res = await pluginListAvailable(kind, query);
+        return res.plugins;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        return null;
+      }
+    },
+    [showToast],
+  );
+
+  const handleListInstalledPlugins = useCallback(async () => {
+    try {
+      const res = await pluginListInstalled(true);
+      return res.plugins;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+      return null;
+    }
+  }, [showToast]);
+
+  const handleInstallPlugin = useCallback(
+    async (pluginId: string) => {
+      try {
+        const res = await pluginInstall(pluginId);
+        showToast(`Installed plugin "${res.plugin.manifest.name}"`);
+        await refreshSnapshot();
+        return res.plugin;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        return null;
+      }
+    },
+    [refreshSnapshot, showToast],
+  );
+
+  const handleUninstallPlugin = useCallback(
+    async (pluginId: string) => {
+      try {
+        const res = await pluginUninstall(pluginId);
+        if (res.removed) {
+          showToast(`Uninstalled plugin "${pluginId}"`);
+          await refreshSnapshot();
+        }
+        return res.removed;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        return false;
+      }
+    },
+    [refreshSnapshot, showToast],
+  );
+
+  const handleSetPluginEnabled = useCallback(
+    async (pluginId: string, enabled: boolean) => {
+      try {
+        const res = await pluginSetEnabled(pluginId, enabled);
+        showToast(
+          `Plugin "${res.plugin.manifest.name}" ${enabled ? "enabled" : "disabled"}`,
+        );
+        await refreshSnapshot();
+        return res.plugin;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        return null;
+      }
+    },
+    [refreshSnapshot, showToast],
+  );
+
   const navTabs: {
     id: StudioViewId;
     label: string;
@@ -990,6 +1088,11 @@ export function App() {
       label: "Browser",
       icon: <Globe className="h-3.5 w-3.5" />,
       badge: browserTabs.length,
+    },
+    {
+      id: "plugins",
+      label: "Marketplace",
+      icon: <Boxes className="h-3.5 w-3.5" />,
     },
   ];
   void navTabs;
@@ -1280,6 +1383,17 @@ export function App() {
               muteShortcutEnabled={activeView === "browser"}
               onChangeTabs={handleChangeBrowserTabs}
               onNotify={showToast}
+            />
+          )}
+          {activeView === "plugins" && (
+            <PluginsView
+              harnessConnected={snapshot.harness_connected}
+              onSyncRegistry={handleSyncPluginRegistry}
+              onListAvailable={handleListAvailablePlugins}
+              onListInstalled={handleListInstalledPlugins}
+              onInstallPlugin={handleInstallPlugin}
+              onUninstallPlugin={handleUninstallPlugin}
+              onSetPluginEnabled={handleSetPluginEnabled}
             />
           )}
         </main>

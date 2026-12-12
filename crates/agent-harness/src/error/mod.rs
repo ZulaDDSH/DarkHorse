@@ -1,4 +1,4 @@
-use agent_core::{CoreError, MemoryError};
+use agent_core::{CoreError, MemoryError, PluginError};
 use agent_protocol::{ApprovalId, ProtocolError, TurnId};
 use thiserror::Error;
 
@@ -10,6 +10,9 @@ pub enum HarnessError {
 
     #[error("memory error: {0}")]
     Memory(#[from] MemoryError),
+
+    #[error("plugin error: {0}")]
+    Plugin(#[from] PluginError),
 
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtocolError),

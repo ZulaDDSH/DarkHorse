@@ -6,6 +6,7 @@ use crate::connectors::{AuthMode, ConnectorStatus, McpServerConfig, ProviderKind
 use crate::hierarchy::{Project, Session, SessionStatus, TaskDag, ThreadInfo};
 use crate::ids::{ApprovalId, ProjectId, SessionId, SubAgentId, ThreadId, TurnId};
 use crate::memory::{MemoryEntry, MemoryScope, MemorySearchHit};
+use crate::plugins::{InstalledPluginInfo, PluginKind, RegistryPluginEntry};
 
 pub mod names {
     pub const THREAD_CREATE: &str = "thread/create";
@@ -41,6 +42,12 @@ pub mod names {
     pub const MEMORY_SAVE: &str = "memory/save";
     pub const MEMORY_DELETE: &str = "memory/delete";
     pub const MEMORY_PIN: &str = "memory/pin";
+    pub const PLUGIN_REGISTRY_SYNC: &str = "plugin/registry_sync";
+    pub const PLUGIN_LIST_AVAILABLE: &str = "plugin/list_available";
+    pub const PLUGIN_LIST_INSTALLED: &str = "plugin/list_installed";
+    pub const PLUGIN_INSTALL: &str = "plugin/install";
+    pub const PLUGIN_UNINSTALL: &str = "plugin/uninstall";
+    pub const PLUGIN_SET_ENABLED: &str = "plugin/set_enabled";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,4 +508,75 @@ pub struct MemoryPinParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryPinResult {
     pub entry: MemoryEntry,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginRegistrySyncParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginRegistrySyncResult {
+    pub registry_url: String,
+    pub plugin_count: usize,
+    pub synced_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginListAvailableParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<PluginKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginListAvailableResult {
+    #[serde(default)]
+    pub plugins: Vec<RegistryPluginEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginListInstalledParams {
+    #[serde(default)]
+    pub include_disabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginListInstalledResult {
+    #[serde(default)]
+    pub plugins: Vec<InstalledPluginInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginInstallParams {
+    pub plugin_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginInstallResult {
+    pub plugin: InstalledPluginInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUninstallParams {
+    pub plugin_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUninstallResult {
+    pub plugin_id: String,
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSetEnabledParams {
+    pub plugin_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSetEnabledResult {
+    pub plugin: InstalledPluginInfo,
 }

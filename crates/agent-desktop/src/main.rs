@@ -95,7 +95,13 @@ fn main() -> anyhow::Result<()> {
             commands::memory_search,
             commands::memory_save,
             commands::memory_delete,
-            commands::memory_pin
+            commands::memory_pin,
+            commands::plugin_registry_sync,
+            commands::plugin_list_available,
+            commands::plugin_list_installed,
+            commands::plugin_install,
+            commands::plugin_uninstall,
+            commands::plugin_set_enabled
         ])
         .setup(move |app| {
             let labels: Vec<String> = app.webview_windows().keys().cloned().collect();

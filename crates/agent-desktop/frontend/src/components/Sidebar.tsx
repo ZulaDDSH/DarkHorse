@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  Boxes,
   Brain,
   ChevronDown,
   ChevronLeft,
@@ -280,6 +281,11 @@ export function Sidebar({
       label: "Browser",
       icon: <Globe className="h-4 w-4" />,
       badge: browserTabCount,
+    },
+    {
+      id: "plugins",
+      label: "Plugins",
+      icon: <Boxes className="h-4 w-4" />,
     },
   ];
 

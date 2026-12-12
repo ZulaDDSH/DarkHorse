@@ -1,8 +1,11 @@
 use agent_protocol::methods::names;
 use agent_protocol::{
     JsonRpcRequest, JsonRpcResponse, MemoryDeleteParams, MemoryListParams, MemoryPinParams,
-    MemorySaveParams, MemoryScope, MemorySearchParams, ProjectId, RequestId, ThreadForkParams,
-    ThreadId, ThreadRewindParams, ThreadSetModelParams,
+    MemorySaveParams, MemoryScope, MemorySearchParams, PluginInstallParams, PluginInstallResult,
+    PluginKind, PluginListAvailableParams, PluginListAvailableResult, PluginListInstalledParams,
+    PluginListInstalledResult, PluginRegistrySyncParams, PluginRegistrySyncResult,
+    PluginSetEnabledParams, PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
+    ProjectId, RequestId, ThreadForkParams, ThreadId, ThreadRewindParams, ThreadSetModelParams,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
@@ -47,6 +50,97 @@ pub async fn send_rpc(
     state
         .bridge
         .forward_request(request)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn plugin_registry_sync(
+    registry_url: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<PluginRegistrySyncResult, String> {
+    state
+        .bridge
+        .forward_typed(
+            names::PLUGIN_REGISTRY_SYNC,
+            &PluginRegistrySyncParams { registry_url },
+        )
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn plugin_list_available(
+    kind: Option<PluginKind>,
+    query: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<PluginListAvailableResult, String> {
+    state
+        .bridge
+        .forward_typed(
+            names::PLUGIN_LIST_AVAILABLE,
+            &PluginListAvailableParams { kind, query },
+        )
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn plugin_list_installed(
+    include_disabled: Option<bool>,
+    state: State<'_, TauriState>,
+) -> Result<PluginListInstalledResult, String> {
+    state
+        .bridge
+        .forward_typed(
+            names::PLUGIN_LIST_INSTALLED,
+            &PluginListInstalledParams {
+                include_disabled: include_disabled.unwrap_or(true),
+            },
+        )
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn plugin_install(
+    plugin_id: String,
+    state: State<'_, TauriState>,
+) -> Result<PluginInstallResult, String> {
+    state
+        .bridge
+        .forward_typed(names::PLUGIN_INSTALL, &PluginInstallParams { plugin_id })
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn plugin_uninstall(
+    plugin_id: String,
+    state: State<'_, TauriState>,
+) -> Result<PluginUninstallResult, String> {
+    state
+        .bridge
+        .forward_typed(
+            names::PLUGIN_UNINSTALL,
+            &PluginUninstallParams { plugin_id },
+        )
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn plugin_set_enabled(
+    plugin_id: String,
+    enabled: bool,
+    state: State<'_, TauriState>,
+) -> Result<PluginSetEnabledResult, String> {
+    state
+        .bridge
+        .forward_typed(
+            names::PLUGIN_SET_ENABLED,
+            &PluginSetEnabledParams { plugin_id, enabled },
+        )
         .await
         .map_err(|err| err.to_string())
 }

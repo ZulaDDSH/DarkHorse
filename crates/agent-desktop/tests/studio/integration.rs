@@ -11,9 +11,13 @@ use agent_desktop::{
 use agent_protocol::methods::names;
 use agent_protocol::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ApprovalRespondParams,
-    ApprovalRespondResult, HarnessEvent, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    RequestId, RpcMessage, SubAgentId, ThreadCreateParams, ThreadCreateResult, ThreadId,
-    ThreadSummary, ToolOutputEnvelope, TurnId,
+    ApprovalRespondResult, HarnessEvent, InstalledPluginInfo, JsonRpcError, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, PluginCapabilities, PluginInstallParams, PluginInstallResult,
+    PluginKind, PluginListAvailableParams, PluginListAvailableResult, PluginListInstalledParams,
+    PluginListInstalledResult, PluginManifest, PluginRegistrySyncParams, PluginRegistrySyncResult,
+    PluginSetEnabledParams, PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
+    RegistryPluginEntry, RequestId, RpcMessage, SkillPackSpec, SubAgentId, ThreadCreateParams,
+    ThreadCreateResult, ThreadId, ThreadSummary, ToolOutputEnvelope, TurnId,
 };
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -327,4 +331,277 @@ fn studio_store_projects_lifecycle_events_and_bounds_board() {
         store.push_board_message("verifier", "verifier", format!("msg {i}"));
     }
     assert_eq!(store.snapshot().board_messages.len(), MAX_BOARD_MESSAGES);
+}
+
+fn sample_plugin_manifest(id: &str, kind: PluginKind) -> PluginManifest {
+    PluginManifest {
+        schema_version: 1,
+        id: id.to_owned(),
+        name: format!("Plugin {id}"),
+        version: "1.0.0".to_owned(),
+        kind,
+        description: "Sample marketplace plugin".to_owned(),
+        author: "DarkHorse".to_owned(),
+        license: "MIT".to_owned(),
+        homepage: None,
+        min_darkhorse_version: "0.1.0".to_owned(),
+        tags: vec!["productivity".to_owned()],
+        capabilities: PluginCapabilities {
+            fs_read: vec!["src/**".to_owned()],
+            fs_write: Vec::new(),
+            network_hosts: Vec::new(),
+            shell: false,
+            env_vars: Vec::new(),
+        },
+        skill_pack: if kind == PluginKind::SkillPack {
+            Some(SkillPackSpec {
+                instructions: vec!["README.md".to_owned()],
+                templates: Vec::new(),
+            })
+        } else {
+            None
+        },
+        mcp_bundle: None,
+    }
+}
+
+fn sample_installed_skill(skill: &PluginManifest, enabled: bool) -> InstalledPluginInfo {
+    InstalledPluginInfo {
+        manifest: skill.clone(),
+        enabled,
+        install_dir: "/tmp/plugins/dh.rust-skills".to_owned(),
+        installed_at: Utc::now(),
+        source_registry: Some("https://registry.darkhorse.dev".to_owned()),
+    }
+}
+
+fn handle_mock_plugin_request(
+    req: JsonRpcRequest,
+    skill: &PluginManifest,
+    wasm: &PluginManifest,
+) -> JsonRpcResponse {
+    match req.method.as_str() {
+        names::PLUGIN_REGISTRY_SYNC => {
+            let params: PluginRegistrySyncParams = req
+                .params
+                .clone()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or(PluginRegistrySyncParams { registry_url: None });
+            if params.registry_url.as_deref() == Some("https://bad.invalid/repo") {
+                JsonRpcResponse::err(
+                    Some(req.id),
+                    JsonRpcError::new(-32000, "failed to sync registry: unreachable"),
+                )
+            } else {
+                let result = PluginRegistrySyncResult {
+                    registry_url: params
+                        .registry_url
+                        .unwrap_or_else(|| "https://registry.darkhorse.dev".to_owned()),
+                    plugin_count: 2,
+                    synced_at: Utc::now(),
+                };
+                JsonRpcResponse::ok_typed(req.id, &result).expect("sync json")
+            }
+        }
+        names::PLUGIN_LIST_AVAILABLE => {
+            let result = PluginListAvailableResult {
+                plugins: vec![
+                    RegistryPluginEntry {
+                        manifest: skill.clone(),
+                        relative_path: "plugins/rust-skills".to_owned(),
+                        installed: false,
+                        enabled: false,
+                    },
+                    RegistryPluginEntry {
+                        manifest: wasm.clone(),
+                        relative_path: "plugins/wasm-calc".to_owned(),
+                        installed: false,
+                        enabled: false,
+                    },
+                ],
+            };
+            JsonRpcResponse::ok_typed(req.id, &result).expect("avail json")
+        }
+        names::PLUGIN_LIST_INSTALLED => {
+            let result = PluginListInstalledResult {
+                plugins: vec![sample_installed_skill(skill, true)],
+            };
+            JsonRpcResponse::ok_typed(req.id, &result).expect("installed json")
+        }
+        names::PLUGIN_INSTALL => {
+            let params: PluginInstallParams =
+                serde_json::from_value(req.params.expect("install params"))
+                    .expect("install params json");
+            if params.plugin_id == "dh.wasm-calc" {
+                JsonRpcResponse::err(
+                    Some(req.id),
+                    JsonRpcError::new(-32004, "wasm_tool plugins are not yet supported in v1"),
+                )
+            } else {
+                let result = PluginInstallResult {
+                    plugin: sample_installed_skill(skill, true),
+                };
+                JsonRpcResponse::ok_typed(req.id, &result).expect("install json")
+            }
+        }
+        names::PLUGIN_SET_ENABLED => {
+            let params: PluginSetEnabledParams =
+                serde_json::from_value(req.params.expect("enabled params"))
+                    .expect("enabled params json");
+            let result = PluginSetEnabledResult {
+                plugin: sample_installed_skill(skill, params.enabled),
+            };
+            JsonRpcResponse::ok_typed(req.id, &result).expect("set enabled json")
+        }
+        names::PLUGIN_UNINSTALL => {
+            let params: PluginUninstallParams =
+                serde_json::from_value(req.params.expect("uninstall params"))
+                    .expect("uninstall params json");
+            let result = PluginUninstallResult {
+                plugin_id: params.plugin_id,
+                removed: true,
+            };
+            JsonRpcResponse::ok_typed(req.id, &result).expect("uninstall json")
+        }
+        names::THREAD_LIST => JsonRpcResponse::ok(req.id, json!({ "threads": [] })),
+        names::CONNECTOR_STATUS => JsonRpcResponse::ok(req.id, json!({ "connectors": [] })),
+        names::MCP_LIST => JsonRpcResponse::ok(req.id, json!({ "servers": [] })),
+        names::HIERARCHY_SNAPSHOT => JsonRpcResponse::ok(req.id, json!({ "projects": [] })),
+        _ => JsonRpcResponse::ok(req.id, json!({ "ok": true })),
+    }
+}
+
+async fn spawn_mock_plugin_harness() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock plugin harness");
+    let addr = listener.local_addr().expect("mock plugin harness addr");
+    let handle = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+            return;
+        };
+
+        let skill = sample_plugin_manifest("dh.rust-skills", PluginKind::SkillPack);
+        let wasm = sample_plugin_manifest("dh.wasm-calc", PluginKind::WasmTool);
+
+        while let Some(Ok(WsMessage::Text(text))) = socket.next().await {
+            let Ok(RpcMessage::Request(req)) = serde_json::from_str::<RpcMessage>(&text) else {
+                continue;
+            };
+            let response = handle_mock_plugin_request(req, &skill, &wasm);
+            let payload = serde_json::to_string(&response).expect("response json");
+            if socket.send(WsMessage::Text(payload.into())).await.is_err() {
+                return;
+            }
+        }
+    });
+    (format!("ws://{addr}/ws"), handle)
+}
+
+#[tokio::test]
+async fn plugin_marketplace_bridge_forwards_rpcs_and_errors() {
+    let (harness_url, harness_handle) = spawn_mock_plugin_harness().await;
+    let desktop = DesktopApp::new(DesktopConfig {
+        harness_url,
+        ..DesktopConfig::default()
+    });
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    desktop.spawn_upstream_bridge(shutdown_rx);
+    wait_for_connection(&desktop).await;
+
+    let synced: PluginRegistrySyncResult = desktop
+        .forward_typed(
+            names::PLUGIN_REGISTRY_SYNC,
+            &PluginRegistrySyncParams { registry_url: None },
+        )
+        .await
+        .expect("registry sync");
+    assert_eq!(synced.plugin_count, 2);
+
+    let sync_err = desktop
+        .forward_typed::<_, PluginRegistrySyncResult>(
+            names::PLUGIN_REGISTRY_SYNC,
+            &PluginRegistrySyncParams {
+                registry_url: Some("https://bad.invalid/repo".to_owned()),
+            },
+        )
+        .await
+        .expect_err("bad registry sync must propagate error");
+    assert!(matches!(sync_err, DesktopError::Rpc { .. }));
+    assert!(sync_err.to_string().contains("unreachable"));
+
+    let available: PluginListAvailableResult = desktop
+        .forward_typed(
+            names::PLUGIN_LIST_AVAILABLE,
+            &PluginListAvailableParams {
+                kind: None,
+                query: None,
+            },
+        )
+        .await
+        .expect("list available");
+    assert_eq!(available.plugins.len(), 2);
+
+    let installed: PluginListInstalledResult = desktop
+        .forward_typed(
+            names::PLUGIN_LIST_INSTALLED,
+            &PluginListInstalledParams {
+                include_disabled: true,
+            },
+        )
+        .await
+        .expect("list installed");
+    assert_eq!(installed.plugins.len(), 1);
+
+    let install_ok: PluginInstallResult = desktop
+        .forward_typed(
+            names::PLUGIN_INSTALL,
+            &PluginInstallParams {
+                plugin_id: "dh.rust-skills".to_owned(),
+            },
+        )
+        .await
+        .expect("install skill pack");
+    assert_eq!(install_ok.plugin.manifest.id, "dh.rust-skills");
+
+    let wasm_err = desktop
+        .forward_typed::<_, PluginInstallResult>(
+            names::PLUGIN_INSTALL,
+            &PluginInstallParams {
+                plugin_id: "dh.wasm-calc".to_owned(),
+            },
+        )
+        .await
+        .expect_err("wasm_tool install must propagate NotYetSupported error");
+    assert!(matches!(wasm_err, DesktopError::Rpc { .. }));
+    assert!(wasm_err.to_string().contains("not yet supported"));
+
+    let disabled: PluginSetEnabledResult = desktop
+        .forward_typed(
+            names::PLUGIN_SET_ENABLED,
+            &PluginSetEnabledParams {
+                plugin_id: "dh.rust-skills".to_owned(),
+                enabled: false,
+            },
+        )
+        .await
+        .expect("disable plugin");
+    assert!(!disabled.plugin.enabled);
+
+    let uninstalled: PluginUninstallResult = desktop
+        .forward_typed(
+            names::PLUGIN_UNINSTALL,
+            &PluginUninstallParams {
+                plugin_id: "dh.rust-skills".to_owned(),
+            },
+        )
+        .await
+        .expect("uninstall plugin");
+    assert!(uninstalled.removed);
+
+    let _ = shutdown_tx.send(true);
+    harness_handle.abort();
 }

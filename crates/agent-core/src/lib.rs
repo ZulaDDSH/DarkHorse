@@ -6,6 +6,7 @@ pub mod compaction;
 pub mod error;
 pub mod hierarchy;
 pub mod memory;
+pub mod plugins;
 pub mod provider;
 pub mod session;
 pub mod skill;
@@ -24,6 +25,11 @@ pub use memory::{
     DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_LIST_LIMIT, DEFAULT_MAX_PINNED_BLOCK_BYTES,
     DEFAULT_MAX_SEARCH_RESULTS, DEFAULT_MAX_SNIPPET_BYTES, MAX_MEMORY_FILES, MemoryError,
     MemoryStore, SaveMemoryRequest, default_global_memory_dir, project_memory_dir,
+};
+pub use plugins::{
+    DEFAULT_REGISTRY_URL, DiscoveredPlugin, GitRegistry, PluginError, PluginStore,
+    default_darkhorse_dir, parse_manifest, parse_manifest_catalog, validate_manifest_catalog,
+    validate_relative_plugin_path, validate_supported_kind,
 };
 pub use provider::{
     AnthropicProvider, ChatMessage, CompletionRequest, LlmProvider, MessageRole, MockProvider,

@@ -8,12 +8,16 @@ use agent_protocol::{
     HierarchySnapshotParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     McpAddParams, McpAddResult, McpListParams, McpListResult, McpRemoveParams, McpRemoveResult,
     McpToggleParams, McpToggleResult, MemoryDeleteParams, MemoryListParams, MemoryPinParams,
-    MemorySaveParams, MemorySearchParams, ProjectCreateParams, ProjectCreateResult,
-    ProjectListParams, ProjectListResult, RpcMessage, SessionCreateParams, SessionCreateResult,
-    SessionListParams, SessionListResult, StdioCodec, ThreadCreateParams, ThreadCreateResult,
-    ThreadForkParams, ThreadInfoParams, ThreadInfoResult, ThreadListParams, ThreadListResult,
-    ThreadResumeParams, ThreadResumeResult, ThreadRewindParams, ThreadSetModelParams,
-    TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams, TurnStartResult,
+    MemorySaveParams, MemorySearchParams, PluginInstallParams, PluginInstallResult,
+    PluginListAvailableParams, PluginListAvailableResult, PluginListInstalledParams,
+    PluginListInstalledResult, PluginRegistrySyncParams, PluginSetEnabledParams,
+    PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult, ProjectCreateParams,
+    ProjectCreateResult, ProjectListParams, ProjectListResult, RpcMessage, SessionCreateParams,
+    SessionCreateResult, SessionListParams, SessionListResult, StdioCodec, ThreadCreateParams,
+    ThreadCreateResult, ThreadForkParams, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
+    ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
+    ThreadSetModelParams, TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams,
+    TurnStartResult,
 };
 use agent_protocol::{error_codes, methods::names};
 use axum::extract::State;
@@ -366,6 +370,58 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::PLUGIN_REGISTRY_SYNC => match parse_params::<PluginRegistrySyncParams>(params_val) {
+            Ok(params) => match runtime.sync_plugin_registry(&params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => plugin_error_response(id, &err),
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::PLUGIN_LIST_AVAILABLE => {
+            match parse_params::<PluginListAvailableParams>(params_val) {
+                Ok(params) => match runtime.list_available_plugins(&params) {
+                    Ok(plugins) => ok_response(id, &PluginListAvailableResult { plugins }),
+                    Err(err) => plugin_error_response(id, &err),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
+        names::PLUGIN_LIST_INSTALLED => {
+            match parse_params::<PluginListInstalledParams>(params_val) {
+                Ok(params) => match runtime.list_installed_plugins(&params) {
+                    Ok(plugins) => ok_response(id, &PluginListInstalledResult { plugins }),
+                    Err(err) => plugin_error_response(id, &err),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
+        names::PLUGIN_INSTALL => match parse_params::<PluginInstallParams>(params_val) {
+            Ok(params) => match runtime.install_plugin(&params.plugin_id) {
+                Ok(plugin) => ok_response(id, &PluginInstallResult { plugin }),
+                Err(err) => plugin_error_response(id, &err),
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::PLUGIN_UNINSTALL => match parse_params::<PluginUninstallParams>(params_val) {
+            Ok(params) => match runtime.uninstall_plugin(&params.plugin_id) {
+                Ok(removed) => ok_response(
+                    id,
+                    &PluginUninstallResult {
+                        plugin_id: params.plugin_id,
+                        removed,
+                    },
+                ),
+                Err(err) => plugin_error_response(id, &err),
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::PLUGIN_SET_ENABLED => match parse_params::<PluginSetEnabledParams>(params_val) {
+            Ok(params) => match runtime.set_plugin_enabled(&params.plugin_id, params.enabled) {
+                Ok(plugin) => ok_response(id, &PluginSetEnabledResult { plugin }),
+                Err(err) => plugin_error_response(id, &err),
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
         names::SWARM_RUN => JsonRpcResponse::err(
             Some(id),
             JsonRpcError::with_data(
@@ -389,6 +445,36 @@ fn hierarchy_unavailable(id: agent_protocol::RequestId) -> JsonRpcResponse {
             "hierarchy store is not configured for this harness; start it with --workspace and a config dir",
         ),
     )
+}
+
+fn plugin_error_response(id: agent_protocol::RequestId, err: &HarnessError) -> JsonRpcResponse {
+    match err {
+        HarnessError::Plugin(agent_core::PluginError::NotYetSupported {
+            plugin_id,
+            kind,
+            reason,
+        }) => JsonRpcResponse::err(
+            Some(id),
+            JsonRpcError::with_data(
+                error_codes::INVALID_PARAMS,
+                err.to_string(),
+                json!({
+                    "code": "not_yet_supported",
+                    "plugin_id": plugin_id,
+                    "kind": kind,
+                    "reason": reason,
+                }),
+            ),
+        ),
+        HarnessError::Plugin(
+            agent_core::PluginError::PluginNotFound(_)
+            | agent_core::PluginError::InvalidManifest(_)
+            | agent_core::PluginError::UnsupportedSchemaVersion { .. }
+            | agent_core::PluginError::PathTraversal { .. }
+            | agent_core::PluginError::RegistryNotSynced,
+        ) => JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string())),
+        _ => JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string())),
+    }
 }
 
 fn parse_params<T: DeserializeOwned>(value: Value) -> Result<T, JsonRpcError> {
