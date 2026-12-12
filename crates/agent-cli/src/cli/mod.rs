@@ -1,0 +1,253 @@
+use std::path::PathBuf;
+
+use agent_protocol::AuthMode;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "darkhorse",
+    version,
+    about = "DarkHorse — Rust multi-agent coding harness CLI"
+)]
+pub struct Cli {
+    #[arg(long, global = true, env = "DARKHORSE_CONFIG_DIR")]
+    pub config_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ProviderArg {
+    Anthropic,
+    #[value(name = "openai")]
+    OpenAi,
+    #[value(name = "openai-compatible")]
+    OpenAiCompatible,
+    Mock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AuthModeArg {
+    #[value(name = "oauth")]
+    OAuth,
+    #[value(name = "api-key")]
+    ApiKey,
+    #[value(name = "cli")]
+    Cli,
+}
+
+impl From<AuthModeArg> for AuthMode {
+    fn from(value: AuthModeArg) -> Self {
+        match value {
+            AuthModeArg::OAuth => Self::OAuth,
+            AuthModeArg::ApiKey => Self::ApiKey,
+            AuthModeArg::Cli => Self::Cli,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    Run(RunArgs),
+    Chat(ChatArgs),
+    Serve(ServeArgs),
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommands,
+    },
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommands,
+    },
+    Swarm {
+        #[command(subcommand)]
+        command: SwarmCommands,
+    },
+    Threads {
+        #[command(subcommand)]
+        command: ThreadsCommands,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ProviderFlags {
+    #[arg(long, default_value = ".")]
+    pub workspace: PathBuf,
+
+    #[arg(long, value_enum, default_value_t = ProviderArg::Anthropic)]
+    pub provider: ProviderArg,
+
+    #[arg(long)]
+    pub model: Option<String>,
+
+    #[arg(long, value_enum)]
+    pub auth_mode: Option<AuthModeArg>,
+
+    #[arg(long, env = "DARKHORSE_API_KEY")]
+    pub api_key: Option<String>,
+
+    #[arg(long)]
+    pub base_url: Option<String>,
+
+    #[arg(long, default_value_t = false)]
+    pub allow_network: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct RunArgs {
+    pub prompt: String,
+
+    #[arg(long)]
+    pub thread: Option<String>,
+
+    #[arg(long, default_value_t = false)]
+    pub auto_approve: bool,
+
+    #[command(flatten)]
+    pub common: ProviderFlags,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ChatArgs {
+    #[arg(long)]
+    pub thread: Option<String>,
+
+    #[arg(long, default_value_t = false)]
+    pub auto_approve: bool,
+
+    #[command(flatten)]
+    pub common: ProviderFlags,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ServeArgs {
+    #[arg(long, default_value_t = false)]
+    pub stdio: bool,
+
+    #[arg(long, default_value = "127.0.0.1:7878")]
+    pub ws: String,
+
+    #[command(flatten)]
+    pub common: ProviderFlags,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthCommands {
+    Login(AuthLoginArgs),
+    Status,
+    Logout { provider: String },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AuthLoginArgs {
+    pub provider: String,
+
+    #[arg(long, value_enum, default_value_t = AuthModeArg::OAuth)]
+    pub mode: AuthModeArg,
+
+    #[arg(long)]
+    pub client_id: Option<String>,
+
+    #[arg(long)]
+    pub auth_url: Option<String>,
+
+    #[arg(long)]
+    pub token_url: Option<String>,
+
+    #[arg(long)]
+    pub device_auth_url: Option<String>,
+
+    #[arg(long, value_delimiter = ',')]
+    pub scopes: Vec<String>,
+
+    #[arg(long)]
+    pub api_key: Option<String>,
+
+    #[arg(long)]
+    pub cli_binary: Option<String>,
+
+    #[arg(long, default_value_t = false)]
+    pub device_code: bool,
+
+    #[arg(long)]
+    pub account_label: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpCommands {
+    List,
+    Add(McpAddArgs),
+    Remove {
+        name: String,
+    },
+    Toggle {
+        name: String,
+        #[arg(long)]
+        enabled: bool,
+    },
+    Test {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct McpAddArgs {
+    pub name: String,
+
+    #[arg(long, conflicts_with = "http")]
+    pub stdio: Option<String>,
+
+    #[arg(long = "arg")]
+    pub args: Vec<String>,
+
+    #[arg(long, conflicts_with = "stdio")]
+    pub http: Option<String>,
+
+    #[arg(long)]
+    pub oauth_provider: Option<String>,
+
+    #[arg(long = "header")]
+    pub headers: Vec<String>,
+
+    #[arg(long, default_value_t = false)]
+    pub disabled: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SwarmCommands {
+    Run(SwarmRunArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SwarmRunArgs {
+    pub goal: String,
+
+    #[arg(long, default_value_t = 4)]
+    pub max_concurrency: usize,
+
+    #[arg(long, default_value_t = 8)]
+    pub max_steps: usize,
+
+    #[arg(long, default_value_t = 120_000)]
+    pub max_tokens: u64,
+
+    #[arg(long, default_value_t = 120_000)]
+    pub timeout_ms: u64,
+
+    #[arg(long, default_value_t = false)]
+    pub auto_approve: bool,
+
+    #[command(flatten)]
+    pub common: ProviderFlags,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ThreadsCommands {
+    List {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+}

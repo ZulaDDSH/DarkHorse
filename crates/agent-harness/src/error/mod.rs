@@ -1,0 +1,43 @@
+use agent_core::CoreError;
+use agent_protocol::{ApprovalId, ProtocolError, TurnId};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum HarnessError {
+    #[error("core error: {0}")]
+    Core(#[from] CoreError),
+
+    #[error("protocol error: {0}")]
+    Protocol(#[from] ProtocolError),
+
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+
+    #[error("policy denied `{action}`: {reason}")]
+    PolicyDenied { action: String, reason: String },
+
+    #[error("approval `{approval_id}` denied{}", reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default())]
+    ApprovalDenied {
+        approval_id: ApprovalId,
+        reason: Option<String>,
+    },
+
+    #[error("approval `{approval_id}` timed out")]
+    ApprovalTimedOut { approval_id: ApprovalId },
+
+    #[error("approval `{approval_id}` channel closed before resolution")]
+    ApprovalChannelClosed { approval_id: ApprovalId },
+
+    #[error("turn `{turn_id}` cancelled")]
+    TurnCancelled { turn_id: TurnId },
+
+    #[error("turn exceeded maximum tool steps ({max_steps})")]
+    MaxStepsExceeded { max_steps: usize },
+
+    #[error("invalid harness state: {0}")]
+    InvalidState(String),
+}

@@ -1,1 +1,18 @@
 #![forbid(unsafe_code)]
+
+pub mod error;
+pub mod fs;
+pub mod git;
+pub mod mcp;
+pub mod registry;
+pub mod shell;
+
+pub use error::ToolsError;
+pub use fs::{
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, DEFAULT_MAX_RESULTS, EditFileTool, GlobFilesTool,
+    GrepSearchTool, ReadFileTool, WriteFileTool, resolve_workspace_path,
+};
+pub use git::{GitDiffTool, GitStatusTool, GitWorktreeHelper};
+pub use mcp::{McpCallResult, McpClient, McpContentBlock, McpManager, McpToolAdapter, McpToolInfo};
+pub use registry::register_builtin_tools;
+pub use shell::{DEFAULT_SHELL_TIMEOUT_MS, ShellExecTool};

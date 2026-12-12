@@ -1,0 +1,284 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use agent_protocol::methods::names;
+use agent_protocol::{
+    ApprovalRespondParams, ApprovalRespondResult, ConnectorStatusParams, ConnectorStatusResult,
+    JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpListParams,
+    McpListResult, McpToggleParams, McpToggleResult, RpcMessage, StdioCodec, ThreadCreateParams,
+    ThreadCreateResult, ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult,
+    TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams, TurnStartResult,
+};
+use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::{Json, Router};
+use futures_util::{SinkExt as _, StreamExt as _};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufRead, AsyncWrite};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinHandle;
+use tracing::warn;
+
+use crate::error::HarnessError;
+use crate::runtime::HarnessRuntime;
+
+#[allow(clippy::too_many_lines)]
+pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> JsonRpcResponse {
+    if let Err(err) = req.validate() {
+        return JsonRpcResponse::err(Some(req.id), JsonRpcError::invalid_request(err.to_string()));
+    }
+
+    let id = req.id;
+    let params_val = req.params.unwrap_or_else(|| json!({}));
+
+    match req.method.as_str() {
+        names::THREAD_CREATE => match parse_params::<ThreadCreateParams>(params_val) {
+            Ok(params) => match runtime.create_thread(params) {
+                Ok(thread) => ok_response(id, &ThreadCreateResult { thread }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::THREAD_LIST => match parse_params::<ThreadListParams>(params_val) {
+            Ok(params) => match runtime.list_threads(&params) {
+                Ok(threads) => ok_response(
+                    id,
+                    &ThreadListResult {
+                        threads,
+                        next_cursor: None,
+                    },
+                ),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::THREAD_RESUME => match parse_params::<ThreadResumeParams>(params_val) {
+            Ok(params) => match runtime.resume_thread(&params.thread_id) {
+                Ok((thread, _)) => ok_response(id, &ThreadResumeResult { thread }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::TURN_START => match parse_params::<TurnStartParams>(params_val) {
+            Ok(params) => {
+                let turn_id = TurnId::new_v4();
+                let rt = Arc::clone(runtime);
+                let tid = params.thread_id.clone();
+                let turn_clone = turn_id.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = rt
+                        .run_turn(&tid, &turn_clone, params.input, params.model)
+                        .await
+                    {
+                        warn!(error = %err, "background turn failed");
+                    }
+                });
+                ok_response(
+                    id,
+                    &TurnStartResult {
+                        thread_id: params.thread_id,
+                        turn_id,
+                    },
+                )
+            }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::TURN_CANCEL => match parse_params::<TurnCancelParams>(params_val) {
+            Ok(params) => {
+                let cancelled = runtime.cancel_turn(&params.turn_id);
+                ok_response(id, &TurnCancelResult { cancelled })
+            }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::APPROVAL_RESPOND => match parse_params::<ApprovalRespondParams>(params_val) {
+            Ok(params) => {
+                let accepted = runtime.resolve_approval(&params.approval_id, params.decision);
+                ok_response(id, &ApprovalRespondResult { accepted })
+            }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::CONNECTOR_STATUS => match parse_params::<ConnectorStatusParams>(params_val) {
+            Ok(params) => {
+                let mut connectors = runtime.connector_statuses();
+                if let Some(filter) = params.provider {
+                    connectors.retain(|c| c.provider == filter);
+                }
+                ok_response(id, &ConnectorStatusResult { connectors })
+            }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MCP_LIST => match parse_params::<McpListParams>(params_val) {
+            Ok(params) => {
+                let servers = runtime.list_mcp_servers(params.include_disabled);
+                ok_response(id, &McpListResult { servers })
+            }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MCP_TOGGLE => match parse_params::<McpToggleParams>(params_val) {
+            Ok(params) => match runtime.toggle_mcp_server(&params.name, params.enabled) {
+                Ok(server) => ok_response(id, &McpToggleResult { server }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        other => JsonRpcResponse::err(Some(id), JsonRpcError::method_not_found(other)),
+    }
+}
+
+fn parse_params<T: DeserializeOwned>(value: Value) -> Result<T, JsonRpcError> {
+    serde_json::from_value(value).map_err(|err| JsonRpcError::invalid_params(err.to_string()))
+}
+
+fn ok_response<T: serde::Serialize>(id: agent_protocol::RequestId, payload: &T) -> JsonRpcResponse {
+    match JsonRpcResponse::ok_typed(id.clone(), payload) {
+        Ok(resp) => resp,
+        Err(err) => JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string())),
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StdioServer {
+    codec: StdioCodec,
+}
+
+impl StdioServer {
+    pub fn new(codec: StdioCodec) -> Self {
+        Self { codec }
+    }
+
+    pub async fn run<R, W>(
+        &self,
+        runtime: Arc<HarnessRuntime>,
+        mut reader: R,
+        mut writer: W,
+    ) -> Result<(), HarnessError>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut events = runtime.subscribe();
+
+        loop {
+            tokio::select! {
+                incoming = self.codec.read_message_async::<_, RpcMessage>(&mut reader) => {
+                    match incoming {
+                        Ok(Some(RpcMessage::Request(req))) => {
+                            let resp = dispatch_request(&runtime, req);
+                            self.codec.write_message_async(&mut writer, &RpcMessage::Response(resp)).await?;
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(err) => {
+                            let resp = JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string()));
+                            self.codec.write_message_async(&mut writer, &RpcMessage::Response(resp)).await?;
+                        }
+                    }
+                }
+                event = events.recv() => {
+                    match event {
+                        Ok(ev) => {
+                            if let Ok(notif) = JsonRpcNotification::typed(names::HARNESS_EVENT, &ev) {
+                                self.codec.write_message_async(&mut writer, &RpcMessage::Notification(notif)).await?;
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WsServer;
+
+impl WsServer {
+    pub fn router(runtime: Arc<HarnessRuntime>) -> Router {
+        Router::new()
+            .route("/health", get(health_handler))
+            .route("/ws", get(ws_upgrade_handler))
+            .with_state(runtime)
+    }
+
+    pub async fn bind(
+        addr: &str,
+        runtime: Arc<HarnessRuntime>,
+    ) -> Result<(SocketAddr, JoinHandle<Result<(), HarnessError>>), HarnessError> {
+        let listener = TcpListener::bind(addr).await?;
+        let bound_addr = listener.local_addr()?;
+        let app = Self::router(runtime);
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await?;
+            Ok(())
+        });
+        Ok((bound_addr, handle))
+    }
+}
+
+async fn health_handler() -> impl IntoResponse {
+    Json(json!({ "status": "ok" }))
+}
+
+async fn ws_upgrade_handler(
+    ws: WebSocketUpgrade,
+    State(runtime): State<Arc<HarnessRuntime>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_connection(socket, runtime))
+}
+
+async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
+    let (mut sink, mut stream) = socket.split();
+    let mut events = runtime.subscribe();
+
+    loop {
+        tokio::select! {
+            ws_msg = stream.next() => {
+                match ws_msg {
+                    Some(Ok(Message::Text(text))) => {
+                        let resp = match serde_json::from_str::<RpcMessage>(text.as_str()) {
+                            Ok(RpcMessage::Request(req)) => dispatch_request(&runtime, req),
+                            Ok(_) => continue,
+                            Err(err) => JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string())),
+                        };
+                        if let Ok(serialized) = serde_json::to_string(&RpcMessage::Response(resp))
+                            && sink.send(Message::Text(serialized.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+            ev = events.recv() => {
+                match ev {
+                    Ok(event) => {
+                        if let Ok(notif) = JsonRpcNotification::typed(names::HARNESS_EVENT, &event)
+                            && let Ok(serialized) = serde_json::to_string(&RpcMessage::Notification(notif))
+                            && sink.send(Message::Text(serialized.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
