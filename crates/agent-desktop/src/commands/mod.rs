@@ -1,10 +1,18 @@
-use agent_protocol::{JsonRpcRequest, JsonRpcResponse, RequestId};
+use agent_protocol::methods::names;
+use agent_protocol::{
+    JsonRpcRequest, JsonRpcResponse, RequestId, ThreadForkParams, ThreadId, ThreadRewindParams,
+    ThreadSetModelParams,
+};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 
 use crate::bridge::DesktopApp;
+use crate::git::{
+    WorkspaceDiffFile, accept_workspace_file, list_workspace_diffs, resolve_workspace_root,
+    revert_workspace_file,
+};
 use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
 
 pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
@@ -89,6 +97,97 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+async fn forward_typed_rpc<P: serde::Serialize>(
+    state: &State<'_, TauriState>,
+    method: &'static str,
+    params: &P,
+) -> Result<JsonRpcResponse, String> {
+    let request = JsonRpcRequest::typed(
+        RequestId::new(state.bridge.next_request_id()),
+        method,
+        params,
+    )
+    .map_err(|err| err.to_string())?;
+    state
+        .bridge
+        .forward_request(request)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn thread_fork(
+    thread_id: ThreadId,
+    fork_from_frame_id: Option<String>,
+    title: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = ThreadForkParams {
+        thread_id,
+        fork_from_frame_id,
+        title,
+    };
+    forward_typed_rpc(&state, names::THREAD_FORK, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn thread_set_model(
+    thread_id: ThreadId,
+    model: String,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = ThreadSetModelParams { thread_id, model };
+    forward_typed_rpc(&state, names::THREAD_SET_MODEL, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn thread_rewind(
+    thread_id: ThreadId,
+    frame_id: u64,
+    force: Option<bool>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = ThreadRewindParams {
+        thread_id,
+        frame_id,
+        force: force.unwrap_or(false),
+    };
+    forward_typed_rpc(&state, names::THREAD_REWIND, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_workspace_diffs(
+    workspace: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<Vec<WorkspaceDiffFile>, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
+    list_workspace_diffs(&root).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_accept_file(
+    workspace: Option<String>,
+    path: String,
+    state: State<'_, TauriState>,
+) -> Result<String, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
+    accept_workspace_file(&root, &path).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_revert_file(
+    workspace: Option<String>,
+    path: String,
+    untracked: bool,
+    state: State<'_, TauriState>,
+) -> Result<String, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
+    revert_workspace_file(&root, &path, untracked).await
 }
 
 pub fn spawn_event_forwarder<F>(bridge: DesktopApp, emit_snapshot: F) -> JoinHandle<()>

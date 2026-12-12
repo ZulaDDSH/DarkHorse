@@ -9,9 +9,10 @@ use agent_protocol::{
     McpAddParams, McpAddResult, McpListParams, McpListResult, McpRemoveParams, McpRemoveResult,
     McpToggleParams, McpToggleResult, ProjectCreateParams, ProjectCreateResult, ProjectListParams,
     ProjectListResult, RpcMessage, SessionCreateParams, SessionCreateResult, SessionListParams,
-    SessionListResult, StdioCodec, ThreadCreateParams, ThreadCreateResult, ThreadInfoParams,
-    ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult,
-    TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams, TurnStartResult,
+    SessionListResult, StdioCodec, ThreadCreateParams, ThreadCreateResult, ThreadForkParams,
+    ThreadInfoParams, ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams,
+    ThreadResumeResult, ThreadRewindParams, ThreadSetModelParams, TurnCancelParams,
+    TurnCancelResult, TurnId, TurnStartParams, TurnStartResult,
 };
 use agent_protocol::{error_codes, methods::names};
 use axum::extract::State;
@@ -70,6 +71,45 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                 Ok((thread, _)) => ok_response(id, &ThreadResumeResult { thread }),
                 Err(err) => {
                     JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::THREAD_FORK => match parse_params::<ThreadForkParams>(params_val) {
+            Ok(params) => match runtime.fork_thread(params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::THREAD_REWIND => match parse_params::<ThreadRewindParams>(params_val) {
+            Ok(params) => match runtime.rewind_thread(&params) {
+                Ok(result) => ok_response(id, &result),
+                Err(HarnessError::Core(agent_core::CoreError::DirtyWorkspaceConflict {
+                    conflicting_files,
+                    files,
+                })) => JsonRpcResponse::err(
+                    Some(id),
+                    JsonRpcError::dirty_workspace_conflict(
+                        format!(
+                            "dirty_workspace_conflict: untracked or modified files would be overwritten ({files}); retry with force=true"
+                        ),
+                        &conflicting_files,
+                    ),
+                ),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::THREAD_SET_MODEL => match parse_params::<ThreadSetModelParams>(params_val) {
+            Ok(params) => match runtime.set_thread_model(params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
                 }
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
@@ -337,6 +377,9 @@ impl StdioServer {
         W: AsyncWrite + Unpin,
     {
         let mut events = runtime.subscribe();
+        if let Err(err) = runtime.recover_incomplete_turns() {
+            warn!(error = %err, "startup session recovery failed");
+        }
 
         loop {
             tokio::select! {
@@ -389,6 +432,9 @@ impl WsServer {
     ) -> Result<(SocketAddr, JoinHandle<Result<(), HarnessError>>), HarnessError> {
         let listener = TcpListener::bind(addr).await?;
         let bound_addr = listener.local_addr()?;
+        if let Err(err) = runtime.recover_incomplete_turns() {
+            warn!(error = %err, "startup session recovery failed");
+        }
         let app = Self::router(runtime);
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await?;

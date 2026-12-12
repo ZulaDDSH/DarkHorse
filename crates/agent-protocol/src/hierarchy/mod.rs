@@ -350,6 +350,14 @@ pub struct ThreadInfo {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<TaskNodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_from_frame_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_model: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub turn_count: u64,
@@ -370,6 +378,10 @@ impl ThreadInfo {
             role,
             title: title.into(),
             task_id: None,
+            parent_thread_id: None,
+            fork_from_frame_id: None,
+            active_model: None,
+            pending_model: None,
             created_at: now,
             updated_at: now,
             turn_count: 0,
@@ -378,6 +390,26 @@ impl ThreadInfo {
 
     pub fn for_task(mut self, task_id: TaskNodeId) -> Self {
         self.task_id = Some(task_id);
+        self
+    }
+
+    pub fn with_fork(
+        mut self,
+        parent_thread_id: ThreadId,
+        fork_from_frame_id: Option<String>,
+    ) -> Self {
+        self.parent_thread_id = Some(parent_thread_id);
+        self.fork_from_frame_id = fork_from_frame_id;
+        self
+    }
+
+    pub fn with_models(
+        mut self,
+        active_model: Option<String>,
+        pending_model: Option<String>,
+    ) -> Self {
+        self.active_model = active_model;
+        self.pending_model = pending_model;
         self
     }
 }

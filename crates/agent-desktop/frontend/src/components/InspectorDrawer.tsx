@@ -2,6 +2,7 @@ import {
   CheckCircle2,
   Circle,
   Clock,
+  FileDiff,
   GitBranch,
   Layers,
   ShieldCheck,
@@ -9,11 +10,20 @@ import {
   XCircle,
 } from "lucide-react";
 import type { DagTaskStatus, SessionView, StudioSnapshot } from "../lib/types";
+import { DiffDrawerPanel } from "./DiffDrawerPanel";
+
+export type InspectorTab = "session" | "diffs";
 
 interface InspectorDrawerProps {
   open: boolean;
+  activeTab: InspectorTab;
   snapshot: StudioSnapshot;
   activeSession: SessionView | null;
+  workspacePath: string | null;
+  diffCount: number;
+  onChangeTab: (tab: InspectorTab) => void;
+  onDiffCountChange: (count: number) => void;
+  onNotify: (message: string, isError?: boolean) => void;
   onClose: () => void;
 }
 
@@ -34,8 +44,14 @@ function dagStatusIcon(status: DagTaskStatus) {
 
 export function InspectorDrawer({
   open,
+  activeTab,
   snapshot,
   activeSession,
+  workspacePath,
+  diffCount,
+  onChangeTab,
+  onDiffCountChange,
+  onNotify,
   onClose,
 }: InspectorDrawerProps) {
   if (!open) return null;
@@ -71,139 +87,180 @@ export function InspectorDrawer({
           : "border-[#2D313A] bg-[#141518] text-[#9AA2B1]";
 
   return (
-    <aside className="flex h-full w-[300px] shrink-0 flex-col border-l border-[#2D313A] bg-[#191B1F]">
-      <div className="flex h-[44px] items-center justify-between border-b border-[#2D313A] px-3.5">
-        <div className="flex items-center gap-2 text-[13px] font-semibold text-[#ECEEF2]">
-          <Layers className="h-4 w-4 text-[#9AA2B1]" />
-          <span>Inspector</span>
+    <aside
+      className={`flex h-full shrink-0 flex-col border-l border-[#2D313A] bg-[#191B1F] transition-[width] duration-150 ${
+        activeTab === "diffs" ? "w-[380px] xl:w-[440px]" : "w-[300px]"
+      }`}
+    >
+      <div className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[#2D313A] px-3.5">
+        <div className="flex items-center gap-1 rounded-lg border border-[#2D313A] bg-[#141518] p-0.5 text-[12px] font-medium">
+          <button
+            type="button"
+            onClick={() => onChangeTab("session")}
+            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition ${
+              activeTab === "session"
+                ? "bg-[#262A32] text-[#ECEEF2]"
+                : "text-[#9AA2B1] hover:text-[#ECEEF2]"
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5 text-[#9AA2B1]" />
+            <span>Session</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeTab("diffs")}
+            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition ${
+              activeTab === "diffs"
+                ? "bg-[#262A32] text-[#ECEEF2]"
+                : "text-[#9AA2B1] hover:text-[#ECEEF2]"
+            }`}
+          >
+            <FileDiff className="h-3.5 w-3.5 text-emerald-400" />
+            <span>Diffs</span>
+            {diffCount > 0 && (
+              <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                {diffCount}
+              </span>
+            )}
+          </button>
         </div>
         <button
           type="button"
           onClick={onClose}
+          title="Close right drawer"
           className="rounded p-1 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
         >
           <X className="h-4 w-4" />
         </button>
       </div>
 
-      <div className="flex-1 space-y-4 overflow-y-auto p-3.5 text-[13px]">
-        <section className="studio-card p-3">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="text-[12px] font-semibold text-[#9AA2B1]">Session Budget</span>
-            <span className="rounded bg-[#262A32] px-1.5 py-0.5 text-[11px] capitalize text-[#ECEEF2]">
-              {session ? session.status : "idle"}
-            </span>
-          </div>
-          {budget ? (
-            <div className="space-y-2.5">
-              <div>
-                <div className="mb-1 flex justify-between font-mono text-[12px] text-[#9AA2B1]">
-                  <span>Tokens</span>
-                  <span>
-                    {budget.tokens_used.toLocaleString()} /{" "}
-                    {budget.max_total_tokens.toLocaleString()}
-                  </span>
-                </div>
-                <div className="h-1.5 overflow-hidden rounded-full bg-[#141518]">
-                  <div
-                    className="h-full rounded-full bg-[#ECEEF2]"
-                    style={{ width: `${tokPct}%` }}
-                  />
-                </div>
-              </div>
-              <div>
-                <div className="mb-1 flex justify-between font-mono text-[12px] text-[#9AA2B1]">
-                  <span>Steps</span>
-                  <span>
-                    {budget.steps_used} / {budget.max_steps}
-                  </span>
-                </div>
-                <div className="h-1.5 overflow-hidden rounded-full bg-[#141518]">
-                  <div
-                    className="h-full rounded-full bg-emerald-400"
-                    style={{ width: `${stepPct}%` }}
-                  />
-                </div>
-              </div>
-              <div className="flex justify-between text-[12px] text-[#9AA2B1]">
-                <span>Max concurrency</span>
-                <span className="font-mono text-[#ECEEF2]">{budget.max_concurrency}</span>
-              </div>
-            </div>
-          ) : (
-            <p className="text-[#687080]">No active session budget yet.</p>
-          )}
-        </section>
-
-        <section className="studio-card p-3">
-          <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold text-[#9AA2B1]">
-            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-            <span>Verification Gates</span>
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {["fmt", "clippy", "test"].map((gate) => (
-              <span
-                key={gate}
-                className={`inline-flex items-center rounded-full border px-2.5 py-0.5 font-mono text-[12px] ${gatePillClass}`}
-              >
-                {gate}: {gateStatus}
+      {activeTab === "diffs" ? (
+        <DiffDrawerPanel
+          workspacePath={workspacePath}
+          refreshSignal={snapshot.diffs.length}
+          onNotify={onNotify}
+          onCountChange={onDiffCountChange}
+        />
+      ) : (
+        <div className="flex-1 space-y-4 overflow-y-auto p-3.5 text-[13px]">
+          <section className="studio-card p-3">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[12px] font-semibold text-[#9AA2B1]">Session Budget</span>
+              <span className="rounded bg-[#262A32] px-1.5 py-0.5 text-[11px] capitalize text-[#ECEEF2]">
+                {session ? session.status : "idle"}
               </span>
-            ))}
-          </div>
-        </section>
-
-        <section className="studio-card p-3">
-          <div className="mb-2 text-[12px] font-semibold text-[#9AA2B1]">
-            Task DAG ({dagNodes.length})
-          </div>
-          {dagNodes.length === 0 ? (
-            <p className="text-[#687080]">No planned tasks yet.</p>
-          ) : (
-            <div className="space-y-1.5">
-              {dagNodes.map((node) => (
-                <div
-                  key={node.id}
-                  className="rounded-lg border border-[#2D313A] bg-[#141518] p-2"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex min-w-0 items-center gap-1.5 font-medium text-[#ECEEF2]">
-                      {dagStatusIcon(node.status)}
-                      <span className="truncate">{node.title}</span>
-                    </span>
-                    <span className="shrink-0 rounded bg-[#262A32] px-1.5 py-0.5 font-mono text-[11px] text-[#9AA2B1]">
-                      {node.role}
+            </div>
+            {budget ? (
+              <div className="space-y-2.5">
+                <div>
+                  <div className="mb-1 flex justify-between font-mono text-[12px] text-[#9AA2B1]">
+                    <span>Tokens</span>
+                    <span>
+                      {budget.tokens_used.toLocaleString()} /{" "}
+                      {budget.max_total_tokens.toLocaleString()}
                     </span>
                   </div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-[#141518]">
+                    <div
+                      className="h-full rounded-full bg-[#ECEEF2]"
+                      style={{ width: `${tokPct}%` }}
+                    />
+                  </div>
                 </div>
-              ))}
-            </div>
-          )}
-        </section>
+                <div>
+                  <div className="mb-1 flex justify-between font-mono text-[12px] text-[#9AA2B1]">
+                    <span>Steps</span>
+                    <span>
+                      {budget.steps_used} / {budget.max_steps}
+                    </span>
+                  </div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-[#141518]">
+                    <div
+                      className="h-full rounded-full bg-emerald-400"
+                      style={{ width: `${stepPct}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-between text-[12px] text-[#9AA2B1]">
+                  <span>Max concurrency</span>
+                  <span className="font-mono text-[#ECEEF2]">{budget.max_concurrency}</span>
+                </div>
+              </div>
+            ) : (
+              <p className="text-[#687080]">No active session budget yet.</p>
+            )}
+          </section>
 
-        <section className="studio-card p-3">
-          <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold text-[#9AA2B1]">
-            <GitBranch className="h-3.5 w-3.5 text-[#9AA2B1]" />
-            <span>Worktrees ({session?.worktrees.length ?? 0})</span>
-          </div>
-          {!session || session.worktrees.length === 0 ? (
-            <p className="truncate font-mono text-[12px] text-[#687080]">
-              {snapshot.workspace ?? "Default workspace"}
-            </p>
-          ) : (
-            <div className="space-y-1.5">
-              {session.worktrees.map((wt) => (
-                <div
-                  key={wt.task_id}
-                  className="rounded-md border border-[#2D313A] bg-[#141518] px-2 py-1.5 font-mono text-[12px]"
+          <section className="studio-card p-3">
+            <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold text-[#9AA2B1]">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+              <span>Verification Gates</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {["fmt", "clippy", "test"].map((gate) => (
+                <span
+                  key={gate}
+                  className={`inline-flex items-center rounded-full border px-2.5 py-0.5 font-mono text-[12px] ${gatePillClass}`}
                 >
-                  <div className="text-[#ECEEF2]">{wt.branch}</div>
-                  <div className="truncate text-[#687080]">{wt.path}</div>
-                </div>
+                  {gate}: {gateStatus}
+                </span>
               ))}
             </div>
-          )}
-        </section>
-      </div>
+          </section>
+
+          <section className="studio-card p-3">
+            <div className="mb-2 text-[12px] font-semibold text-[#9AA2B1]">
+              Task DAG ({dagNodes.length})
+            </div>
+            {dagNodes.length === 0 ? (
+              <p className="text-[#687080]">No planned tasks yet.</p>
+            ) : (
+              <div className="space-y-1.5">
+                {dagNodes.map((node) => (
+                  <div
+                    key={node.id}
+                    className="rounded-lg border border-[#2D313A] bg-[#141518] p-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex min-w-0 items-center gap-1.5 font-medium text-[#ECEEF2]">
+                        {dagStatusIcon(node.status)}
+                        <span className="truncate">{node.title}</span>
+                      </span>
+                      <span className="shrink-0 rounded bg-[#262A32] px-1.5 py-0.5 font-mono text-[11px] text-[#9AA2B1]">
+                        {node.role}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="studio-card p-3">
+            <div className="mb-2 flex items-center gap-1.5 text-[12px] font-semibold text-[#9AA2B1]">
+              <GitBranch className="h-3.5 w-3.5 text-[#9AA2B1]" />
+              <span>Worktrees ({session?.worktrees.length ?? 0})</span>
+            </div>
+            {!session || session.worktrees.length === 0 ? (
+              <p className="truncate font-mono text-[12px] text-[#687080]">
+                {snapshot.workspace ?? "Default workspace"}
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {session.worktrees.map((wt) => (
+                  <div
+                    key={wt.task_id}
+                    className="rounded-md border border-[#2D313A] bg-[#141518] px-2 py-1.5 font-mono text-[12px]"
+                  >
+                    <div className="text-[#ECEEF2]">{wt.branch}</div>
+                    <div className="truncate text-[#687080]">{wt.path}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
     </aside>
   );
 }

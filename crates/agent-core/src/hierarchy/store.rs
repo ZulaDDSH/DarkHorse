@@ -233,6 +233,10 @@ impl HierarchyStore {
             .collect())
     }
 
+    pub fn load_thread_from_path_pub(&self, path: &Path) -> Result<Vec<ThreadRecord>, CoreError> {
+        self.load_thread_from_path(path)
+    }
+
     fn load_thread_from_path(&self, path: &Path) -> Result<Vec<ThreadRecord>, CoreError> {
         let content = fs::read_to_string(path)?;
         let lines: Vec<&str> = content.lines().collect();

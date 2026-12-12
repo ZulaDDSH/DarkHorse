@@ -43,7 +43,7 @@ Dependencies must form a strict acyclic DAG with zero cycles:
 - `agent-swarm` -> `agent-harness`, `agent-core`, `agent-protocol`
 - `agent-control` -> `agent-swarm`, `agent-harness`, `agent-core`, `agent-protocol`
 - `agent-cli` -> `agent-control`, `agent-swarm`, `agent-harness`, `agent-tools`, `agent-core`, `agent-protocol`
-- `agent-desktop` -> `agent-protocol` + Tauri v2/async crates (`tauri`, `tokio`, `tokio-tungstenite`) with React + Tailwind frontend under `crates/agent-desktop/frontend/` *(thin frontend only: zero business logic, sandboxing, or LLM provider calls)*
+- `agent-desktop` -> `agent-harness`, `agent-tools`, `agent-core`, `agent-protocol` + Tauri v2/async crates (`tauri`, `tokio`, `tokio-tungstenite`) with React + Tailwind frontend under `crates/agent-desktop/frontend/` *(embedded by default: in-process `agent-harness` runtime with built-in tools, zero local servers / zero TCP ports; `--harness-url ws://...` remains an optional remote-WS mode; thin frontend only: zero business logic, sandboxing, or LLM provider calls)*
 
 Module hygiene:
 - Never create catch-all `utils.rs`, `helpers.rs`, or `common.rs` dumping grounds.

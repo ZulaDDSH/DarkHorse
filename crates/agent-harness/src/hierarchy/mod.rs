@@ -1,8 +1,10 @@
 use agent_core::HierarchyStore;
+use agent_core::session::copy_jsonl_frames_byte_for_byte;
 use agent_protocol::{
     ControlStatusResult, HierarchySnapshotResult, Project, ProjectCreateParams, ProjectView,
     Session, SessionCreateParams, SessionId, SessionView, ThreadId, ThreadInfo,
 };
+use chrono::Utc;
 
 use crate::error::HarnessError;
 
@@ -118,6 +120,57 @@ impl HierarchyService {
 
     pub fn project_of(&self, session: &Session) -> Result<Project, HarnessError> {
         Ok(self.store.load_project(&session.project_id)?)
+    }
+
+    pub fn fork_thread(
+        &self,
+        parent_thread_id: &ThreadId,
+        new_thread_id: ThreadId,
+        fork_from_frame_id: Option<String>,
+        title: Option<String>,
+    ) -> Result<(ThreadInfo, usize), HarnessError> {
+        let parent = self.thread_info(parent_thread_id)?;
+        let parent_path = self.store.thread_path(&parent);
+
+        let now = Utc::now();
+        let child_title = title.unwrap_or_else(|| format!("{} (fork)", parent.title));
+        let mut child = ThreadInfo::new(
+            parent.project_id.clone(),
+            parent.session_id.clone(),
+            parent.role,
+            child_title,
+        )
+        .with_fork(parent.id.clone(), fork_from_frame_id)
+        .with_models(parent.active_model.clone(), None);
+        child.id = new_thread_id;
+        child.created_at = now;
+        child.updated_at = now;
+
+        let child_path = self.store.thread_path(&child);
+        let copied_frames = copy_jsonl_frames_byte_for_byte(
+            &parent_path,
+            &child_path,
+            child.fork_from_frame_id.as_deref(),
+        )?;
+        self.store.touch_thread(&child)?;
+
+        Ok((child, copied_frames))
+    }
+
+    pub fn update_thread_models(
+        &self,
+        thread_id: &ThreadId,
+        active_model: Option<String>,
+        pending_model: Option<String>,
+    ) -> Result<Option<ThreadInfo>, HarnessError> {
+        let Ok(mut thread) = self.thread_info(thread_id) else {
+            return Ok(None);
+        };
+        thread.active_model = active_model;
+        thread.pending_model = pending_model;
+        thread.updated_at = Utc::now();
+        self.store.touch_thread(&thread)?;
+        Ok(Some(thread))
     }
 }
 

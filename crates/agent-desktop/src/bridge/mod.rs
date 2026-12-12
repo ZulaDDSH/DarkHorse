@@ -1,14 +1,25 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_core::{
+    AnthropicProvider, ContextCompactor, CredentialStore, HierarchyStore, JsonlSessionStore,
+    LlmProvider, MockProvider, OpenAiProvider, StreamEvent, TokenUsage, ToolRegistry,
+};
+use agent_harness::{
+    ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy, dispatch_request,
+};
 use agent_protocol::methods::names;
 use agent_protocol::{
     ConnectorStatusParams, ConnectorStatusResult, HarnessEvent, HierarchySnapshotParams,
     HierarchySnapshotResult, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpAddResult,
     McpListParams, McpListResult, McpRemoveResult, McpToggleResult, RequestId, RpcMessage,
-    ThreadCreateResult, ThreadListParams, ThreadListResult,
+    ThreadCreateResult, ThreadForkResult, ThreadListParams, ThreadListResult, ThreadRewindResult,
+    ThreadSetModelResult,
 };
+use agent_tools::register_builtin_tools;
+use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio::sync::{RwLock, broadcast, mpsc, oneshot, watch};
@@ -32,6 +43,46 @@ const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
 type PendingMap = HashMap<String, oneshot::Sender<JsonRpcResponse>>;
+
+#[derive(Debug)]
+pub struct EmbeddedHarness {
+    pub runtime: Arc<HarnessRuntime>,
+}
+
+pub fn embedded_provider() -> Arc<dyn LlmProvider> {
+    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
+        && !key.trim().is_empty()
+    {
+        return Arc::new(AnthropicProvider::new(
+            key,
+            agent_protocol::AuthMode::ApiKey,
+        ));
+    }
+    if let Ok(key) = std::env::var("OPENAI_API_KEY")
+        && !key.trim().is_empty()
+    {
+        return Arc::new(OpenAiProvider::new(key));
+    }
+    let turns: Vec<Vec<Result<StreamEvent, agent_core::CoreError>>> = (0..128)
+        .map(|idx| {
+            vec![
+                Ok(StreamEvent::TextDelta(format!(
+                    "[embedded mock response #{}] configure ANTHROPIC_API_KEY or OPENAI_API_KEY for live completions.",
+                    idx + 1
+                ))),
+                Ok(StreamEvent::Usage(TokenUsage {
+                    input_tokens: 12,
+                    output_tokens: 8,
+                    total_tokens: 20,
+                })),
+                Ok(StreamEvent::Finished {
+                    stop_reason: Some("end_turn".to_owned()),
+                }),
+            ]
+        })
+        .collect();
+    Arc::new(MockProvider::new(turns))
+}
 
 #[derive(Debug, Clone)]
 pub struct DesktopApp {
@@ -71,6 +122,110 @@ impl DesktopApp {
 
     pub fn subscribe(&self) -> broadcast::Receiver<String> {
         self.broadcast_tx.subscribe()
+    }
+
+    pub fn boot_embedded_harness(
+        &self,
+        workspace: Option<&std::path::Path>,
+    ) -> Result<EmbeddedHarness, DesktopError> {
+        let workspace_dir = workspace
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| self.config.workspace.clone())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let mut registry = ToolRegistry::new();
+        register_builtin_tools(&mut registry);
+        let policy = Arc::new(
+            PolicyEngine::new(SandboxPolicy::workspace_default(workspace_dir.clone())).map_err(
+                |err| DesktopError::Rpc {
+                    method: "policy/new".to_owned(),
+                    message: err.to_string(),
+                },
+            )?,
+        );
+        let sessions = JsonlSessionStore::new(workspace_dir.join(".darkhorse").join("sessions"));
+        let runtime = Arc::new(
+            HarnessRuntime::new(
+                embedded_provider(),
+                Arc::new(registry),
+                policy,
+                Arc::new(ApprovalBroker::default()),
+                sessions,
+                ContextCompactor::new(100_000, 12),
+                HarnessConfig::new(workspace_dir.clone(), "claude-sonnet-4-20250514"),
+            )
+            .with_hierarchy_store(HierarchyStore::new(
+                workspace_dir.join(".darkhorse").join("projects"),
+            ))
+            .with_auth_resolver(Arc::new(agent_core::AuthResolver::new(
+                CredentialStore::new(workspace_dir.join(".darkhorse").join("credentials.json")),
+                agent_core::AuthOverrides::default(),
+            ))),
+        );
+        if let Err(err) = runtime.recover_incomplete_turns() {
+            warn!(error = %err, "embedded harness recovery failed");
+        }
+        let embedded = EmbeddedHarness { runtime };
+        let app = self.clone();
+        let runtime2 = Arc::clone(&embedded.runtime);
+        tokio::spawn(async move {
+            let (tx, mut rx) = mpsc::channel::<JsonRpcRequest>(UPSTREAM_QUEUE_CAPACITY);
+            {
+                let mut guard = app.upstream_tx.write().await;
+                *guard = Some(tx);
+            }
+            {
+                let mut store = app.store.write().await;
+                store.set_harness_status(HarnessConnectionState::Connected, None);
+            }
+            app.broadcast_status().await;
+            let _ = app.refresh_from_harness().await;
+            let mut events = runtime2.subscribe();
+            let dispatch_app = app.clone();
+            let dispatch_runtime = Arc::clone(&runtime2);
+            tokio::spawn(async move {
+                while let Some(req) = rx.recv().await {
+                    let method = req.method.clone();
+                    let resp = dispatch_request(&dispatch_runtime, req);
+                    dispatch_app.apply_rpc_response(&method, &resp).await;
+                    let _ = dispatch_app.handle_rpc_message(resp).await;
+                }
+            });
+            loop {
+                match events.recv().await {
+                    Ok(event) => {
+                        app.apply_harness_event_direct(event).await;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        debug!(skipped = n, "embedded harness events lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        Ok(embedded)
+    }
+
+    async fn handle_rpc_message(&self, resp: JsonRpcResponse) -> Result<(), DesktopError> {
+        if let Some(ref id) = resp.id {
+            let waiter = { self.pending.write().await.remove(id.as_str()) };
+            if let Some(tx) = waiter {
+                let _ = tx.send(resp);
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_harness_event_direct(&self, event: HarnessEvent) {
+        {
+            let mut store = self.store.write().await;
+            store.apply_harness_event(&event);
+        }
+        let notif =
+            JsonRpcNotification::new(names::HARNESS_EVENT, serde_json::to_value(&event).ok());
+        if let Ok(serialized) = serde_json::to_string(&notif) {
+            let _ = self.broadcast_tx.send(serialized);
+        }
+        self.broadcast_notification("desktop/snapshot", json!(null));
     }
 
     pub async fn health(&self) -> HealthResponse {
@@ -174,6 +329,14 @@ impl DesktopApp {
     }
 
     pub fn spawn_upstream_bridge(&self, mut shutdown_rx: watch::Receiver<bool>) {
+        if self.config.is_embedded() {
+            let _ = self.boot_embedded_harness(self.config.workspace.as_deref());
+            tokio::spawn(async move {
+                let _ = shutdown_rx.changed().await;
+                info!("embedded harness bridge stopped (shutdown)");
+            });
+            return;
+        }
         let app = self.clone();
         tokio::spawn(async move {
             let mut delay = INITIAL_RECONNECT_DELAY;
@@ -190,6 +353,7 @@ impl DesktopApp {
                     );
                 }
                 app.broadcast_status().await;
+                let _ = app.refresh_from_harness().await;
 
                 match tokio_tungstenite::connect_async(&app.config.harness_url).await {
                     Ok((ws_stream, _)) => {
@@ -208,6 +372,7 @@ impl DesktopApp {
                             );
                         }
                         app.broadcast_status().await;
+                        let _ = app.refresh_from_harness().await;
                     }
                 }
 
@@ -385,6 +550,31 @@ impl DesktopApp {
         Ok(())
     }
 
+    pub async fn forward_typed<P, R>(
+        &self,
+        method: &'static str,
+        params: &P,
+    ) -> Result<R, DesktopError>
+    where
+        P: serde::Serialize,
+        R: serde::de::DeserializeOwned,
+    {
+        let request = JsonRpcRequest::typed(
+            RequestId::new(self.metrics.next_internal_id()),
+            method,
+            params,
+        )?;
+        let response = self.forward_request(request).await?;
+        if let Some(error) = response.error {
+            return Err(DesktopError::Rpc {
+                method: method.to_owned(),
+                message: error.message,
+            });
+        }
+        let value = response.result.unwrap_or(serde_json::Value::Null);
+        serde_json::from_value(value).map_err(DesktopError::from)
+    }
+
     async fn request_typed<P: serde::Serialize>(
         &self,
         method: &'static str,
@@ -422,6 +612,35 @@ impl DesktopApp {
                     if let Ok(parsed) = serde_json::from_value::<ThreadCreateResult>(result.clone())
                     {
                         store.merge_thread_summaries(vec![parsed.thread]);
+                    }
+                }
+                names::THREAD_FORK => {
+                    if let Ok(parsed) = serde_json::from_value::<ThreadForkResult>(result.clone()) {
+                        store.upsert_thread_info(&parsed.thread);
+                    }
+                }
+                names::THREAD_SET_MODEL => {
+                    if let Ok(parsed) =
+                        serde_json::from_value::<ThreadSetModelResult>(result.clone())
+                    {
+                        store.apply_thread_model_state(
+                            &parsed.thread_id,
+                            parsed.active_model,
+                            parsed.pending_model,
+                            Utc::now(),
+                        );
+                    }
+                }
+                names::THREAD_REWIND => {
+                    if let Ok(parsed) = serde_json::from_value::<ThreadRewindResult>(result.clone())
+                    {
+                        store.apply_thread_rewound(
+                            &parsed.thread_id,
+                            parsed.frame_id,
+                            parsed.restored_files,
+                            parsed.truncated_frames,
+                            Utc::now(),
+                        );
                     }
                 }
                 names::CONNECTOR_STATUS => {

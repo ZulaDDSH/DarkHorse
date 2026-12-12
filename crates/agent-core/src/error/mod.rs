@@ -70,4 +70,25 @@ pub enum CoreError {
 
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+
+    #[error("checkpoint not found for thread `{thread_id}` at frame {frame_id}")]
+    CheckpointNotFound { thread_id: ThreadId, frame_id: u64 },
+
+    #[error(
+        "dirty_workspace_conflict: untracked or modified files would be overwritten ({files}); retry with force=true"
+    )]
+    DirtyWorkspaceConflict {
+        conflicting_files: Vec<String>,
+        files: String,
+    },
+}
+
+impl CoreError {
+    pub fn dirty_workspace_conflict(conflicting_files: Vec<String>) -> Self {
+        let files = conflicting_files.join(", ");
+        Self::DirtyWorkspaceConflict {
+            conflicting_files,
+            files,
+        }
+    }
 }

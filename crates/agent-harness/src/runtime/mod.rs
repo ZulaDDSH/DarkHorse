@@ -1,13 +1,19 @@
+mod checkpoint;
 mod connectors;
+mod fork_model;
+mod recovery;
+
+pub use fork_model::ThreadModelState;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use agent_core::{
-    AuthResolver, ChatMessage, CompletionRequest, ContextCompactor, JsonlSessionStore, LlmProvider,
-    SessionRecord, SkillLoader, StreamEvent, ToolCallRequest, ToolContext, ToolRegistry,
-    truncate_head_tail,
+    AuthResolver, ChatMessage, CheckpointStore, CompletionRequest, ContextCompactor,
+    JsonlSessionStore, LlmProvider, SessionRecord, SkillLoader, StreamEvent, ToolCallRequest,
+    ToolContext, ToolRegistry, truncate_head_tail,
 };
 use agent_protocol::{
     ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent, ItemId,
@@ -51,10 +57,13 @@ pub struct HarnessRuntime {
     policy: Arc<PolicyEngine>,
     approvals: Arc<ApprovalBroker>,
     sessions: JsonlSessionStore,
+    checkpoints: CheckpointStore,
+    startup_recovered: AtomicBool,
     compactor: ContextCompactor,
     auth_resolver: Option<Arc<AuthResolver>>,
     mcp_servers: Mutex<Vec<McpServerConfig>>,
-    active_turns: Mutex<HashMap<TurnId, watch::Sender<bool>>>,
+    active_turns: Mutex<HashMap<TurnId, (ThreadId, watch::Sender<bool>)>>,
+    thread_models: Mutex<HashMap<ThreadId, ThreadModelState>>,
     hierarchy: Option<Arc<HierarchyService>>,
     event_tx: broadcast::Sender<HarnessEvent>,
     config: HarnessConfig,
@@ -80,16 +89,20 @@ impl HarnessRuntime {
         config: HarnessConfig,
     ) -> Self {
         let (event_tx, _) = broadcast::channel(512);
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
         Self {
             provider,
             tools,
             policy,
             approvals,
             sessions,
+            checkpoints,
+            startup_recovered: AtomicBool::new(false),
             compactor,
             auth_resolver: None,
             mcp_servers: Mutex::new(Vec::new()),
             active_turns: Mutex::new(HashMap::new()),
+            thread_models: Mutex::new(HashMap::new()),
             hierarchy: None,
             event_tx,
             config,
@@ -143,6 +156,10 @@ impl HarnessRuntime {
         &self.config
     }
 
+    pub fn checkpoints(&self) -> &CheckpointStore {
+        &self.checkpoints
+    }
+
     pub fn create_thread(&self, params: ThreadCreateParams) -> Result<ThreadSummary, HarnessError> {
         let now = Utc::now();
         let thread_id = ThreadId::new_v4();
@@ -190,7 +207,7 @@ impl HarnessRuntime {
             .active_turns
             .lock()
             .ok()
-            .and_then(|guard| guard.get(turn_id).cloned());
+            .and_then(|guard| guard.get(turn_id).map(|(_, tx)| tx.clone()));
         match sender {
             Some(tx) => tx.send(true).is_ok(),
             None => false,
@@ -240,6 +257,7 @@ impl HarnessRuntime {
         Ok(toggled)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn execute_tool_with_policy(
         &self,
         thread_id: &ThreadId,
@@ -248,6 +266,12 @@ impl HarnessRuntime {
         tool_name: &str,
         arguments: Value,
     ) -> Result<ToolOutputEnvelope, HarnessError> {
+        if self.journal_has_completed_tool_for_item(thread_id, item_id) {
+            return Err(HarnessError::InvalidState(format!(
+                "tool `{tool_name}` item `{item_id}` already completed; refusing to re-execute on resume"
+            )));
+        }
+
         let tool = self
             .tools
             .get(tool_name)
@@ -268,15 +292,40 @@ impl HarnessRuntime {
                 summary,
                 details,
             } => {
-                let approval_decision = self
-                    .approvals
-                    .request_approval(thread_id, turn_id, kind, summary, details, &self.event_tx)
-                    .await?;
-                if let ApprovalDecision::Deny { reason } = approval_decision {
-                    return Err(HarnessError::ApprovalDenied {
-                        approval_id: ApprovalId::new_v4(),
-                        reason,
-                    });
+                if let Some((request, rx)) =
+                    self.approvals.create_pending(kind, summary, details)?
+                {
+                    let requested_event = HarnessEvent::ApprovalRequested {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        request: request.clone(),
+                    };
+                    let _ = self.event_tx.send(requested_event.clone());
+                    let _ = self
+                        .sessions
+                        .append(thread_id, &SessionRecord::Event(requested_event));
+
+                    let approval_decision = self
+                        .approvals
+                        .await_pending(thread_id, turn_id, request.clone(), rx, &self.event_tx)
+                        .await?;
+
+                    let resolved_event = HarnessEvent::ApprovalResolved {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        approval_id: request.id.clone(),
+                        decision: approval_decision.clone(),
+                    };
+                    let _ = self
+                        .sessions
+                        .append(thread_id, &SessionRecord::Event(resolved_event));
+
+                    if let ApprovalDecision::Deny { reason } = approval_decision {
+                        return Err(HarnessError::ApprovalDenied {
+                            approval_id: request.id,
+                            reason,
+                        });
+                    }
                 }
             }
         }
@@ -292,6 +341,13 @@ impl HarnessRuntime {
         let _ = self
             .sessions
             .append(thread_id, &SessionRecord::Event(started_event));
+
+        if matches!(
+            tool.approval_kind(),
+            Some(ApprovalKind::FileWrite | ApprovalKind::ShellCommand)
+        ) {
+            self.record_checkpoint_at_current_frame(thread_id);
+        }
 
         let ctx = ToolContext::new(
             self.config.workspace_dir.clone(),
@@ -331,13 +387,116 @@ impl HarnessRuntime {
         input: String,
         model_override: Option<String>,
     ) -> Result<String, HarnessError> {
+        self.run_turn_with_input(thread_id, turn_id, Some(input), model_override)
+            .await
+    }
+
+    pub async fn resume_turn_from_journal(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<String, HarnessError> {
+        self.run_turn_with_input(thread_id, turn_id, None, None)
+            .await
+    }
+
+    pub(crate) fn journal_has_completed_tool_for_item(
+        &self,
+        thread_id: &ThreadId,
+        item_id: &ItemId,
+    ) -> bool {
+        let Ok(records) = self.sessions.load(thread_id) else {
+            return false;
+        };
+        records.iter().any(|record| {
+            matches!(
+                record,
+                SessionRecord::Event(HarnessEvent::ToolCallCompleted {
+                    item_id: done_id,
+                    ..
+                }) if done_id == item_id
+            )
+        })
+    }
+
+    pub(crate) fn journal_has_completed_or_mutating_inflight_tool_for_turn(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> bool {
+        let Ok(records) = self.sessions.load(thread_id) else {
+            return false;
+        };
+        let mut completed_item_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut in_flight: Vec<(agent_protocol::ItemId, String)> = Vec::new();
+        for record in &records {
+            let SessionRecord::Event(event) = record else {
+                continue;
+            };
+            match event {
+                HarnessEvent::ToolCallCompleted {
+                    item_id,
+                    turn_id: t,
+                    ..
+                } if t == turn_id => {
+                    completed_item_ids.insert(item_id.as_str().to_owned());
+                }
+                HarnessEvent::ToolCallStarted {
+                    item_id,
+                    tool_name,
+                    turn_id: t,
+                    ..
+                } if t == turn_id => {
+                    in_flight.push((item_id.clone(), tool_name.clone()));
+                }
+                HarnessEvent::ToolInterruptedByRestart { item_id, .. } => {
+                    in_flight.retain(|(id, _)| id != item_id);
+                }
+                _ => {}
+            }
+        }
+        if !completed_item_ids.is_empty() {
+            return true;
+        }
+        in_flight.iter().any(|(_, tool_name)| {
+            let lower = tool_name.to_ascii_lowercase();
+            let mutating_name = lower.contains("write")
+                || lower.contains("shell")
+                || lower.contains("exec")
+                || lower.contains("edit")
+                || lower.contains("delete")
+                || lower.contains("move")
+                || lower.contains("patch");
+            if mutating_name {
+                return true;
+            }
+            self.tools.get(tool_name).is_some_and(|tool| {
+                matches!(
+                    tool.approval_kind(),
+                    Some(
+                        agent_protocol::ApprovalKind::FileWrite
+                            | agent_protocol::ApprovalKind::ShellCommand
+                    )
+                )
+            })
+        })
+    }
+
+    async fn run_turn_with_input(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        input: Option<String>,
+        model_override: Option<String>,
+    ) -> Result<String, HarnessError> {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
             let mut guard = self
                 .active_turns
                 .lock()
                 .map_err(|_| HarnessError::InvalidState("active_turns lock poisoned".to_owned()))?;
-            guard.insert(turn_id.clone(), cancel_tx);
+            guard.insert(turn_id.clone(), (thread_id.clone(), cancel_tx));
         }
 
         let result = self
@@ -382,10 +541,14 @@ impl HarnessRuntime {
         &self,
         thread_id: &ThreadId,
         turn_id: &TurnId,
-        input: String,
+        input: Option<String>,
         model_override: Option<String>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, HarnessError> {
+        let model = self.promote_and_resolve_turn_model(thread_id, model_override)?;
+
+        self.record_checkpoint_at_current_frame(thread_id);
+
         let started = HarnessEvent::TurnStarted {
             thread_id: thread_id.clone(),
             turn_id: turn_id.clone(),
@@ -404,10 +567,13 @@ impl HarnessRuntime {
             })
             .collect();
 
-        let user_msg = ChatMessage::user(input);
-        self.sessions
-            .append(thread_id, &SessionRecord::Message(user_msg.clone()))?;
-        messages.push(user_msg);
+        if let Some(user_input) = input {
+            let user_msg = ChatMessage::user(user_input);
+            self.sessions
+                .append(thread_id, &SessionRecord::Message(user_msg.clone()))?;
+            messages.push(user_msg);
+            self.record_checkpoint_at_current_frame(thread_id);
+        }
 
         let rules = SkillLoader::load_workspace_rules(&self.config.workspace_dir)?;
         let system_prompt = if rules.is_empty() {
@@ -416,7 +582,6 @@ impl HarnessRuntime {
             Some(rules.combined())
         };
 
-        let model = model_override.unwrap_or_else(|| self.config.default_model.clone());
         let tool_specs = self.tools.list_specs();
 
         for _step in 0..self.config.max_tool_steps {

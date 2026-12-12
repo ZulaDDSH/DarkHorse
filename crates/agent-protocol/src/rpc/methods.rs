@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::approval::ApprovalDecision;
 use crate::connectors::{AuthMode, ConnectorStatus, McpServerConfig, ProviderKind};
-use crate::hierarchy::{Project, Session, SessionStatus, TaskDag};
+use crate::hierarchy::{Project, Session, SessionStatus, TaskDag, ThreadInfo};
 use crate::ids::{ApprovalId, ProjectId, SessionId, SubAgentId, ThreadId, TurnId};
 
 pub mod names {
@@ -31,6 +31,9 @@ pub mod names {
     pub const CONTROL_RUN: &str = "control/run";
     pub const CONTROL_STATUS: &str = "control/status";
     pub const THREAD_INFO: &str = "thread/info";
+    pub const THREAD_FORK: &str = "thread/fork";
+    pub const THREAD_REWIND: &str = "thread/rewind";
+    pub const THREAD_SET_MODEL: &str = "thread/set_model";
     pub const HIERARCHY_SNAPSHOT: &str = "hierarchy/snapshot";
 }
 
@@ -359,4 +362,51 @@ pub struct ProjectView {
 pub struct HierarchySnapshotResult {
     #[serde(default)]
     pub projects: Vec<ProjectView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadForkParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_from_frame_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadForkResult {
+    pub thread: ThreadInfo,
+    pub copied_frames: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSetModelParams {
+    pub thread_id: ThreadId,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSetModelResult {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_model: Option<String>,
+    pub applied_immediately: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRewindParams {
+    pub thread_id: ThreadId,
+    pub frame_id: u64,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadRewindResult {
+    pub thread_id: ThreadId,
+    pub frame_id: u64,
+    pub restored_files: usize,
+    pub truncated_frames: usize,
 }

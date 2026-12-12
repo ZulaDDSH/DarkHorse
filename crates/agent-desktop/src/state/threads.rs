@@ -1,10 +1,13 @@
-use agent_protocol::{ItemId, ThreadId, ThreadSummary, ToolOutputEnvelope, TurnId};
+use agent_protocol::{
+    FrameStatus, ItemId, ThreadId, ThreadInfo, ThreadRecoveryState, ThreadSummary,
+    ToolOutputEnvelope, TurnId,
+};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::StudioStore;
 use super::bounded::push_bounded;
-use super::types::{MAX_ITEMS_PER_THREAD, ThreadItem, ThreadView};
+use super::types::{MAX_ITEMS_PER_THREAD, ThreadItem, ThreadTelemetry, ThreadView};
 
 impl StudioStore {
     pub fn merge_thread_summaries(&mut self, summaries: Vec<ThreadSummary>) {
@@ -19,9 +22,198 @@ impl StudioStore {
                     summary,
                     status_label: "Idle".to_owned(),
                     active_turn_id: None,
+                    parent_thread_id: None,
+                    fork_from_frame_id: None,
+                    active_model: None,
+                    pending_model: None,
+                    recovery_state: None,
+                    telemetry: ThreadTelemetry::default(),
                     items: Vec::new(),
                 });
         }
+    }
+
+    pub fn upsert_thread_info(&mut self, info: &ThreadInfo) {
+        let workspace = self.workspace.clone();
+        let entry = self
+            .threads
+            .entry(info.id.as_str().to_owned())
+            .or_insert_with(|| ThreadView {
+                summary: ThreadSummary {
+                    thread_id: info.id.clone(),
+                    title: (!info.title.is_empty()).then(|| info.title.clone()),
+                    workspace_dir: workspace,
+                    created_at: info.created_at,
+                    updated_at: info.updated_at,
+                    turn_count: info.turn_count,
+                },
+                status_label: "Idle".to_owned(),
+                active_turn_id: None,
+                parent_thread_id: info.parent_thread_id.clone(),
+                fork_from_frame_id: info.fork_from_frame_id.clone(),
+                active_model: info.active_model.clone(),
+                pending_model: info.pending_model.clone(),
+                recovery_state: None,
+                telemetry: ThreadTelemetry::default(),
+                items: Vec::new(),
+            });
+
+        if !info.title.is_empty() {
+            entry.summary.title = Some(info.title.clone());
+        }
+        entry.summary.updated_at = info.updated_at;
+        entry.summary.turn_count = entry.summary.turn_count.max(info.turn_count);
+        if info.parent_thread_id.is_some() {
+            entry.parent_thread_id.clone_from(&info.parent_thread_id);
+        }
+        if info.fork_from_frame_id.is_some() {
+            entry
+                .fork_from_frame_id
+                .clone_from(&info.fork_from_frame_id);
+        }
+        if info.active_model.is_some() {
+            entry.active_model.clone_from(&info.active_model);
+        }
+        entry.pending_model.clone_from(&info.pending_model);
+    }
+
+    pub fn apply_thread_model_state(
+        &mut self,
+        thread_id: &ThreadId,
+        active_model: Option<String>,
+        pending_model: Option<String>,
+        updated_at: DateTime<Utc>,
+    ) {
+        let thread = self.ensure_thread(thread_id, updated_at);
+        thread.summary.updated_at = updated_at;
+        if active_model.is_some() {
+            thread.active_model = active_model;
+        }
+        thread.pending_model = pending_model;
+    }
+
+    pub fn apply_thread_rewound(
+        &mut self,
+        thread_id: &ThreadId,
+        frame_id: u64,
+        restored_files: usize,
+        truncated_frames: usize,
+        rewound_at: DateTime<Utc>,
+    ) {
+        {
+            let thread = self.ensure_thread(thread_id, rewound_at);
+            thread.active_turn_id = None;
+            "Rewound".clone_into(&mut thread.status_label);
+            thread.summary.updated_at = rewound_at;
+            if let Some(pos) = thread
+                .items
+                .iter()
+                .position(|item| item.frame_id() == Some(frame_id))
+            {
+                thread.items.truncate(pos.saturating_add(1));
+            } else if let Ok(target_idx) = usize::try_from(frame_id) {
+                let keep = target_idx.saturating_add(1);
+                if keep < thread.items.len() {
+                    thread.items.truncate(keep);
+                }
+            }
+        }
+        self.push_system_note(
+            thread_id,
+            format!(
+                "Rewound to frame #{frame_id} ({restored_files} file(s) restored, {truncated_frames} frame(s) truncated)"
+            ),
+            rewound_at,
+        );
+    }
+
+    pub(crate) fn mark_turn_interrupted(
+        &mut self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        status: FrameStatus,
+        reason: Option<&str>,
+        ts: DateTime<Utc>,
+    ) {
+        {
+            let thread = self.ensure_thread(thread_id, ts);
+            thread.active_turn_id = None;
+            "Interrupted".clone_into(&mut thread.status_label);
+            thread.recovery_state = Some(ThreadRecoveryState::Interrupted);
+            thread.summary.updated_at = ts;
+            if let Some(ThreadItem::AssistantText {
+                status: slot, ..
+            }) = thread.items.iter_mut().rev().find(|item| {
+                matches!(item, ThreadItem::AssistantText { turn_id: id, .. } if id == turn_id)
+            }) {
+                *slot = Some(status);
+            }
+        }
+        let detail = reason.unwrap_or("interrupted");
+        self.push_system_note(
+            thread_id,
+            format!("Turn {turn_id} interrupted ({}): {detail}", status.as_str()),
+            ts,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mark_tool_interrupted_by_restart(
+        &mut self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        item_id: &ItemId,
+        tool_name: &str,
+        status: FrameStatus,
+        reason: Option<&str>,
+        ts: DateTime<Utc>,
+    ) {
+        {
+            let thread = self.ensure_thread(thread_id, ts);
+            thread.recovery_state = Some(ThreadRecoveryState::Interrupted);
+            thread.summary.updated_at = ts;
+            let next_frame = next_frame_id(&thread.items);
+            if let Some(ThreadItem::ToolCall {
+                status: status_slot,
+                frame_id: frame_slot,
+                is_error,
+                completed,
+                ..
+            }) = thread.items.iter_mut().rev().find(
+                |item| matches!(item, ThreadItem::ToolCall { item_id: id, .. } if id == item_id),
+            ) {
+                if frame_slot.is_none() {
+                    *frame_slot = next_frame;
+                }
+                *status_slot = Some(status);
+                *is_error = true;
+                *completed = true;
+            } else {
+                push_bounded(
+                    &mut thread.items,
+                    ThreadItem::ToolCall {
+                        item_id: item_id.clone(),
+                        turn_id: turn_id.clone(),
+                        tool_name: tool_name.to_owned(),
+                        arguments: Value::Null,
+                        output: None,
+                        status: Some(status),
+                        frame_id: next_frame,
+                        is_error: true,
+                        completed: true,
+                        timestamp: ts,
+                    },
+                    MAX_ITEMS_PER_THREAD,
+                );
+            }
+        }
+        let detail =
+            reason.unwrap_or("interrupted by restart; verify workspace state before retrying");
+        self.push_system_note(
+            thread_id,
+            format!("Tool `{tool_name}` ({}): {detail}", status.as_str()),
+            ts,
+        );
     }
 
     pub fn thread(&self, thread_id: &ThreadId) -> Option<&ThreadView> {
@@ -47,6 +239,12 @@ impl StudioStore {
                 },
                 status_label: "Moving".to_owned(),
                 active_turn_id: None,
+                parent_thread_id: None,
+                fork_from_frame_id: None,
+                active_model: None,
+                pending_model: None,
+                recovery_state: None,
+                telemetry: ThreadTelemetry::default(),
                 items: Vec::new(),
             })
     }
@@ -67,12 +265,15 @@ impl StudioStore {
             text.push_str(delta);
             return;
         }
+        let frame_id = next_frame_id(&thread.items);
         push_bounded(
             &mut thread.items,
             ThreadItem::AssistantText {
                 item_id: item_id.clone(),
                 turn_id: turn_id.clone(),
                 text: delta.to_owned(),
+                status: None,
+                frame_id,
                 timestamp: ts,
             },
             MAX_ITEMS_PER_THREAD,
@@ -91,6 +292,7 @@ impl StudioStore {
         {
             let thread = self.ensure_thread(thread_id, ts);
             thread.summary.updated_at = ts;
+            let frame_id = next_frame_id(&thread.items);
             push_bounded(
                 &mut thread.items,
                 ThreadItem::ToolCall {
@@ -99,6 +301,8 @@ impl StudioStore {
                     tool_name: tool_name.to_owned(),
                     arguments: arguments.clone(),
                     output: None,
+                    status: Some(FrameStatus::Running),
+                    frame_id,
                     is_error: false,
                     completed: false,
                     timestamp: ts,
@@ -121,8 +325,14 @@ impl StudioStore {
         {
             let thread = self.ensure_thread(thread_id, ts);
             thread.summary.updated_at = ts;
+            thread.telemetry.tool_calls = thread.telemetry.tool_calls.saturating_add(1);
+            thread.telemetry.total_tool_duration_ms = thread
+                .telemetry
+                .total_tool_duration_ms
+                .saturating_add(output.duration_ms);
             if let Some(ThreadItem::ToolCall {
                 output: slot,
+                status: status_slot,
                 is_error: err_slot,
                 completed,
                 ..
@@ -130,6 +340,11 @@ impl StudioStore {
                 |item| matches!(item, ThreadItem::ToolCall { item_id: id, .. } if id == item_id),
             ) {
                 *slot = Some(output.clone());
+                *status_slot = Some(if is_error {
+                    FrameStatus::Failed
+                } else {
+                    FrameStatus::Completed
+                });
                 *err_slot = is_error;
                 *completed = true;
             }
@@ -146,14 +361,41 @@ impl StudioStore {
     ) {
         let thread = self.ensure_thread(thread_id, ts);
         thread.summary.updated_at = ts;
+        let frame_id = next_frame_id(&thread.items);
         push_bounded(
             &mut thread.items,
             ThreadItem::SystemNote {
                 item_id: format!("note-{}", uuid::Uuid::new_v4()),
                 text,
+                frame_id,
                 timestamp: ts,
             },
             MAX_ITEMS_PER_THREAD,
         );
+    }
+
+    pub(crate) fn assign_missing_frame_ids(&mut self, thread_id: &ThreadId) {
+        let Some(thread) = self.threads.get_mut(thread_id.as_str()) else {
+            return;
+        };
+        let mut next = thread
+            .items
+            .iter()
+            .filter_map(ThreadItem::frame_id)
+            .max()
+            .map_or(0, |max| max.saturating_add(1));
+        for item in &mut thread.items {
+            if item.frame_id().is_none() {
+                item.set_frame_id(Some(next));
+                next = next.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn next_frame_id(items: &[ThreadItem]) -> Option<u64> {
+    match items.iter().filter_map(ThreadItem::frame_id).max() {
+        Some(max) => Some(max.saturating_add(1)),
+        None => u64::try_from(items.len()).ok(),
     }
 }

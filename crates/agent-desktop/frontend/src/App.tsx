@@ -2,10 +2,18 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Copy,
+  FileDiff,
   Folder,
+  FolderOpen,
+  KeyRound,
+  MessageSquare,
   Minus,
+  Network,
   PanelLeftOpen,
   PanelRightOpen,
+  RotateCcw,
+  Settings,
+  ShieldAlert,
   Square,
   WifiOff,
   X,
@@ -13,7 +21,11 @@ import {
 import { ApprovalModal } from "./components/ApprovalModal";
 import { CommandPalette } from "./components/CommandPalette";
 import type { ComposerMode } from "./components/ComposerCard";
-import { InspectorDrawer } from "./components/InspectorDrawer";
+import { InspectorDrawer, type InspectorTab } from "./components/InspectorDrawer";
+import {
+  NewConversationModal,
+  type NewConversationSelection,
+} from "./components/NewConversationModal";
 import {
   deduplicateProjects,
   folderBasename,
@@ -28,8 +40,13 @@ import {
   listenHarnessEvents,
   openExternalUrl,
   sendRpc,
+  threadFork,
+  threadRewind,
+  ThreadRewindConflictError,
+  threadSetModel,
 } from "./lib/tauri";
 import type {
+  AppSettingsState,
   ApprovalDecision,
   AuthMode,
   McpServerConfig,
@@ -38,10 +55,16 @@ import type {
   StudioSnapshot,
   StudioViewId,
 } from "./lib/types";
+import {
+  DEFAULT_APP_SETTINGS,
+  loadWorkspaceState,
+  saveWorkspaceState,
+} from "./lib/workspaceState";
 import { ApprovalsView } from "./views/ApprovalsView";
 import { ChatView } from "./views/ChatView";
 import { ConnectorsView } from "./views/ConnectorsView";
 import { DiffsView } from "./views/DiffsView";
+import { SettingsView } from "./views/SettingsView";
 import { SwarmBoardView } from "./views/SwarmBoardView";
 
 interface ToastState {
@@ -55,23 +78,49 @@ const VIEW_LABELS: Record<StudioViewId, string> = {
   diffs: "Diffs",
   approvals: "Approvals",
   connectors: "Connectors & MCP",
+  settings: "Settings",
 };
 
 export function App() {
-  const [snapshot, setSnapshot] = useState<StudioSnapshot>(() => createOfflineSnapshot());
-  const [activeView, setActiveView] = useState<StudioViewId>("chat");
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [paletteOpen, setPaletteOpen] = useState(false);
+  const initialWorkspace = useMemo(() => loadWorkspaceState(), []);
 
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
-  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
-  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [snapshot, setSnapshot] = useState<StudioSnapshot>(() => createOfflineSnapshot());
+  const [viewHistory, setViewHistory] = useState<StudioViewId[]>([initialWorkspace.activeView]);
+  const [historyIndex, setHistoryIndex] = useState(0);
+  const activeView = viewHistory[historyIndex] ?? "swarm";
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("session");
+  const [liveDiffCount, setLiveDiffCount] = useState(0);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [newConvOpen, setNewConvOpen] = useState(false);
+  const [rewindConflict, setRewindConflict] = useState<{
+    threadId: string;
+    frameId: number;
+    message: string;
+    conflictingFiles: string[];
+  } | null>(null);
+
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(
+    initialWorkspace.selectedProjectId,
+  );
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
+    initialWorkspace.selectedSessionId,
+  );
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(
+    initialWorkspace.selectedThreadId,
+  );
+  const [draftsByThread, setDraftsByThread] = useState<Record<string, string>>(
+    initialWorkspace.draftsByThread,
+  );
+  const [openTabs, setOpenTabs] = useState<string[]>(initialWorkspace.openTabs);
+  const [appSettings, setAppSettings] = useState<AppSettingsState>(initialWorkspace.settings);
   const [selectedModel, setSelectedModel] = useState("claude-sonnet-4-5");
   const [pendingModel, setPendingModel] = useState<string | null>(null);
-
   const [modalOpen, setModalOpen] = useState(false);
   const [modalIntent, setModalIntent] = useState<"thread" | "project">("thread");
+  const [folderModalOpen, setFolderModalOpen] = useState(false);
+  const [folderPathInput, setFolderPathInput] = useState("");
   const [dismissedApprovalIds, setDismissedApprovalIds] = useState<Record<string, boolean>>({});
   const [toast, setToast] = useState<ToastState | null>(null);
   const [isMaximized, setIsMaximized] = useState(false);
@@ -79,7 +128,52 @@ export function App() {
   const [splashMounted, setSplashMounted] = useState(true);
 
   const inTauri = isTauriRuntime();
+  useEffect(() => {
+    saveWorkspaceState({
+      version: 1,
+      activeView,
+      selectedProjectId,
+      selectedSessionId,
+      selectedThreadId,
+      openTabs,
+      draftsByThread,
+      settings: appSettings,
+    });
+  }, [
+    activeView,
+    selectedProjectId,
+    selectedSessionId,
+    selectedThreadId,
+    openTabs,
+    draftsByThread,
+    appSettings,
+  ]);
 
+  useEffect(() => {
+    if (selectedThreadId) {
+      setOpenTabs((prev) =>
+        prev.includes(selectedThreadId) ? prev : [...prev, selectedThreadId],
+      );
+    }
+  }, [selectedThreadId]);
+
+  const navigateView = useCallback((view: StudioViewId) => {
+    setViewHistory((prev) => {
+      const sliced = prev.slice(0, historyIndex + 1);
+      if (sliced[sliced.length - 1] === view) return sliced;
+      const next = [...sliced, view];
+      setHistoryIndex(next.length - 1);
+      return next;
+    });
+  }, [historyIndex]);
+
+  const goBack = useCallback(() => {
+    setHistoryIndex((idx) => Math.max(0, idx - 1));
+  }, []);
+
+  const goForward = useCallback(() => {
+    setHistoryIndex((idx) => Math.min(viewHistory.length - 1, idx + 1));
+  }, [viewHistory.length]);
   const showToast = useCallback((message: string, isError = false) => {
     setToast({ message, isError });
   }, []);
@@ -271,10 +365,160 @@ export function App() {
         ?.thread_id;
       if (threadId) {
         setSelectedThreadId(threadId);
-        setActiveView("chat");
+        navigateView("chat");
       }
     },
-    [runRpcAction, selectedModel, showToast, uniqueProjects],
+    [navigateView, runRpcAction, selectedModel, showToast, uniqueProjects],
+  );
+
+  const createProjectFromPath = useCallback(
+    async (folderPath: string) => {
+      const trimmed = folderPath.trim();
+      if (!trimmed) return;
+      try {
+        const name = folderBasename(trimmed);
+        const projRes = await runRpcAction(
+          "project/create",
+          { name, workspace_root: trimmed },
+          `Opened project "${name}"`,
+        );
+        const projectId = (projRes?.result as { project?: { id?: string } } | undefined)?.project
+          ?.id;
+        if (projectId) {
+          setSelectedProjectId(projectId);
+          const sessRes = await runRpcAction("session/create", {
+            project_id: projectId,
+            title: `${name} Session`,
+          });
+          const sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
+            ?.id;
+          if (sessionId) {
+            setSelectedSessionId(sessionId);
+          }
+        }
+        const thRes = await runRpcAction(
+          "thread/create",
+          { title: `${name} Chat`, workspace_dir: trimmed, model: selectedModel },
+          `Started "${name} Chat"`,
+        );
+        const createdThreadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)
+          ?.thread?.thread_id;
+        if (createdThreadId) {
+          setSelectedThreadId(createdThreadId);
+          navigateView("chat");
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [navigateView, runRpcAction, selectedModel, showToast],
+  );
+
+  const handleOpenProjectFolder = useCallback(() => {
+    setFolderModalOpen(true);
+  }, []);
+
+  const handleOpenNewConversationModal = useCallback(() => {
+    setNewConvOpen(true);
+  }, []);
+
+  const handleNewConversationInProject = useCallback(
+    async (projectId: string, customTitle?: string) => {
+      const pv = (snapshot.hierarchy?.projects ?? []).find((p) => p.project.id === projectId);
+      if (!pv) {
+        showToast("Selected project was not found", true);
+        return;
+      }
+      setSelectedProjectId(projectId);
+      let sessionId: string | undefined = pv.sessions[0]?.session.id;
+      if (!sessionId) {
+        const sessRes = await runRpcAction("session/create", {
+          project_id: projectId,
+          title: `${pv.project.name} Session`,
+        });
+        sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session?.id;
+      }
+      if (sessionId) {
+        setSelectedSessionId(sessionId);
+      }
+      const title = customTitle?.trim() || `${pv.project.name} Chat`;
+      const thRes = await runRpcAction(
+        "thread/create",
+        { title, workspace_dir: pv.project.workspace_root },
+        `Started "${title}" in ${pv.project.name}`,
+      );
+      const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)?.thread
+        ?.thread_id;
+      if (threadId) {
+        setSelectedThreadId(threadId);
+        navigateView("chat");
+      }
+    },
+    [navigateView, runRpcAction, showToast, snapshot.hierarchy],
+  );
+
+  const handleConfirmNewConversation = useCallback(
+    async (selection: NewConversationSelection) => {
+      if (selection.mode === "project") {
+        await handleNewConversationInProject(selection.projectId, selection.title);
+        return;
+      }
+      if (selection.mode === "folder") {
+        const trimmed = selection.folderPath.trim();
+        const name = folderBasename(trimmed);
+        const projRes = await runRpcAction(
+          "project/create",
+          { name, workspace_root: trimmed },
+          `Opened project "${name}"`,
+        );
+        const projectId = (projRes?.result as { project?: { id?: string } } | undefined)?.project
+          ?.id;
+        if (projectId) {
+          setSelectedProjectId(projectId);
+          const sessRes = await runRpcAction("session/create", {
+            project_id: projectId,
+            title: `${name} Session`,
+          });
+          const sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
+            ?.id;
+          if (sessionId) {
+            setSelectedSessionId(sessionId);
+          }
+        }
+        const thRes = await runRpcAction(
+          "thread/create",
+          { title: selection.title, workspace_dir: trimmed },
+          `Started "${selection.title}"`,
+        );
+        const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)?.thread
+          ?.thread_id;
+        if (threadId) {
+          setSelectedThreadId(threadId);
+          navigateView("chat");
+        }
+        return;
+      }
+
+      const res = await runRpcAction(
+        "thread/create",
+        { title: selection.title, workspace_dir: snapshot.workspace ?? undefined },
+        `Started "${selection.title}"`,
+      );
+      const createdId = (res?.result as { thread?: { thread_id?: string } } | undefined)?.thread
+        ?.thread_id;
+      if (createdId) {
+        setSelectedThreadId(createdId);
+        navigateView("chat");
+      }
+    },
+    [handleNewConversationInProject, navigateView, runRpcAction, snapshot.workspace],
+  );
+
+  const handleSendPrompt = useCallback(
+    async (threadId: string, prompt: string) => {
+      await runRpcAction("turn/start", { thread_id: threadId, input: prompt });
+    },
+    [runRpcAction],
   );
 
   const handleModalSubmit = useCallback(
@@ -314,7 +558,7 @@ export function App() {
           ?.thread_id;
         if (threadId) {
           setSelectedThreadId(threadId);
-          setActiveView("chat");
+          navigateView("chat");
         }
         return;
       }
@@ -328,10 +572,10 @@ export function App() {
         ?.thread_id;
       if (createdId) {
         setSelectedThreadId(createdId);
-        setActiveView("chat");
+        navigateView("chat");
       }
     },
-    [handleNewThreadInProject, runRpcAction, selectedModel, snapshot.workspace],
+    [handleNewThreadInProject, navigateView, runRpcAction, selectedModel, snapshot.workspace],
   );
 
   const handleSendMessage = useCallback(
@@ -394,6 +638,121 @@ export function App() {
     },
     [runRpcAction],
   );
+
+  const handleDraftChange = useCallback((threadKey: string, text: string) => {
+    setDraftsByThread((prev) => {
+      if (!text) {
+        if (!(threadKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[threadKey];
+        return next;
+      }
+      return { ...prev, [threadKey]: text };
+    });
+  }, []);
+
+  const handleForkThread = useCallback(
+    async (threadId: string, frameId: string) => {
+      try {
+        const res = await threadFork({
+          thread_id: threadId,
+          fork_from_frame_id: frameId,
+        });
+        const newId = res?.thread?.id ?? res?.thread?.thread_id ?? null;
+        if (newId) {
+          setSelectedThreadId(newId);
+        }
+        showToast("Forked conversation branch");
+        await refreshSnapshot();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [refreshSnapshot, showToast],
+  );
+
+  const handleSetThreadModel = useCallback(
+    async (threadId: string, model: string) => {
+      try {
+        const res = await threadSetModel({ thread_id: threadId, model });
+        if (res?.applied_immediately === false) {
+          showToast(`Queued ${model} for next turn`);
+        } else {
+          showToast(`Switched thread model to ${model}`);
+        }
+        await refreshSnapshot();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [refreshSnapshot, showToast],
+  );
+
+  const handleRewindThread = useCallback(
+    async (threadId: string, frameId: number, force = false) => {
+      try {
+        const res = await threadRewind({ thread_id: threadId, frame_id: frameId, force });
+        setRewindConflict(null);
+        const files = res?.restored_files ?? 0;
+        const frames = res?.truncated_frames ?? 0;
+        showToast(
+          `Rewound to frame #${frameId} (${files} file${files === 1 ? "" : "s"} restored, ${frames} frame${frames === 1 ? "" : "s"} truncated)`,
+        );
+        await refreshSnapshot();
+      } catch (err) {
+        if (err instanceof ThreadRewindConflictError && !force) {
+          setRewindConflict({
+            threadId,
+            frameId,
+            message: err.message,
+            conflictingFiles: err.conflictingFiles,
+          });
+          return;
+        }
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [refreshSnapshot, showToast],
+  );
+
+  const handleUpdateSetting = useCallback(
+    <K extends keyof AppSettingsState>(key: K, value: AppSettingsState[K]) => {
+      setAppSettings((prev) => ({ ...prev, [key]: value }));
+    },
+    [],
+  );
+
+  const handleResetSettings = useCallback(() => {
+    setAppSettings({ ...DEFAULT_APP_SETTINGS });
+    showToast("Settings reset to defaults");
+  }, [showToast]);
+
+  const handlePlanDag = useCallback(
+    async (prompt: string) => {
+      if (!activeSession) {
+        showToast("Open a project or select a session first", true);
+        return;
+      }
+      await runRpcAction(
+        "control/plan",
+        { session_id: activeSession.session.id, prompt },
+        "Planned session Task DAG",
+      );
+    },
+    [activeSession, runRpcAction, showToast],
+  );
+
+  const handleRunControl = useCallback(async () => {
+    if (!activeSession) {
+      showToast("Open a project or select a session first", true);
+      return;
+    }
+    await runRpcAction(
+      "control/run",
+      { session_id: activeSession.session.id },
+      "Dispatched MasterController run",
+    );
+  }, [activeSession, runRpcAction, showToast]);
 
   const handleRunSwarm = useCallback(
     async (objective: string) => {
@@ -503,6 +862,51 @@ export function App() {
         : "New Thread"
       : VIEW_LABELS[activeView];
 
+  const navTabs: {
+    id: StudioViewId;
+    label: string;
+    icon: JSX.Element;
+    badge?: number;
+    alert?: boolean;
+  }[] = [
+    {
+      id: "chat",
+      label: "Chat",
+      icon: <MessageSquare className="h-3.5 w-3.5" />,
+      badge: snapshot.threads.length,
+    },
+    {
+      id: "swarm",
+      label: "Swarm Board",
+      icon: <Network className="h-3.5 w-3.5" />,
+      badge: snapshot.tasks.filter((t) => t.status === "running").length,
+    },
+    {
+      id: "diffs",
+      label: "Diffs",
+      icon: <FileDiff className="h-3.5 w-3.5" />,
+      badge: snapshot.diffs.length,
+    },
+    {
+      id: "approvals",
+      label: "Approvals",
+      icon: <ShieldAlert className="h-3.5 w-3.5" />,
+      badge: snapshot.pending_approvals.length,
+      alert: snapshot.pending_approvals.length > 0,
+    },
+    {
+      id: "connectors",
+      label: "Connectors & MCP",
+      icon: <KeyRound className="h-3.5 w-3.5" />,
+    },
+    {
+      id: "settings",
+      label: "Settings",
+      icon: <Settings className="h-3.5 w-3.5" />,
+    },
+  ];
+  void navTabs;
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#141518] text-[#ECEEF2]">
       <Sidebar
@@ -511,23 +915,31 @@ export function App() {
         activeView={activeView}
         selectedProjectId={selectedProjectId}
         selectedThreadId={selectedThreadId}
+        showForkTree={appSettings.fork_show_tree_in_sidebar}
+        canGoBack={historyIndex > 0}
+        canGoForward={historyIndex < viewHistory.length - 1}
+        onGoBack={goBack}
+        onGoForward={goForward}
         onToggleCollapse={() => setSidebarCollapsed(true)}
         onSelectProject={setSelectedProjectId}
         onSelectSession={(pid, sid) => {
           setSelectedProjectId(pid);
           setSelectedSessionId(sid);
         }}
-        onSelectThread={setSelectedThreadId}
-        onOpenNewThread={() => {
+        onSelectThread={(tid) => setSelectedThreadId(tid)}
+        onOpenCreateThread={() => {
           setModalIntent("thread");
           setModalOpen(true);
         }}
+        onOpenProjectFolder={() => void handleOpenProjectFolder()}
         onOpenNewProject={() => {
           setModalIntent("project");
           setModalOpen(true);
         }}
         onNewThreadInProject={(pid) => void handleNewThreadInProject(pid)}
-        onNavigateView={setActiveView}
+        onNewConversationInProject={(pid) => void handleNewConversationInProject(pid)}
+        onNavigateView={navigateView}
+        onSearchThreads={() => setPaletteOpen(true)}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -563,13 +975,45 @@ export function App() {
             </button>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setInspectorOpen((v) => !v)}
-              title="Toggle Inspector"
+              onClick={() => {
+                if (inspectorOpen && inspectorTab === "diffs") {
+                  setInspectorOpen(false);
+                } else {
+                  setInspectorTab("diffs");
+                  setInspectorOpen(true);
+                }
+              }}
+              title="Toggle live right-side Diff Drawer"
               className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[13px] font-medium transition ${
-                inspectorOpen
+                inspectorOpen && inspectorTab === "diffs"
+                  ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-200"
+                  : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+              }`}
+            >
+              <FileDiff className="h-3.5 w-3.5" />
+              <span>Diff Drawer</span>
+              {liveDiffCount > 0 && (
+                <span className="rounded-full bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                  {liveDiffCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (inspectorOpen && inspectorTab === "session") {
+                  setInspectorOpen(false);
+                } else {
+                  setInspectorTab("session");
+                  setInspectorOpen(true);
+                }
+              }}
+              title="Toggle Session Inspector"
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[13px] font-medium transition ${
+                inspectorOpen && inspectorTab === "session"
                   ? "border-[#4B5565] bg-[#262A32] text-[#ECEEF2]"
                   : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
               }`}
@@ -630,22 +1074,55 @@ export function App() {
           </div>
         )}
 
+        {snapshot.recovery_summary &&
+          (snapshot.recovery_summary.rehydrated_approvals > 0 ||
+            snapshot.recovery_summary.auto_resumed_turns > 0 ||
+            snapshot.recovery_summary.interrupted_tools > 0) && (
+            <div className="flex items-center justify-between gap-3 border-b border-amber-500/25 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <RotateCcw className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                <span>
+                  <strong>Session Recovered After Restart:</strong>{" "}
+                  {snapshot.recovery_summary.summary ||
+                    `${snapshot.recovery_summary.auto_resumed_turns} auto-resumed turn(s), ${snapshot.recovery_summary.rehydrated_approvals} pending approval(s) re-hydrated, ${snapshot.recovery_summary.interrupted_tools} interrupted tool(s) halted for verification.`}
+                </span>
+              </div>
+            </div>
+          )}
+
         <main className="min-h-0 flex-1 overflow-hidden">
           {activeView === "chat" && (
             <ChatView
               thread={activeThread}
               activeSession={activeSession}
-              workspaceLabel={activeWorkspacePath}
+              defaultWorkspace={snapshot.workspace}
+              defaultModel={appSettings.default_model}
               availableModels={availableModels}
-              selectedModel={selectedModel}
-              pendingModel={pendingModel}
+              allowMidTurnModelSwitch={appSettings.allow_mid_turn_model_switch}
+              virtualizeThreshold={appSettings.chat_virtualize_threshold}
+              showJumpPills={appSettings.chat_show_jump_pills}
+              draftText={
+                draftsByThread[
+                  snapshot.threads.find(
+                    (t) => t.summary.thread_id === selectedThreadId,
+                  )?.summary.thread_id ??
+                    snapshot.threads[0]?.summary.thread_id ??
+                    selectedThreadId ??
+                    "__default__"
+                ] ?? ""
+              }
+              onDraftChange={handleDraftChange}
+              onSelectThread={setSelectedThreadId}
+              onCreateThread={handleOpenNewConversationModal}
               onModelChange={handleModelChange}
-              onOpenProjectPicker={() => {
-                setModalIntent("project");
-                setModalOpen(true);
-              }}
+              onSendPrompt={handleSendPrompt}
               onSendMessage={handleSendMessage}
               onCancelTurn={handleCancelTurn}
+              onForkThread={handleForkThread}
+              onRewindThread={(tid, fid) => handleRewindThread(tid, fid, false)}
+              onSetThreadModel={handleSetThreadModel}
+              onPlanDag={handlePlanDag}
+              onRunControl={handleRunControl}
             />
           )}
           {activeView === "swarm" && (
@@ -688,15 +1165,88 @@ export function App() {
               onToggleMcp={handleToggleMcp}
             />
           )}
+          {activeView === "settings" && (
+            <SettingsView
+              settings={appSettings}
+              onUpdateSetting={handleUpdateSetting}
+              onResetSettings={handleResetSettings}
+            />
+          )}
         </main>
       </div>
 
       <InspectorDrawer
         open={inspectorOpen}
+        activeTab={inspectorTab}
         snapshot={snapshot}
         activeSession={activeSession}
+        workspacePath={activeWorkspacePath}
+        diffCount={liveDiffCount}
+        onChangeTab={setInspectorTab}
+        onDiffCountChange={setLiveDiffCount}
+        onNotify={showToast}
         onClose={() => setInspectorOpen(false)}
       />
+
+      {rewindConflict && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setRewindConflict(null)}
+        >
+          <div
+            className="w-full max-w-lg overflow-hidden rounded-xl border border-amber-500/35 bg-[#141720] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-amber-200">
+                <RotateCcw className="h-4 w-4 text-amber-300" />
+                <span>Dirty Workspace Conflict on Rewind</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRewindConflict(null)}
+                className="rounded p-1 text-slate-400 hover:bg-white/[0.08] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-3 p-4 text-xs">
+              <p className="text-slate-300">{rewindConflict.message}</p>
+              {rewindConflict.conflictingFiles.length > 0 && (
+                <div className="max-h-40 overflow-y-auto rounded-lg border border-white/[0.08] bg-[#0b0c10] p-2.5 font-mono text-[11px] text-amber-200">
+                  {rewindConflict.conflictingFiles.map((file) => (
+                    <div key={file} className="truncate">
+                      {file}
+                    </div>
+                  ))}
+                </div>
+              )}
+              <p className="text-slate-400">
+                Retrying with <span className="font-mono text-amber-200">force: true</span> will
+                overwrite these local workspace changes to restore frame #{rewindConflict.frameId}.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2 border-t border-white/[0.07] bg-[#101218] px-4 py-3">
+              <button
+                type="button"
+                onClick={() => setRewindConflict(null)}
+                className="rounded-lg border border-white/[0.1] px-3 py-1.5 text-xs text-slate-300 hover:bg-[#1b1f2b]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleRewindThread(rewindConflict.threadId, rewindConflict.frameId, true)
+                }
+                className="rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+              >
+                Force Rewind (Overwrite)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ApprovalModal
         approval={activeModalApproval}
@@ -715,16 +1265,13 @@ export function App() {
         open={paletteOpen}
         snapshot={snapshot}
         onClose={() => setPaletteOpen(false)}
-        onNavigateView={setActiveView}
+        onNavigateView={navigateView}
         onSelectThread={setSelectedThreadId}
         onSelectSession={(pid, sid) => {
           setSelectedProjectId(pid);
           setSelectedSessionId(sid);
         }}
-        onCreateThread={() => {
-          setModalIntent("thread");
-          setModalOpen(true);
-        }}
+        onCreateThread={handleOpenNewConversationModal}
         onRefresh={() => void refreshSnapshot()}
       />
 
@@ -737,6 +1284,80 @@ export function App() {
         onClose={() => setModalOpen(false)}
         onSubmit={handleModalSubmit}
       />
+
+      <NewConversationModal
+        open={newConvOpen}
+        projects={snapshot.hierarchy?.projects ?? []}
+        defaultProjectId={selectedProjectId}
+        defaultWorkspace={snapshot.workspace}
+        onClose={() => setNewConvOpen(false)}
+        onSubmit={handleConfirmNewConversation}
+      />
+
+      {folderModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setFolderModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-xl border border-white/[0.1] bg-[#141720] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <FolderOpen className="h-4 w-4 text-indigo-400" />
+                <span>Open Project Folder</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFolderModalOpen(false)}
+                className="rounded p-1 text-slate-400 hover:bg-white/[0.08] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-3 p-4 text-xs">
+              <p className="text-slate-400">
+                Enter the workspace folder path to create a project and start a Master session.
+              </p>
+              <input
+                autoFocus
+                type="text"
+                value={folderPathInput}
+                onChange={(e) => setFolderPathInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && folderPathInput.trim()) {
+                    setFolderModalOpen(false);
+                    void createProjectFromPath(folderPathInput);
+                  }
+                }}
+                placeholder="e.g. E:\\Projects\\MyApp"
+                className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 font-mono text-white outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="flex justify-end gap-2 border-t border-white/[0.07] bg-[#101218] px-4 py-3">
+              <button
+                type="button"
+                onClick={() => setFolderModalOpen(false)}
+                className="rounded-lg border border-white/[0.1] px-3 py-1.5 text-xs text-slate-300 hover:bg-[#1b1f2b]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!folderPathInput.trim()}
+                onClick={() => {
+                  setFolderModalOpen(false);
+                  void createProjectFromPath(folderPathInput);
+                }}
+                className="rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-400 disabled:opacity-40"
+              >
+                Open Project
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {splashMounted && (
         <div

@@ -8,13 +8,15 @@ use agent_protocol::methods::names;
 use agent_protocol::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ApprovalRespondParams,
     ApprovalRespondResult, AuthMode, ConnectorStatus, ConnectorStatusParams, ConnectorStatusResult,
-    HarnessEvent, ItemId, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, McpListParams, McpListResult, McpServerConfig, McpToggleParams,
-    McpToggleResult, McpTransport, ProtocolError, ProviderKind, RequestId, RpcMessage, StdioCodec,
-    SubAgentId, SwarmRunParams, SwarmRunResult, ThreadCreateParams, ThreadCreateResult, ThreadId,
-    ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadSummary,
-    ToolOutputEnvelope, TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams,
-    TurnStartResult, error_codes,
+    FrameStatus, HarnessEvent, InterruptedToolInfo, ItemId, JSONRPC_VERSION, JsonRpcError,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpListParams, McpListResult,
+    McpServerConfig, McpToggleParams, McpToggleResult, McpTransport, ProjectId, ProtocolError,
+    ProviderKind, RequestId, RpcMessage, SessionId, SessionRecoverySummary, StdioCodec, SubAgentId,
+    SwarmRunParams, SwarmRunResult, ThreadCreateParams, ThreadCreateResult, ThreadForkParams,
+    ThreadForkResult, ThreadId, ThreadInfo, ThreadListParams, ThreadListResult,
+    ThreadRecoveryState, ThreadRecoverySummary, ThreadResumeParams, ThreadResumeResult, ThreadRole,
+    ThreadSetModelParams, ThreadSetModelResult, ThreadSummary, ToolOutputEnvelope,
+    TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams, TurnStartResult, error_codes,
 };
 use chrono::Utc;
 use serde::Serialize;
@@ -492,6 +494,134 @@ fn stdio_codec_sync_framing_and_bounds() -> TestResult {
     let mut bad_utf8 = Cursor::new(vec![0xff, 0xfe, b'\n']);
     let utf8_err: Result<Option<RpcMessage>, ProtocolError> = codec.read_message(&mut bad_utf8);
     assert!(matches!(utf8_err, Err(ProtocolError::InvalidUtf8(_))));
+
+    Ok(())
+}
+
+#[test]
+fn thread_fork_and_model_switch_contracts_and_backcompat() -> TestResult {
+    assert_eq!(names::THREAD_FORK, "thread/fork");
+    assert_eq!(names::THREAD_SET_MODEL, "thread/set_model");
+
+    let now = Utc::now();
+    let project_id = ProjectId::new_v4();
+    let session_id = SessionId::new_v4();
+    let parent_id = ThreadId::new_v4();
+
+    // Legacy ThreadInfo JSON without fork/model fields must deserialize cleanly.
+    let legacy_json = json!({
+        "id": parent_id.as_str(),
+        "project_id": project_id.as_str(),
+        "session_id": session_id.as_str(),
+        "role": "master",
+        "title": "Legacy thread",
+        "created_at": now,
+        "updated_at": now,
+        "turn_count": 3,
+    });
+    let legacy_decoded: ThreadInfo = serde_json::from_value(legacy_json)?;
+    assert_eq!(legacy_decoded.parent_thread_id, None);
+    assert_eq!(legacy_decoded.fork_from_frame_id, None);
+    assert_eq!(legacy_decoded.active_model, None);
+    assert_eq!(legacy_decoded.pending_model, None);
+
+    let forked = ThreadInfo::new(project_id, session_id, ThreadRole::Master, "Forked thread")
+        .with_fork(parent_id.clone(), Some("frame-42".to_owned()))
+        .with_models(
+            Some("claude-sonnet-4".to_owned()),
+            Some("gpt-5.2".to_owned()),
+        );
+    round_trip(&forked)?;
+
+    round_trip(&ThreadForkParams {
+        thread_id: parent_id.clone(),
+        fork_from_frame_id: Some("frame-42".to_owned()),
+        title: Some("Forked thread".to_owned()),
+    })?;
+    round_trip(&ThreadForkResult {
+        thread: forked.clone(),
+        copied_frames: 12,
+    })?;
+
+    round_trip(&ThreadSetModelParams {
+        thread_id: forked.id.clone(),
+        model: "gpt-5.2".to_owned(),
+    })?;
+    round_trip(&ThreadSetModelResult {
+        thread_id: forked.id.clone(),
+        active_model: Some("claude-sonnet-4".to_owned()),
+        pending_model: Some("gpt-5.2".to_owned()),
+        applied_immediately: false,
+    })?;
+
+    let updated_event = HarnessEvent::ThreadUpdated {
+        thread_id: forked.id,
+        title: Some(forked.title),
+        active_model: forked.active_model,
+        pending_model: forked.pending_model,
+        parent_thread_id: Some(parent_id),
+        fork_from_frame_id: Some("frame-42".to_owned()),
+        updated_at: now,
+    };
+    round_trip(&updated_event)?;
+
+    Ok(())
+}
+
+#[test]
+fn recovery_events_and_statuses_round_trip() -> TestResult {
+    let now = Utc::now();
+    let thread_id = ThreadId::new_v4();
+    let turn_id = TurnId::new_v4();
+    let item_id = ItemId::new_v4();
+    let approval_id = ApprovalId::new_v4();
+
+    let events = vec![
+        HarnessEvent::TurnInterrupted {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            status: FrameStatus::Interrupted,
+            reason: Some("daemon restart during stream".to_owned()),
+            interrupted_at: now,
+        },
+        HarnessEvent::ToolInterruptedByRestart {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: item_id.clone(),
+            tool_name: "shell".to_owned(),
+            status: FrameStatus::InterruptedByRestart,
+            reason: Some("in-flight mutating tool not re-executed".to_owned()),
+            interrupted_at: now,
+        },
+        HarnessEvent::SessionRecovered {
+            summary: SessionRecoverySummary {
+                threads: vec![ThreadRecoverySummary {
+                    thread_id,
+                    state: ThreadRecoveryState::AwaitingApproval,
+                    interrupted_turn_id: Some(turn_id),
+                    auto_resumed: false,
+                    rehydrated_approval_ids: vec![approval_id],
+                    interrupted_tools: vec![InterruptedToolInfo {
+                        item_id,
+                        tool_name: "shell".to_owned(),
+                        status: FrameStatus::InterruptedByRestart,
+                        reason: Some("verify workspace before retry".to_owned()),
+                    }],
+                }],
+                rehydrated_approvals: 1,
+                auto_resumed_turns: 0,
+                interrupted_tools: 1,
+                recovered_at: now,
+            },
+        },
+    ];
+
+    for event in events {
+        let encoded = serde_json::to_value(&event)?;
+        assert!(encoded.get("type").is_some());
+        let decoded: HarnessEvent = serde_json::from_value(encoded)?;
+        assert_eq!(decoded, event);
+    }
 
     Ok(())
 }

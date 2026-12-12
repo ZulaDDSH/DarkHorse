@@ -9,6 +9,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Settings,
   ShieldAlert,
 } from "lucide-react";
 import { deduplicateProjects, folderBasename } from "./NewThreadModal";
@@ -82,6 +83,13 @@ export function CommandPalette({
         category: "Views",
         icon: <KeyRound className="h-3.5 w-3.5 text-[#9AA2B1]" />,
         run: () => onNavigateView("connectors"),
+      },
+      {
+        id: "view-settings",
+        label: "Go to Studio Settings",
+        category: "Views",
+        icon: <Settings className="h-3.5 w-3.5 text-slate-300" />,
+        run: () => onNavigateView("settings"),
       },
       {
         id: "act-new-thread",

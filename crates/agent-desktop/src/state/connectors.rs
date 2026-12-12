@@ -30,7 +30,16 @@ impl StudioStore {
     }
 
     pub fn set_hierarchy(&mut self, hierarchy: HierarchySnapshotResult) {
+        let mut infos = Vec::new();
+        for project in &hierarchy.projects {
+            for session in &project.sessions {
+                infos.extend(session.threads.iter().cloned());
+            }
+        }
         self.hierarchy = hierarchy;
+        for info in &infos {
+            self.upsert_thread_info(info);
+        }
     }
 
     pub fn hierarchy(&self) -> &HierarchySnapshotResult {
