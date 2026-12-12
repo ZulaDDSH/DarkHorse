@@ -678,8 +678,8 @@
         <h1 id="goalTitle" class="goal-title">DarkHorse Studio</h1>
         <p id="goalSubtitle" class="goal-sub">Connect to agent-harness to stream live threads, swarm tasks, diffs, and approvals.</p>
         <div class="swarm-launch-row">
-          <input id="swarmObjectiveInput" class="input" style="flex:1" placeholder="Dispatch a swarm objective (calls swarm/run via agent-harness)..." />
-          <button id="swarmRunBtn" class="btn btn-primary">Run Swarm</button>
+          <input id="swarmObjectiveInput" class="input" style="flex:1" placeholder="Swarms start from the CLI: darkhorse swarm run \"<goal>\"" />
+          <button id="swarmRunBtn" class="btn btn-primary">Copy CLI Command</button>
         </div>
       </div>
 
@@ -856,6 +856,7 @@
         <div class="card-header">
           <h2 class="card-title">Session Task DAG</h2>
         </div>
+        <p class="goal-sub">Controlled runs are started from the CLI: darkhorse control run &lt;session-id&gt;. This view updates live from harness events.</p>
         <div id="hierarchyDag"></div>
       </div>
     </section>
@@ -1560,19 +1561,14 @@
       });
 
       // RPC actions
-      document.getElementById("swarmRunBtn").addEventListener("click", async () => {
+      document.getElementById("swarmRunBtn").addEventListener("click", () => {
         const input = document.getElementById("swarmObjectiveInput");
-        const objective = input.value.trim();
-        if (!objective) return;
-        const threadId = state.selectedThreadId || "default";
-        try {
-          await rpcCall("swarm/run", { thread_id: threadId, objective });
-          input.value = "";
-          showToast("Swarm run started");
-          requestSnapshot();
-        } catch (err) {
-          showToast(err.message, true);
+        const goal = input.value.trim() || "<goal>";
+        const command = `darkhorse swarm run "${goal.replace(/"/g, '\\"')}"`;
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(command).catch(() => {});
         }
+        showToast("agent-harness does not serve swarm/run; run: " + command);
       });
 
       document.getElementById("newThreadBtn").addEventListener("click", async () => {

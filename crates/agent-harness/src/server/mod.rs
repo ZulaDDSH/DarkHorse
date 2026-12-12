@@ -1,7 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use agent_protocol::methods::names;
 use agent_protocol::{
     ApprovalRespondParams, ApprovalRespondResult, ConnectorStatusParams, ConnectorStatusResult,
     ControlStatusParams, HierarchySnapshotParams, JsonRpcError, JsonRpcNotification,
@@ -12,6 +11,7 @@ use agent_protocol::{
     ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult,
     TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams, TurnStartResult,
 };
+use agent_protocol::{error_codes, methods::names};
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
@@ -230,6 +230,18 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                 Err(err) => JsonRpcResponse::err(Some(id), err),
             },
         },
+        names::SWARM_RUN => JsonRpcResponse::err(
+            Some(id),
+            JsonRpcError::with_data(
+                error_codes::METHOD_NOT_FOUND,
+                "swarm/run is not served by agent-harness; run `darkhorse swarm run <goal>` and the Studio streams its progress",
+                json!({
+                    "method": names::SWARM_RUN,
+                    "supported": false,
+                    "cli": "darkhorse swarm run <goal>",
+                }),
+            ),
+        ),
         other => JsonRpcResponse::err(Some(id), JsonRpcError::method_not_found(other)),
     }
 }

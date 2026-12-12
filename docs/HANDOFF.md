@@ -64,12 +64,17 @@ cargo run -p agent-desktop -- --harness-url ws://127.0.0.1:7878/ws --open
    Clippy lint (`assert_is_empty`) in `crates/agent-desktop/tests/studio/integration.rs`.
    That assertion is fixed in this working tree; the fix still needs to reach the PR branch
    (commit/push), and merging PR #10 into `main` needs Nomad's explicit go-ahead.
-2. **Control over RPC** — `MasterController` runs through the CLI. The harness intentionally
-   does not depend on `agent-control` (strict crate DAG), so `control/run` is not exposed as
-   a harness RPC; the desktop shows hierarchy/DAG state but cannot start a controlled run.
-   If that is wanted, add a thin `agent-control`-aware app-server (or a `control/run` arm in
-   a new crate that depends on both) rather than widening the harness DAG.
-3. **`swarm/run` RPC** — still unimplemented in `agent-harness` dispatch (returns
-   `method-not-found`); the Studio Swarm button surfaces that error honestly.
-4. **Worktree mode** — implemented and unit-tested for naming; not covered by an end-to-end
-   gateway test yet (needs a disposable git repo fixture).
+2. **Control over RPC** — `MasterController` runs through the CLI (`darkhorse control run`). The
+   harness intentionally does not depend on `agent-control` (strict crate DAG), so `control/run`
+   is not a harness RPC: the Studio renders hierarchy/DAG state read-only and live, and starting
+   a controlled run stays a CLI action. Lifting that needs a controller host (an app-server crate
+   that depends on `agent-control`), not a wider harness DAG.
+3. **`swarm/run` capability boundary** — `agent-harness` does not depend on `agent-swarm`, so the
+   RPC is answered with an explicit JSON-RPC `-32601` error carrying
+   `{ supported: false, cli: "darkhorse swarm run <goal>" }`; the Studio's Swarm row copies that
+   command instead of firing a request that cannot succeed, and still streams `swarm/progress`
+   events from CLI-started runs.
+4. **Worktree mode** — end-to-end covered by `crates/agent-control/tests/worktree/` against a real
+   throwaway git repository: worktree creation and edit isolation, commit, merge after a passing
+   gate, worktree removal, plus the failing-gate case where the target branch stays clean and
+   unmoved.

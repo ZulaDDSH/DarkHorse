@@ -305,6 +305,33 @@ async fn harness_ws_and_studio_bridge_stream_turns_approvals_and_hierarchy() {
         "toggling an unknown MCP server must be an explicit error"
     );
 
+    let swarm = desktop
+        .forward_request(request(
+            "m-3",
+            names::SWARM_RUN,
+            &json!({ "thread_id": "default", "objective": "demo" }),
+        ))
+        .await
+        .expect("swarm/run");
+    let capability = swarm.error.expect("capability error");
+    assert_eq!(
+        capability.code,
+        agent_protocol::error_codes::METHOD_NOT_FOUND
+    );
+    assert!(
+        capability.message.contains("darkhorse swarm run"),
+        "capability error must name the CLI entry point: {}",
+        capability.message
+    );
+    assert_eq!(
+        capability
+            .data
+            .as_ref()
+            .and_then(|data| data.get("supported"))
+            .and_then(serde_json::Value::as_bool),
+        Some(false)
+    );
+
     let _ = shutdown_tx.send(true);
     server_handle.abort();
 }
