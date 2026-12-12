@@ -14,25 +14,19 @@ pub const MAX_ITEMS_PER_THREAD: usize = 500;
 
 pub const MAX_DIFF_ENTRIES: usize = 200;
 
-pub const MAX_CLIENT_WS_BYTES: usize = 1024 * 1024;
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopConfig {
-    pub host: String,
-    pub port: u16,
     pub harness_url: String,
     pub workspace: Option<PathBuf>,
-    pub open_browser: bool,
+    pub spawn_harness: bool,
 }
 
 impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
-            host: "127.0.0.1".to_owned(),
-            port: 7879,
             harness_url: "ws://127.0.0.1:7878/ws".to_owned(),
             workspace: None,
-            open_browser: false,
+            spawn_harness: false,
         }
     }
 }
@@ -175,7 +169,6 @@ pub struct HealthResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     pub uptime_secs: u64,
-    pub connected_clients: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

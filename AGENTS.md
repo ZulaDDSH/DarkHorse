@@ -11,7 +11,7 @@ This repository is a Cargo workspace (edition 2024, MSRV 1.85) with eight crates
 - `crates/agent-swarm`: Bounded multi-agent coordination (Explorer -> Implementer -> Verifier) with strict policy narrowing and budget enforcement.
 - `crates/agent-control`: `MasterController`, the single orchestration authority for a session (task DAG planning, bounded worker dispatch, verification gate, worktree merge).
 - `crates/agent-cli`: Command-line interface (`darkhorse`) wiring core, tools, harness, swarm, and control.
-- `crates/agent-desktop`: Thin desktop studio UI host (`darkhorse-desktop`) communicating with `agent-harness` over WebSocket.
+- `crates/agent-desktop`: Thin **Tauri v2** desktop studio (`darkhorse-desktop`) with React + Tailwind frontend under `crates/agent-desktop/frontend/`, communicating with `agent-harness` over WebSocket.
 
 ## Coding Standards
 
@@ -43,7 +43,7 @@ Dependencies must form a strict acyclic DAG with zero cycles:
 - `agent-swarm` -> `agent-harness`, `agent-core`, `agent-protocol`
 - `agent-control` -> `agent-swarm`, `agent-harness`, `agent-core`, `agent-protocol`
 - `agent-cli` -> `agent-control`, `agent-swarm`, `agent-harness`, `agent-tools`, `agent-core`, `agent-protocol`
-- `agent-desktop` -> `agent-protocol` *(thin frontend only: zero business logic, sandboxing, or LLM provider calls)*
+- `agent-desktop` -> `agent-protocol` + Tauri v2/async crates (`tauri`, `tokio`, `tokio-tungstenite`) with React + Tailwind frontend under `crates/agent-desktop/frontend/` *(thin frontend only: zero business logic, sandboxing, or LLM provider calls)*
 
 Module hygiene:
 - Never create catch-all `utils.rs`, `helpers.rs`, or `common.rs` dumping grounds.
@@ -67,3 +67,7 @@ Module hygiene:
   - `MasterController` is the single orchestration authority for a `Session`.
   - All user prompts enter through `MasterController`, which plans typed Task DAGs, dispatches bounded worker threads, runs verification gates, and routes all sandbox/permission escalations through `agent-protocol` (`PolicyEngine` + `ApprovalBroker`).
   - Workers must never spawn unbounded sub-workers or mutate the primary workspace directly outside their assigned git worktrees/scopes.
+
+### 5. UI Layout Rule — Full-Width Board & Workspace Views
+
+- All board, graph, diff, approval, and connector/MCP views in `agent-desktop` must use the full available viewport width (`w-full`) with responsive multi-column grids rather than constraining content into a narrow centered middle column (`max-w-3xl` / `max-w-4xl mx-auto`).

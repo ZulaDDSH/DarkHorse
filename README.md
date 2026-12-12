@@ -7,7 +7,7 @@
 - **Repo, Shell & MCP Tools (`agent-tools`)** — workspace-confined file read/write/edit, `.gitignore`-aware glob & regex search, git status/diff/worktree helpers, bounded shell execution, and an MCP client/manager supporting both `stdio` and Streamable HTTP transports.
 - **Bounded Multi-Agent Swarm (`agent-swarm`)** — parallel read-only `Explorer` scouts (`JoinSet` + `Semaphore`) feeding a single write-gated `Implementer` and optional `Verifier`, strictly narrowing parent sandbox policies and enforcing step, token, concurrency, and timeout budgets.
 - **Hierarchy & Master Control (`agent-control`)** — a `Project -> Session -> Thread` state model with typed `TaskDag` planning, a single `MasterController` orchestration authority per session, isolated git worktree workers, and a verification gate (`cargo fmt`/`clippy`/`test`) before changes merge back.
-- **Desktop Studio & Swarm Board (`agent-desktop`)** — an embedded dark-mode studio UI (`darkhorse-desktop`) connected to `agent-harness` over WebSocket with live Overview, Swarm Board, Members, Dependency Graph, Chat & Threads, Diffs, Approvals, and Connectors & MCP tabs.
+- **Native Desktop Studio (`agent-desktop`)** — an `eframe`/`egui` desktop window (`darkhorse-studio`) connected to `agent-harness` over WebSocket: flat matte dark UI, `Project → Session → Thread` tree, streaming chat with collapsible tool envelopes, approval queue/modal, read-only Task DAG plus session budget, and connector/MCP status.
 
 Track roadmap progress on the [DarkHorse Roadmap Kanban Board](https://github.com/orgs/ZulaDDSH/projects/1).
 
@@ -24,7 +24,7 @@ Track roadmap progress on the [DarkHorse Roadmap Kanban Board](https://github.co
 | `crates/agent-swarm` | `SwarmCoordinator`, `derive_child_policy`, bounded parallel `Explorer` -> `Implementer` -> `Verifier` execution, and live `SwarmProgress` reporting. |
 | `crates/agent-control` | `MasterController` (typed `TaskDag` planning, bounded worker dispatch, approval escalation, verification gate, worktree merge), `HeuristicPlanner`, `VerificationGate`, and `WorktreeManager`. |
 | `crates/agent-cli` | `darkhorse` CLI binary (`run`, `chat`, `serve`, `auth`, `mcp`, `swarm`, `threads`, `project`, `session`, `thread`, `control`). |
-| `crates/agent-desktop` | `darkhorse-desktop` studio server + embedded dark-mode web UI (Overview, Board, Members, Graph, Hierarchy, Chat & Threads, Diffs, Approvals, Connectors & MCP) bridging to `agent-harness`. |
+| `crates/agent-desktop` | `darkhorse-desktop` native `eframe`/`egui` client (no HTTP server, no browser assets): hierarchy sidebar, streaming chat + tool envelopes, approval queue/modal, read-only Task DAG + session budget, connector/MCP status — all driven by the bridge to `agent-harness`. |
 
 ## Engineering Standards
 
@@ -136,7 +136,7 @@ cargo run -p agent-cli -- thread list <session-id>
 add `--use-worktrees` to isolate coder workers in git worktrees that are only merged
 back after the `cargo fmt`/`cargo clippy`/`cargo test` gate passes.
 
-### Run the App-Server & Desktop Studio UI
+### Run the App-Server & Native Desktop Studio
 
 Start the bidirectional JSON-RPC 2.0 WebSocket harness server in one terminal:
 
@@ -144,11 +144,51 @@ Start the bidirectional JSON-RPC 2.0 WebSocket harness server in one terminal:
 cargo run -p agent-cli -- serve --ws 127.0.0.1:7878 --workspace .
 ```
 
-Start the DarkHorse Desktop Studio UI in a second terminal and open it in your browser:
+Open the native DarkHorse window in a second terminal (it reconnects automatically):
 
 ```bash
-cargo run -p agent-desktop -- --harness-url ws://127.0.0.1:7878/ws --open
+cargo run -p agent-desktop -- --harness-url ws://127.0.0.1:7878/ws
 ```
+
+Pass `--spawn-harness` to let the window start a local `darkhorse serve` child process itself
+(`--workspace <dir>` selects the workspace it serves).
+
+---
+
+## Install & Launch
+
+`scripts/install.sh` builds the release binaries and installs them into `${PREFIX:-$HOME/.local/bin}`.
+
+```bash
+# Default prefix (~/.local/bin)
+scripts/install.sh
+
+# Custom prefix
+scripts/install.sh --prefix /usr/local/bin
+
+# Launch the native window (harness must be running, or add --spawn-harness)
+darkhorse-studio --harness-url ws://127.0.0.1:7878/ws
+```
+
+On Linux the installer also writes `~/.local/share/applications/darkhorse.desktop`, so DarkHorse
+launches straight from the application menu. `scripts/uninstall.sh [--prefix <dir>]` removes the
+binaries and the launcher.
+
+### Linux build dependencies
+
+The native window needs X11/Wayland, xkbcommon, and OpenGL development packages:
+
+```bash
+# Debian / Ubuntu
+sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+# Fedora
+sudo dnf install -y gcc pkgconf-pkg-config libX11-devel libxkbcommon-devel wayland-devel mesa-libGL-devel
+# Arch
+sudo pacman -S --needed base-devel pkgconf libx11 libxkbcommon wayland mesa
+```
+
+`scripts/install.sh` checks these with `pkg-config` and fails fast with the list above when one is
+missing.
 
 ---
 

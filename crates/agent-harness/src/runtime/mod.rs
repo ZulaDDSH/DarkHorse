@@ -1,3 +1,5 @@
+mod connectors;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -223,16 +225,19 @@ impl HarnessRuntime {
         name: &str,
         enabled: bool,
     ) -> Result<McpServerConfig, HarnessError> {
-        let mut guard = self
-            .mcp_servers
-            .lock()
-            .map_err(|_| HarnessError::InvalidState("mcp_servers lock poisoned".to_owned()))?;
-        let srv = guard
-            .iter_mut()
-            .find(|s| s.name == name)
-            .ok_or_else(|| HarnessError::InvalidState(format!("unknown MCP server `{name}`")))?;
-        srv.enabled = enabled;
-        Ok(srv.clone())
+        let (toggled, all) = {
+            let mut guard = self
+                .mcp_servers
+                .lock()
+                .map_err(|_| HarnessError::InvalidState("mcp_servers lock poisoned".to_owned()))?;
+            let srv = guard.iter_mut().find(|s| s.name == name).ok_or_else(|| {
+                HarnessError::InvalidState(format!("unknown MCP server `{name}`"))
+            })?;
+            srv.enabled = enabled;
+            (srv.clone(), guard.clone())
+        };
+        self.persist_mcp_servers(&all)?;
+        Ok(toggled)
     }
 
     pub async fn execute_tool_with_policy(

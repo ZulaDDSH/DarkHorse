@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::approval::ApprovalDecision;
-use crate::connectors::{ConnectorStatus, McpServerConfig, ProviderKind};
+use crate::connectors::{AuthMode, ConnectorStatus, McpServerConfig, ProviderKind};
 use crate::hierarchy::{Project, Session, SessionStatus, TaskDag};
 use crate::ids::{ApprovalId, ProjectId, SessionId, SubAgentId, ThreadId, TurnId};
 
@@ -14,7 +14,12 @@ pub mod names {
     pub const TURN_CANCEL: &str = "turn/cancel";
     pub const APPROVAL_RESPOND: &str = "approval/respond";
     pub const CONNECTOR_STATUS: &str = "connector/status";
+    pub const CONNECTOR_CONFIGURE: &str = "connector/configure";
+    pub const CONNECTOR_LOGOUT: &str = "connector/logout";
+    pub const CONNECTOR_OAUTH_START: &str = "connector/oauth_start";
     pub const MCP_LIST: &str = "mcp/list";
+    pub const MCP_ADD: &str = "mcp/add";
+    pub const MCP_REMOVE: &str = "mcp/remove";
     pub const MCP_TOGGLE: &str = "mcp/toggle";
     pub const SWARM_RUN: &str = "swarm/run";
     pub const HARNESS_EVENT: &str = "harness/event";
@@ -128,6 +133,52 @@ pub struct ConnectorStatusResult {
     pub connectors: Vec<ConnectorStatus>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorConfigureParams {
+    pub provider: ProviderKind,
+    pub auth_mode: AuthMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_binary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorConfigureResult {
+    pub status: ConnectorStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorLogoutParams {
+    pub provider: ProviderKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorLogoutResult {
+    pub status: ConnectorStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorOAuthStartParams {
+    pub provider: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorOAuthStartResult {
+    pub auth_url: String,
+    pub state: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpListParams {
     #[serde(default)]
@@ -136,6 +187,26 @@ pub struct McpListParams {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpListResult {
+    pub servers: Vec<McpServerConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAddParams {
+    pub config: McpServerConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAddResult {
+    pub servers: Vec<McpServerConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpRemoveParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpRemoveResult {
     pub servers: Vec<McpServerConfig>,
 }
 
