@@ -328,6 +328,27 @@ impl DesktopApp {
         }
     }
 
+    pub async fn forward_typed<P, R>(&self, method: &str, params: &P) -> Result<R, DesktopError>
+    where
+        P: serde::Serialize + Sync,
+        R: serde::de::DeserializeOwned,
+    {
+        let request =
+            JsonRpcRequest::typed(RequestId::new(self.next_request_id()), method, params)?;
+        let response = self.forward_request(request).await?;
+        if let Some(error) = response.error {
+            return Err(DesktopError::Rpc {
+                method: method.to_owned(),
+                message: error.message,
+            });
+        }
+        let value = response.result.ok_or_else(|| DesktopError::Rpc {
+            method: method.to_owned(),
+            message: "agent-harness returned an empty result payload".to_owned(),
+        })?;
+        serde_json::from_value(value).map_err(DesktopError::from)
+    }
+
     pub fn spawn_upstream_bridge(&self, mut shutdown_rx: watch::Receiver<bool>) {
         if self.config.is_embedded() {
             let _ = self.boot_embedded_harness(self.config.workspace.as_deref());
@@ -548,31 +569,6 @@ impl DesktopApp {
         threads.and(connectors).and(servers).and(hierarchy)?;
         self.broadcast_status().await;
         Ok(())
-    }
-
-    pub async fn forward_typed<P, R>(
-        &self,
-        method: &'static str,
-        params: &P,
-    ) -> Result<R, DesktopError>
-    where
-        P: serde::Serialize,
-        R: serde::de::DeserializeOwned,
-    {
-        let request = JsonRpcRequest::typed(
-            RequestId::new(self.metrics.next_internal_id()),
-            method,
-            params,
-        )?;
-        let response = self.forward_request(request).await?;
-        if let Some(error) = response.error {
-            return Err(DesktopError::Rpc {
-                method: method.to_owned(),
-                message: error.message,
-            });
-        }
-        let value = response.result.unwrap_or(serde_json::Value::Null);
-        serde_json::from_value(value).map_err(DesktopError::from)
     }
 
     async fn request_typed<P: serde::Serialize>(

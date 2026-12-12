@@ -2,6 +2,7 @@ mod checkpoint;
 mod connectors;
 mod fork_model;
 mod memory;
+mod plugins;
 mod recovery;
 
 pub use fork_model::ThreadModelState;
@@ -13,8 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use agent_core::{
     AuthResolver, ChatMessage, CheckpointStore, CompletionRequest, ContextCompactor,
-    JsonlSessionStore, LlmProvider, MemoryStore, SessionRecord, SkillLoader, StreamEvent,
-    ToolCallRequest, ToolContext, ToolRegistry, truncate_head_tail,
+    JsonlSessionStore, LlmProvider, MemoryStore, PluginStore, SessionRecord, SkillLoader,
+    StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, truncate_head_tail,
 };
 use agent_protocol::{
     ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent, ItemId,
@@ -67,6 +68,7 @@ pub struct HarnessRuntime {
     active_turns: Mutex<HashMap<TurnId, (ThreadId, watch::Sender<bool>)>>,
     thread_models: Mutex<HashMap<ThreadId, ThreadModelState>>,
     hierarchy: Option<Arc<HierarchyService>>,
+    plugins: PluginStore,
     event_tx: broadcast::Sender<HarnessEvent>,
     config: HarnessConfig,
 }
@@ -108,6 +110,7 @@ impl HarnessRuntime {
             active_turns: Mutex::new(HashMap::new()),
             thread_models: Mutex::new(HashMap::new()),
             hierarchy: None,
+            plugins: PluginStore::default_home(),
             event_tx,
             config,
         }
@@ -590,11 +593,21 @@ impl HarnessRuntime {
 
         let rules = SkillLoader::load_workspace_rules(&self.config.workspace_dir)?;
         let pinned_memory = self.pinned_memory_prefix_for_thread(thread_id);
-        let system_prompt = match (rules.is_empty(), pinned_memory) {
-            (true, None) => None,
-            (false, None) => Some(rules.combined()),
-            (true, Some(pinned)) => Some(pinned),
-            (false, Some(pinned)) => Some(format!("{pinned}\n\n{}", rules.combined())),
+        let plugin_prefix = self.render_enabled_skill_pack_prefix()?;
+        let mut sections: Vec<String> = Vec::new();
+        if let Some(pinned) = pinned_memory {
+            sections.push(pinned);
+        }
+        if !rules.is_empty() {
+            sections.push(rules.combined());
+        }
+        if let Some(prefix) = plugin_prefix {
+            sections.push(prefix);
+        }
+        let system_prompt = if sections.is_empty() {
+            None
+        } else {
+            Some(sections.join("\n\n---\n\n"))
         };
 
         let tool_specs = self.tools.list_specs();

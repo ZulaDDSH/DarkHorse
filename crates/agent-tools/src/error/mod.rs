@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use agent_core::CoreError;
+use agent_core::{CoreError, PluginError};
 use agent_protocol::ProtocolError;
 use thiserror::Error;
 
@@ -21,6 +21,9 @@ pub enum ToolsError {
 
     #[error("core error: {0}")]
     Core(#[from] CoreError),
+
+    #[error("plugin error: {0}")]
+    Plugin(#[from] PluginError),
 
     #[error("invalid tool input: {0}")]
     InvalidInput(String),

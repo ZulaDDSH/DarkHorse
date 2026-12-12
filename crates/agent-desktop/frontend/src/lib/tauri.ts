@@ -11,6 +11,13 @@ import type {
   MemoryEntry,
   MemoryScope,
   MemorySearchHit,
+  PluginInstallResult,
+  PluginKind,
+  PluginListAvailableResult,
+  PluginListInstalledResult,
+  PluginRegistrySyncResult,
+  PluginSetEnabledResult,
+  PluginUninstallResult,
   StudioSnapshot,
   ThreadInfo,
   ThreadRewindResult,
@@ -523,4 +530,59 @@ export async function memoryPin(
   if (res && typeof res === "object" && "error" in res && res.error) {
     throw new Error(res.error.message || `RPC error (${res.error.code})`);
   }
+}
+
+function assertTauriForPlugin(command: string): void {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      `Harness Offline / Disconnected: cannot execute "${command}" in browser preview mode.`,
+    );
+  }
+}
+
+export async function pluginRegistrySync(
+  registryUrl?: string | null,
+): Promise<PluginRegistrySyncResult> {
+  assertTauriForPlugin("plugin/registry_sync");
+  return invoke<PluginRegistrySyncResult>("plugin_registry_sync", {
+    registryUrl: registryUrl?.trim() ? registryUrl.trim() : null,
+  });
+}
+
+export async function pluginListAvailable(
+  kind?: PluginKind | null,
+  query?: string | null,
+): Promise<PluginListAvailableResult> {
+  assertTauriForPlugin("plugin/list_available");
+  return invoke<PluginListAvailableResult>("plugin_list_available", {
+    kind: kind ?? null,
+    query: query?.trim() ? query.trim() : null,
+  });
+}
+
+export async function pluginListInstalled(
+  includeDisabled = true,
+): Promise<PluginListInstalledResult> {
+  assertTauriForPlugin("plugin/list_installed");
+  return invoke<PluginListInstalledResult>("plugin_list_installed", {
+    includeDisabled,
+  });
+}
+
+export async function pluginInstall(pluginId: string): Promise<PluginInstallResult> {
+  assertTauriForPlugin("plugin/install");
+  return invoke<PluginInstallResult>("plugin_install", { pluginId });
+}
+
+export async function pluginUninstall(pluginId: string): Promise<PluginUninstallResult> {
+  assertTauriForPlugin("plugin/uninstall");
+  return invoke<PluginUninstallResult>("plugin_uninstall", { pluginId });
+}
+
+export async function pluginSetEnabled(
+  pluginId: string,
+  enabled: boolean,
+): Promise<PluginSetEnabledResult> {
+  assertTauriForPlugin("plugin/set_enabled");
+  return invoke<PluginSetEnabledResult>("plugin_set_enabled", { pluginId, enabled });
 }

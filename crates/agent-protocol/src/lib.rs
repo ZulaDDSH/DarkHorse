@@ -9,6 +9,7 @@ pub mod events;
 pub mod hierarchy;
 pub mod ids;
 pub mod memory;
+pub mod plugins;
 pub mod recovery;
 pub mod rpc;
 
@@ -26,6 +27,10 @@ pub use ids::{
     ApprovalId, ItemId, ProjectId, RequestId, SessionId, SubAgentId, TaskNodeId, ThreadId, TurnId,
 };
 pub use memory::{MemoryEntry, MemoryScope, MemorySearchHit};
+pub use plugins::{
+    InstalledPluginInfo, McpBundleSpec, PLUGIN_SCHEMA_VERSION_V1, PluginCapabilities, PluginKind,
+    PluginManifest, PluginMcpTransport, RegistryPluginEntry, SkillPackSpec,
+};
 pub use recovery::{
     FrameStatus, InterruptedToolInfo, SessionRecoverySummary, ThreadRecoveryState,
     ThreadRecoverySummary,
@@ -40,13 +45,16 @@ pub use rpc::methods::{
     McpRemoveParams, McpRemoveResult, McpToggleParams, McpToggleResult, MemoryDeleteParams,
     MemoryDeleteResult, MemoryListParams, MemoryListResult, MemoryPinParams, MemoryPinResult,
     MemorySaveParams, MemorySaveResult, MemorySearchParams, MemorySearchResult,
-    ProjectCreateParams, ProjectCreateResult, ProjectListParams, ProjectListResult, ProjectView,
-    SessionCreateParams, SessionCreateResult, SessionListParams, SessionListResult, SessionView,
-    SwarmRunParams, SwarmRunResult, ThreadCreateParams, ThreadCreateResult, ThreadForkParams,
-    ThreadForkResult, ThreadInfoParams, ThreadInfoResult, ThreadListParams, ThreadListResult,
-    ThreadResumeParams, ThreadResumeResult, ThreadRewindParams, ThreadRewindResult,
-    ThreadSetModelParams, ThreadSetModelResult, ThreadSummary, TurnCancelParams, TurnCancelResult,
-    TurnStartParams, TurnStartResult,
+    PluginInstallParams, PluginInstallResult, PluginListAvailableParams, PluginListAvailableResult,
+    PluginListInstalledParams, PluginListInstalledResult, PluginRegistrySyncParams,
+    PluginRegistrySyncResult, PluginSetEnabledParams, PluginSetEnabledResult,
+    PluginUninstallParams, PluginUninstallResult, ProjectCreateParams, ProjectCreateResult,
+    ProjectListParams, ProjectListResult, ProjectView, SessionCreateParams, SessionCreateResult,
+    SessionListParams, SessionListResult, SessionView, SwarmRunParams, SwarmRunResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadForkParams, ThreadForkResult, ThreadInfoParams,
+    ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult,
+    ThreadRewindParams, ThreadRewindResult, ThreadSetModelParams, ThreadSetModelResult,
+    ThreadSummary, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
 };
 pub use rpc::{
     JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,

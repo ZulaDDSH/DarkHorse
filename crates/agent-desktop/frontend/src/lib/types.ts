@@ -8,7 +8,8 @@ export type StudioViewId =
   | "connectors"
   | "settings"
   | "memory"
-  | "browser";
+  | "browser"
+  | "plugins";
 
 export type FrameStatus =
   | "completed"
@@ -77,6 +78,7 @@ export interface BrowserViewportBounds {
   width: number;
   height: number;
 }
+
 
 export interface DesktopConfig {
   harness_url: string;
@@ -444,4 +446,86 @@ export interface JsonRpcResponse {
   id?: string | null;
   result?: unknown;
   error?: JsonRpcError | null;
+}
+
+export type PluginKind = "skill_pack" | "mcp_bundle" | "wasm_tool";
+
+export type PluginMcpTransport = "stdio" | "http";
+
+export interface PluginCapabilities {
+  fs_read: string[];
+  fs_write: string[];
+  network_hosts: string[];
+  shell: boolean;
+  env_vars: string[];
+}
+
+export interface SkillPackSpec {
+  instructions: string[];
+  templates: string[];
+}
+
+export interface McpBundleSpec {
+  command: string;
+  args: string[];
+  transport: PluginMcpTransport;
+}
+
+export interface PluginManifest {
+  schema_version: number;
+  id: string;
+  name: string;
+  version: string;
+  kind: PluginKind;
+  description: string;
+  author: string;
+  license: string;
+  homepage?: string | null;
+  min_darkhorse_version: string;
+  tags: string[];
+  capabilities: PluginCapabilities;
+  skill_pack?: SkillPackSpec | null;
+  mcp_bundle?: McpBundleSpec | null;
+}
+
+export interface RegistryPluginEntry {
+  manifest: PluginManifest;
+  relative_path: string;
+  installed: boolean;
+  enabled: boolean;
+}
+
+export interface InstalledPluginInfo {
+  manifest: PluginManifest;
+  enabled: boolean;
+  install_dir: string;
+  installed_at: string;
+  source_registry?: string | null;
+}
+
+export interface PluginRegistrySyncResult {
+  registry_url: string;
+  plugin_count: number;
+  synced_at: string;
+}
+
+export interface PluginListAvailableResult {
+  plugins: RegistryPluginEntry[];
+}
+
+export interface PluginListInstalledResult {
+  plugins: InstalledPluginInfo[];
+}
+
+export interface PluginInstallResult {
+  plugin: InstalledPluginInfo;
+}
+
+export interface PluginUninstallResult {
+  plugin_id: string;
+  removed: boolean;
+}
+
+export interface PluginSetEnabledResult {
+  plugin: InstalledPluginInfo;
 }
