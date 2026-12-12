@@ -60,10 +60,10 @@ cargo run -p agent-desktop -- --harness-url ws://127.0.0.1:7878/ws --open
 
 ## 4. Open Items / Next Session
 
-1. **PR #10 (branch `feat/darkhorse-runtime-v1`)** — GitHub Actions failed only on a newer
-   Clippy lint (`assert_is_empty`) in `crates/agent-desktop/tests/studio/integration.rs`.
-   That assertion is fixed in this working tree; the fix still needs to reach the PR branch
-   (commit/push), and merging PR #10 into `main` needs Nomad's explicit go-ahead.
+1. **PR #10 vs PR #11** — PR #10 (`feat/darkhorse-runtime-v1` -> `main`) is still red: its branch
+   predates the `assert_is_empty` fix. PR #11 (`feat/hierarchy-agent-control` -> `main`) contains
+   every PR #10 commit plus the hierarchy/control work and passes CI, so merging #11 lands the whole
+   runtime and makes #10 redundant. Merging either one needs Nomad's explicit go-ahead.
 2. **Control over RPC** — `MasterController` runs through the CLI (`darkhorse control run`). The
    harness intentionally does not depend on `agent-control` (strict crate DAG), so `control/run`
    is not a harness RPC: the Studio renders hierarchy/DAG state read-only and live, and starting
