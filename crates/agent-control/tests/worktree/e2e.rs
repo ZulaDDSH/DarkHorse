@@ -210,6 +210,48 @@ async fn failing_gate_blocks_worktree_merge_and_keeps_target_clean() {
 }
 
 #[tokio::test]
+async fn worktree_creation_failure_never_touches_primary_workspace() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+
+    let blocked = temp.path().join("blocked");
+    fs::write(&blocked, "not a directory").expect("blocker file");
+
+    let mut config = ControlConfig::new("mock-v1", &repo).with_worktrees();
+    config.worktree_root = blocked.join("worktrees");
+    config.gate = VerificationGate::default();
+
+    let controller = build(&temp, &repo, config);
+    let project = controller
+        .ensure_project("fixture", &repo)
+        .expect("project");
+    let session = controller
+        .create_session(&project.id, "blocked worktree")
+        .expect("session");
+
+    let outcome = controller
+        .run(session, Some("refactor crates/agent-core"), None)
+        .await
+        .expect("run");
+
+    assert_eq!(outcome.status, SessionStatus::Failed);
+    assert!(
+        outcome
+            .task_dag
+            .nodes
+            .iter()
+            .any(|node| node.status == TaskStatus::Failed),
+        "a worktree that cannot be created must fail its task"
+    );
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git(&repo, &["rev-list", "--count", "--merges", "HEAD"]),
+        "0"
+    );
+}
+
+#[tokio::test]
 async fn worker_edits_stay_isolated_until_merge() {
     let temp = TempDir::new().expect("tempdir");
     let repo = temp.path().join("repo");

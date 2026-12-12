@@ -1,6 +1,6 @@
 use agent_core::CoreError;
 use agent_harness::HarnessError;
-use agent_protocol::{HierarchyError, ProjectId, SessionId, TaskNodeId};
+use agent_protocol::{HierarchyError, ProjectId, SessionId};
 use agent_swarm::SwarmError;
 use thiserror::Error;
 
@@ -31,20 +31,8 @@ pub enum ControlError {
     #[error("session `{0}` not found")]
     SessionNotFound(SessionId),
 
-    #[error("task `{0}` not found in session plan")]
-    TaskNotFound(TaskNodeId),
-
     #[error("session `{0}` has no executable plan")]
     EmptyPlan(SessionId),
-
-    #[error("session budget exhausted ({kind})")]
-    BudgetExhausted { kind: &'static str },
-
-    #[error("verification gate failed: {failed} check(s) failed")]
-    VerificationFailed { failed: usize },
-
-    #[error("worker `{task}` failed: {reason}")]
-    WorkerFailed { task: TaskNodeId, reason: String },
 
     #[error("git operation `{operation}` failed in `{cwd}`: {message}")]
     Git {

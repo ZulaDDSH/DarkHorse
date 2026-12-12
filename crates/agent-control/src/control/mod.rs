@@ -321,7 +321,9 @@ impl MasterController {
                             session.add_worker_mapping(mapping);
                         }
                         Err(err) => {
-                            warn!(task = %node.id, error = %err, "worktree creation failed; using workspace scope");
+                            warn!(task = %node.id, error = %err, "worktree creation failed; failing the task instead of falling back to the primary workspace");
+                            session.task_dag.set_status(&node.id, TaskStatus::Failed);
+                            continue;
                         }
                     }
                 }
@@ -461,7 +463,9 @@ impl MasterController {
                     cwd: mapping.path.clone(),
                     message: err.to_string(),
                 })?;
-            let _ = manager.remove(&mapping).await;
+            if let Err(err) = manager.remove(&mapping).await {
+                warn!(worktree = %mapping.path, error = %err, "failed to remove merged worktree");
+            }
         }
         Ok(())
     }
