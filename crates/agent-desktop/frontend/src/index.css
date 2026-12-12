@@ -8,15 +8,15 @@
   #root {
     height: 100%;
     margin: 0;
-    background-color: #0b0c10;
-    color: #e8eaf0;
+    background-color: #141518;
+    color: #eceef2;
     font-size: 14px;
-    line-height: 1.5;
+    line-height: 1.45;
   }
 
   * {
     scrollbar-width: thin;
-    scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+    scrollbar-color: #2d313a transparent;
   }
 
   *::-webkit-scrollbar {
@@ -29,22 +29,22 @@
   }
 
   *::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.12);
+    background: #2d313a;
     border-radius: 999px;
   }
 
   *::-webkit-scrollbar-thumb:hover {
-    background: rgba(255, 255, 255, 0.22);
+    background: #3a404c;
   }
 }
 
 .studio-border {
-  border-color: rgba(255, 255, 255, 0.07);
+  border-color: #2d313a;
 }
 
 .studio-card {
-  background-color: #141720;
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  background-color: #202329;
+  border: 1px solid #2d313a;
   border-radius: 0.75rem;
 }
 
@@ -58,8 +58,8 @@
   width: 16px;
   height: 16px;
   border-radius: 999px;
-  border: 2px solid rgba(129, 140, 248, 0.25);
-  border-top-color: #818cf8;
+  border: 2px solid #2d313a;
+  border-top-color: #9aa2b1;
   animation: spinRing 0.9s linear infinite;
   flex-shrink: 0;
 }

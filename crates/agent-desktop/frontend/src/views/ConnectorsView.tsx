@@ -60,7 +60,7 @@ function providerName(provider: ProviderKind): string {
     case "open_ai":
       return "OpenAI";
     case "open_ai_compatible":
-      return "OpenAI-Compatible (DeepSeek / Local)";
+      return "OpenAI-Compatible";
     case "custom":
       return provider.name === "github" ? "GitHub" : provider.name || "Custom";
   }
@@ -82,7 +82,7 @@ function defaultCliBinary(provider: ProviderKind): string {
 function authModeLabel(mode: AuthMode): string {
   switch (mode) {
     case "o_auth":
-      return "OAuth 2.0 PKCE";
+      return "OAuth 2.0";
     case "api_key":
       return "API Key";
     case "cli":
@@ -240,20 +240,20 @@ export function ConnectorsView({
   };
 
   return (
-    <div className="h-full overflow-y-auto px-6 py-6">
+    <div className="h-full w-full overflow-y-auto px-6 py-6">
       <div className="w-full space-y-6">
         <section>
           <div className="mb-3 flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <KeyRound className="h-4 w-4 text-indigo-400" />
-              <h2 className="text-sm font-semibold text-white">Model &amp; Auth Connectors</h2>
+              <KeyRound className="h-4 w-4 text-[#9AA2B1]" />
+              <h2 className="text-[14px] font-semibold text-[#ECEEF2]">Model &amp; Auth Connectors</h2>
             </div>
             <button
               type="button"
               onClick={() => void onRefreshConnectors()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#141720] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1b1f2b]"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#202329] px-3 py-1.5 text-[13px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
             >
-              <RefreshCw className="h-3.5 w-3.5" /> Refresh Status
+              <RefreshCw className="h-3.5 w-3.5" /> Refresh
             </button>
           </div>
 
@@ -265,28 +265,28 @@ export function ConnectorsView({
               >
                 <div>
                   <div className="flex items-center justify-between gap-2">
-                    <strong className="text-sm font-semibold text-white">
+                    <strong className="text-[14px] font-semibold text-[#ECEEF2]">
                       {providerName(c.provider)}
                     </strong>
                     <span
-                      className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                      className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
                         c.connected
                           ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
-                          : "border-white/[0.08] bg-white/[0.04] text-slate-400"
+                          : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1]"
                       }`}
                     >
                       {c.connected ? "Connected" : "Not Connected"}
                     </span>
                   </div>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-400">
-                    <span className="rounded bg-indigo-500/15 px-2 py-0.5 font-medium text-indigo-300">
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[12px] text-[#9AA2B1]">
+                    <span className="rounded bg-[#262A32] px-2 py-0.5 font-medium text-[#ECEEF2]">
                       {authModeLabel(c.auth_mode)}
                     </span>
                     {c.account_label && <span>{c.account_label}</span>}
-                    {c.model && <span className="font-mono text-slate-300">{c.model}</span>}
+                    {c.model && <span className="font-mono text-[#ECEEF2]">{c.model}</span>}
                   </div>
                   {c.error && (
-                    <div className="mt-2 text-xs text-amber-300/90">{c.error}</div>
+                    <div className="mt-2 text-[12px] text-amber-300/90">{c.error}</div>
                   )}
                 </div>
 
@@ -299,15 +299,15 @@ export function ConnectorsView({
                       setAuthUrlInput("");
                       setTokenUrlInput("");
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-400"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3 py-1.5 text-[13px] font-semibold text-[#141518] transition hover:bg-white"
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
-                    Sign in with OAuth
+                    OAuth
                   </button>
                   <button
                     type="button"
                     onClick={() => openConfigModal(c.provider)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#1b1f2b] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#222738]"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 py-1.5 text-[13px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
                   >
                     <Terminal className="h-3.5 w-3.5" />
                     API Key / CLI
@@ -316,7 +316,7 @@ export function ConnectorsView({
                     <button
                       type="button"
                       onClick={() => void onLogoutConnector(c.provider)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/25"
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-[13px] font-medium text-rose-300 transition hover:bg-rose-500/25"
                     >
                       <LogOut className="h-3.5 w-3.5" />
                       Sign Out
@@ -331,8 +331,8 @@ export function ConnectorsView({
         <section>
           <div className="mb-3 flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <Server className="h-4 w-4 text-sky-400" />
-              <h2 className="text-sm font-semibold text-white">
+              <Server className="h-4 w-4 text-[#9AA2B1]" />
+              <h2 className="text-[14px] font-semibold text-[#ECEEF2]">
                 MCP Servers ({mcpServers.length})
               </h2>
             </div>
@@ -340,14 +340,14 @@ export function ConnectorsView({
               <button
                 type="button"
                 onClick={() => setAddMcpOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-400"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3 py-1.5 text-[13px] font-semibold text-[#141518] transition hover:bg-white"
               >
                 <Plus className="h-3.5 w-3.5" /> Add MCP Server
               </button>
               <button
                 type="button"
                 onClick={() => void onRefreshMcp()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#141720] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1b1f2b]"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#202329] px-3 py-1.5 text-[13px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
               >
                 <RefreshCw className="h-3.5 w-3.5" /> Refresh
               </button>
@@ -355,13 +355,11 @@ export function ConnectorsView({
           </div>
 
           {mcpServers.length === 0 ? (
-            <div className="studio-card p-8 text-center text-xs text-slate-500">
-              No MCP servers configured yet. Click{" "}
-              <strong className="text-slate-300">+ Add MCP Server</strong> to register a Stdio or
-              Streamable HTTP server.
+            <div className="studio-card p-8 text-center text-[13px] text-[#687080]">
+              No MCP servers configured yet.
             </div>
           ) : (
-            <div className="space-y-2.5">
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
               {mcpServers.map((srv) => {
                 const transportBadge =
                   srv.transport.transport === "stdio" ? "stdio" : "streamable-http";
@@ -376,12 +374,12 @@ export function ConnectorsView({
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <strong className="text-sm text-white">{srv.name}</strong>
-                        <span className="rounded bg-sky-500/15 px-2 py-0.5 font-mono text-[10.5px] text-sky-300">
+                        <strong className="text-[14px] text-[#ECEEF2]">{srv.name}</strong>
+                        <span className="rounded bg-[#262A32] px-2 py-0.5 font-mono text-[11px] text-[#9AA2B1]">
                           {transportBadge}
                         </span>
                       </div>
-                      <div className="mt-1 truncate font-mono text-xs text-slate-400">
+                      <div className="mt-1 truncate font-mono text-[12px] text-[#9AA2B1]">
                         {detail}
                       </div>
                     </div>
@@ -390,10 +388,10 @@ export function ConnectorsView({
                       <button
                         type="button"
                         onClick={() => void onToggleMcp(srv.name, !srv.enabled)}
-                        className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                        className={`rounded-lg border px-3 py-1.5 text-[13px] font-medium transition ${
                           srv.enabled
                             ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
-                            : "border-white/[0.1] bg-[#1b1f2b] text-slate-300 hover:bg-[#222738]"
+                            : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
                         }`}
                       >
                         {srv.enabled ? "Enabled" : "Disabled"}
@@ -417,35 +415,35 @@ export function ConnectorsView({
 
       {configTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
           onClick={() => setConfigTarget(null)}
         >
           <div
-            className="w-full max-w-md overflow-hidden rounded-xl border border-white/[0.1] bg-[#141720] shadow-2xl"
+            className="w-full max-w-md overflow-hidden rounded-xl border border-[#2D313A] bg-[#202329]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
-              <strong className="text-sm text-white">
+            <div className="flex items-center justify-between border-b border-[#2D313A] px-4 py-3">
+              <strong className="text-[14px] text-[#ECEEF2]">
                 Configure {providerName(configTarget)}
               </strong>
               <button
                 type="button"
                 onClick={() => setConfigTarget(null)}
-                className="rounded p-1 text-slate-400 hover:bg-white/[0.08] hover:text-white"
+                className="rounded p-1 text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
             <div className="p-4">
-              <div className="mb-4 flex gap-1 rounded-lg border border-white/[0.08] bg-[#0b0c10] p-1 text-xs">
+              <div className="mb-4 flex gap-1 rounded-lg border border-[#2D313A] bg-[#141518] p-1 text-[13px]">
                 <button
                   type="button"
                   onClick={() => setConfigTab("api_key")}
                   className={`flex-1 rounded-md py-1.5 font-medium transition ${
                     configTab === "api_key"
-                      ? "bg-indigo-500 text-white"
-                      : "text-slate-400 hover:text-white"
+                      ? "bg-[#262A32] text-[#ECEEF2]"
+                      : "text-[#9AA2B1] hover:text-[#ECEEF2]"
                   }`}
                 >
                   API Key
@@ -455,8 +453,8 @@ export function ConnectorsView({
                   onClick={() => setConfigTab("cli")}
                   className={`flex-1 rounded-md py-1.5 font-medium transition ${
                     configTab === "cli"
-                      ? "bg-indigo-500 text-white"
-                      : "text-slate-400 hover:text-white"
+                      ? "bg-[#262A32] text-[#ECEEF2]"
+                      : "text-[#9AA2B1] hover:text-[#ECEEF2]"
                   }`}
                 >
                   CLI Tool
@@ -464,55 +462,54 @@ export function ConnectorsView({
               </div>
 
               {configTab === "api_key" ? (
-                <div className="space-y-3 text-xs">
+                <div className="space-y-3 text-[13px]">
                   <div>
-                    <label className="mb-1 block text-slate-400">API Key</label>
+                    <label className="mb-1 block text-[#9AA2B1]">API Key</label>
                     <input
                       type="password"
                       value={apiKeyInput}
                       onChange={(e) => setApiKeyInput(e.target.value)}
                       placeholder="sk-..."
-                      className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 font-mono text-white outline-none focus:border-indigo-500"
+                      className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-slate-400">
-                      Base URL <span className="text-slate-500">(optional)</span>
+                    <label className="mb-1 block text-[#9AA2B1]">
+                      Base URL <span className="text-[#687080]">(optional)</span>
                     </label>
                     <input
                       type="text"
                       value={baseUrlInput}
                       onChange={(e) => setBaseUrlInput(e.target.value)}
                       placeholder="https://api.openai.com/v1"
-                      className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 font-mono text-white outline-none focus:border-indigo-500"
+                      className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
                     />
                   </div>
                 </div>
               ) : (
-                <div className="space-y-3 text-xs">
+                <div className="space-y-3 text-[13px]">
                   <div>
-                    <label className="mb-1 block text-slate-400">CLI Binary</label>
+                    <label className="mb-1 block text-[#9AA2B1]">CLI Binary</label>
                     <input
                       type="text"
                       value={cliBinaryInput}
                       onChange={(e) => setCliBinaryInput(e.target.value)}
                       placeholder="claude / codex / gh"
-                      className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 font-mono text-white outline-none focus:border-indigo-500"
+                      className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
                     />
                   </div>
-                  <p className="text-slate-500">
-                    Uses your local CLI authentication session via{" "}
-                    <span className="font-mono">connector/configure</span>.
+                  <p className="text-[12px] text-[#687080]">
+                    Uses your local CLI authentication session.
                   </p>
                 </div>
               )}
             </div>
 
-            <div className="flex justify-end gap-2 border-t border-white/[0.07] bg-[#101218] px-4 py-3">
+            <div className="flex justify-end gap-2 border-t border-[#2D313A] bg-[#191B1F] px-4 py-3">
               <button
                 type="button"
                 onClick={() => setConfigTarget(null)}
-                className="rounded-lg border border-white/[0.1] px-3 py-1.5 text-xs text-slate-300 hover:bg-[#1b1f2b]"
+                className="rounded-lg border border-[#2D313A] px-3 py-1.5 text-[13px] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
               >
                 Cancel
               </button>
@@ -520,7 +517,7 @@ export function ConnectorsView({
                 type="button"
                 disabled={submitting}
                 onClick={() => void handleSaveConfig()}
-                className="rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-400 disabled:opacity-50"
+                className="rounded-lg bg-[#ECEEF2] px-3.5 py-1.5 text-[13px] font-semibold text-[#141518] hover:bg-white disabled:opacity-50"
               >
                 Save Connector
               </button>
@@ -531,78 +528,77 @@ export function ConnectorsView({
 
       {oauthTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
           onClick={() => setOauthTarget(null)}
         >
           <div
-            className="w-full max-w-md overflow-hidden rounded-xl border border-white/[0.1] bg-[#141720] shadow-2xl"
+            className="w-full max-w-md overflow-hidden rounded-xl border border-[#2D313A] bg-[#202329]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
-              <strong className="text-sm text-white">
+            <div className="flex items-center justify-between border-b border-[#2D313A] px-4 py-3">
+              <strong className="text-[14px] text-[#ECEEF2]">
                 OAuth 2.0 Sign-In — {providerName(oauthTarget)}
               </strong>
               <button
                 type="button"
                 onClick={() => setOauthTarget(null)}
-                className="rounded p-1 text-slate-400 hover:bg-white/[0.08] hover:text-white"
+                className="rounded p-1 text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="space-y-3 p-4 text-xs">
-              <p className="text-slate-400">
-                Leave fields blank to use provider defaults, or enter custom OAuth 2.0 PKCE
-                endpoints.
+            <div className="space-y-3 p-4 text-[13px]">
+              <p className="text-[#9AA2B1]">
+                Leave fields blank to use provider defaults, or enter custom OAuth 2.0 endpoints.
               </p>
               <div>
-                <label className="mb-1 block text-slate-400">Client ID (optional)</label>
+                <label className="mb-1 block text-[#9AA2B1]">Client ID (optional)</label>
                 <input
                   type="text"
                   value={clientIdInput}
                   onChange={(e) => setClientIdInput(e.target.value)}
                   placeholder="client_id"
-                  className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 font-mono text-white outline-none focus:border-indigo-500"
+                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-slate-400">Authorize URL (optional)</label>
+                <label className="mb-1 block text-[#9AA2B1]">Authorize URL (optional)</label>
                 <input
                   type="text"
                   value={authUrlInput}
                   onChange={(e) => setAuthUrlInput(e.target.value)}
                   placeholder="https://.../oauth/authorize"
-                  className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 font-mono text-white outline-none focus:border-indigo-500"
+                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-slate-400">Token URL (optional)</label>
+                <label className="mb-1 block text-[#9AA2B1]">Token URL (optional)</label>
                 <input
                   type="text"
                   value={tokenUrlInput}
                   onChange={(e) => setTokenUrlInput(e.target.value)}
                   placeholder="https://.../oauth/token"
-                  className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 font-mono text-white outline-none focus:border-indigo-500"
+                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-slate-400">Scopes</label>
+                <label className="mb-1 block text-[#9AA2B1]">Scopes</label>
                 <input
                   type="text"
                   value={scopesInput}
                   onChange={(e) => setScopesInput(e.target.value)}
                   placeholder="openid profile"
-                  className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 font-mono text-white outline-none focus:border-indigo-500"
+                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
                 />
               </div>
             </div>
 
-            <div className="flex justify-end gap-2 border-t border-white/[0.07] bg-[#101218] px-4 py-3">
+            <div className="flex justify-end gap-2 border-t border-[#2D313A] bg-[#191B1F] px-4 py-3">
               <button
                 type="button"
                 onClick={() => setOauthTarget(null)}
-                className="rounded-lg border border-white/[0.1] px-3 py-1.5 text-xs text-slate-300 hover:bg-[#1b1f2b]"
+                className="rounded-lg border border-[#2D313A] px-3 py-1.5 text-[13px] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
               >
                 Cancel
               </button>
@@ -610,10 +606,10 @@ export function ConnectorsView({
                 type="button"
                 disabled={submitting}
                 onClick={() => void handleOAuthSubmit()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-400 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3.5 py-1.5 text-[13px] font-semibold text-[#141518] hover:bg-white disabled:opacity-50"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
-                Launch Browser Sign-In
+                Launch Sign-In
               </button>
             </div>
           </div>
@@ -622,44 +618,44 @@ export function ConnectorsView({
 
       {addMcpOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
           onClick={() => setAddMcpOpen(false)}
         >
           <div
-            className="w-full max-w-md overflow-hidden rounded-xl border border-white/[0.1] bg-[#141720] shadow-2xl"
+            className="w-full max-w-md overflow-hidden rounded-xl border border-[#2D313A] bg-[#202329]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
-              <strong className="text-sm text-white">Add MCP Server</strong>
+            <div className="flex items-center justify-between border-b border-[#2D313A] px-4 py-3">
+              <strong className="text-[14px] text-[#ECEEF2]">Add MCP Server</strong>
               <button
                 type="button"
                 onClick={() => setAddMcpOpen(false)}
-                className="rounded p-1 text-slate-400 hover:bg-white/[0.08] hover:text-white"
+                className="rounded p-1 text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="space-y-3 p-4 text-xs">
+            <div className="space-y-3 p-4 text-[13px]">
               <div>
-                <label className="mb-1 block text-slate-400">Server Name</label>
+                <label className="mb-1 block text-[#9AA2B1]">Server Name</label>
                 <input
                   type="text"
                   value={mcpName}
                   onChange={(e) => setMcpName(e.target.value)}
                   placeholder="github-mcp"
-                  className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 text-white outline-none focus:border-indigo-500"
+                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 text-[#ECEEF2] outline-none focus:border-[#687080]"
                 />
               </div>
 
-              <div className="flex gap-1 rounded-lg border border-white/[0.08] bg-[#0b0c10] p-1">
+              <div className="flex gap-1 rounded-lg border border-[#2D313A] bg-[#141518] p-1">
                 <button
                   type="button"
                   onClick={() => setMcpTransport("stdio")}
                   className={`flex-1 rounded-md py-1.5 font-medium transition ${
                     mcpTransport === "stdio"
-                      ? "bg-indigo-500 text-white"
-                      : "text-slate-400 hover:text-white"
+                      ? "bg-[#262A32] text-[#ECEEF2]"
+                      : "text-[#9AA2B1] hover:text-[#ECEEF2]"
                   }`}
                 >
                   Stdio
@@ -669,8 +665,8 @@ export function ConnectorsView({
                   onClick={() => setMcpTransport("streamable_http")}
                   className={`flex-1 rounded-md py-1.5 font-medium transition ${
                     mcpTransport === "streamable_http"
-                      ? "bg-indigo-500 text-white"
-                      : "text-slate-400 hover:text-white"
+                      ? "bg-[#262A32] text-[#ECEEF2]"
+                      : "text-[#9AA2B1] hover:text-[#ECEEF2]"
                   }`}
                 >
                   Streamable HTTP
@@ -680,59 +676,59 @@ export function ConnectorsView({
               {mcpTransport === "stdio" ? (
                 <>
                   <div>
-                    <label className="mb-1 block text-slate-400">Command</label>
+                    <label className="mb-1 block text-[#9AA2B1]">Command</label>
                     <input
                       type="text"
                       value={mcpCommand}
                       onChange={(e) => setMcpCommand(e.target.value)}
                       placeholder="npx"
-                      className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 font-mono text-white outline-none focus:border-indigo-500"
+                      className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-slate-400">Arguments (space-separated)</label>
+                    <label className="mb-1 block text-[#9AA2B1]">Arguments</label>
                     <input
                       type="text"
                       value={mcpArgs}
                       onChange={(e) => setMcpArgs(e.target.value)}
                       placeholder="-y @modelcontextprotocol/server-filesystem ."
-                      className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 font-mono text-white outline-none focus:border-indigo-500"
+                      className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
                     />
                   </div>
                 </>
               ) : (
                 <>
                   <div>
-                    <label className="mb-1 block text-slate-400">Endpoint URL</label>
+                    <label className="mb-1 block text-[#9AA2B1]">Endpoint URL</label>
                     <input
                       type="text"
                       value={mcpUrl}
                       onChange={(e) => setMcpUrl(e.target.value)}
                       placeholder="https://mcp.example.com/sse"
-                      className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 font-mono text-white outline-none focus:border-indigo-500"
+                      className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-slate-400">
-                      Headers <span className="text-slate-500">(Key: Value, one per line)</span>
+                    <label className="mb-1 block text-[#9AA2B1]">
+                      Headers <span className="text-[#687080]">(Key: Value, one per line)</span>
                     </label>
                     <textarea
                       rows={3}
                       value={mcpHeaders}
                       onChange={(e) => setMcpHeaders(e.target.value)}
                       placeholder="Authorization: Bearer ..."
-                      className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 font-mono text-white outline-none focus:border-indigo-500"
+                      className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
                     />
                   </div>
                 </>
               )}
             </div>
 
-            <div className="flex justify-end gap-2 border-t border-white/[0.07] bg-[#101218] px-4 py-3">
+            <div className="flex justify-end gap-2 border-t border-[#2D313A] bg-[#191B1F] px-4 py-3">
               <button
                 type="button"
                 onClick={() => setAddMcpOpen(false)}
-                className="rounded-lg border border-white/[0.1] px-3 py-1.5 text-xs text-slate-300 hover:bg-[#1b1f2b]"
+                className="rounded-lg border border-[#2D313A] px-3 py-1.5 text-[13px] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
               >
                 Cancel
               </button>
@@ -744,7 +740,7 @@ export function ConnectorsView({
                   (mcpTransport === "stdio" ? !mcpCommand.trim() : !mcpUrl.trim())
                 }
                 onClick={() => void handleAddMcpSubmit()}
-                className="rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-400 disabled:opacity-50"
+                className="rounded-lg bg-[#ECEEF2] px-3.5 py-1.5 text-[13px] font-semibold text-[#141518] hover:bg-white disabled:opacity-50"
               >
                 Add Server
               </button>

@@ -44,23 +44,24 @@ function CodeFence({ lang, content }: { lang: string; content: string }) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
     } catch {
+      return;
     }
   };
 
   return (
-    <div className="my-2.5 overflow-hidden rounded-lg border border-white/[0.08] bg-[#090a0f]">
-      <div className="flex items-center justify-between border-b border-white/[0.06] bg-[#101218] px-3 py-1.5 text-[11px] text-slate-400">
+    <div className="my-2.5 overflow-hidden rounded-lg border border-[#2D313A] bg-[#141518]">
+      <div className="flex items-center justify-between border-b border-[#2D313A] bg-[#191B1F] px-3 py-1.5 text-[12px] text-[#9AA2B1]">
         <span className="font-mono uppercase tracking-wider">{lang}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-300 transition hover:bg-white/[0.07] hover:text-white"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
         >
           {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
           <span>{copied ? "Copied" : "Copy"}</span>
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 font-mono text-[12.5px] leading-relaxed text-slate-200">
+      <pre className="overflow-x-auto p-3 font-mono text-[13px] leading-relaxed text-[#ECEEF2]">
         <code>{content}</code>
       </pre>
     </div>
@@ -74,7 +75,7 @@ function renderInline(line: string) {
       return (
         <code
           key={idx}
-          className="rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[12px] text-indigo-200"
+          className="rounded bg-[#262A32] px-1.5 py-0.5 font-mono text-[12.5px] text-[#ECEEF2]"
         >
           {part.slice(1, -1)}
         </code>
@@ -82,7 +83,7 @@ function renderInline(line: string) {
     }
     if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
       return (
-        <strong key={idx} className="font-semibold text-white">
+        <strong key={idx} className="font-semibold text-[#ECEEF2]">
           {part.slice(2, -2)}
         </strong>
       );
@@ -95,7 +96,7 @@ export function MarkdownBlock({ text }: MarkdownBlockProps) {
   const segments = parseMarkdownSegments(text);
 
   return (
-    <div className="space-y-1.5 text-[14px] leading-relaxed text-slate-200">
+    <div className="space-y-1.5 text-[14px] leading-[1.45] text-[#ECEEF2]">
       {segments.map((seg, i) => {
         if (seg.type === "code") {
           return <CodeFence key={i} lang={seg.lang ?? "text"} content={seg.content} />;
@@ -106,14 +107,14 @@ export function MarkdownBlock({ text }: MarkdownBlockProps) {
             {lines.map((line, lineIdx) => {
               if (line.startsWith("### ")) {
                 return (
-                  <h4 key={lineIdx} className="pt-1 text-sm font-semibold text-white">
+                  <h4 key={lineIdx} className="pt-1 text-[14px] font-semibold text-[#ECEEF2]">
                     {renderInline(line.slice(4))}
                   </h4>
                 );
               }
               if (line.startsWith("## ")) {
                 return (
-                  <h3 key={lineIdx} className="pt-1.5 text-[15px] font-semibold text-white">
+                  <h3 key={lineIdx} className="pt-1.5 text-[15px] font-semibold text-[#ECEEF2]">
                     {renderInline(line.slice(3))}
                   </h3>
                 );
@@ -121,7 +122,7 @@ export function MarkdownBlock({ text }: MarkdownBlockProps) {
               if (line.startsWith("- ") || line.startsWith("* ")) {
                 return (
                   <div key={lineIdx} className="flex gap-2 pl-2">
-                    <span className="text-indigo-400">•</span>
+                    <span className="text-[#9AA2B1]">•</span>
                     <span>{renderInline(line.slice(2))}</span>
                   </div>
                 );
@@ -144,7 +145,7 @@ export function renderWithMentions(text: string) {
     part.startsWith("@") ? (
       <span
         key={idx}
-        className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[12px] font-medium text-sky-300"
+        className="rounded bg-[#262A32] px-1.5 py-0.5 font-mono text-[12px] font-medium text-sky-300"
       >
         {part}
       </span>

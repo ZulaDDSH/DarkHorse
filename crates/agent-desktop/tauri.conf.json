@@ -17,7 +17,8 @@
         "minHeight": 640,
         "center": true,
         "visible": true,
-        "backgroundColor": "#0b0c10"
+        "decorations": false,
+        "backgroundColor": "#141518"
       }
     ],
     "security": {

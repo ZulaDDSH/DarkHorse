@@ -1,28 +1,29 @@
 import { useState } from "react";
-import {
-  ChevronDown,
-  ChevronRight,
-  GitFork,
-  Play,
-  Plus,
-  Send,
-  Square,
-  Terminal,
-} from "lucide-react";
+import { ChevronDown, ChevronRight, Folder, Terminal } from "lucide-react";
+import { ComposerCard, type ComposerMode } from "../components/ComposerCard";
 import { MarkdownBlock } from "../components/MarkdownBlock";
+import { folderBasename } from "../components/NewThreadModal";
 import type { SessionView, ThreadItem, ThreadView } from "../lib/types";
 
 interface ChatViewProps {
-  threads: ThreadView[];
-  selectedThreadId: string | null;
+  thread: ThreadView | null;
   activeSession: SessionView | null;
-  onSelectThread: (threadId: string) => void;
-  onCreateThread: () => Promise<void>;
-  onSendPrompt: (threadId: string, prompt: string) => Promise<void>;
+  workspaceLabel: string | null;
+  availableModels: string[];
+  selectedModel: string;
+  pendingModel: string | null;
+  onModelChange: (model: string) => void;
+  onOpenProjectPicker: () => void;
+  onSendMessage: (prompt: string, mode: ComposerMode) => Promise<void>;
   onCancelTurn: (threadId: string, turnId: string) => Promise<void>;
-  onPlanDag: (prompt: string) => Promise<void>;
-  onRunControl: () => Promise<void>;
 }
+
+const STARTER_PROMPTS = [
+  "Audit this repository and summarize the architecture",
+  "Find and fix failing tests in this workspace",
+  "Plan a safe refactor for the main entry module",
+  "Review recent git changes for bugs and edge cases",
+];
 
 function ToolExecutionCard({
   item,
@@ -32,37 +33,37 @@ function ToolExecutionCard({
   const [open, setOpen] = useState(false);
   const out = item.output;
   const statusColor = !item.completed
-    ? "text-indigo-300 border-indigo-500/30 bg-indigo-500/10"
+    ? "border-[#2D313A] bg-[#262A32] text-[#ECEEF2]"
     : item.is_error
-      ? "text-rose-300 border-rose-500/30 bg-rose-500/10"
-      : "text-emerald-300 border-emerald-500/30 bg-emerald-500/10";
+      ? "border-rose-500/35 bg-rose-500/15 text-rose-300"
+      : "border-emerald-500/35 bg-emerald-500/15 text-emerald-300";
 
   return (
-    <div className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#101218]">
+    <div className="overflow-hidden rounded-xl border border-[#2D313A] bg-[#191B1F]">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition hover:bg-[#1b1f2b]"
+        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition hover:bg-[#262A32]"
       >
         <div className="flex min-w-0 items-center gap-2">
           {open ? (
-            <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+            <ChevronDown className="h-3.5 w-3.5 text-[#9AA2B1]" />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+            <ChevronRight className="h-3.5 w-3.5 text-[#9AA2B1]" />
           )}
-          <Terminal className="h-3.5 w-3.5 text-sky-400" />
-          <span className="truncate font-mono text-xs font-medium text-slate-200">
+          <Terminal className="h-3.5 w-3.5 text-[#9AA2B1]" />
+          <span className="truncate font-mono text-[13px] font-medium text-[#ECEEF2]">
             {item.tool_name}
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2 font-mono text-[11px]">
+        <div className="flex shrink-0 items-center gap-2 font-mono text-[12px]">
           {out ? (
             <>
               <span className={`rounded-full border px-2 py-0.5 ${statusColor}`}>
                 exit {out.exit_code ?? "n/a"}
               </span>
-              <span className="text-slate-400">{out.duration_ms}ms</span>
+              <span className="text-[#9AA2B1]">{out.duration_ms}ms</span>
               {out.truncated && (
                 <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300">
                   truncated
@@ -70,7 +71,7 @@ function ToolExecutionCard({
               )}
             </>
           ) : (
-            <span className="flex items-center gap-1.5 text-indigo-300">
+            <span className="flex items-center gap-1.5 text-[#9AA2B1]">
               <span className="spinner-ring h-3 w-3" /> running
             </span>
           )}
@@ -78,34 +79,34 @@ function ToolExecutionCard({
       </button>
 
       {open && (
-        <div className="space-y-2 border-t border-white/[0.06] bg-[#090a0f] p-3 font-mono text-xs">
+        <div className="space-y-2 border-t border-[#2D313A] bg-[#141518] p-3 font-mono text-[12px]">
           <div>
-            <div className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">
+            <div className="mb-1 text-[11px] uppercase tracking-wider text-[#687080]">
               Arguments
             </div>
-            <pre className="max-h-40 overflow-auto rounded border border-white/[0.06] bg-[#0b0c10] p-2 text-slate-300">
+            <pre className="max-h-40 overflow-auto rounded border border-[#2D313A] bg-[#191B1F] p-2 text-[#ECEEF2]">
               {JSON.stringify(item.arguments, null, 2)}
             </pre>
           </div>
           {out?.stdout && (
             <div>
-              <div className="mb-1 flex justify-between text-[10px] uppercase tracking-wider text-slate-500">
+              <div className="mb-1 flex justify-between text-[11px] uppercase tracking-wider text-[#687080]">
                 <span>stdout</span>
                 <span>
                   {out.total_lines} lines · {out.total_bytes} B
                 </span>
               </div>
-              <pre className="max-h-60 overflow-auto rounded border border-white/[0.06] bg-[#0b0c10] p-2 text-slate-200">
+              <pre className="max-h-60 overflow-auto rounded border border-[#2D313A] bg-[#191B1F] p-2 text-[#ECEEF2]">
                 {out.stdout}
               </pre>
             </div>
           )}
           {out?.stderr && (
             <div>
-              <div className="mb-1 text-[10px] uppercase tracking-wider text-rose-400">
+              <div className="mb-1 text-[11px] uppercase tracking-wider text-rose-400">
                 stderr
               </div>
-              <pre className="max-h-48 overflow-auto rounded border border-rose-500/20 bg-rose-950/20 p-2 text-rose-200">
+              <pre className="max-h-48 overflow-auto rounded border border-rose-500/25 bg-rose-950/20 p-2 text-rose-200">
                 {out.stderr}
               </pre>
             </div>
@@ -117,219 +118,157 @@ function ToolExecutionCard({
 }
 
 export function ChatView({
-  threads,
-  selectedThreadId,
+  thread,
   activeSession,
-  onSelectThread,
-  onCreateThread,
-  onSendPrompt,
+  workspaceLabel,
+  availableModels,
+  selectedModel,
+  pendingModel,
+  onModelChange,
+  onOpenProjectPicker,
+  onSendMessage,
   onCancelTurn,
-  onPlanDag,
-  onRunControl,
 }: ChatViewProps) {
-  const [prompt, setPrompt] = useState("");
+  const [draft, setDraft] = useState("");
+  const [mode, setMode] = useState<ComposerMode>("chat");
   const [busy, setBusy] = useState(false);
 
-  const activeThread =
-    threads.find((t) => t.summary.thread_id === selectedThreadId) ?? threads[0] ?? null;
+  const items = thread?.items ?? [];
+  const isEmpty = items.length === 0;
+  const isStreaming = Boolean(thread?.active_turn_id);
+  const contextTokens = activeSession?.session.budget.tokens_used ?? 0;
+  const maxTokens = activeSession?.session.budget.max_total_tokens ?? 0;
 
-  const handleSend = async () => {
-    const text = prompt.trim();
-    if (!text || !activeThread) return;
-    setBusy(true);
-    try {
-      await onSendPrompt(activeThread.summary.thread_id, text);
-      setPrompt("");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handlePlan = async () => {
-    const text = prompt.trim();
+  const submitPrompt = async (textOverride?: string) => {
+    const text = (textOverride ?? draft).trim();
     if (!text) return;
     setBusy(true);
     try {
-      await onPlanDag(text);
-      setPrompt("");
+      await onSendMessage(text, mode);
+      setDraft("");
     } finally {
       setBusy(false);
     }
   };
 
-  return (
-    <div className="flex h-full flex-col">
-      <div className="flex items-center justify-between border-b border-white/[0.07] px-6 py-3">
-        <div className="flex min-w-0 items-center gap-3">
-          <h2 className="truncate text-sm font-semibold text-white">
-            {activeThread
-              ? activeThread.summary.title || activeThread.summary.thread_id
-              : "No Thread Selected"}
-          </h2>
-          {activeThread && (
-            <span className="rounded-full border border-white/[0.08] bg-[#141720] px-2.5 py-0.5 text-[11px] text-slate-400">
-              {activeThread.status_label}
-            </span>
-          )}
-          {threads.length > 1 && (
-            <select
-              value={activeThread?.summary.thread_id ?? ""}
-              onChange={(e) => onSelectThread(e.target.value)}
-              className="rounded-md border border-white/[0.08] bg-[#141720] px-2 py-1 text-xs text-slate-300 outline-none"
-            >
-              {threads.map((t) => (
-                <option key={t.summary.thread_id} value={t.summary.thread_id}>
-                  {t.summary.title || t.summary.thread_id}
-                </option>
-              ))}
-            </select>
-          )}
-        </div>
+  const handleAttachContext = (fileName: string) => {
+    setDraft((prev) => (prev ? `${prev}\n@${fileName} ` : `@${fileName} `));
+  };
 
-        <div className="flex items-center gap-2">
-          {activeThread?.active_turn_id && (
-            <button
-              type="button"
-              onClick={() =>
-                onCancelTurn(activeThread.summary.thread_id, activeThread.active_turn_id!)
-              }
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/25"
-            >
-              <Square className="h-3 w-3" /> Cancel Turn
-            </button>
-          )}
+  if (isEmpty) {
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center overflow-y-auto px-6 py-10">
+        <div className="flex w-full max-w-[780px] flex-col items-center">
           <button
             type="button"
-            onClick={onCreateThread}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#141720] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1b1f2b]"
+            onClick={onOpenProjectPicker}
+            className="mb-4 inline-flex items-center gap-1.5 rounded-full border border-[#2D313A] bg-[#202329] px-3 py-1 text-[13px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
           >
-            <Plus className="h-3.5 w-3.5" /> New Thread
+            <Folder className="h-3.5 w-3.5 text-[#9AA2B1]" />
+            <span>{workspaceLabel ? folderBasename(workspaceLabel) : "Select workspace"}</span>
           </button>
-        </div>
-      </div>
 
-      <div className="flex-1 overflow-y-auto px-6 py-6">
-        <div className="mx-auto max-w-3xl space-y-4">
-          {!activeThread ? (
-            <div className="studio-card flex flex-col items-center justify-center p-10 text-center">
-              <p className="text-sm font-medium text-slate-200">
-                Start a conversation with DarkHorse
-              </p>
-              <p className="mt-1 max-w-md text-xs text-slate-400">
-                Create a thread to stream assistant deltas, inspect tool executions, or plan a
-                session Task DAG through MasterController.
-              </p>
+          <h1 className="mb-6 text-center text-[28px] font-semibold tracking-tight text-[#ECEEF2]">
+            What are we building?
+          </h1>
+
+          <ComposerCard
+            value={draft}
+            onChange={setDraft}
+            mode={mode}
+            onModeChange={setMode}
+            model={selectedModel}
+            availableModels={availableModels}
+            pendingModel={pendingModel}
+            onModelChange={onModelChange}
+            isStreaming={isStreaming}
+            busy={busy}
+            contextTokens={contextTokens}
+            maxTokens={maxTokens}
+            onSubmit={() => void submitPrompt()}
+            onStop={
+              thread?.active_turn_id
+                ? () => void onCancelTurn(thread.summary.thread_id, thread.active_turn_id!)
+                : undefined
+            }
+            onAttachContext={handleAttachContext}
+          />
+
+          <div className="mt-4 flex w-full flex-wrap items-center justify-center gap-2">
+            {STARTER_PROMPTS.map((starter) => (
               <button
+                key={starter}
                 type="button"
-                onClick={onCreateThread}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-indigo-400"
+                onClick={() => void submitPrompt(starter)}
+                className="rounded-full border border-[#2D313A] bg-[#191B1F] px-3.5 py-1.5 text-[13px] text-[#9AA2B1] transition hover:border-[#4B5565] hover:bg-[#202329] hover:text-[#ECEEF2]"
               >
-                <Plus className="h-3.5 w-3.5" /> Create Thread
+                {starter}
               </button>
-            </div>
-          ) : activeThread.items.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-white/[0.08] p-8 text-center text-xs text-slate-400">
-              Thread is ready. Enter a prompt below to send <span className="font-mono">turn/start</span> or{" "}
-              <span className="font-mono">control/plan</span>.
-            </div>
-          ) : (
-            activeThread.items.map((item) => {
-              if (item.kind === "user_message") {
-                return (
-                  <div key={item.item_id} className="flex justify-end">
-                    <div className="max-w-[85%] rounded-2xl border border-indigo-500/30 bg-indigo-500/15 px-4 py-2.5 text-sm text-indigo-100">
-                      {item.text}
-                    </div>
-                  </div>
-                );
-              }
-              if (item.kind === "assistant_text") {
-                return (
-                  <div key={item.item_id} className="studio-card px-4 py-3.5">
-                    <MarkdownBlock text={item.text} />
-                  </div>
-                );
-              }
-              if (item.kind === "tool_call") {
-                return <ToolExecutionCard key={item.item_id} item={item} />;
-              }
-              return (
-                <div
-                  key={item.item_id}
-                  className="px-2 text-center font-mono text-[11px] text-slate-500"
-                >
-                  {item.text}
-                </div>
-              );
-            })
-          )}
-        </div>
-      </div>
-
-      <div className="border-t border-white/[0.07] bg-[#0d0f15] px-6 py-3.5">
-        <div className="mx-auto max-w-3xl">
-          <div className="rounded-xl border border-white/[0.1] bg-[#141720] p-2.5 focus-within:border-indigo-500/60">
-            <textarea
-              rows={2}
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSend();
-                }
-              }}
-              placeholder={
-                activeThread
-                  ? "Message DarkHorse... (Enter to send, Shift+Enter for newline)"
-                  : "Create a thread first, or enter an objective for Plan DAG..."
-              }
-              className="w-full resize-none bg-transparent px-1.5 py-1 text-sm text-white outline-none placeholder:text-slate-500"
-            />
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2">
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={busy || !prompt.trim() || !activeSession}
-                  onClick={() => void handlePlan()}
-                  title={
-                    activeSession
-                      ? `Plan Task DAG for session ${activeSession.session.title}`
-                      : "Select a session in the sidebar first"
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#1b1f2b] px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:border-indigo-400/40 hover:text-white disabled:opacity-40"
-                >
-                  <GitFork className="h-3.5 w-3.5 text-sky-400" />
-                  Plan DAG
-                </button>
-                <button
-                  type="button"
-                  disabled={busy || !activeSession}
-                  onClick={() => void onRunControl()}
-                  title={
-                    activeSession
-                      ? `Run MasterController for session ${activeSession.session.title}`
-                      : "Select a session in the sidebar first"
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/25 disabled:opacity-40"
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  Run Control
-                </button>
-              </div>
-
-              <button
-                type="button"
-                disabled={busy || !prompt.trim() || !activeThread}
-                onClick={() => void handleSend()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-40"
-              >
-                <Send className="h-3.5 w-3.5" />
-                Send
-              </button>
-            </div>
+            ))}
           </div>
         </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-full w-full flex-col">
+      <div className="flex-1 overflow-y-auto px-6 py-6">
+        <div className="mx-auto max-w-[780px] space-y-4">
+          {items.map((item) => {
+            if (item.kind === "user_message") {
+              return (
+                <div key={item.item_id} className="flex justify-end">
+                  <div className="max-w-[85%] rounded-2xl border border-[#2D313A] bg-[#262A32] px-4 py-2.5 text-[14px] text-[#ECEEF2]">
+                    {item.text}
+                  </div>
+                </div>
+              );
+            }
+            if (item.kind === "assistant_text") {
+              return (
+                <div key={item.item_id} className="studio-card px-4 py-3.5">
+                  <MarkdownBlock text={item.text} />
+                </div>
+              );
+            }
+            if (item.kind === "tool_call") {
+              return <ToolExecutionCard key={item.item_id} item={item} />;
+            }
+            return (
+              <div
+                key={item.item_id}
+                className="px-2 text-center font-mono text-[12px] text-[#687080]"
+              >
+                {item.text}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="border-t border-[#2D313A] bg-[#141518] px-6 py-4">
+        <ComposerCard
+          value={draft}
+          onChange={setDraft}
+          mode={mode}
+          onModeChange={setMode}
+          model={selectedModel}
+          availableModels={availableModels}
+          pendingModel={pendingModel}
+          onModelChange={onModelChange}
+          isStreaming={isStreaming}
+          busy={busy}
+          contextTokens={contextTokens}
+          maxTokens={maxTokens}
+          onSubmit={() => void submitPrompt()}
+          onStop={
+            thread?.active_turn_id
+              ? () => void onCancelTurn(thread.summary.thread_id, thread.active_turn_id!)
+              : undefined
+          }
+          onAttachContext={handleAttachContext}
+        />
       </div>
     </div>
   );

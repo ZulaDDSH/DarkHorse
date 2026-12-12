@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import {
   FileDiff,
-  FolderGit2,
+  Folder,
   KeyRound,
   Layers,
   MessageSquare,
@@ -11,6 +11,8 @@ import {
   Search,
   ShieldAlert,
 } from "lucide-react";
+import { deduplicateProjects, folderBasename } from "./NewThreadModal";
+import { deriveThreadTitle } from "./Sidebar";
 import type { StudioSnapshot, StudioViewId } from "../lib/types";
 
 interface CommandPaletteProps {
@@ -48,28 +50,28 @@ export function CommandPalette({
     const list: PaletteItem[] = [
       {
         id: "view-chat",
-        label: "Go to Chat & Threads",
+        label: "Go to Chat",
         category: "Views",
-        icon: <MessageSquare className="h-3.5 w-3.5 text-indigo-400" />,
+        icon: <MessageSquare className="h-3.5 w-3.5 text-[#9AA2B1]" />,
         run: () => onNavigateView("chat"),
       },
       {
         id: "view-swarm",
         label: "Go to Swarm Board",
         category: "Views",
-        icon: <Network className="h-3.5 w-3.5 text-sky-400" />,
+        icon: <Network className="h-3.5 w-3.5 text-[#9AA2B1]" />,
         run: () => onNavigateView("swarm"),
       },
       {
         id: "view-diffs",
-        label: "Go to Diffs & Gates",
+        label: "Go to Diffs",
         category: "Views",
-        icon: <FileDiff className="h-3.5 w-3.5 text-emerald-400" />,
+        icon: <FileDiff className="h-3.5 w-3.5 text-[#9AA2B1]" />,
         run: () => onNavigateView("diffs"),
       },
       {
         id: "view-approvals",
-        label: "Go to Approvals Inbox",
+        label: "Go to Approvals",
         category: "Views",
         icon: <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />,
         run: () => onNavigateView("approvals"),
@@ -78,39 +80,40 @@ export function CommandPalette({
         id: "view-connectors",
         label: "Go to Connectors & MCP",
         category: "Views",
-        icon: <KeyRound className="h-3.5 w-3.5 text-violet-400" />,
+        icon: <KeyRound className="h-3.5 w-3.5 text-[#9AA2B1]" />,
         run: () => onNavigateView("connectors"),
       },
       {
         id: "act-new-thread",
-        label: "Create New Thread",
+        label: "New Thread",
         category: "Actions",
-        icon: <Plus className="h-3.5 w-3.5 text-emerald-400" />,
+        icon: <Plus className="h-3.5 w-3.5 text-[#ECEEF2]" />,
         run: () => onCreateThread(),
       },
       {
         id: "act-refresh",
-        label: "Refresh Studio Snapshot",
+        label: "Refresh Workspace",
         category: "Actions",
-        icon: <RefreshCw className="h-3.5 w-3.5 text-slate-400" />,
+        icon: <RefreshCw className="h-3.5 w-3.5 text-[#9AA2B1]" />,
         run: () => onRefresh(),
       },
     ];
 
-    for (const pv of snapshot.hierarchy?.projects ?? []) {
+    for (const pv of deduplicateProjects(snapshot.hierarchy?.projects ?? [])) {
+      const name = folderBasename(pv.project.workspace_root || pv.project.name);
       list.push({
         id: `proj-${pv.project.id}`,
-        label: `Project: ${pv.project.name}`,
+        label: `Project: ${name}`,
         category: "Projects",
-        icon: <FolderGit2 className="h-3.5 w-3.5 text-indigo-400" />,
-        run: () => onNavigateView("swarm"),
+        icon: <Folder className="h-3.5 w-3.5 text-[#9AA2B1]" />,
+        run: () => onNavigateView("chat"),
       });
       for (const sv of pv.sessions) {
         list.push({
           id: `sess-${sv.session.id}`,
-          label: `Session: ${sv.session.title} (${sv.session.status})`,
+          label: `Session: ${sv.session.title}`,
           category: "Sessions",
-          icon: <Layers className="h-3.5 w-3.5 text-sky-400" />,
+          icon: <Layers className="h-3.5 w-3.5 text-[#9AA2B1]" />,
           run: () => onSelectSession(pv.project.id, sv.session.id),
         });
       }
@@ -119,9 +122,9 @@ export function CommandPalette({
     for (const th of snapshot.threads) {
       list.push({
         id: `thread-${th.summary.thread_id}`,
-        label: `Thread: ${th.summary.title || th.summary.thread_id}`,
+        label: `Thread: ${deriveThreadTitle(th)}`,
         category: "Threads",
-        icon: <MessageSquare className="h-3.5 w-3.5 text-slate-400" />,
+        icon: <MessageSquare className="h-3.5 w-3.5 text-[#687080]" />,
         run: () => {
           onSelectThread(th.summary.thread_id);
           onNavigateView("chat");
@@ -152,15 +155,15 @@ export function CommandPalette({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/65 px-4 pt-24 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/65 px-4 pt-24"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl overflow-hidden rounded-xl border border-white/[0.1] bg-[#141720] shadow-2xl"
+        className="w-full max-w-xl overflow-hidden rounded-xl border border-[#2D313A] bg-[#202329]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-2.5 border-b border-white/[0.07] px-3.5 py-2.5">
-          <Search className="h-4 w-4 text-slate-400" />
+        <div className="flex items-center gap-2.5 border-b border-[#2D313A] px-3.5 py-2.5">
+          <Search className="h-4 w-4 text-[#9AA2B1]" />
           <input
             autoFocus
             type="text"
@@ -174,19 +177,17 @@ export function CommandPalette({
                 onClose();
               }
             }}
-            placeholder="Jump to view, project, session, thread, or action..."
-            className="w-full bg-transparent text-sm text-white outline-none placeholder:text-slate-500"
+            placeholder="Jump to view, project, thread, or action..."
+            className="w-full bg-transparent text-[14px] text-[#ECEEF2] outline-none placeholder:text-[#687080]"
           />
-          <kbd className="rounded border border-white/[0.1] bg-[#0b0c10] px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+          <kbd className="rounded border border-[#2D313A] bg-[#141518] px-1.5 py-0.5 font-mono text-[11px] text-[#9AA2B1]">
             ESC
           </kbd>
         </div>
 
         <div className="max-h-80 overflow-y-auto p-2">
           {filtered.length === 0 ? (
-            <div className="py-8 text-center text-xs text-slate-500">
-              No matching commands or resources.
-            </div>
+            <div className="py-8 text-center text-[13px] text-[#687080]">No matches.</div>
           ) : (
             filtered.map((item) => (
               <button
@@ -197,13 +198,13 @@ export function CommandPalette({
                   setQuery("");
                   onClose();
                 }}
-                className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs text-slate-200 transition hover:bg-[#1b1f2b]"
+                className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-[13px] text-[#ECEEF2] transition hover:bg-[#262A32]"
               >
                 <span className="flex items-center gap-2.5">
                   {item.icon}
                   <span>{item.label}</span>
                 </span>
-                <span className="text-[10.5px] text-slate-500">{item.category}</span>
+                <span className="text-[12px] text-[#687080]">{item.category}</span>
               </button>
             ))
           )}
