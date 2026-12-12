@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   FileDiff,
+  FolderOpen,
   KeyRound,
   MessageSquare,
   Network,
@@ -8,6 +9,7 @@ import {
   PanelRightOpen,
   ShieldAlert,
   WifiOff,
+  X,
 } from "lucide-react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { CommandPalette } from "./components/CommandPalette";
@@ -16,11 +18,17 @@ import { Sidebar } from "./components/Sidebar";
 import {
   createOfflineSnapshot,
   getSnapshot,
+  isTauriRuntime,
   listenHarnessEvents,
+  openExternalUrl,
+  pickFolder,
   sendRpc,
 } from "./lib/tauri";
 import type {
   ApprovalDecision,
+  AuthMode,
+  McpServerConfig,
+  ProviderKind,
   SessionView,
   StudioSnapshot,
   StudioViewId,
@@ -36,9 +44,18 @@ interface ToastState {
   isError: boolean;
 }
 
+function folderBasename(path: string): string {
+  const cleaned = path.replace(/[\\/]+$/, "");
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || "DarkHorse Project";
+}
+
 export function App() {
   const [snapshot, setSnapshot] = useState<StudioSnapshot>(() => createOfflineSnapshot());
-  const [activeView, setActiveView] = useState<StudioViewId>("swarm");
+  const [viewHistory, setViewHistory] = useState<StudioViewId[]>(["swarm"]);
+  const [historyIndex, setHistoryIndex] = useState(0);
+  const activeView = viewHistory[historyIndex] ?? "swarm";
+
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -48,6 +65,30 @@ export function App() {
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [dismissedApprovalIds, setDismissedApprovalIds] = useState<Record<string, boolean>>({});
   const [toast, setToast] = useState<ToastState | null>(null);
+
+  const [folderModalOpen, setFolderModalOpen] = useState(false);
+  const [folderPathInput, setFolderPathInput] = useState("");
+
+  const [splashFading, setSplashFading] = useState(false);
+  const [splashMounted, setSplashMounted] = useState(true);
+
+  const navigateView = useCallback((view: StudioViewId) => {
+    setViewHistory((prev) => {
+      const sliced = prev.slice(0, historyIndex + 1);
+      if (sliced[sliced.length - 1] === view) return sliced;
+      const next = [...sliced, view];
+      setHistoryIndex(next.length - 1);
+      return next;
+    });
+  }, [historyIndex]);
+
+  const goBack = useCallback(() => {
+    setHistoryIndex((idx) => Math.max(0, idx - 1));
+  }, []);
+
+  const goForward = useCallback(() => {
+    setHistoryIndex((idx) => Math.min(viewHistory.length - 1, idx + 1));
+  }, [viewHistory.length]);
 
   const showToast = useCallback((message: string, isError = false) => {
     setToast({ message, isError });
@@ -81,12 +122,21 @@ export function App() {
   }, [applySnapshot, showToast]);
 
   useEffect(() => {
-    void refreshSnapshot();
+    const minDelay = new Promise<void>((resolve) => {
+      window.setTimeout(resolve, 650);
+    });
+    let fadeTimer: number | null = null;
+    void Promise.all([refreshSnapshot(), minDelay]).then(() => {
+      setSplashFading(true);
+      fadeTimer = window.setTimeout(() => setSplashMounted(false), 320);
+    });
+
     let unlisten: (() => void) | null = null;
     void listenHarnessEvents(applySnapshot).then((fn) => {
       unlisten = fn;
     });
     return () => {
+      if (fadeTimer !== null) window.clearTimeout(fadeTimer);
       if (unlisten) unlisten();
     };
   }, [applySnapshot, refreshSnapshot]);
@@ -136,43 +186,73 @@ export function App() {
     [refreshSnapshot, showToast],
   );
 
-  const handleCreateProject = useCallback(async () => {
-    const workspaceRoot = snapshot.workspace || ".";
-    await runRpcAction(
-      "project/create",
-      {
-        name: "DarkHorse Project",
-        workspace_root: workspaceRoot,
-        rules_files: ["AGENTS.md"],
-      },
-      "Created project",
-    );
-  }, [runRpcAction, snapshot.workspace]);
-
-  const handleCreateSession = useCallback(
-    async (projectId: string) => {
-      await runRpcAction(
-        "session/create",
-        { project_id: projectId, title: "Studio Session" },
-        "Created session",
+  const createProjectFromPath = useCallback(
+    async (folderPath: string) => {
+      const trimmed = folderPath.trim();
+      if (!trimmed) return;
+      const name = folderBasename(trimmed);
+      const projRes = await runRpcAction(
+        "project/create",
+        { name, workspace_root: trimmed },
+        `Opened project "${name}"`,
       );
+      const projectId = (projRes?.result as { project?: { id?: string } } | undefined)?.project
+        ?.id;
+      if (projectId) {
+        setSelectedProjectId(projectId);
+        const sessRes = await runRpcAction("session/create", {
+          project_id: projectId,
+          title: `${name} Session`,
+        });
+        const sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
+          ?.id;
+        if (sessionId) {
+          setSelectedSessionId(sessionId);
+        }
+        const thRes = await runRpcAction("thread/create", {
+          title: `${name} Master`,
+          workspace_dir: trimmed,
+        });
+        const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)
+          ?.thread?.thread_id;
+        if (threadId) {
+          setSelectedThreadId(threadId);
+        }
+        navigateView("chat");
+      }
     },
-    [runRpcAction],
+    [navigateView, runRpcAction],
   );
+
+  const handleOpenProjectFolder = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      setFolderPathInput(snapshot.workspace ?? "");
+      setFolderModalOpen(true);
+      return;
+    }
+    try {
+      const picked = await pickFolder();
+      if (picked) {
+        await createProjectFromPath(picked);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [createProjectFromPath, showToast, snapshot.workspace]);
 
   const handleCreateThread = useCallback(async () => {
     const res = await runRpcAction(
       "thread/create",
-      { title: "New Studio Thread", workspace_dir: snapshot.workspace ?? undefined },
-      "Created thread",
+      { title: "New Conversation", workspace_dir: snapshot.workspace ?? undefined },
+      "Started new conversation",
     );
     const createdId = (res?.result as { thread?: { thread_id?: string } } | undefined)?.thread
       ?.thread_id;
     if (createdId) {
       setSelectedThreadId(createdId);
-      setActiveView("chat");
+      navigateView("chat");
     }
-  }, [runRpcAction, snapshot.workspace]);
+  }, [navigateView, runRpcAction, snapshot.workspace]);
 
   const handleSendPrompt = useCallback(
     async (threadId: string, prompt: string) => {
@@ -195,7 +275,7 @@ export function App() {
   const handlePlanDag = useCallback(
     async (prompt: string) => {
       if (!activeSession) {
-        showToast("Select or create a session first", true);
+        showToast("Open a project or select a session first", true);
         return;
       }
       await runRpcAction(
@@ -209,7 +289,7 @@ export function App() {
 
   const handleRunControl = useCallback(async () => {
     if (!activeSession) {
-      showToast("Select or create a session first", true);
+      showToast("Open a project or select a session first", true);
       return;
     }
     await runRpcAction(
@@ -242,13 +322,61 @@ export function App() {
     [runRpcAction],
   );
 
-  const handleRefreshConnectors = useCallback(async () => {
-    await runRpcAction("connector/status", {}, "Connector status refreshed");
-  }, [runRpcAction]);
+  const handleConfigureConnector = useCallback(
+    async (params: {
+      provider: ProviderKind;
+      auth_mode: AuthMode;
+      api_key?: string;
+      base_url?: string;
+      cli_binary?: string;
+    }) => {
+      await runRpcAction("connector/configure", params, "Connector configuration saved");
+    },
+    [runRpcAction],
+  );
 
-  const handleRefreshMcp = useCallback(async () => {
-    await runRpcAction("mcp/list", { include_disabled: true }, "MCP server list refreshed");
-  }, [runRpcAction]);
+  const handleLogoutConnector = useCallback(
+    async (provider: ProviderKind) => {
+      await runRpcAction("connector/logout", { provider }, "Signed out of connector");
+    },
+    [runRpcAction],
+  );
+
+  const handleStartOAuth = useCallback(
+    async (params: {
+      provider: ProviderKind;
+      client_id?: string;
+      auth_url?: string;
+      token_url?: string;
+      scopes: string[];
+    }) => {
+      const res = await runRpcAction("connector/oauth_start", params);
+      const authUrl = (res?.result as { auth_url?: string } | undefined)?.auth_url;
+      if (authUrl) {
+        try {
+          await openExternalUrl(authUrl);
+          showToast("Opened OAuth sign-in in your browser");
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), true);
+        }
+      }
+    },
+    [runRpcAction, showToast],
+  );
+
+  const handleAddMcp = useCallback(
+    async (config: McpServerConfig) => {
+      await runRpcAction("mcp/add", { config }, `Added MCP server "${config.name}"`);
+    },
+    [runRpcAction],
+  );
+
+  const handleRemoveMcp = useCallback(
+    async (name: string) => {
+      await runRpcAction("mcp/remove", { name }, `Removed MCP server "${name}"`);
+    },
+    [runRpcAction],
+  );
 
   const handleToggleMcp = useCallback(
     async (name: string, enabled: boolean) => {
@@ -305,9 +433,13 @@ export function App() {
       <Sidebar
         snapshot={snapshot}
         collapsed={sidebarCollapsed}
+        activeView={activeView}
         selectedProjectId={selectedProjectId}
-        selectedSessionId={selectedSessionId}
         selectedThreadId={selectedThreadId}
+        canGoBack={historyIndex > 0}
+        canGoForward={historyIndex < viewHistory.length - 1}
+        onGoBack={goBack}
+        onGoForward={goForward}
         onToggleCollapse={() => setSidebarCollapsed(true)}
         onOpenPalette={() => setPaletteOpen(true)}
         onSelectProject={(pid) => setSelectedProjectId(pid)}
@@ -316,10 +448,9 @@ export function App() {
           setSelectedSessionId(sid);
         }}
         onSelectThread={(tid) => setSelectedThreadId(tid)}
-        onCreateProject={() => void handleCreateProject()}
-        onCreateSession={(pid) => void handleCreateSession(pid)}
+        onOpenProjectFolder={() => void handleOpenProjectFolder()}
         onCreateThread={() => void handleCreateThread()}
-        onNavigateView={setActiveView}
+        onNavigateView={navigateView}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -342,7 +473,7 @@ export function App() {
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => setActiveView(tab.id)}
+                    onClick={() => navigateView(tab.id)}
                     className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                       active
                         ? "border border-white/[0.1] bg-[#1b1f2b] text-white"
@@ -437,8 +568,21 @@ export function App() {
             <ConnectorsView
               connectors={snapshot.connectors}
               mcpServers={snapshot.mcp_servers}
-              onRefreshConnectors={handleRefreshConnectors}
-              onRefreshMcp={handleRefreshMcp}
+              onRefreshConnectors={() =>
+                runRpcAction("connector/status", {}, "Connector status refreshed").then(() => {})
+              }
+              onRefreshMcp={() =>
+                runRpcAction(
+                  "mcp/list",
+                  { include_disabled: true },
+                  "MCP server list refreshed",
+                ).then(() => {})
+              }
+              onConfigureConnector={handleConfigureConnector}
+              onLogoutConnector={handleLogoutConnector}
+              onStartOAuth={handleStartOAuth}
+              onAddMcp={handleAddMcp}
+              onRemoveMcp={handleRemoveMcp}
               onToggleMcp={handleToggleMcp}
             />
           )}
@@ -469,7 +613,7 @@ export function App() {
         open={paletteOpen}
         snapshot={snapshot}
         onClose={() => setPaletteOpen(false)}
-        onNavigateView={setActiveView}
+        onNavigateView={navigateView}
         onSelectThread={setSelectedThreadId}
         onSelectSession={(pid, sid) => {
           setSelectedProjectId(pid);
@@ -478,6 +622,95 @@ export function App() {
         onCreateThread={() => void handleCreateThread()}
         onRefresh={() => void refreshSnapshot()}
       />
+
+      {folderModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={() => setFolderModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-xl border border-white/[0.1] bg-[#141720] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <FolderOpen className="h-4 w-4 text-indigo-400" />
+                <span>Open Project Folder</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFolderModalOpen(false)}
+                className="rounded p-1 text-slate-400 hover:bg-white/[0.08] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-3 p-4 text-xs">
+              <p className="text-slate-400">
+                Enter the workspace folder path to create a project and start a Master session.
+              </p>
+              <input
+                autoFocus
+                type="text"
+                value={folderPathInput}
+                onChange={(e) => setFolderPathInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && folderPathInput.trim()) {
+                    setFolderModalOpen(false);
+                    void createProjectFromPath(folderPathInput);
+                  }
+                }}
+                placeholder="e.g. E:\\Projects\\MyApp"
+                className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 font-mono text-white outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="flex justify-end gap-2 border-t border-white/[0.07] bg-[#101218] px-4 py-3">
+              <button
+                type="button"
+                onClick={() => setFolderModalOpen(false)}
+                className="rounded-lg border border-white/[0.1] px-3 py-1.5 text-xs text-slate-300 hover:bg-[#1b1f2b]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!folderPathInput.trim()}
+                onClick={() => {
+                  setFolderModalOpen(false);
+                  void createProjectFromPath(folderPathInput);
+                }}
+                className="rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-400 disabled:opacity-40"
+              >
+                Open Project
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {splashMounted && (
+        <div
+          aria-label="Launching DarkHorse Studio"
+          className={`fixed inset-0 z-[100] flex flex-col items-center justify-center bg-[#0b0c10] transition-opacity duration-300 ${
+            splashFading ? "pointer-events-none opacity-0" : "opacity-100"
+          }`}
+        >
+          <div className="relative flex items-center justify-center">
+            <div className="absolute h-28 w-28 rounded-full bg-indigo-500/20 blur-xl" />
+            <div className="relative rounded-2xl p-1 ring-1 ring-indigo-400/35 shadow-[0_0_40px_rgba(99,102,241,0.28)]">
+              <img
+                src="/darkhorse-logo.jpeg"
+                alt="DarkHorse Studio"
+                className="h-20 w-20 rounded-xl object-cover"
+              />
+            </div>
+          </div>
+          <h1 className="mt-5 text-lg font-semibold tracking-tight text-white">
+            DarkHorse Studio
+          </h1>
+          <p className="mt-1 text-xs text-slate-400">Initializing workspace...</p>
+        </div>
+      )}
 
       {toast && (
         <div

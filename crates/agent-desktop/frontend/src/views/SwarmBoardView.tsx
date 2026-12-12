@@ -116,7 +116,7 @@ export function SwarmBoardView({
       </div>
 
       <div className="flex-1 overflow-y-auto px-6 py-5">
-        <div className="mx-auto max-w-5xl space-y-4">
+        <div className="w-full space-y-4">
           {subTab === "overview" && (
             <>
               <section className="rounded-xl border border-white/[0.1] bg-gradient-to-b from-[#171b26] to-[#141720] p-5">
@@ -313,7 +313,7 @@ export function SwarmBoardView({
                     No active agents registered yet.
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
                     {snapshot.members.map((m) => (
                       <div
                         key={m.id}
@@ -397,7 +397,7 @@ export function SwarmBoardView({
           )}
 
           {subTab === "members" && (
-            <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
               {snapshot.members.length === 0 ? (
                 <div className="studio-card col-span-full p-8 text-center text-xs text-slate-500">
                   Team members appear here automatically as harness turns and swarm agents run.

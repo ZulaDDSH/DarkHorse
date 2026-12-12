@@ -105,6 +105,24 @@ export async function getConfig(): Promise<DesktopConfig> {
   return invoke<DesktopConfig>("get_config");
 }
 
+export async function pickFolder(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<string | null>("pick_folder");
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!url.startsWith("https://") && !url.startsWith("http://")) {
+    throw new Error("Only http:// and https:// URLs can be opened externally.");
+  }
+  if (!isTauriRuntime()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await invoke<void>("open_external_url", { url });
+}
+
 export async function sendRpc(
   method: string,
   params?: Record<string, unknown> | null,

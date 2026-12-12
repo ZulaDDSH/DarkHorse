@@ -8,8 +8,8 @@ pub mod state;
 
 pub use bridge::{DesktopApp, HARNESS_DISCONNECTED_CODE, UPSTREAM_TIMEOUT_CODE};
 pub use commands::{
-    HARNESS_EVENT_CHANNEL, TauriState, get_config, get_health, get_snapshot, send_rpc,
-    spawn_event_forwarder, spawn_tauri_event_bridge,
+    HARNESS_EVENT_CHANNEL, TauriState, get_config, get_health, get_snapshot, open_external_url,
+    pick_folder, send_rpc, spawn_event_forwarder, spawn_tauri_event_bridge,
 };
 pub use error::DesktopError;
 pub use harness::LocalHarness;

@@ -2,10 +2,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use agent_protocol::{
-    ApprovalRespondParams, ApprovalRespondResult, ConnectorStatusParams, ConnectorStatusResult,
-    ControlStatusParams, HierarchySnapshotParams, JsonRpcError, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, McpListParams, McpListResult, McpToggleParams,
-    McpToggleResult, ProjectCreateParams, ProjectCreateResult, ProjectListParams,
+    ApprovalRespondParams, ApprovalRespondResult, ConnectorConfigureParams,
+    ConnectorConfigureResult, ConnectorLogoutParams, ConnectorLogoutResult,
+    ConnectorOAuthStartParams, ConnectorStatusParams, ConnectorStatusResult, ControlStatusParams,
+    HierarchySnapshotParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    McpAddParams, McpAddResult, McpListParams, McpListResult, McpRemoveParams, McpRemoveResult,
+    McpToggleParams, McpToggleResult, ProjectCreateParams, ProjectCreateResult, ProjectListParams,
     ProjectListResult, RpcMessage, SessionCreateParams, SessionCreateResult, SessionListParams,
     SessionListResult, StdioCodec, ThreadCreateParams, ThreadCreateResult, ThreadInfoParams,
     ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult,
@@ -120,11 +122,59 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             }
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::CONNECTOR_CONFIGURE => match parse_params::<ConnectorConfigureParams>(params_val) {
+            Ok(params) => match runtime.configure_connector(params) {
+                Ok(status) => ok_response(id, &ConnectorConfigureResult { status }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::CONNECTOR_LOGOUT => match parse_params::<ConnectorLogoutParams>(params_val) {
+            Ok(params) => match runtime.logout_connector(&params.provider) {
+                Ok(status) => ok_response(id, &ConnectorLogoutResult { status }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::CONNECTOR_OAUTH_START => {
+            match parse_params::<ConnectorOAuthStartParams>(params_val) {
+                Ok(params) => match runtime.start_connector_oauth(params) {
+                    Ok(result) => ok_response(id, &result),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
         names::MCP_LIST => match parse_params::<McpListParams>(params_val) {
             Ok(params) => {
                 let servers = runtime.list_mcp_servers(params.include_disabled);
                 ok_response(id, &McpListResult { servers })
             }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MCP_ADD => match parse_params::<McpAddParams>(params_val) {
+            Ok(params) => match runtime.add_mcp_server(params.config) {
+                Ok(servers) => ok_response(id, &McpAddResult { servers }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MCP_REMOVE => match parse_params::<McpRemoveParams>(params_val) {
+            Ok(params) => match runtime.remove_mcp_server(&params.name) {
+                Ok(servers) => ok_response(id, &McpRemoveResult { servers }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::MCP_TOGGLE => match parse_params::<McpToggleParams>(params_val) {

@@ -5,9 +5,9 @@ use std::time::Duration;
 use agent_protocol::methods::names;
 use agent_protocol::{
     ConnectorStatusParams, ConnectorStatusResult, HarnessEvent, HierarchySnapshotParams,
-    HierarchySnapshotResult, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpListParams,
-    McpListResult, McpToggleResult, RequestId, RpcMessage, ThreadCreateResult, ThreadListParams,
-    ThreadListResult,
+    HierarchySnapshotResult, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpAddResult,
+    McpListParams, McpListResult, McpRemoveResult, McpToggleResult, RequestId, RpcMessage,
+    ThreadCreateResult, ThreadListParams, ThreadListResult,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -433,6 +433,16 @@ impl DesktopApp {
                 }
                 names::MCP_LIST => {
                     if let Ok(parsed) = serde_json::from_value::<McpListResult>(result.clone()) {
+                        store.set_mcp_servers(parsed.servers);
+                    }
+                }
+                names::MCP_ADD => {
+                    if let Ok(parsed) = serde_json::from_value::<McpAddResult>(result.clone()) {
+                        store.set_mcp_servers(parsed.servers);
+                    }
+                }
+                names::MCP_REMOVE => {
+                    if let Ok(parsed) = serde_json::from_value::<McpRemoveResult>(result.clone()) {
                         store.set_mcp_servers(parsed.servers);
                     }
                 }

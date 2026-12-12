@@ -67,3 +67,7 @@ Module hygiene:
   - `MasterController` is the single orchestration authority for a `Session`.
   - All user prompts enter through `MasterController`, which plans typed Task DAGs, dispatches bounded worker threads, runs verification gates, and routes all sandbox/permission escalations through `agent-protocol` (`PolicyEngine` + `ApprovalBroker`).
   - Workers must never spawn unbounded sub-workers or mutate the primary workspace directly outside their assigned git worktrees/scopes.
+
+### 5. UI Layout Rule — Full-Width Board & Workspace Views
+
+- All board, graph, diff, approval, and connector/MCP views in `agent-desktop` must use the full available viewport width (`w-full`) with responsive multi-column grids rather than constraining content into a narrow centered middle column (`max-w-3xl` / `max-w-4xl mx-auto`).

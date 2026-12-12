@@ -64,7 +64,9 @@ fn main() -> anyhow::Result<()> {
             commands::get_snapshot,
             commands::get_health,
             commands::send_rpc,
-            commands::get_config
+            commands::get_config,
+            commands::pick_folder,
+            commands::open_external_url
         ])
         .setup(move |app| {
             let labels: Vec<String> = app.webview_windows().keys().cloned().collect();

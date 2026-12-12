@@ -22,15 +22,18 @@ pub use ids::{
     ApprovalId, ItemId, ProjectId, RequestId, SessionId, SubAgentId, TaskNodeId, ThreadId, TurnId,
 };
 pub use rpc::methods::{
-    ApprovalRespondParams, ApprovalRespondResult, ConnectorStatusParams, ConnectorStatusResult,
-    ControlPlanParams, ControlPlanResult, ControlRunParams, ControlRunResult, ControlStatusParams,
-    ControlStatusResult, HierarchySnapshotParams, HierarchySnapshotResult, McpListParams,
-    McpListResult, McpToggleParams, McpToggleResult, ProjectCreateParams, ProjectCreateResult,
-    ProjectListParams, ProjectListResult, ProjectView, SessionCreateParams, SessionCreateResult,
-    SessionListParams, SessionListResult, SessionView, SwarmRunParams, SwarmRunResult,
-    ThreadCreateParams, ThreadCreateResult, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
-    ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadSummary, TurnCancelParams,
-    TurnCancelResult, TurnStartParams, TurnStartResult,
+    ApprovalRespondParams, ApprovalRespondResult, ConnectorConfigureParams,
+    ConnectorConfigureResult, ConnectorLogoutParams, ConnectorLogoutResult,
+    ConnectorOAuthStartParams, ConnectorOAuthStartResult, ConnectorStatusParams,
+    ConnectorStatusResult, ControlPlanParams, ControlPlanResult, ControlRunParams,
+    ControlRunResult, ControlStatusParams, ControlStatusResult, HierarchySnapshotParams,
+    HierarchySnapshotResult, McpAddParams, McpAddResult, McpListParams, McpListResult,
+    McpRemoveParams, McpRemoveResult, McpToggleParams, McpToggleResult, ProjectCreateParams,
+    ProjectCreateResult, ProjectListParams, ProjectListResult, ProjectView, SessionCreateParams,
+    SessionCreateResult, SessionListParams, SessionListResult, SessionView, SwarmRunParams,
+    SwarmRunResult, ThreadCreateParams, ThreadCreateResult, ThreadInfoParams, ThreadInfoResult,
+    ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadSummary,
+    TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
 };
 pub use rpc::{
     JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
