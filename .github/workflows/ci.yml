@@ -22,6 +22,9 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Install Linux windowing build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 

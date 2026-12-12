@@ -16,9 +16,9 @@ path = "src/main.rs"
 [dependencies]
 agent-protocol.workspace = true
 anyhow.workspace = true
-axum.workspace = true
 chrono.workspace = true
 clap.workspace = true
+eframe.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,7 +33,6 @@ uuid.workspace = true
 agent-core.workspace = true
 agent-harness.workspace = true
 agent-tools.workspace = true
-reqwest.workspace = true
 tempfile.workspace = true
 
 [lints]

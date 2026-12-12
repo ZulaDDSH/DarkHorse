@@ -11,7 +11,7 @@ This repository is a Cargo workspace (edition 2024, MSRV 1.85) with eight crates
 - `crates/agent-swarm`: Bounded multi-agent coordination (Explorer -> Implementer -> Verifier) with strict policy narrowing and budget enforcement.
 - `crates/agent-control`: `MasterController`, the single orchestration authority for a session (task DAG planning, bounded worker dispatch, verification gate, worktree merge).
 - `crates/agent-cli`: Command-line interface (`darkhorse`) wiring core, tools, harness, swarm, and control.
-- `crates/agent-desktop`: Thin desktop studio UI host (`darkhorse-desktop`) communicating with `agent-harness` over WebSocket.
+- `crates/agent-desktop`: Native `eframe`/`egui` desktop studio (`darkhorse-desktop`, installed as `darkhorse-studio`) communicating with `agent-harness` over WebSocket (no HTTP server, no browser assets).
 
 ## Coding Standards
 
@@ -43,7 +43,7 @@ Dependencies must form a strict acyclic DAG with zero cycles:
 - `agent-swarm` -> `agent-harness`, `agent-core`, `agent-protocol`
 - `agent-control` -> `agent-swarm`, `agent-harness`, `agent-core`, `agent-protocol`
 - `agent-cli` -> `agent-control`, `agent-swarm`, `agent-harness`, `agent-tools`, `agent-core`, `agent-protocol`
-- `agent-desktop` -> `agent-protocol` *(thin frontend only: zero business logic, sandboxing, or LLM provider calls)*
+- `agent-desktop` -> `agent-protocol` + UI/async crates (`eframe`, `tokio`, `tokio-tungstenite`) *(thin frontend only: zero business logic, sandboxing, or LLM provider calls)*
 
 Module hygiene:
 - Never create catch-all `utils.rs`, `helpers.rs`, or `common.rs` dumping grounds.

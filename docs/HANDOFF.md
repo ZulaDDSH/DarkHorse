@@ -23,7 +23,7 @@ cargo test --workspace              # pass
 | `crates/agent-swarm` | Unchanged; still the policy/approval chokepoint for worker tool calls. |
 | `crates/agent-control` | **New.** `MasterController` (plan → dispatch → gate → finalize), `HeuristicPlanner` (deterministic Scout → Coder → Verifier DAG), `VerificationGate` (`cargo fmt`/`clippy`/`test`, bounded/timeout-guarded), `WorktreeManager` (git worktree create/commit/merge/remove), `ControlError`. Retries, per-node budgets, session budget accounting, master + worker thread logs. |
 | `crates/agent-cli` | Adds `project create|list`, `session create|list`, `thread list`, `control plan|run|status` (`--auto-approve`, `--skip-gate`, `--use-worktrees`). |
-| `crates/agent-desktop` | Studio snapshot now carries the bounded hierarchy tree; new **Hierarchy** tab renders `Project → Session → Thread` and each session's Task DAG; `SessionUpdated` events update the tree live. |
+| `crates/agent-desktop` | **Native `eframe`/`egui` client** (HTTP server + browser bundle removed). `src/ui/` holds `app.rs` (shell, tabs, tokio action dispatch, repaint pump), `theme.rs` (flat matte dark tokens), `selection.rs`, `snapshot.rs` (`SnapshotCache` + broadcast event pump), and `panels/{sidebar,chat,approvals,hierarchy,connectors,widgets}.rs`. `src/state/store.rs` is split into `threads`/`tasks`/`events`/`connectors`/`board`/`metrics` slices. `src/harness/` spawns a local `darkhorse serve` child for `--spawn-harness`. |
 
 ## 2. Tests Added
 
@@ -32,7 +32,7 @@ cargo test --workspace              # pass
 - `agent-control`: planner determinism/shape/budget, gate failure semantics, worktree branch naming, plus integration tests for plan → dispatch → complete, gate failure blocking completion, budget exhaustion skipping nodes, plan persistence, project reuse.
 - `agent-harness`: async NDJSON framing round-trip and bounds (moved from `agent-protocol`); hierarchy service snapshot nesting.
 - `agent-cli`: project/session/thread/control lifecycle through the CLI command layer.
-- `agent-desktop`: **end-to-end** test — real `agent-harness` WebSocket server + real Studio bridge + `MockProvider`: thread creation, turn streaming, approval interrupt (`approval/respond` resume), tool output in the thread view, hierarchy snapshot/status, connector status, MCP list/toggle errors.
+- `agent-desktop`: **end-to-end** test — real `agent-harness` WebSocket server + real Studio bridge + `MockProvider`: thread creation, turn streaming, approval interrupt (`approval/respond` resume), tool output in the thread view, hierarchy snapshot/status, connector status, MCP list/toggle errors. Headless integration tests (no display server) cover the disconnected-harness error, typed RPC round-trips against a `tokio-tungstenite` mock harness, the `SnapshotCache` event pump, and bounded store projection.
 
 ## 3. Build, Test, and Run
 
@@ -53,10 +53,19 @@ cargo run -p agent-cli -- control plan <session-id> "refactor crates/agent-core"
 cargo run -p agent-cli -- control run <session-id> --provider mock --auto-approve --skip-gate
 cargo run -p agent-cli -- control status <session-id>
 
-# Harness + Studio
+# Harness + native Studio window
 cargo run -p agent-cli -- serve --ws 127.0.0.1:7878 --workspace .
-cargo run -p agent-desktop -- --harness-url ws://127.0.0.1:7878/ws --open
+cargo run -p agent-desktop -- --harness-url ws://127.0.0.1:7878/ws
+cargo run -p agent-desktop -- --spawn-harness --workspace .
+
+# Install / uninstall the release binaries
+scripts/install.sh --prefix ~/.local/bin
+scripts/uninstall.sh --prefix ~/.local/bin
 ```
+
+The GUI needs Linux windowing headers (`libx11-dev`, `libxkbcommon-dev`, `libwayland-dev`,
+`libgl1-mesa-dev` on Debian/Ubuntu); CI installs them before clippy/tests, and
+`scripts/install.sh` fails fast when they are missing.
 
 ## 4. Open Items / Next Session
 
@@ -78,3 +87,7 @@ cargo run -p agent-desktop -- --harness-url ws://127.0.0.1:7878/ws --open
    throwaway git repository: worktree creation and edit isolation, commit, merge after a passing
    gate, worktree removal, plus the failing-gate case where the target branch stays clean and
    unmoved.
+5. **Native GUI** — `crates/agent-desktop` no longer serves HTML or HTTP: the only surfaces are
+   the `eframe`/`egui` window and the WebSocket bridge to `agent-harness`. UI changes are verified
+   by compilation plus the headless bridge/state tests; nobody has visually inspected the window
+   on a workstation yet, so do a manual pass (palette, spacing, approval modal) before release.

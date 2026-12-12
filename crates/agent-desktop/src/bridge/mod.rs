@@ -65,6 +65,10 @@ impl DesktopApp {
         &self.metrics
     }
 
+    pub fn next_request_id(&self) -> String {
+        self.metrics.next_internal_id()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<String> {
         self.broadcast_tx.subscribe()
     }
@@ -80,7 +84,6 @@ impl DesktopApp {
             last_error: store.last_error.clone(),
             workspace: store.workspace.clone(),
             uptime_secs: self.metrics.uptime_secs(),
-            connected_clients: self.metrics.connected_clients(),
         }
     }
 
@@ -247,9 +250,11 @@ impl DesktopApp {
         }
         self.broadcast_status().await;
 
-        let hydrate_app = self.clone();
+        let hydration = self.clone();
         tokio::spawn(async move {
-            hydrate_app.hydrate_from_harness().await;
+            if let Err(err) = hydration.refresh_from_harness().await {
+                warn!(error = %err, "initial harness refresh failed");
+            }
         });
 
         let mut disconnect_reason = "agent-harness closed the connection".to_owned();
@@ -293,7 +298,7 @@ impl DesktopApp {
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         let _ = ws_write.close().await;
-                        "desktop server shutting down".clone_into(&mut disconnect_reason);
+                        "desktop client shutting down".clone_into(&mut disconnect_reason);
                         break;
                     }
                 }
@@ -353,57 +358,51 @@ impl DesktopApp {
         }
     }
 
-    async fn hydrate_from_harness(&self) {
-        let mut updated = false;
+    pub async fn refresh_from_harness(&self) -> Result<(), DesktopError> {
+        let threads = self
+            .request_typed(names::THREAD_LIST, &ThreadListParams::default())
+            .await;
+        let connectors = self
+            .request_typed(names::CONNECTOR_STATUS, &ConnectorStatusParams::default())
+            .await;
+        let servers = self
+            .request_typed(
+                names::MCP_LIST,
+                &McpListParams {
+                    include_disabled: true,
+                },
+            )
+            .await;
+        let hierarchy = self
+            .request_typed(
+                names::HIERARCHY_SNAPSHOT,
+                &HierarchySnapshotParams::default(),
+            )
+            .await;
 
-        if let Ok(req) = JsonRpcRequest::typed(
+        threads.and(connectors).and(servers).and(hierarchy)?;
+        self.broadcast_status().await;
+        Ok(())
+    }
+
+    async fn request_typed<P: serde::Serialize>(
+        &self,
+        method: &'static str,
+        params: &P,
+    ) -> Result<(), DesktopError> {
+        let request = JsonRpcRequest::typed(
             RequestId::new(self.metrics.next_internal_id()),
-            names::THREAD_LIST,
-            &ThreadListParams::default(),
-        ) && let Ok(resp) = self.forward_request(req).await
-            && !resp.is_error()
-        {
-            updated = true;
+            method,
+            params,
+        )?;
+        let response = self.forward_request(request).await?;
+        if let Some(error) = response.error {
+            return Err(DesktopError::Rpc {
+                method: method.to_owned(),
+                message: error.message,
+            });
         }
-
-        if let Ok(req) = JsonRpcRequest::typed(
-            RequestId::new(self.metrics.next_internal_id()),
-            names::CONNECTOR_STATUS,
-            &ConnectorStatusParams::default(),
-        ) && let Ok(resp) = self.forward_request(req).await
-            && !resp.is_error()
-        {
-            updated = true;
-        }
-
-        if let Ok(req) = JsonRpcRequest::typed(
-            RequestId::new(self.metrics.next_internal_id()),
-            names::MCP_LIST,
-            &McpListParams {
-                include_disabled: true,
-            },
-        ) && let Ok(resp) = self.forward_request(req).await
-            && !resp.is_error()
-        {
-            updated = true;
-        }
-
-        if let Ok(req) = JsonRpcRequest::typed(
-            RequestId::new(self.metrics.next_internal_id()),
-            names::HIERARCHY_SNAPSHOT,
-            &HierarchySnapshotParams::default(),
-        ) && let Ok(resp) = self.forward_request(req).await
-            && !resp.is_error()
-        {
-            updated = true;
-        }
-
-        if updated {
-            let snapshot = self.snapshot().await;
-            if let Ok(val) = serde_json::to_value(snapshot) {
-                self.broadcast_notification("desktop/snapshot", val);
-            }
-        }
+        Ok(())
     }
 
     async fn apply_rpc_response(&self, method: &str, response: &JsonRpcResponse) {
@@ -411,42 +410,48 @@ impl DesktopApp {
             return;
         };
 
-        let mut store = self.store.write().await;
-        match method {
-            names::THREAD_LIST => {
-                if let Ok(parsed) = serde_json::from_value::<ThreadListResult>(result.clone()) {
-                    store.merge_thread_summaries(parsed.threads);
+        {
+            let mut store = self.store.write().await;
+            match method {
+                names::THREAD_LIST => {
+                    if let Ok(parsed) = serde_json::from_value::<ThreadListResult>(result.clone()) {
+                        store.merge_thread_summaries(parsed.threads);
+                    }
                 }
-            }
-            names::THREAD_CREATE => {
-                if let Ok(parsed) = serde_json::from_value::<ThreadCreateResult>(result.clone()) {
-                    store.merge_thread_summaries(vec![parsed.thread]);
+                names::THREAD_CREATE => {
+                    if let Ok(parsed) = serde_json::from_value::<ThreadCreateResult>(result.clone())
+                    {
+                        store.merge_thread_summaries(vec![parsed.thread]);
+                    }
                 }
-            }
-            names::CONNECTOR_STATUS => {
-                if let Ok(parsed) = serde_json::from_value::<ConnectorStatusResult>(result.clone())
-                {
-                    store.set_connectors(parsed.connectors);
+                names::CONNECTOR_STATUS => {
+                    if let Ok(parsed) =
+                        serde_json::from_value::<ConnectorStatusResult>(result.clone())
+                    {
+                        store.set_connectors(parsed.connectors);
+                    }
                 }
-            }
-            names::MCP_LIST => {
-                if let Ok(parsed) = serde_json::from_value::<McpListResult>(result.clone()) {
-                    store.set_mcp_servers(parsed.servers);
+                names::MCP_LIST => {
+                    if let Ok(parsed) = serde_json::from_value::<McpListResult>(result.clone()) {
+                        store.set_mcp_servers(parsed.servers);
+                    }
                 }
-            }
-            names::MCP_TOGGLE => {
-                if let Ok(parsed) = serde_json::from_value::<McpToggleResult>(result.clone()) {
-                    store.upsert_mcp_server(parsed.server);
+                names::MCP_TOGGLE => {
+                    if let Ok(parsed) = serde_json::from_value::<McpToggleResult>(result.clone()) {
+                        store.upsert_mcp_server(parsed.server);
+                    }
                 }
-            }
-            names::HIERARCHY_SNAPSHOT => {
-                if let Ok(parsed) =
-                    serde_json::from_value::<HierarchySnapshotResult>(result.clone())
-                {
-                    store.set_hierarchy(parsed);
+                names::HIERARCHY_SNAPSHOT => {
+                    if let Ok(parsed) =
+                        serde_json::from_value::<HierarchySnapshotResult>(result.clone())
+                    {
+                        store.set_hierarchy(parsed);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
+
+        self.broadcast_notification("desktop/snapshot", json!(null));
     }
 }
