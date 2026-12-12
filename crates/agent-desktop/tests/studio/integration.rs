@@ -1,13 +1,12 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_desktop::ui::egui;
-use agent_desktop::ui::snapshot::spawn_event_pump;
 use agent_desktop::{
     DesktopApp, DesktopConfig, DesktopError, HarnessConnectionState, MAX_BOARD_MESSAGES,
-    SnapshotCache, StudioSnapshot, StudioStore, TaskStatus,
+    StudioSnapshot, StudioStore, TaskStatus, spawn_event_forwarder,
 };
 use agent_protocol::methods::names;
 use agent_protocol::{
@@ -201,33 +200,37 @@ async fn bridge_relays_harness_events_and_typed_rpcs() {
 }
 
 #[tokio::test]
-async fn snapshot_pump_refreshes_the_ui_cache_without_a_display_server() {
+async fn event_forwarder_pushes_snapshots_without_a_display_server() {
     let (harness_url, harness_handle) = spawn_mock_harness().await;
     let desktop = DesktopApp::new(DesktopConfig {
         harness_url,
         ..DesktopConfig::default()
     });
-    let cache = SnapshotCache::new(desktop.snapshot().await);
-    let ctx = egui::Context::default();
-    let runtime = tokio::runtime::Handle::current();
-    spawn_event_pump(&desktop, &cache, ctx, &runtime);
+    let latest = Arc::new(tokio::sync::RwLock::new(desktop.snapshot().await));
+    let latest_writer = Arc::clone(&latest);
+    let forwarder = spawn_event_forwarder(desktop.clone(), move |snapshot| {
+        if let Ok(mut guard) = latest_writer.try_write() {
+            *guard = snapshot;
+        }
+    });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     desktop.spawn_upstream_bridge(shutdown_rx);
 
     let started = Instant::now();
     loop {
-        let snapshot = cache.load();
+        let snapshot = latest.read().await.clone();
         if snapshot.tasks.iter().any(|task| task.agent == "explorer-1") {
             break;
         }
         assert!(
             started.elapsed() <= Duration::from_secs(10),
-            "snapshot cache never received harness events: {snapshot:?}"
+            "event forwarder never received harness events: {snapshot:?}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
+    forwarder.abort();
     let _ = shutdown_tx.send(true);
     harness_handle.abort();
 }

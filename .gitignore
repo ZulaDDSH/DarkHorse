@@ -18,3 +18,8 @@ Thumbs.db
 # Local logs & scratch
 *.log
 /tmp/
+
+# Desktop Tauri frontend build artifacts
+crates/agent-desktop/frontend/node_modules/
+crates/agent-desktop/frontend/dist/
+crates/agent-desktop/gen/

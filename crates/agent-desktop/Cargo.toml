@@ -13,15 +13,18 @@ path = "src/lib.rs"
 name = "darkhorse-desktop"
 path = "src/main.rs"
 
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
 [dependencies]
 agent-protocol.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
-eframe.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tauri = { version = "2", features = [] }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true

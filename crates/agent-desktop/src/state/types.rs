@@ -14,7 +14,7 @@ pub const MAX_ITEMS_PER_THREAD: usize = 500;
 
 pub const MAX_DIFF_ENTRIES: usize = 200;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopConfig {
     pub harness_url: String,
     pub workspace: Option<PathBuf>,
