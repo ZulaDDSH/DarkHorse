@@ -4,17 +4,19 @@
   "version": "0.1.0",
   "identifier": "dev.darkhorse.studio",
   "build": {
-    "frontendDist": "./frontend/dist",
-    "devUrl": "http://localhost:5173"
+    "frontendDist": "./frontend/dist"
   },
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "DarkHorse Studio",
         "width": 1400,
         "height": 900,
         "minWidth": 960,
         "minHeight": 640,
+        "center": true,
+        "visible": true,
         "backgroundColor": "#0b0c10"
       }
     ],

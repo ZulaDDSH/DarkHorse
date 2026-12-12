@@ -6,6 +6,7 @@ use agent_desktop::{
     DesktopApp, DesktopConfig, LocalHarness, TauriState, commands, spawn_tauri_event_bridge,
 };
 use clap::Parser;
+use tauri::Manager;
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -66,6 +67,34 @@ fn main() -> anyhow::Result<()> {
             commands::get_config
         ])
         .setup(move |app| {
+            let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
+            info!(windows = ?labels, "Tauri webview windows initialized");
+
+            let main_win = match app.get_webview_window("main") {
+                Some(win) => win,
+                None => tauri::WebviewWindowBuilder::new(
+                    app,
+                    "main",
+                    tauri::WebviewUrl::App("index.html".into()),
+                )
+                .title("DarkHorse Studio")
+                .inner_size(1400.0, 900.0)
+                .min_inner_size(960.0, 640.0)
+                .center()
+                .visible(true)
+                .build()?,
+            };
+            main_win.set_title("DarkHorse Studio")?;
+            main_win.show()?;
+            main_win.set_focus()?;
+            info!(
+                title = ?main_win.title(),
+                visible = ?main_win.is_visible(),
+                size = ?main_win.inner_size(),
+                url = ?main_win.url(),
+                "main window ready"
+            );
+
             let app_handle = app.handle().clone();
             let bridge_for_ws = setup_bridge.clone();
             tauri::async_runtime::spawn(async move {
