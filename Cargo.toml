@@ -1,0 +1,74 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agent-protocol",
+    "crates/agent-core",
+    "crates/agent-harness",
+    "crates/agent-tools",
+    "crates/agent-swarm",
+    "crates/agent-cli",
+    "crates/agent-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+repository = "https://github.com/ZulaDDSH/DarkHorse"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+
+[workspace.dependencies]
+agent-protocol = { path = "crates/agent-protocol" }
+agent-core = { path = "crates/agent-core" }
+agent-harness = { path = "crates/agent-harness" }
+agent-tools = { path = "crates/agent-tools" }
+agent-swarm = { path = "crates/agent-swarm" }
+
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+async-trait = "0.1"
+bytes = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+axum = { version = "0.8", features = ["ws"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+url = { version = "2", features = ["serde"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+sha2 = "0.10"
+rand = "0.9"
+
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+ignore = "0.4"
+regex = "1"
+globset = "0.4"
+tempfile = "3"
