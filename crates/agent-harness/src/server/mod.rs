@@ -137,7 +137,13 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                 let turn_clone = turn_id.clone();
                 tokio::spawn(async move {
                     if let Err(err) = rt
-                        .run_turn(&tid, &turn_clone, params.input, params.model)
+                        .run_turn_with_options(
+                            &tid,
+                            &turn_clone,
+                            params.input,
+                            params.model,
+                            params.compact_at_tokens,
+                        )
                         .await
                     {
                         warn!(error = %err, "background turn failed");

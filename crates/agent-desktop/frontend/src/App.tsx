@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { ApprovalModal } from "./components/ApprovalModal";
+import { clampCompactTokens } from "./lib/modelLimits";
 import { CommandPalette } from "./components/CommandPalette";
 import type { ComposerMode } from "./components/ComposerCard";
 import { InspectorDrawer, type InspectorTab } from "./components/InspectorDrawer";
@@ -161,6 +162,9 @@ export function App() {
   const [appearancePrefs, setAppearancePrefs] = useState<AppearancePrefs>(() => loadAppearancePrefs());
   const [selectedModel, setSelectedModel] = useState("");
   const [pendingModel, setPendingModel] = useState<string | null>(null);
+  const [compactAtTokensByThread, setCompactAtTokensByThread] = useState<
+    Record<string, number | null>
+  >({});
   const [modalOpen, setModalOpen] = useState(false);
   const [modalIntent, setModalIntent] = useState<"thread" | "project">("thread");
   const [folderModalOpen, setFolderModalOpen] = useState(false);
@@ -660,13 +664,18 @@ export function App() {
     async (threadId: string, prompt: string, model?: string) => {
       const resolvedModel =
         model?.trim() || selectedModel.trim() || availableModels[0]?.trim() || undefined;
+      const customCompact =
+        compactAtTokensByThread[threadId] ?? compactAtTokensByThread.__default__ ?? null;
       await runRpcAction("turn/start", {
         thread_id: threadId,
         input: prompt,
         ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(customCompact != null
+          ? { compact_at_tokens: clampCompactTokens(resolvedModel, customCompact) }
+          : {}),
       });
     },
-    [availableModels, runRpcAction, selectedModel],
+    [availableModels, compactAtTokensByThread, runRpcAction, selectedModel],
   );
 
   const handleModalSubmit = useCallback(
@@ -764,10 +773,15 @@ export function App() {
         setSelectedThreadId(threadId);
       }
 
+      const customCompact =
+        compactAtTokensByThread[threadId] ?? compactAtTokensByThread.__default__ ?? null;
       await runRpcAction("turn/start", {
         thread_id: threadId,
         input: prompt,
         model: effectiveModel,
+        ...(customCompact != null
+          ? { compact_at_tokens: clampCompactTokens(effectiveModel, customCompact) }
+          : {}),
       });
     },
     [
@@ -776,6 +790,7 @@ export function App() {
       activeThread?.summary.thread_id,
       activeWorkspacePath,
       availableModels,
+      compactAtTokensByThread,
       pendingModel,
       runRpcAction,
       selectedModel,
@@ -1484,6 +1499,13 @@ export function App() {
               onCancelTurn={handleCancelTurn}
               onForkThread={handleForkThread}
               onRewindThread={(tid, fid) => handleRewindThread(tid, fid, false)}
+              compactAtTokens={
+                compactAtTokensByThread[activeThread?.summary.thread_id ?? "__default__"] ?? null
+              }
+              onSetCompactAtTokens={(tokens) => {
+                const key = activeThread?.summary.thread_id ?? "__default__";
+                setCompactAtTokensByThread((prev) => ({ ...prev, [key]: tokens }));
+              }}
               onCompactThread={async (tid, instructions) => {
                 const res = await sendRpc("thread/compact", {
                   thread_id: tid,

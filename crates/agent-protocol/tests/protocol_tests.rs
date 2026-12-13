@@ -403,6 +403,7 @@ fn rpc_method_payloads_round_trip() -> TestResult {
         thread_id: thread_id.clone(),
         input: "Implement workspace".to_owned(),
         model: None,
+        compact_at_tokens: Some(120_000),
     })?;
     round_trip(&TurnStartResult {
         thread_id: thread_id.clone(),

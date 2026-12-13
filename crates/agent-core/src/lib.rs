@@ -18,7 +18,10 @@ pub use auth::{
     OAuthFlow, PkceChallenge, ResolvedCredential, StoredAccount, StoredToken,
 };
 pub use codec::{read_message_async, write_message_async};
-pub use compaction::{CompactionResult, ContextCompactor};
+pub use compaction::{
+    CompactionResult, ContextCompactor, clamp_compact_tokens, default_compact_tokens,
+    model_max_context_tokens,
+};
 pub use error::CoreError;
 pub use hierarchy::{HierarchyStore, MAX_LIST_LIMIT, ThreadRecord};
 pub use memory::{

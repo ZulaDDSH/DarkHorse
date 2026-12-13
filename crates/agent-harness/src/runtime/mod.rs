@@ -495,8 +495,26 @@ impl HarnessRuntime {
         input: String,
         model_override: Option<String>,
     ) -> Result<String, HarnessError> {
-        self.run_turn_with_input(thread_id, turn_id, Some(input), model_override)
+        self.run_turn_with_input(thread_id, turn_id, Some(input), model_override, None)
             .await
+    }
+
+    pub async fn run_turn_with_options(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        input: String,
+        model_override: Option<String>,
+        compact_at_tokens: Option<u64>,
+    ) -> Result<String, HarnessError> {
+        self.run_turn_with_input(
+            thread_id,
+            turn_id,
+            Some(input),
+            model_override,
+            compact_at_tokens,
+        )
+        .await
     }
 
     pub async fn resume_turn_from_journal(
@@ -504,7 +522,7 @@ impl HarnessRuntime {
         thread_id: &ThreadId,
         turn_id: &TurnId,
     ) -> Result<String, HarnessError> {
-        self.run_turn_with_input(thread_id, turn_id, None, None)
+        self.run_turn_with_input(thread_id, turn_id, None, None, None)
             .await
     }
 
@@ -597,6 +615,7 @@ impl HarnessRuntime {
         turn_id: &TurnId,
         input: Option<String>,
         model_override: Option<String>,
+        compact_at_tokens: Option<u64>,
     ) -> Result<String, HarnessError> {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
@@ -608,7 +627,14 @@ impl HarnessRuntime {
         }
 
         let result = self
-            .run_turn_inner(thread_id, turn_id, input, model_override, cancel_rx)
+            .run_turn_inner(
+                thread_id,
+                turn_id,
+                input,
+                model_override,
+                compact_at_tokens,
+                cancel_rx,
+            )
             .await;
 
         if let Ok(mut guard) = self.active_turns.lock() {
@@ -651,6 +677,7 @@ impl HarnessRuntime {
         turn_id: &TurnId,
         input: Option<String>,
         model_override: Option<String>,
+        compact_at_tokens: Option<u64>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, HarnessError> {
         let model = self.promote_and_resolve_turn_model(thread_id, model_override)?;
@@ -719,7 +746,13 @@ impl HarnessRuntime {
                 });
             }
 
-            let compaction = self.compactor.compact(system_prompt.as_deref(), &messages);
+            let effective_compact_tokens =
+                agent_core::clamp_compact_tokens(&model, compact_at_tokens);
+            let turn_compactor = ContextCompactor::new(
+                usize::try_from(effective_compact_tokens).unwrap_or(usize::MAX),
+                self.compactor.preserve_recent_messages(),
+            );
+            let compaction = turn_compactor.compact(system_prompt.as_deref(), &messages);
             if compaction.compacted {
                 messages = compaction.messages;
                 let event = HarnessEvent::ContextCompacted {

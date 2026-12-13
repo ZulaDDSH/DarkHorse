@@ -305,9 +305,7 @@ impl StudioStore {
             .telemetry
             .context_tokens
             .max(total_input.saturating_add(output_tokens));
-        if thread.telemetry.max_context_tokens == 0 {
-            thread.telemetry.max_context_tokens = model_max_context_tokens(model);
-        }
+        thread.telemetry.max_context_tokens = agent_core::model_max_context_tokens(model);
         let step_cost = cost_micro_usd.or_else(|| {
             estimate_cost_micro_usd(
                 model,
@@ -476,19 +474,6 @@ fn next_frame_id(items: &[ThreadItem]) -> Option<u64> {
     match items.iter().filter_map(ThreadItem::frame_id).max() {
         Some(max) => Some(max.saturating_add(1)),
         None => u64::try_from(items.len()).ok(),
-    }
-}
-
-fn model_max_context_tokens(model: &str) -> u64 {
-    let lower = model.trim().to_ascii_lowercase();
-    if lower.contains("gpt-4.1") || lower.contains("gemini") {
-        1_000_000
-    } else if lower.contains("claude") {
-        200_000
-    } else if lower.contains("gpt-5") || lower.contains("codex") {
-        272_000
-    } else {
-        128_000
     }
 }
 

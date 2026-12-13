@@ -163,13 +163,13 @@ impl AnthropicSseParser {
                         .pointer("/usage/cache_creation_input_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(self.cache_creation_input_tokens);
+                    let total_input = input_tokens
+                        .saturating_add(cache_read)
+                        .saturating_add(cache_create);
                     out.push(StreamEvent::Usage(TokenUsage {
-                        input_tokens,
+                        input_tokens: total_input,
                         output_tokens,
-                        total_tokens: input_tokens
-                            .saturating_add(cache_read)
-                            .saturating_add(cache_create)
-                            .saturating_add(output_tokens),
+                        total_tokens: total_input.saturating_add(output_tokens),
                         cache_read_input_tokens: cache_read,
                         cache_creation_input_tokens: cache_create,
                         cost_micro_usd: None,

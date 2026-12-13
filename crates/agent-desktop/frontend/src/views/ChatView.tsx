@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -30,6 +30,13 @@ import {
   type EntityMetaStore,
 } from "../lib/entityMeta";
 import {
+  MIN_COMPACT_TOKENS,
+  clampCompactTokens,
+  defaultCompactTokens,
+  formatTokenCount,
+  modelMaxContextTokens,
+} from "../lib/modelLimits";
+import {
   SLASH_COMMANDS,
   detectActiveSlashProvider,
   filterSlashCommands,
@@ -60,6 +67,8 @@ interface ChatViewProps {
   autoContextLevel?: AutoContextLevel;
   autoContextTokens?: number;
   autoCompactThresholdPct?: number;
+  compactAtTokens?: number | null;
+  onSetCompactAtTokens?: (tokens: number | null) => void;
   entityMetaStore?: EntityMetaStore;
   virtualizeThreshold: number;
   showJumpPills: boolean;
@@ -303,9 +312,6 @@ export function ChatView({
   defaultModel: _defaultModel,
   availableModels,
   allowMidTurnModelSwitch,
-  autoContextLevel,
-  autoContextTokens,
-  autoCompactThresholdPct,
   entityMetaStore,
   virtualizeThreshold,
   showJumpPills,
@@ -321,6 +327,8 @@ export function ChatView({
   onForkThread,
   onRewindThread,
   onCompactThread,
+  compactAtTokens,
+  onSetCompactAtTokens,
   onSetThreadModel,
   onPlanDag,
   onRunControl,
@@ -333,6 +341,8 @@ export function ChatView({
   swarmCounts,
 }: ChatViewProps) {
   const [swarmOpen, setSwarmOpen] = useState(false);
+  const [compactPopoverOpen, setCompactPopoverOpen] = useState(false);
+  const compactPopoverRef = useRef<HTMLDivElement | null>(null);
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState<ComposerMode>("chat");
   const [slashNotice, setSlashNotice] = useState<{ title: string; body: string } | null>(null);
@@ -889,9 +899,32 @@ export function ChatView({
   const turnCount = activeThread?.summary.turn_count ?? 0;
   const budget = activeSession?.session.budget ?? null;
   const contextTokens = telemetry?.context_tokens || budget?.tokens_used || 0;
-  const configuredContextTokens = autoContextTokens ?? (autoContextLevel ? { compact: 32_000, balanced: 100_000, deep: 160_000, max: 200_000 }[autoContextLevel] : 0);
-  const maxContextTokens = configuredContextTokens > 0 ? configuredContextTokens : telemetry?.max_context_tokens || budget?.max_total_tokens || 0;
-  const compactThresholdPct = autoCompactThresholdPct ?? 80;
+  const maxContextTokens = modelMaxContextTokens(activeModel);
+  const modelDefaultCompact = defaultCompactTokens(activeModel);
+  const effectiveCompactTokens = clampCompactTokens(activeModel, compactAtTokens);
+  const isCustomCompact = compactAtTokens != null;
+  const compactThresholdPct =
+    maxContextTokens > 0
+      ? Math.min(100, Math.round((effectiveCompactTokens / maxContextTokens) * 100))
+      : 80;
+
+  useEffect(() => {
+    if (!compactPopoverOpen) return;
+    const onMouseDown = (ev: MouseEvent) => {
+      if (compactPopoverRef.current && !compactPopoverRef.current.contains(ev.target as Node)) {
+        setCompactPopoverOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setCompactPopoverOpen(false);
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [compactPopoverOpen]);
   const activeThreadMeta = activeThread && entityMetaStore ? entityMetaStore.threads[activeThread.summary.thread_id] : undefined;
   const activeThreadIconDef = getEntityIconDef(activeThreadMeta?.icon);
   const ActiveThreadIcon = activeThreadIconDef?.Icon;
@@ -1259,25 +1292,130 @@ export function ChatView({
         <div className="w-full border-t border-[#2D313A] bg-[#141518] px-6 py-3.5">
         <div className="mb-2 flex w-full flex-wrap items-center justify-between gap-3 px-0.5 font-mono text-[11px] text-[#9AA2B1]">
           <div className="flex flex-wrap items-center gap-3.5">
-            <div
-              className="inline-flex items-center gap-2"
-              title={
-                maxContextTokens > 0
-                  ? `Context window: ${contextTokens.toLocaleString()} / ${maxContextTokens.toLocaleString()} tokens · auto-compacts at ${compactThresholdPct}% (${autoContextLevel ?? "balanced"})`
-                  : "Context window usage"
-              }
-            >
-              <Activity className="h-3 w-3 text-indigo-400" />
-              <span>Context</span>
-              <span className="h-1.5 w-14 overflow-hidden rounded-full bg-white/[0.08]">
-                <span
-                  className={`block h-full rounded-full transition-all ${contextBarColor}`}
-                  style={{ width: `${contextPct ?? 0}%` }}
-                />
-              </span>
-              <span className="text-[#ECEEF2]">
-                {contextPct !== null ? `${contextPct}%` : "—"}
-              </span>
+            <div ref={compactPopoverRef} className="relative inline-flex items-center">
+              <button
+                type="button"
+                onClick={() => setCompactPopoverOpen((v) => !v)}
+                className="inline-flex items-center gap-2 rounded-md px-1.5 py-0.5 transition hover:bg-white/[0.06]"
+                title={
+                  maxContextTokens > 0
+                    ? `Context: ${contextTokens.toLocaleString()} / ${maxContextTokens.toLocaleString()} tokens · auto-compacts at ${formatTokenCount(effectiveCompactTokens)} (${isCustomCompact ? "custom" : "model default"}) — click to adjust`
+                    : "Click to configure auto-compact limit"
+                }
+              >
+                <Activity className="h-3 w-3 text-indigo-400" />
+                <span>Context</span>
+                <span className="h-1.5 w-14 overflow-hidden rounded-full bg-white/[0.08]">
+                  <span
+                    className={`block h-full rounded-full transition-all ${contextBarColor}`}
+                    style={{ width: `${contextPct ?? 0}%` }}
+                  />
+                </span>
+                <span className="text-[#ECEEF2]">
+                  {contextPct !== null ? `${contextPct}%` : "—"}
+                </span>
+                <span className="text-[10px] text-[#7D8596]">
+                  · compact @ {formatTokenCount(effectiveCompactTokens)}/{formatTokenCount(maxContextTokens)}
+                </span>
+              </button>
+
+              {compactPopoverOpen && (
+                <div className="absolute bottom-full left-0 z-50 mb-2 w-80 rounded-xl border border-[#2D313A] bg-[#16181D] p-3.5 text-left font-sans text-xs text-[#ECEEF2] shadow-2xl">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="font-semibold text-[#ECEEF2]">Context &amp; Auto-Compact</span>
+                    <span className="rounded bg-[#222630] px-1.5 py-0.5 font-mono text-[10px] text-[#9AA2B1]">
+                      Max {formatTokenCount(maxContextTokens)}
+                    </span>
+                  </div>
+                  <div className="mb-3 flex items-center justify-between font-mono text-[11px] text-[#9AA2B1]">
+                    <span>
+                      Used: <strong className="text-[#ECEEF2]">{formatTokenCount(contextTokens)}</strong> / {formatTokenCount(maxContextTokens)}
+                    </span>
+                    <span>
+                      {isCustomCompact ? "Custom" : "Model default"} ({compactThresholdPct}%)
+                    </span>
+                  </div>
+                  <label className="mb-1.5 block text-[11px] text-[#9AA2B1]">
+                    Auto-compact threshold (cannot exceed {formatTokenCount(maxContextTokens)})
+                  </label>
+                  <input
+                    type="range"
+                    min={MIN_COMPACT_TOKENS}
+                    max={maxContextTokens}
+                    step={Math.max(1_000, Math.round(maxContextTokens / 100 / 1_000) * 1_000)}
+                    value={effectiveCompactTokens}
+                    onChange={(e) => {
+                      const next = clampCompactTokens(activeModel, Number(e.target.value));
+                      onSetCompactAtTokens?.(next);
+                    }}
+                    className="mb-2.5 w-full accent-indigo-500"
+                  />
+                  <div className="mb-3 flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={Math.round(MIN_COMPACT_TOKENS / 1_000)}
+                      max={Math.round(maxContextTokens / 1_000)}
+                      value={Math.round(effectiveCompactTokens / 1_000)}
+                      onChange={(e) => {
+                        const k = Number(e.target.value);
+                        if (Number.isFinite(k) && k > 0) {
+                          onSetCompactAtTokens?.(clampCompactTokens(activeModel, k * 1_000));
+                        }
+                      }}
+                      className="w-24 rounded-md border border-[#2D313A] bg-[#0F1115] px-2 py-1 font-mono text-xs text-[#ECEEF2] outline-none focus:border-indigo-400"
+                    />
+                    <span className="font-mono text-[11px] text-[#9AA2B1]">
+                      k tokens (max {Math.round(maxContextTokens / 1_000)}k)
+                    </span>
+                  </div>
+                  <div className="mb-3 flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onSetCompactAtTokens?.(null)}
+                      className={`rounded-md border px-2 py-1 text-[11px] transition ${
+                        !isCustomCompact
+                          ? "border-indigo-400/50 bg-indigo-500/20 text-indigo-200"
+                          : "border-[#2D313A] bg-[#1E2128] text-[#9AA2B1] hover:text-[#ECEEF2]"
+                      }`}
+                    >
+                      Default ({formatTokenCount(modelDefaultCompact)})
+                    </button>
+                    {[0.5, 0.75, 1].map((ratio) => {
+                      const val = clampCompactTokens(activeModel, Math.floor(maxContextTokens * ratio));
+                      const label = ratio === 1 ? "Max" : `${Math.round(ratio * 100)}%`;
+                      return (
+                        <button
+                          key={label}
+                          type="button"
+                          onClick={() => onSetCompactAtTokens?.(val)}
+                          className="rounded-md border border-[#2D313A] bg-[#1E2128] px-2 py-1 text-[11px] text-[#9AA2B1] transition hover:text-[#ECEEF2]"
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {onCompactThread && activeThread && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCompactPopoverOpen(false);
+                        void onCompactThread(activeThread.summary.thread_id).then((res) => {
+                          setSlashNotice({
+                            title: res.compacted ? "Context Compacted" : "Nothing to Compact",
+                            body: res.compacted
+                              ? `Compacted ${res.before_tokens.toLocaleString()} → ${res.after_tokens.toLocaleString()} tokens.${res.summary ? `\n\n${res.summary}` : ""}`
+                              : `Thread currently uses ${res.before_tokens.toLocaleString()} tokens (too short to compact further).`,
+                          });
+                        });
+                      }}
+                      className="w-full rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-3 py-1.5 text-center text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-500/30"
+                    >
+                      Compact Now
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="inline-flex items-center gap-1" title="Session API cost">

@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use agent_core::{
     AnthropicProvider, CompletionRequest, CoreError, CredentialStore, LlmProvider, MessageRole,
@@ -23,10 +24,14 @@ enum CliStreamFormat {
     ClaudeStreamJson,
 }
 
+type OpenCodeSessionMap = Arc<Mutex<HashMap<String, (String, usize)>>>;
+type OpenCodeSessionSlot = (OpenCodeSessionMap, String, usize);
+
 #[derive(Debug, Clone)]
 pub(super) struct DynamicEmbeddedProvider {
     cred_store: CredentialStore,
     workspace_dir: PathBuf,
+    opencode_sessions: OpenCodeSessionMap,
 }
 
 impl DynamicEmbeddedProvider {
@@ -34,7 +39,17 @@ impl DynamicEmbeddedProvider {
         Self {
             cred_store,
             workspace_dir,
+            opencode_sessions: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn opencode_session_key(model: &str, request: &CompletionRequest) -> String {
+        let first = request
+            .messages
+            .first()
+            .map(|m| format!("{:?}:{}", m.role, m.content.trim()))
+            .unwrap_or_default();
+        format!("{}|{}", model.trim().to_ascii_lowercase(), first)
     }
 
     fn is_cli_placeholder(token: &StoredToken) -> bool {
@@ -148,10 +163,19 @@ impl DynamicEmbeddedProvider {
         Some(scaled as u64)
     }
 
-    fn parse_opencode_line(line: &str) -> Vec<StreamEvent> {
+    fn parse_opencode_line(
+        line: &str,
+        captured_session_id: &mut Option<String>,
+    ) -> Vec<StreamEvent> {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return Vec::new();
         };
+        if captured_session_id.is_none()
+            && let Some(sid) = value.get("sessionID").and_then(Value::as_str)
+            && !sid.trim().is_empty()
+        {
+            *captured_session_id = Some(sid.trim().to_owned());
+        }
         let Some(kind) = value.get("type").and_then(Value::as_str) else {
             return Vec::new();
         };
@@ -176,9 +200,19 @@ impl DynamicEmbeddedProvider {
                         .pointer("/cache/write")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    let total_in = uncached_in
-                        .saturating_add(cache_read)
-                        .saturating_add(cache_write);
+                    let total_in = tokens
+                        .get("total")
+                        .and_then(Value::as_u64)
+                        .map_or_else(
+                            || {
+                                uncached_in
+                                    .saturating_add(cache_read)
+                                    .saturating_add(cache_write)
+                            },
+                            |t| t.saturating_sub(output),
+                        )
+                        .max(uncached_in)
+                        .max(cache_read);
                     let total = tokens
                         .get("total")
                         .and_then(Value::as_u64)
@@ -293,6 +327,7 @@ impl DynamicEmbeddedProvider {
         cwd: &Path,
         provider_label: &str,
         format: CliStreamFormat,
+        opencode_session_slot: Option<OpenCodeSessionSlot>,
     ) -> Result<ProviderEventStream, CoreError> {
         let mut cmd = Self::build_cli_command(bin, args, cwd);
         let mut child = cmd.spawn().map_err(|err| {
@@ -358,6 +393,7 @@ impl DynamicEmbeddedProvider {
                     let mut reader = BufReader::new(stdout);
                     let mut line = String::new();
                     let mut saw_stream_deltas = false;
+                    let mut captured_session_id: Option<String> = None;
                     loop {
                         line.clear();
                         match reader.read_line(&mut line).await {
@@ -369,7 +405,7 @@ impl DynamicEmbeddedProvider {
                                 }
                                 let events = match format {
                                     CliStreamFormat::OpenCodeJson => {
-                                        Self::parse_opencode_line(trimmed)
+                                        Self::parse_opencode_line(trimmed, &mut captured_session_id)
                                     }
                                     CliStreamFormat::ClaudeStreamJson => {
                                         Self::parse_claude_line(trimmed, &mut saw_stream_deltas)
@@ -395,6 +431,12 @@ impl DynamicEmbeddedProvider {
                                 return;
                             }
                         }
+                    }
+                    if let (Some(sid), Some((map, key, msg_count))) =
+                        (captured_session_id, opencode_session_slot)
+                        && let Ok(mut guard) = map.lock()
+                    {
+                        guard.insert(key, (sid, msg_count));
                     }
                 }
             }
@@ -455,6 +497,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
         ProviderKind::Anthropic
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn stream_completion(
         &self,
         request: CompletionRequest,
@@ -463,21 +506,56 @@ impl LlmProvider for DynamicEmbeddedProvider {
         let lower = model.to_ascii_lowercase();
 
         if lower.starts_with("opencode/") || lower.starts_with("opencode-go/") {
-            let prompt = Self::extract_cli_prompt(&request);
+            let session_key = Self::opencode_session_key(&model, &request);
+            let msg_count = request.messages.len();
+            let reuse_session = self.opencode_sessions.lock().ok().and_then(|guard| {
+                guard
+                    .get(&session_key)
+                    .filter(|(_, prev_count)| msg_count == prev_count.saturating_add(2))
+                    .map(|(sid, _)| sid.clone())
+            });
+            let (args, prompt) = if let (Some(sid), Some(last_user)) = (
+                reuse_session,
+                request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == MessageRole::User && !m.content.trim().is_empty()),
+            ) {
+                (
+                    vec![
+                        "run".to_owned(),
+                        "--pure".to_owned(),
+                        "--format".to_owned(),
+                        "json".to_owned(),
+                        "--session".to_owned(),
+                        sid,
+                        "-m".to_owned(),
+                        model,
+                    ],
+                    last_user.content.trim().to_owned(),
+                )
+            } else {
+                (
+                    vec![
+                        "run".to_owned(),
+                        "--pure".to_owned(),
+                        "--format".to_owned(),
+                        "json".to_owned(),
+                        "-m".to_owned(),
+                        model,
+                    ],
+                    Self::extract_cli_prompt(&request),
+                )
+            };
             return Self::stream_cli_command(
                 "opencode",
-                &[
-                    "run".to_owned(),
-                    "--pure".to_owned(),
-                    "--format".to_owned(),
-                    "json".to_owned(),
-                    "-m".to_owned(),
-                    model,
-                ],
+                &args,
                 prompt,
                 &self.workspace_dir,
                 "opencode",
                 CliStreamFormat::OpenCodeJson,
+                Some((Arc::clone(&self.opencode_sessions), session_key, msg_count)),
             );
         }
 
@@ -517,6 +595,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 &self.workspace_dir,
                 "claude",
                 CliStreamFormat::ClaudeStreamJson,
+                None,
             );
         }
 
@@ -543,6 +622,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 &self.workspace_dir,
                 "codex",
                 CliStreamFormat::PlainText,
+                None,
             );
         }
 
