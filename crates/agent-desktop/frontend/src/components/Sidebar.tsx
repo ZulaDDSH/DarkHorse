@@ -416,7 +416,6 @@ export function Sidebar({
   onSelectSession,
   onSelectThread,
   onOpenCreateThread,
-  onOpenProjectFolder,
   onOpenNewProject,
   onNewThreadInProject,
   onNewConversationInProject,
@@ -726,25 +725,6 @@ export function Sidebar({
           </div>
         </div>
       )}
-
-      <div className="p-3 pb-2">
-        <button
-          type="button"
-          onClick={onOpenCreateThread}
-          className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#2D313A] bg-[#202329] px-3 py-2 text-[14px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
-        >
-          <Plus className="h-4 w-4 text-[#9AA2B1]" />
-          <span>New Thread</span>
-        </button>
-        <button
-          type="button"
-          onClick={onOpenProjectFolder}
-          className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 py-2 text-[13px] text-[#9AA2B1] transition hover:bg-[#202329] hover:text-[#ECEEF2]"
-        >
-          <FolderOpen className="h-3.5 w-3.5" />
-          <span>Open Project Folder</span>
-        </button>
-      </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
         <div className="relative mb-1.5 flex items-center justify-between px-2">

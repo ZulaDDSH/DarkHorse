@@ -826,11 +826,18 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 .await;
         }
 
-        if lower.contains("freebuff") || lower.contains("flint") || lower.contains("codebuff") {
-            return Err(CoreError::InvalidConfig(
-                "Freebuff CLI currently only supports interactive terminal sessions. Pick an OpenCode, Claude, OpenAI, or OpenAI-Compatible model for Studio chat."
-                    .to_owned(),
-            ));
+        if super::freebuff_pty::is_freebuff_model(&lower) {
+            let cwd = self.resolve_request_cwd(&request);
+            let prompt = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == MessageRole::User && !m.content.trim().is_empty())
+                .map_or_else(
+                    || Self::extract_cli_prompt(&request),
+                    |m| m.content.trim().to_owned(),
+                );
+            return super::freebuff_pty::stream_freebuff_pty(prompt, &cwd);
         }
 
         if let Some((base_url, secret)) = self.stored_compat_endpoint() {

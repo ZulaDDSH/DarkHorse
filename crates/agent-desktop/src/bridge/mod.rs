@@ -1,3 +1,4 @@
+mod freebuff_pty;
 mod provider;
 
 use std::collections::HashMap;
