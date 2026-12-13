@@ -164,45 +164,18 @@ pub async fn pick_folder() -> Result<Option<String>, String> {
 
 #[tauri::command]
 pub async fn open_external_url(url: String) -> Result<(), String> {
-    let trimmed = url.trim();
+    let trimmed = url.trim().to_owned();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return Err(format!(
             "refusing to open non-HTTP(S) URL `{trimmed}`; expected http:// or https://"
         ));
     }
 
-    #[cfg(target_os = "windows")]
-    let status = tokio::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            "Start-Process -FilePath $env:DH_OPEN_URL",
-        ])
-        .env("DH_OPEN_URL", trimmed)
-        .status()
+    tracing::info!(url = %trimmed, "opening external URL in default browser");
+    tokio::task::spawn_blocking(move || open::that_detached(&trimmed))
         .await
-        .map_err(|err| format!("failed to launch browser: {err}"))?;
-
-    #[cfg(target_os = "macos")]
-    let status = tokio::process::Command::new("open")
-        .arg(trimmed)
-        .status()
-        .await
-        .map_err(|err| format!("failed to launch browser: {err}"))?;
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let status = tokio::process::Command::new("xdg-open")
-        .arg(trimmed)
-        .status()
-        .await
-        .map_err(|err| format!("failed to launch browser: {err}"))?;
-
-    if !status.success() {
-        return Err(format!("browser launcher exited with status {status}"));
-    }
+        .map_err(|err| format!("failed to join browser launcher task: {err}"))?
+        .map_err(|err| format!("failed to launch default browser: {err}"))?;
 
     Ok(())
 }
