@@ -325,7 +325,21 @@ pub async fn execute_serve(args: &ServeArgs, paths: &CliPaths) -> Result<()> {
         let writer = tokio::io::stdout();
         server.run(runtime, reader, writer).await?;
     } else {
-        let (addr, token, handle) = WsServer::bind_with_auth(&args.ws, runtime).await?;
+        let shared_token = std::env::var("DARKHORSE_HARNESS_TOKEN")
+            .ok()
+            .filter(|token| !token.trim().is_empty());
+        let (addr, token, handle) = match (shared_token, args.allow_remote) {
+            (Some(token), true) => {
+                eprintln!(
+                    "WARNING: binding {} on a non-loopback address; remote clients can reach this harness",
+                    args.ws
+                );
+                WsServer::bind_remote_with_token(&args.ws, runtime, token).await?
+            }
+            (Some(token), false) => WsServer::bind_with_token(&args.ws, runtime, token).await?,
+            (None, true) => WsServer::bind_remote(&args.ws, runtime).await?,
+            (None, false) => WsServer::bind(&args.ws, runtime).await?,
+        };
         eprintln!(
             "DarkHorse app-server listening on ws://{addr}/ws?token={token} (health: http://{addr}/health)"
         );

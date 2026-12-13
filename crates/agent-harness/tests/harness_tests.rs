@@ -390,12 +390,13 @@ async fn websocket_and_stdio_servers_round_trip_jsonrpc() -> TestResult {
         }]),
     );
 
-    let (addr, _server_handle) = WsServer::bind("127.0.0.1:0", Arc::clone(&runtime)).await?;
+    let (addr, token, _server_handle) = WsServer::bind("127.0.0.1:0", Arc::clone(&runtime)).await?;
 
     let health = reqwest::get(format!("http://{addr}/health")).await?;
     assert!(health.status().is_success());
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={token}")).await?;
 
     let create_req = JsonRpcRequest::typed(
         RequestId::new("1"),
@@ -506,6 +507,115 @@ async fn websocket_and_stdio_servers_round_trip_jsonrpc() -> TestResult {
     let decoded: RpcMessage = codec.decode_line(first_line)?;
     assert!(matches!(decoded, RpcMessage::Response(r) if !r.is_error()));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn ws_server_guards_token_origin_and_header_auth() -> TestResult {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+    let dir = tempdir()?;
+    let workspace = dir.path().join("ws-guard");
+    fs::create_dir_all(&workspace)?;
+
+    let policy = Arc::new(PolicyEngine::new(SandboxPolicy::workspace_default(
+        workspace.clone(),
+    ))?);
+    let runtime = Arc::new(HarnessRuntime::new(
+        Arc::new(MockProvider::new(Vec::new())),
+        Arc::new(ToolRegistry::new()),
+        policy,
+        Arc::new(ApprovalBroker::default()),
+        JsonlSessionStore::new(dir.path().join("sessions")),
+        ContextCompactor::new(64_000, 4),
+        HarnessConfig::new(workspace, "mock-model"),
+    ));
+
+    let empty =
+        WsServer::bind_with_token("127.0.0.1:0", Arc::clone(&runtime), "   ".to_owned()).await;
+    assert!(
+        matches!(empty, Err(HarnessError::InvalidState(_))),
+        "an empty shared token must be rejected"
+    );
+
+    let remote = WsServer::bind("0.0.0.0:0", Arc::clone(&runtime)).await;
+    assert!(
+        matches!(remote, Err(HarnessError::InvalidState(_))),
+        "a non-loopback bind must be refused without the remote opt-in"
+    );
+
+    let (addr, token, handle) = WsServer::bind_with_token(
+        "127.0.0.1:0",
+        Arc::clone(&runtime),
+        "shared-secret".to_owned(),
+    )
+    .await?;
+    assert_eq!(token, "shared-secret");
+
+    let unauthenticated = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await;
+    match unauthenticated {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status().as_u16(), 401);
+        }
+        Err(err) => return Err(format!("unexpected handshake error: {err}").into()),
+        Ok(_) => return Err("the app-server must reject connections without a token".into()),
+    }
+
+    let wrong = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token=wrong")).await;
+    match wrong {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status().as_u16(), 401);
+        }
+        Err(err) => return Err(format!("unexpected handshake error: {err}").into()),
+        Ok(_) => return Err("the app-server must reject a wrong token".into()),
+    }
+
+    let mut cross_origin = format!("ws://{addr}/ws?token={token}").into_client_request()?;
+    cross_origin
+        .headers_mut()
+        .insert("origin", HeaderValue::from_static("https://evil.example"));
+    match tokio_tungstenite::connect_async(cross_origin).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status().as_u16(), 403);
+        }
+        Err(err) => return Err(format!("unexpected handshake error: {err}").into()),
+        Ok(_) => return Err("cross-origin WebSocket upgrades must be rejected".into()),
+    }
+
+    let mut header_auth = format!("ws://{addr}/ws").into_client_request()?;
+    header_auth
+        .headers_mut()
+        .insert("x-darkhorse-token", HeaderValue::from_str(&token)?);
+    let (mut ws, _) = tokio_tungstenite::connect_async(header_auth).await?;
+
+    let create_req = JsonRpcRequest::typed(
+        RequestId::new("hdr-1"),
+        names::THREAD_CREATE,
+        &ThreadCreateParams::default(),
+    )?;
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&RpcMessage::Request(create_req))?.into(),
+    ))
+    .await?;
+
+    let mut authorized = false;
+    for _ in 0..4 {
+        let next_frame = tokio::time::timeout(Duration::from_secs(3), ws.next()).await?;
+        let Some(Ok(WsMessage::Text(txt))) = next_frame else {
+            break;
+        };
+        let msg: RpcMessage = serde_json::from_str(txt.as_str())?;
+        if let RpcMessage::Response(resp) = msg
+            && resp.id == Some(RequestId::new("hdr-1"))
+        {
+            authorized = !resp.is_error();
+            break;
+        }
+    }
+    assert!(authorized, "the x-darkhorse-token header must authenticate");
+
+    handle.abort();
     Ok(())
 }
 

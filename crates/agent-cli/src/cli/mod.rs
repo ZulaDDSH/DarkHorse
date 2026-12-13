@@ -185,6 +185,9 @@ pub struct ServeArgs {
     #[arg(long, default_value = "127.0.0.1:7878")]
     pub ws: String,
 
+    #[arg(long, default_value_t = false)]
+    pub allow_remote: bool,
+
     #[command(flatten)]
     pub common: ProviderFlags,
 }

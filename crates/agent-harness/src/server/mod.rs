@@ -809,58 +809,91 @@ pub struct WsServer;
 #[derive(Clone)]
 struct WsState {
     runtime: Arc<HarnessRuntime>,
-    token: Option<Arc<String>>,
+    token: Arc<String>,
 }
 
 impl WsServer {
-    pub fn router(runtime: Arc<HarnessRuntime>) -> Router {
-        Self::router_with_token(runtime, None)
-    }
-
-    fn router_with_token(runtime: Arc<HarnessRuntime>, token: Option<String>) -> Router {
-        Router::new()
-            .route("/health", get(health_handler))
-            .route("/ws", get(ws_upgrade_handler))
-            .with_state(WsState {
-                runtime,
-                token: token.map(Arc::new),
-            })
-    }
-
     pub async fn bind(
-        addr: &str,
-        runtime: Arc<HarnessRuntime>,
-    ) -> Result<(SocketAddr, JoinHandle<Result<(), HarnessError>>), HarnessError> {
-        let (addr, _token, handle) = Self::bind_inner(addr, runtime, None).await?;
-        Ok((addr, handle))
-    }
-
-    /// Binds a server that requires a per-process token. Clients pass it as
-    pub async fn bind_with_auth(
         addr: &str,
         runtime: Arc<HarnessRuntime>,
     ) -> Result<(SocketAddr, String, JoinHandle<Result<(), HarnessError>>), HarnessError> {
         let token = uuid::Uuid::new_v4().simple().to_string();
-        Self::bind_inner(addr, runtime, Some(token)).await
+        Self::bind_with_token(addr, runtime, token).await
+    }
+
+    pub async fn bind_remote(
+        addr: &str,
+        runtime: Arc<HarnessRuntime>,
+    ) -> Result<(SocketAddr, String, JoinHandle<Result<(), HarnessError>>), HarnessError> {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        Self::bind_inner(addr, runtime, token, true).await
+    }
+
+    pub async fn bind_with_token(
+        addr: &str,
+        runtime: Arc<HarnessRuntime>,
+        token: String,
+    ) -> Result<(SocketAddr, String, JoinHandle<Result<(), HarnessError>>), HarnessError> {
+        Self::bind_inner(addr, runtime, token, false).await
+    }
+
+    pub async fn bind_remote_with_token(
+        addr: &str,
+        runtime: Arc<HarnessRuntime>,
+        token: String,
+    ) -> Result<(SocketAddr, String, JoinHandle<Result<(), HarnessError>>), HarnessError> {
+        Self::bind_inner(addr, runtime, token, true).await
     }
 
     async fn bind_inner(
         addr: &str,
         runtime: Arc<HarnessRuntime>,
-        token: Option<String>,
+        token: String,
+        allow_remote: bool,
     ) -> Result<(SocketAddr, String, JoinHandle<Result<(), HarnessError>>), HarnessError> {
+        if token.trim().is_empty() {
+            return Err(HarnessError::InvalidState(
+                "harness token must not be empty".to_owned(),
+            ));
+        }
+        if !allow_remote && !binds_loopback_only(addr) {
+            return Err(HarnessError::InvalidState(format!(
+                "refusing to bind `{addr}`: the app-server binds loopback only; pass the remote-bind opt-in (CLI: `darkhorse serve --allow-remote`) to expose it"
+            )));
+        }
         let listener = TcpListener::bind(addr).await?;
         let bound_addr = listener.local_addr()?;
         if let Err(err) = runtime.recover_incomplete_turns() {
             warn!(error = %err, "startup session recovery failed");
         }
-        let app = Self::router_with_token(runtime, token.clone());
+        let app = Self::router(runtime, token.clone());
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await?;
             Ok(())
         });
-        Ok((bound_addr, token.unwrap_or_default(), handle))
+        Ok((bound_addr, token, handle))
     }
+
+    fn router(runtime: Arc<HarnessRuntime>, token: String) -> Router {
+        Router::new()
+            .route("/health", get(health_handler))
+            .route("/ws", get(ws_upgrade_handler))
+            .with_state(WsState {
+                runtime,
+                token: Arc::new(token),
+            })
+    }
+}
+
+fn binds_loopback_only(addr: &str) -> bool {
+    if let Ok(socket) = addr.parse::<SocketAddr>() {
+        return socket.ip().is_loopback();
+    }
+    let host = addr
+        .rsplit_once(':')
+        .map_or(addr, |(host, _port)| host)
+        .trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost")
 }
 
 const ALLOWED_WS_ORIGINS: [&str; 7] = [
@@ -888,8 +921,9 @@ fn origin_is_allowed(headers: &HeaderMap) -> bool {
 
 fn access_mode_rank(mode: AccessMode) -> u8 {
     match mode {
-        AccessMode::ReadOnly => 0,
-        _ => 1,
+        AccessMode::WorkspaceWrite => 1,
+        AccessMode::FullAccess => 2,
+        _ => 0,
     }
 }
 
@@ -921,16 +955,14 @@ async fn ws_upgrade_handler(
         )
             .into_response();
     }
-    if let Some(expected) = state.token.as_deref() {
-        let header_token = headers
-            .get("x-darkhorse-token")
-            .and_then(|value| value.to_str().ok());
-        let provided = query
-            .get("token")
-            .map_or(header_token, |value| Some(value.as_str()));
-        if provided != Some(expected.as_str()) {
-            return (StatusCode::UNAUTHORIZED, "missing or invalid harness token").into_response();
-        }
+    let header_token = headers
+        .get("x-darkhorse-token")
+        .and_then(|value| value.to_str().ok());
+    let provided = query
+        .get("token")
+        .map_or(header_token, |value| Some(value.as_str()));
+    if provided != Some(state.token.as_str()) {
+        return (StatusCode::UNAUTHORIZED, "missing or invalid harness token").into_response();
     }
     let runtime = state.runtime;
     ws.on_upgrade(move |socket| handle_ws_connection(socket, runtime))
@@ -978,5 +1010,73 @@ async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn origin_headers(origin: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("origin", HeaderValue::from_static(origin));
+        headers
+    }
+
+    #[test]
+    fn wire_requests_cannot_escalate_the_access_mode() {
+        assert_eq!(
+            restrict_access_mode(AccessMode::ReadOnly, Some(AccessMode::FullAccess)),
+            AccessMode::ReadOnly
+        );
+        assert_eq!(
+            restrict_access_mode(AccessMode::WorkspaceWrite, Some(AccessMode::FullAccess)),
+            AccessMode::WorkspaceWrite
+        );
+        assert_eq!(
+            restrict_access_mode(AccessMode::FullAccess, Some(AccessMode::FullAccess)),
+            AccessMode::FullAccess
+        );
+        assert_eq!(
+            restrict_access_mode(AccessMode::FullAccess, Some(AccessMode::ReadOnly)),
+            AccessMode::ReadOnly
+        );
+        assert_eq!(
+            restrict_access_mode(AccessMode::WorkspaceWrite, None),
+            AccessMode::WorkspaceWrite
+        );
+    }
+
+    #[test]
+    fn bind_guard_accepts_loopback_only() {
+        assert!(binds_loopback_only("127.0.0.1:7878"));
+        assert!(binds_loopback_only("127.0.0.1:0"));
+        assert!(binds_loopback_only("localhost:7878"));
+        assert!(binds_loopback_only("LOCALHOST:7878"));
+        assert!(binds_loopback_only("[::1]:7878"));
+        assert!(!binds_loopback_only("0.0.0.0:7878"));
+        assert!(!binds_loopback_only("[::]:7878"));
+        assert!(!binds_loopback_only("192.168.1.20:7878"));
+        assert!(!binds_loopback_only("harness.example.com:7878"));
+        assert!(!binds_loopback_only("0.0.0.0"));
+    }
+
+    #[test]
+    fn origin_guard_allows_loopback_and_tauri_only() {
+        assert!(origin_is_allowed(&HeaderMap::new()));
+        assert!(origin_is_allowed(&origin_headers("http://localhost:1420")));
+        assert!(origin_is_allowed(&origin_headers("http://127.0.0.1:7878")));
+        assert!(origin_is_allowed(&origin_headers("tauri://localhost")));
+        assert!(origin_is_allowed(&origin_headers(
+            "https://tauri.localhost"
+        )));
+        assert!(!origin_is_allowed(&origin_headers("https://evil.example")));
+        assert!(!origin_is_allowed(&origin_headers(
+            "http://localhost.evil.example"
+        )));
+        assert!(!origin_is_allowed(&origin_headers(
+            "http://127.0.0.1.evil.example"
+        )));
     }
 }

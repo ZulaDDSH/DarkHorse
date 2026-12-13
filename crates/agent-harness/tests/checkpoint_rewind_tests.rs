@@ -314,7 +314,7 @@ async fn ws_server_boot_marks_incomplete_turns_interrupted_without_calling_the_m
     )?;
 
     let mut events = runtime.subscribe();
-    let (_addr, handle) = WsServer::bind("127.0.0.1:0", Arc::clone(&runtime)).await?;
+    let (_addr, _token, handle) = WsServer::bind("127.0.0.1:0", Arc::clone(&runtime)).await?;
 
     let mut saw_recovered = false;
     let mut saw_interrupted = false;
