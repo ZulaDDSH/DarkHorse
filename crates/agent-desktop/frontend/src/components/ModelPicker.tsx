@@ -151,17 +151,26 @@ export function ModelPicker({
     return out;
   }, [availableModels, selectableValue]);
 
-  const visibleModels = useMemo(() => {
-    if (manageMode) return allCleanedModels;
+  const normalVisibleModels = useMemo(() => {
     const filtered = allCleanedModels.filter(
       (m) => !hiddenSet.has(m) || m === selectableValue,
     );
     return filtered.length > 0 ? filtered : allCleanedModels;
-  }, [allCleanedModels, hiddenSet, manageMode, selectableValue]);
+  }, [allCleanedModels, hiddenSet, selectableValue]);
+
+  const visibleModels = useMemo(
+    () => (manageMode ? allCleanedModels : normalVisibleModels),
+    [allCleanedModels, manageMode, normalVisibleModels],
+  );
 
   const hiddenInCatalogCount = useMemo(
     () => allCleanedModels.filter((m) => hiddenSet.has(m)).length,
     [allCleanedModels, hiddenSet],
+  );
+
+  const normalFavoriteVisibleModels = useMemo(
+    () => normalVisibleModels.filter((m) => favoriteSet.has(m)),
+    [favoriteSet, normalVisibleModels],
   );
 
   const favoriteVisibleModels = useMemo(
@@ -250,15 +259,23 @@ export function ModelPicker({
       setQuery("");
       setManageMode(false);
       setHighlighted(-1);
-      if (favoriteVisibleModels.length > 0) {
+      if (normalFavoriteVisibleModels.length > 0) {
         setActiveTab("Favorites");
-        setPinnedFavSnapshot(favoriteVisibleModels);
+        setPinnedFavSnapshot(normalFavoriteVisibleModels);
       } else {
+        const normalCounts = new Map<string, number>();
+        for (const m of normalVisibleModels) {
+          const provider = providerForModel(m);
+          normalCounts.set(provider, (normalCounts.get(provider) ?? 0) + 1);
+        }
+        const normalPresent = PROVIDER_ORDER.filter(
+          (provider) => (normalCounts.get(provider) ?? 0) > 0,
+        );
         const currentProvider = selectableValue ? providerForModel(selectableValue) : "";
         const initialTab =
-          currentProvider && (providerCounts.get(currentProvider) ?? 0) > 0
+          currentProvider && (normalCounts.get(currentProvider) ?? 0) > 0
             ? currentProvider
-            : presentProviders[0] ?? "All";
+            : normalPresent[0] ?? "All";
         setActiveTab(initialTab);
         setPinnedFavSnapshot([]);
       }
@@ -287,6 +304,7 @@ export function ModelPicker({
       setOpen(false);
       return;
     }
+    if (event.target !== searchRef.current) return;
     if (displayedModels.length === 0) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();

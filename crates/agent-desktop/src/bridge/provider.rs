@@ -205,6 +205,14 @@ impl DynamicEmbeddedProvider {
     }
 
     fn opencode_session_key(model: &str, request: &CompletionRequest) -> String {
+        if let Some(session_id) = request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            return format!("thread:{session_id}");
+        }
         let first = request
             .messages
             .first()
@@ -803,7 +811,12 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     let mut api_request = request;
                     api_request.model = strip_opencode_model_prefix(&model);
                     let normalized_base = resolve_opencode_base_url(&model, &base_url);
-                    let use_anthropic = opencode_uses_anthropic_messages(&api_request.model);
+                    let is_official_opencode = normalized_base
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("https://opencode.ai/");
+                    let use_anthropic = is_official_opencode
+                        && opencode_uses_anthropic_messages(&api_request.model);
                     let primary = if use_anthropic {
                         AnthropicProvider::new(secret.clone(), AuthMode::ApiKey)
                             .with_base_url(normalized_base.clone())

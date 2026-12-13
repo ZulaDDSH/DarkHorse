@@ -26,11 +26,13 @@ function sanitizeList(raw: unknown): string[] {
 }
 
 export function loadModelPrefs(): ModelPrefs {
-  if (typeof window === "undefined" || !window.localStorage) {
+  if (typeof window === "undefined") {
     return { favorites: [], hidden: [] };
   }
   try {
-    const raw = window.localStorage.getItem(MODEL_PREFS_STORAGE_KEY);
+    const storage = window.localStorage;
+    if (!storage) return { favorites: [], hidden: [] };
+    const raw = storage.getItem(MODEL_PREFS_STORAGE_KEY);
     if (!raw) return { favorites: [], hidden: [] };
     const parsed = JSON.parse(raw) as Partial<ModelPrefs>;
     return {
@@ -43,9 +45,11 @@ export function loadModelPrefs(): ModelPrefs {
 }
 
 export function saveModelPrefs(prefs: ModelPrefs): void {
-  if (typeof window === "undefined" || !window.localStorage) return;
+  if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(
+    const storage = window.localStorage;
+    if (!storage) return;
+    storage.setItem(
       MODEL_PREFS_STORAGE_KEY,
       JSON.stringify({
         favorites: sanitizeList(prefs.favorites),

@@ -320,6 +320,7 @@ export function App() {
   }, [selectedThreadId]);
 
   const navigateView = useCallback((view: StudioViewId) => {
+    setToast((prev) => (prev && !prev.isError ? null : prev));
     setViewHistory((prev) => {
       const sliced = prev.slice(0, historyIndex + 1);
       if (sliced[sliced.length - 1] === view) return sliced;
@@ -330,10 +331,12 @@ export function App() {
   }, [historyIndex]);
 
   const goBack = useCallback(() => {
+    setToast((prev) => (prev && !prev.isError ? null : prev));
     setHistoryIndex((idx) => Math.max(0, idx - 1));
   }, []);
 
   const goForward = useCallback(() => {
+    setToast((prev) => (prev && !prev.isError ? null : prev));
     setHistoryIndex((idx) => Math.min(viewHistory.length - 1, idx + 1));
   }, [viewHistory.length]);
   const showToast = useCallback((message: string, isError = false) => {
@@ -351,10 +354,6 @@ export function App() {
     const id = window.setTimeout(() => setToast(null), ms);
     return () => window.clearTimeout(id);
   }, [toast]);
-
-  useEffect(() => {
-    setToast((prev) => (prev && !prev.isError ? null : prev));
-  }, [activeView]);
 
   const applySnapshot = useCallback((next: StudioSnapshot) => {
     setSnapshot(next);
@@ -376,12 +375,6 @@ export function App() {
       });
     } else if (uniqueProjects.length === 0) {
       setSelectedSessionId(null);
-    }
-    const connectedModel =
-      next.connectors.find((c) => c.connected && c.model)?.model ||
-      next.connectors.flatMap((c) => c.available_models ?? [])[0];
-    if (connectedModel) {
-      setSelectedModel((prev) => prev || connectedModel);
     }
   }, []);
 
@@ -585,7 +578,6 @@ export function App() {
       let changed = false;
       const next: Record<string, string[]> = { ...prev };
       for (const [key, live] of Object.entries(liveModelsByProvider)) {
-        if (live.length === 0) continue;
         const existing = prev[key] ?? [];
         const merged = live;
         if (
@@ -617,7 +609,7 @@ export function App() {
           : connector.provider.kind;
       const live = liveModelsByProvider[key] ?? [];
       const cached = providerModelsCache[key] ?? [];
-      const merged = live.length > 0 ? live : cached;
+      const merged = connectorsLoading ? (live.length > 0 ? live : cached) : live;
       for (const trimmed of merged) {
         if (!seen.has(trimmed)) {
           seen.add(trimmed);
@@ -626,7 +618,7 @@ export function App() {
       }
     }
     return out;
-  }, [liveModelsByProvider, providerModelsCache, snapshot.connectors]);
+  }, [connectorsLoading, liveModelsByProvider, providerModelsCache, snapshot.connectors]);
 
   const [cachedModels, setCachedModels] = useState<string[]>(() => {
     try {
@@ -1051,8 +1043,7 @@ export function App() {
         return;
       }
       if (cat === "models") {
-        await runRpcAction("connector/status", {});
-        showToast("Models refreshed");
+        await runRpcAction("connector/status", {}, "Models refreshed");
         return;
       }
       if (cat === "connectors") {
@@ -1468,16 +1459,28 @@ export function App() {
     [activeBtwThreadId, snapshot.threads],
   );
 
-  const handleSendBtwPrompt = useCallback(
-    async (prompt: string) => {
-      const effectiveModel = (
+  const btwEffectiveModel = useMemo(
+    () =>
+      (
         pendingModel ||
         activeThread?.active_model ||
         activeThread?.summary.active_model ||
         selectedModel ||
         availableModels[0] ||
         ""
-      ).trim();
+      ).trim(),
+    [
+      activeThread?.active_model,
+      activeThread?.summary.active_model,
+      availableModels,
+      pendingModel,
+      selectedModel,
+    ],
+  );
+
+  const handleSendBtwPrompt = useCallback(
+    async (prompt: string) => {
+      const effectiveModel = btwEffectiveModel;
       let btwTid = btwThreadByMain[mainBtwKey];
       if (!btwTid || !snapshot.threads.some((t) => t.summary.thread_id === btwTid)) {
         const mainTitle = activeThread?.summary.title || "Main Chat";
@@ -1506,12 +1509,10 @@ export function App() {
       activeSession?.session.id,
       activeThread,
       activeWorkspacePath,
-      availableModels,
+      btwEffectiveModel,
       btwThreadByMain,
       mainBtwKey,
-      pendingModel,
       runRpcAction,
-      selectedModel,
       snapshot.threads,
     ],
   );
@@ -2632,7 +2633,7 @@ export function App() {
               activeSession={activeSession}
               connectors={snapshot.connectors}
               defaultWorkspace={snapshot.workspace}
-              defaultModel={appSettings.default_model}
+              defaultModel={selectedModel || appSettings.default_model}
               availableModels={effectiveAvailableModels}
               favoriteModels={modelPrefs.favorites}
               hiddenModels={modelPrefs.hidden}
@@ -2986,15 +2987,7 @@ export function App() {
         open={btwOpen}
         mainThread={activeThread}
         btwThread={activeBtwThread}
-        activeModel={
-          (
-            pendingModel ||
-            selectedModel ||
-            activeThread?.active_model ||
-            availableModels[0] ||
-            ""
-          ).trim()
-        }
+        activeModel={btwEffectiveModel}
         hasRealModels={availableModels.length > 0}
         onSendBtwPrompt={handleSendBtwPrompt}
         onCancelBtwTurn={handleCancelTurn}

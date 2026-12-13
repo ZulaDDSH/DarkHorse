@@ -276,6 +276,23 @@ function ModelVisibilityManager({
     return PROVIDER_ORDER.filter((p) => present.has(p));
   }, [uniqueModels]);
 
+  const hasFavoriteModels = useMemo(
+    () => uniqueModels.some((m) => favoriteSet.has(m)),
+    [favoriteSet, uniqueModels],
+  );
+
+  useEffect(() => {
+    if (providerFilter === "Favorites" && !hasFavoriteModels) {
+      setProviderFilter("All");
+    } else if (
+      providerFilter !== "All" &&
+      providerFilter !== "Favorites" &&
+      !(providers as readonly string[]).includes(providerFilter)
+    ) {
+      setProviderFilter("All");
+    }
+  }, [hasFavoriteModels, providerFilter, providers]);
+
   const filtered = useMemo(() => {
     const needle = filterText.trim().toLowerCase();
     return uniqueModels.filter((m) => {
@@ -466,6 +483,8 @@ export function SettingsView({
     }
   };
 
+  const [searchOpen, setSearchOpen] = useState(false);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -477,13 +496,19 @@ export function SettingsView({
           target.isContentEditable);
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !isEditable) {
         e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
+        setSearchOpen(true);
+        requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        });
         return;
       }
       if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey && !isEditable) {
         e.preventDefault();
-        searchInputRef.current?.focus();
+        setSearchOpen(true);
+        requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -531,6 +556,7 @@ export function SettingsView({
                 onClick={() => {
                   setCategory(cat.id);
                   setQuery("");
+                  setSearchOpen(false);
                 }}
                 className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition ${
                   active
@@ -549,7 +575,7 @@ export function SettingsView({
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <div className="sticky top-0 z-10 shrink-0 border-b border-[#2D313A] bg-[#141518]/95 px-6 py-3 backdrop-blur-md">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            {category === "general" || searching ? (
+            {category === "general" || searching || searchOpen ? (
               <div className="relative min-w-[240px] flex-1">
                 <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#687080]" />
                 <input
@@ -560,6 +586,7 @@ export function SettingsView({
                   onKeyDown={(e) => {
                     if (e.key === "Escape") {
                       setQuery("");
+                      setSearchOpen(false);
                       searchInputRef.current?.blur();
                     }
                   }}

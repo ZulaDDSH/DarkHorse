@@ -41,6 +41,7 @@ interface ComposerCardProps {
   onAccessModeChange: (mode: AccessMode) => void;
   model: string;
   availableModels: string[];
+  hasConnectedModels?: boolean;
   hideModelPicker?: boolean;
   favoriteModels?: string[];
   hiddenModels?: string[];
@@ -99,6 +100,7 @@ export function ComposerCard({
   onAccessModeChange,
   model,
   availableModels,
+  hasConnectedModels,
   hideModelPicker = false,
   favoriteModels = [],
   hiddenModels = [],
@@ -142,7 +144,8 @@ export function ComposerCard({
     new Set(availableModels.map((m) => m.trim()).filter(Boolean)),
   );
   const trimmedModel = model.trim();
-  const hasRealModels = modelList.length > 0 || Boolean(trimmedModel);
+  const hasRealModels =
+    hasConnectedModels ?? (modelList.length > 0 || Boolean(trimmedModel));
   const effectiveModel = trimmedModel || modelList[0] || "";
   const canSend =
     !busy &&

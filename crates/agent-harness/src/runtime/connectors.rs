@@ -1490,18 +1490,54 @@ fn live_models_cache() -> &'static Mutex<BTreeMap<String, Vec<String>>> {
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn cache_live_models(provider: &ProviderKind, models: &[String]) {
+fn live_models_cache_key(
+    provider: &ProviderKind,
+    token: Option<&StoredToken>,
+    endpoint: Option<&str>,
+) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        mix(ep.to_ascii_lowercase().as_bytes());
+    }
+    if let Some(tok) = token {
+        mix(tok.token_type.trim().as_bytes());
+        if let Some(label) = tok.account_label.as_deref() {
+            mix(label.trim().as_bytes());
+        }
+        mix(tok.access_token.trim().as_bytes());
+    }
+    format!("{}:{hash:016x}", normalized_provider_name(provider))
+}
+
+fn cache_live_models(
+    provider: &ProviderKind,
+    token: Option<&StoredToken>,
+    endpoint: Option<&str>,
+    models: &[String],
+) {
     if models.is_empty() {
         return;
     }
-    let key = normalized_provider_name(provider);
+    let key = live_models_cache_key(provider, token, endpoint);
     if let Ok(mut guard) = live_models_cache().lock() {
         guard.insert(key, models.to_vec());
     }
 }
 
-fn cached_live_models(provider: &ProviderKind) -> Vec<String> {
-    let key = normalized_provider_name(provider);
+fn cached_live_models(
+    provider: &ProviderKind,
+    token: Option<&StoredToken>,
+    endpoint: Option<&str>,
+) -> Vec<String> {
+    let key = live_models_cache_key(provider, token, endpoint);
     live_models_cache()
         .lock()
         .ok()
@@ -1613,9 +1649,9 @@ async fn fetch_provider_models_async(
                 );
             }
             if combined.is_empty() {
-                combined.extend(cached_live_models(provider));
+                combined.extend(cached_live_models(provider, token, None));
             } else {
-                cache_live_models(provider, &combined);
+                cache_live_models(provider, token, None, &combined);
             }
             if let Some(existing) = status_model.filter(|m| !m.trim().is_empty()) {
                 combined.push(existing.to_owned());
@@ -1630,6 +1666,7 @@ async fn fetch_provider_models_async(
         }
         ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("opencode") => {
             let mut combined = Vec::new();
+            let mut opencode_endpoint: Option<String> = None;
             if let Some(tok) = token
                 && stored_account_auth_mode(&tok.token_type) == AuthMode::ApiKey
             {
@@ -1637,10 +1674,22 @@ async fn fetch_provider_models_async(
                     .0
                     .unwrap_or_else(|| OPENCODE_DEFAULT_API_BASE_URL.to_owned());
                 let key = tok.access_token.trim().to_owned();
-                let (go_live, zen_live) = tokio::join!(
-                    fetch_openai_compat_models_async(OPENCODE_GO_API_BASE_URL, Some(&key)),
-                    fetch_openai_compat_models_async(&base_url, Some(&key)),
-                );
+                let is_official_opencode = base_url
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("https://opencode.ai/");
+                opencode_endpoint = Some(base_url.clone());
+                let (go_live, zen_live) = if is_official_opencode {
+                    tokio::join!(
+                        fetch_openai_compat_models_async(OPENCODE_GO_API_BASE_URL, Some(&key)),
+                        fetch_openai_compat_models_async(&base_url, Some(&key)),
+                    )
+                } else {
+                    (
+                        Vec::new(),
+                        fetch_openai_compat_models_async(&base_url, Some(&key)).await,
+                    )
+                };
                 combined.extend(
                     go_live
                         .into_iter()
@@ -1664,9 +1713,13 @@ async fn fetch_provider_models_async(
             let cli_models = fetch_opencode_models_async().await;
             combined.extend(cli_models);
             if combined.is_empty() {
-                combined.extend(cached_live_models(provider));
+                combined.extend(cached_live_models(
+                    provider,
+                    token,
+                    opencode_endpoint.as_deref(),
+                ));
             } else {
-                cache_live_models(provider, &combined);
+                cache_live_models(provider, token, opencode_endpoint.as_deref(), &combined);
             }
             if combined.is_empty() {
                 combined.extend(OPENCODE_DEFAULT_MODELS.iter().map(|m| (*m).to_owned()));
@@ -1756,12 +1809,17 @@ async fn fetch_provider_models_async(
                         &["id", "name"],
                     ));
                     if !models.is_empty() {
-                        cache_live_models(provider, &models);
+                        cache_live_models(
+                            provider,
+                            token,
+                            Some("https://api.anthropic.com"),
+                            &models,
+                        );
                         return models;
                     }
                 }
             }
-            let cached = cached_live_models(provider);
+            let cached = cached_live_models(provider, token, Some("https://api.anthropic.com"));
             let mut models = if cached.is_empty() {
                 default_models_for_provider(&ProviderKind::Anthropic)
             } else {

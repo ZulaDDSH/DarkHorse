@@ -1005,8 +1005,15 @@ export function ChatView({
     defaultModel ||
     ""
   ).trim();
-  const hasRealModels = availableModels.length > 0 || Boolean(threadModel);
-  const activeModel = threadModel || fallbackModel;
+  const threadModelAvailable =
+    !threadModel ||
+    connectorsLoading ||
+    availableModels.length === 0 ||
+    availableModels.includes(threadModel);
+  const usableThreadModel = threadModelAvailable ? threadModel : "";
+  const hasRealModels = availableModels.length > 0 || Boolean(usableThreadModel);
+  const activeModel = usableThreadModel || fallbackModel;
+  const displayModel = isStreaming && threadModel ? threadModel : activeModel;
   const pendingModel = hasRealModels
     ? activeThread?.pending_model || activeThread?.summary.pending_model || null
     : null;
@@ -2246,7 +2253,7 @@ export function ChatView({
             )}
           {activeThread && (
             <ModelPicker
-              model={activeModel}
+              model={displayModel}
               availableModels={availableModels}
               pendingModel={pendingModel}
               onSelect={(next) => void handleModelChange(next)}
@@ -2260,7 +2267,7 @@ export function ChatView({
             />
           )}
 
-          {isGoalActive && (
+          {isGoalActive ? (
             <button
               type="button"
               disabled={stoppingGoal}
@@ -2274,6 +2281,24 @@ export function ChatView({
               )}
               <span>{stoppingGoal ? "Stopping…" : "Stop Goal"}</span>
             </button>
+          ) : (
+            chatSubtab === "tools" &&
+            activeThread?.active_turn_id && (
+              <button
+                type="button"
+                onClick={() => {
+                  userCancelledRef.current = true;
+                  void onCancelTurn(
+                    activeThread.summary.thread_id,
+                    activeThread.active_turn_id!,
+                  );
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/25"
+              >
+                <Square className="h-3 w-3" />
+                <span>Cancel Turn</span>
+              </button>
+            )
           )}
           <button
             type="button"
@@ -2430,6 +2455,7 @@ export function ChatView({
               onAccessModeChange={onAccessModeChange}
               model={activeModel}
               availableModels={availableModels}
+              hasConnectedModels={hasRealModels}
               hideModelPicker
               favoriteModels={favoriteModels}
               hiddenModels={hiddenModels}
