@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use agent_desktop::{DesktopApp, DesktopConfig, StudioSnapshot};
+use agent_desktop::{DesktopApp, DesktopConfig, HarnessConnectionState, StudioSnapshot};
 use agent_protocol::methods::names;
 use agent_protocol::{
     ControlStatusParams, ControlStatusResult, HierarchySnapshotParams, JsonRpcRequest,
@@ -79,10 +79,19 @@ async fn studio_smoke_boots_the_embedded_harness_and_answers_rpc() {
         "the default desktop config must use the embedded harness"
     );
 
+    // The studio must report `connecting` before the in-process harness answers.
+    let initial = desktop.health().await;
+    assert!(!initial.harness_connected, "embedded starts unconnected");
+    assert_eq!(initial.harness_status, HarnessConnectionState::Connecting);
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     desktop.spawn_upstream_bridge(shutdown_rx);
     wait_for_upstream(&desktop).await;
-    assert!(desktop.health().await.harness_connected);
+
+    let ready = desktop.health().await;
+    assert!(ready.harness_connected);
+    assert_eq!(ready.harness_status, HarnessConnectionState::Connected);
+    assert!(ready.last_error.is_none(), "{:?}", ready.last_error);
 
     let project_response = desktop
         .forward_request(request(

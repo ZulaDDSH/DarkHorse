@@ -49,7 +49,7 @@ impl StudioStore {
                     .entry(thread_id.as_str().to_owned())
                     .or_insert_with(|| ThreadView {
                         summary,
-                        status_label: "Moving".to_owned(),
+                        status_label: "Running".to_owned(),
                         active_turn_id: None,
                         parent_thread_id: None,
                         fork_from_frame_id: None,
@@ -71,7 +71,7 @@ impl StudioStore {
             } => {
                 let thread = self.ensure_thread(thread_id, *started_at);
                 thread.active_turn_id = Some(turn_id.clone());
-                "Moving".clone_into(&mut thread.status_label);
+                "Running".clone_into(&mut thread.status_label);
                 thread.summary.updated_at = *started_at;
                 thread.summary.turn_count = thread.summary.turn_count.saturating_add(1);
                 self.upsert_member("harness", "harness", "working", "Executing turn");
@@ -152,7 +152,7 @@ impl StudioStore {
             } => {
                 self.pending_approvals.remove(approval_id.as_str());
                 if let Some(thread) = self.threads.get_mut(thread_id.as_str()) {
-                    "Moving".clone_into(&mut thread.status_label);
+                    "Running".clone_into(&mut thread.status_label);
                 }
                 self.push_board_message(
                     "coordinator",

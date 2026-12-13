@@ -43,12 +43,12 @@ impl StudioStore {
         Self {
             harness_url: config.harness_url.clone(),
             harness_status: if embedded {
-                HarnessConnectionState::Connected
+                HarnessConnectionState::Connecting
             } else {
                 HarnessConnectionState::Disconnected
             },
             last_error: if embedded {
-                None
+                Some("Starting the in-process agent-harness".to_owned())
             } else {
                 Some("Not connected to agent-harness yet".to_owned())
             },

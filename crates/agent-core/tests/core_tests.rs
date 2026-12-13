@@ -311,6 +311,7 @@ async fn sse_parsers_and_providers_stream_events() -> TestResult {
             tools: Vec::new(),
             max_tokens: Some(64),
             temperature: None,
+            session_id: None,
         })
         .await?;
     let mut collected = Vec::new();
@@ -333,6 +334,7 @@ async fn sse_parsers_and_providers_stream_events() -> TestResult {
             tools: Vec::new(),
             max_tokens: None,
             temperature: None,
+            session_id: None,
         })
         .await?;
     let first = mock_stream.next().await.transpose()?;
