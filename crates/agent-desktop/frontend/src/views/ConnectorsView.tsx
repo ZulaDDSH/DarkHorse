@@ -263,93 +263,130 @@ export function ConnectorsView({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
-            {mergedConnectors.map((c) => (
-              <div
-                key={providerKey(c.provider)}
-                className="studio-card flex flex-col justify-between gap-3 p-4"
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <strong className="text-[14px] font-semibold text-[#ECEEF2]">
-                      {providerName(c.provider)}
-                    </strong>
-                    <span
-                      className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
-                        c.connected
-                          ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
-                          : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1]"
-                      }`}
-                    >
-                      {c.connected ? "Connected" : "Not Connected"}
-                    </span>
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[12px] text-[#9AA2B1]">
-                    <span className="rounded bg-[#262A32] px-2 py-0.5 font-medium text-[#ECEEF2]">
-                      {authModeLabel(c.auth_mode)}
-                    </span>
-                    {c.account_label && <span>{c.account_label}</span>}
-                    {c.model && <span className="font-mono text-[#ECEEF2]">{c.model}</span>}
-                  </div>
-                  {c.error && (
-                    <div className="mt-2 text-[12px] text-amber-300/90">{c.error}</div>
-                  )}
-                </div>
+          <div className="w-full divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#141518]">
+            {mergedConnectors.map((c) => {
+              const key = providerKey(c.provider);
+              const isPending = oauthPendingKey === key;
+              return (
+                <div
+                  key={key}
+                  className="flex flex-col gap-2.5 px-4 py-3 transition hover:bg-[#202329]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <strong className="text-[13.5px] font-semibold text-[#ECEEF2]">
+                          {providerName(c.provider)}
+                        </strong>
+                        <span
+                          className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                            c.connected
+                              ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                              : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1]"
+                          }`}
+                        >
+                          {c.connected ? "Connected" : "Not Connected"}
+                        </span>
+                        <span className="whitespace-nowrap rounded bg-[#262A32] px-2 py-0.5 text-[11px] font-medium text-[#ECEEF2]">
+                          {authModeLabel(c.auth_mode)}
+                        </span>
+                        {c.account_label && (
+                          <span className="truncate text-[12px] text-[#9AA2B1]" title={c.account_label}>
+                            {c.account_label}
+                          </span>
+                        )}
+                        {c.model && (
+                          <span className="truncate font-mono text-[11.5px] text-[#ECEEF2]">
+                            {c.model}
+                          </span>
+                        )}
+                      </div>
+                      {c.error && !c.connected && (
+                        <div className="mt-1 text-[11.5px] text-amber-300/90">{c.error}</div>
+                      )}
+                    </div>
 
-                {oauthPendingKey === providerKey(c.provider) && (
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300">
-                      <span className="spinner-ring h-3 w-3" /> Waiting for browser sign-in…
-                    </span>
-                    {oauthWaitingUrl && <button type="button" onClick={() => { void navigator.clipboard?.writeText(oauthWaitingUrl).then(() => setCopied(true)).catch(() => {}); }} className="inline-flex items-center gap-1 rounded-full border border-[#2D313A] bg-[#191B1F] px-2 py-1 text-[11px] text-[#9AA2B1] hover:text-[#ECEEF2]">{copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />} {copied ? "Copied" : "Copy URL"}</button>}
-                    {oauthWaitingUrl && <button type="button" onClick={() => void openExternalUrl(oauthWaitingUrl).catch(() => {})} className="inline-flex items-center gap-1 rounded-full border border-[#2D313A] bg-[#191B1F] px-2 py-1 text-[11px] text-[#9AA2B1] hover:text-[#ECEEF2]"><ExternalLink className="h-3 w-3" /> Reopen</button>}
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {c.provider.kind !== "open_ai_compatible" ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isPending}
+                            onClick={() => void handleDirectOAuth(c.provider)}
+                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#ECEEF2] px-3 py-1.5 text-[12px] font-semibold text-[#141518] transition hover:bg-white disabled:opacity-50"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                            {isPending ? "Opening…" : "Connect with Browser"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openConfigModal(c.provider)}
+                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 py-1.5 text-[12px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
+                          >
+                            <Terminal className="h-3.5 w-3.5 shrink-0" />
+                            API Key / CLI
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => openConfigModal(c.provider)}
+                          className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#ECEEF2] px-3 py-1.5 text-[12px] font-semibold text-[#141518] transition hover:bg-white"
+                        >
+                          <Terminal className="h-3.5 w-3.5 shrink-0" />
+                          Configure Endpoint / API Key
+                        </button>
+                      )}
+                      {c.connected && (
+                        <button
+                          type="button"
+                          onClick={() => void onLogoutConnector(c.provider)}
+                          className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-[12px] font-medium text-rose-300 transition hover:bg-rose-500/25"
+                        >
+                          <LogOut className="h-3.5 w-3.5 shrink-0" />
+                          Sign Out
+                        </button>
+                      )}
+                    </div>
                   </div>
-                )}
-                {oauthError && oauthErrorKey === providerKey(c.provider) && <div className="mt-2 text-[12px] text-rose-300">{oauthError}</div>}
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  {c.provider.kind !== "open_ai_compatible" ? (
-                    <>
-                      <button
-                        type="button"
-                        disabled={oauthPendingKey === providerKey(c.provider)}
-                        onClick={() => void handleDirectOAuth(c.provider)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3 py-1.5 text-[13px] font-semibold text-[#141518] transition hover:bg-white disabled:opacity-50"
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                        {oauthPendingKey === providerKey(c.provider) ? "Opening…" : "Connect with Browser"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openConfigModal(c.provider)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 py-1.5 text-[13px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
-                      >
-                        <Terminal className="h-3.5 w-3.5" />
-                        API Key / CLI
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => openConfigModal(c.provider)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3 py-1.5 text-[13px] font-semibold text-[#141518] transition hover:bg-white"
-                    >
-                      <Terminal className="h-3.5 w-3.5" />
-                      Configure Endpoint / API Key
-                    </button>
+
+                  {isPending && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300">
+                        <span className="spinner-ring h-3 w-3" /> Waiting for browser sign-in…
+                      </span>
+                      {oauthWaitingUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard
+                              ?.writeText(oauthWaitingUrl)
+                              .then(() => setCopied(true))
+                              .catch(() => {});
+                          }}
+                          className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-[#2D313A] bg-[#191B1F] px-2 py-1 text-[11px] text-[#9AA2B1] hover:text-[#ECEEF2]"
+                        >
+                          {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}{" "}
+                          {copied ? "Copied" : "Copy URL"}
+                        </button>
+                      )}
+                      {oauthWaitingUrl && (
+                        <button
+                          type="button"
+                          onClick={() => void openExternalUrl(oauthWaitingUrl).catch(() => {})}
+                          className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-[#2D313A] bg-[#191B1F] px-2 py-1 text-[11px] text-[#9AA2B1] hover:text-[#ECEEF2]"
+                        >
+                          <ExternalLink className="h-3 w-3" /> Reopen
+                        </button>
+                      )}
+                    </div>
                   )}
-                  {c.connected && (
-                    <button
-                      type="button"
-                      onClick={() => void onLogoutConnector(c.provider)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-[13px] font-medium text-rose-300 transition hover:bg-rose-500/25"
-                    >
-                      <LogOut className="h-3.5 w-3.5" />
-                      Sign Out
-                    </button>
+                  {oauthError && oauthErrorKey === key && (
+                    <div className="text-[12px] text-rose-300">{oauthError}</div>
                   )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
 
