@@ -242,18 +242,91 @@ impl CheckpointStore {
             }
         }
 
+        let canonical_ws = fs::canonicalize(workspace_dir)?;
         let blobs_dir = self.blobs_dir();
         for (rel, hash) in &manifest.files {
             let blob_path = blobs_dir.join(hash);
             let bytes = fs::read(&blob_path)?;
-            let target = workspace_dir.join(rel);
+            let target = verify_contained_restore_target(&canonical_ws, workspace_dir, rel)?;
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&target, bytes)?;
+            let verified_target =
+                verify_contained_restore_target(&canonical_ws, workspace_dir, rel)?;
+            if let Ok(meta) = fs::symlink_metadata(&verified_target) {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "refusing to restore over symlink `{rel}`"
+                    )));
+                }
+                if meta.is_dir() {
+                    fs::remove_dir(&verified_target)?;
+                }
+            }
+            fs::write(&verified_target, bytes)?;
             restored = restored.saturating_add(1);
         }
 
         Ok(restored)
     }
+}
+
+fn verify_contained_restore_target(
+    canonical_ws: &Path,
+    workspace_dir: &Path,
+    rel: &str,
+) -> Result<PathBuf, CoreError> {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err(CoreError::InvalidConfig(format!(
+            "checkpoint path `{rel}` must be relative"
+        )));
+    }
+    let mut cur = workspace_dir.to_path_buf();
+    for component in rel_path.components() {
+        match component {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(CoreError::InvalidConfig(format!(
+                    "checkpoint path `{rel}` escapes workspace root"
+                )));
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(CoreError::InvalidConfig(format!(
+                            "refusing to restore through symlink component in `{rel}`"
+                        )));
+                    }
+                    let resolved = fs::canonicalize(&cur)?;
+                    if !resolved.starts_with(canonical_ws) {
+                        return Err(CoreError::InvalidConfig(format!(
+                            "checkpoint path `{rel}` resolves outside workspace root"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(parent) = cur.parent() {
+        let mut ancestor = parent;
+        while !ancestor.exists() {
+            let Some(next) = ancestor.parent() else {
+                break;
+            };
+            ancestor = next;
+        }
+        if ancestor.exists() {
+            let resolved = fs::canonicalize(ancestor)?;
+            if !resolved.starts_with(canonical_ws) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "checkpoint parent for `{rel}` escapes workspace root"
+                )));
+            }
+        }
+    }
+    Ok(cur)
 }

@@ -442,7 +442,21 @@ async fn harness_ws_and_studio_bridge_stream_turns_approvals_and_hierarchy() {
         ))
         .await
         .expect("plugin/install");
-    assert!(plugin_missing.is_error());
+    assert!(plugin_missing.is_error(), "{plugin_missing:?}");
+    let plugin_err = plugin_missing.error.as_ref().expect("plugin error payload");
+    assert_eq!(
+        plugin_err.code,
+        agent_protocol::error_codes::INVALID_PARAMS,
+        "expected INVALID_PARAMS, got {plugin_err:?}"
+    );
+    assert!(
+        plugin_err
+            .message
+            .to_ascii_lowercase()
+            .contains("not found")
+            || plugin_err.message.to_ascii_lowercase().contains("registry"),
+        "expected plugin/registry rejection detail, got {plugin_err:?}"
+    );
 
     let git_status = desktop
         .forward_request(request(

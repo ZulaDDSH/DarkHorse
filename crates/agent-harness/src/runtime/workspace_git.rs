@@ -65,6 +65,15 @@ impl HarnessRuntime {
         let relative = validate_literal_relative_path(params.path.trim())?;
         let repo_root = resolve_git_repo_root(&root)?;
         let literal_target = resolve_literal_target(&repo_root, &root, &relative)?;
+        if literal_target.is_dir() {
+            return Err(HarnessError::PolicyDenied {
+                action: "workspace/git_accept".to_owned(),
+                reason: format!(
+                    "target `{}` is a directory; only single files may be staged",
+                    relative.display()
+                ),
+            });
+        }
         let repo_relative = to_repo_relative(&repo_root, &root, &relative)?;
         ensure_scoped_mutation_allowed(
             self,
@@ -89,6 +98,15 @@ impl HarnessRuntime {
         let relative = validate_literal_relative_path(params.path.trim())?;
         let repo_root = resolve_git_repo_root(&root)?;
         let literal_target = resolve_literal_target(&repo_root, &root, &relative)?;
+        if literal_target.is_dir() {
+            return Err(HarnessError::PolicyDenied {
+                action: "workspace/git_revert".to_owned(),
+                reason: format!(
+                    "target `{}` is a directory; only single files may be reverted",
+                    relative.display()
+                ),
+            });
+        }
         let repo_relative = to_repo_relative(&repo_root, &root, &relative)?;
         ensure_scoped_mutation_allowed(
             self,
@@ -352,16 +370,6 @@ pub(crate) fn validate_literal_relative_path(raw: &str) -> Result<PathBuf, Harne
             reason: format!("file path `{raw}` must not use git pathspec magic"),
         });
     }
-    for ch in raw.chars() {
-        if matches!(ch, '*' | '?' | '[') {
-            return Err(HarnessError::PolicyDenied {
-                action: "workspace/git".to_owned(),
-                reason: format!(
-                    "file path `{raw}` must not contain git pathspec metacharacters `*`, `?` or `[`"
-                ),
-            });
-        }
-    }
     validate_relative_path(raw)
 }
 
@@ -372,12 +380,6 @@ pub(crate) fn validate_relative_path(raw: &str) -> Result<PathBuf, HarnessError>
             "file path must not be empty".to_owned(),
         ));
     }
-    if trimmed.starts_with('-') {
-        return Err(HarnessError::PolicyDenied {
-            action: "workspace/git".to_owned(),
-            reason: format!("file path `{trimmed}` must not start with '-'"),
-        });
-    }
     let path = PathBuf::from(trimmed);
     if path.is_absolute() {
         return Err(HarnessError::PolicyDenied {
@@ -385,6 +387,7 @@ pub(crate) fn validate_relative_path(raw: &str) -> Result<PathBuf, HarnessError>
             reason: format!("file path `{trimmed}` must be relative to workspace"),
         });
     }
+    let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
@@ -393,10 +396,16 @@ pub(crate) fn validate_relative_path(raw: &str) -> Result<PathBuf, HarnessError>
                     reason: format!("file path `{trimmed}` escapes workspace boundary"),
                 });
             }
-            Component::CurDir | Component::Normal(_) => {}
+            Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
         }
     }
-    Ok(path)
+    if normalized.as_os_str().is_empty() {
+        return Err(HarnessError::InvalidState(
+            "file path must not be empty".to_owned(),
+        ));
+    }
+    Ok(normalized)
 }
 
 const GIT_OUTPUT_CAP_BYTES: usize = MAX_DIFF_BYTES_PER_FILE * 32;
@@ -413,15 +422,9 @@ fn read_bounded<R: std::io::Read>(reader: R, cap: usize) -> Result<Vec<u8>, Harn
             break;
         }
         let remaining = cap.saturating_sub(buf.len());
-        if remaining == 0 {
-            buf.truncate(cap);
-            break;
-        }
-        let take = n.min(remaining);
-        buf.extend_from_slice(&chunk[..take]);
-        if take < n {
-            buf.truncate(cap);
-            break;
+        if remaining > 0 {
+            let take = n.min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
         }
     }
     Ok(buf)
@@ -538,7 +541,7 @@ fn ensure_git_repo(root: &Path) -> Result<(), HarnessError> {
     Ok(())
 }
 
-fn parse_porcelain_line(line: &str) -> Option<(char, char, String)> {
+fn parse_porcelain_line(line: &str) -> Option<(char, char, Option<String>, String)> {
     if line.len() < 4 {
         return None;
     }
@@ -549,9 +552,21 @@ fn parse_porcelain_line(line: &str) -> Option<(char, char, String)> {
     if rest.is_empty() {
         return None;
     }
-    let raw_path = rest.rsplit_once(" -> ").map_or(rest, |(_, dst)| dst);
-    let cleaned = unquote_porcelain_path(raw_path);
-    Some((index_status, worktree_status, cleaned))
+    if let Some((src, dst)) = rest.rsplit_once(" -> ") {
+        Some((
+            index_status,
+            worktree_status,
+            Some(unquote_porcelain_path(src)),
+            unquote_porcelain_path(dst),
+        ))
+    } else {
+        Some((
+            index_status,
+            worktree_status,
+            None,
+            unquote_porcelain_path(rest),
+        ))
+    }
 }
 
 fn unquote_porcelain_path(raw: &str) -> String {
@@ -707,12 +722,18 @@ fn build_untracked_diff(root: &Path, relative_path: &str) -> (String, usize) {
     match read_untracked_bytes(&full) {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
+            let marker = "... [diff truncated]\n";
+            let budget = MAX_DIFF_BYTES_PER_FILE.saturating_sub(marker.len());
             let mut diff = format!("--- /dev/null\n+++ b/{relative_path}\n");
             let mut count = 0usize;
             let mut truncated = false;
             for line in text.lines() {
-                if diff.len() >= MAX_DIFF_BYTES_PER_FILE {
-                    diff.push_str("... [diff truncated]\n");
+                let next_len = diff
+                    .len()
+                    .saturating_add(1)
+                    .saturating_add(line.len())
+                    .saturating_add(1);
+                if next_len > budget {
                     truncated = true;
                     break;
                 }
@@ -722,7 +743,9 @@ fn build_untracked_diff(root: &Path, relative_path: &str) -> (String, usize) {
                 count = count.saturating_add(1);
             }
             let bounded = if truncated {
-                diff
+                let mut clipped = truncate_utf8(&diff, budget);
+                clipped.push_str(marker);
+                clipped
             } else {
                 truncate_utf8(&diff, MAX_DIFF_BYTES_PER_FILE)
             };
@@ -752,24 +775,47 @@ pub(crate) fn list_workspace_diffs(
             "git status failed: {stderr}"
         )));
     }
-    let stdout = String::from_utf8_lossy(&status_out.stdout);
+    let capped = status_out.stdout.len() >= GIT_STATUS_CAP_BYTES;
+    let raw_stdout = String::from_utf8_lossy(&status_out.stdout);
+    let stdout = if capped && !raw_stdout.ends_with('\n') {
+        match raw_stdout.rfind('\n') {
+            Some(idx) => &raw_stdout[..idx],
+            None => "",
+        }
+    } else {
+        raw_stdout.as_ref()
+    };
     let mut entries = Vec::new();
     for line in stdout.lines() {
         if entries.len() >= MAX_WORKSPACE_DIFF_FILES {
             break;
         }
-        let Some((index_ch, worktree_ch, repo_rel_path)) = parse_porcelain_line(line) else {
+        let Some((index_ch, worktree_ch, old_repo_path, repo_rel_path)) =
+            parse_porcelain_line(line)
+        else {
             continue;
         };
-        let Some(rel_path) = repo_path_to_workspace(&repo_rel_path, prefix) else {
-            continue;
-        };
+        let (effective_repo_path, rel_path, force_deleted) =
+            if let Some(rel) = repo_path_to_workspace(&repo_rel_path, prefix) {
+                (repo_rel_path, rel, false)
+            } else if let Some(old_path) = old_repo_path
+                && let Some(old_rel) = repo_path_to_workspace(&old_path, prefix)
+            {
+                (old_path, old_rel, true)
+            } else {
+                continue;
+            };
         if validate_relative_path(&rel_path).is_err()
-            || validate_relative_path(&repo_rel_path).is_err()
+            || validate_relative_path(&effective_repo_path).is_err()
         {
             continue;
         }
-        let (status, staged, untracked) = status_for(index_ch, worktree_ch);
+        let (status, staged, untracked) = if force_deleted {
+            (agent_protocol::WorkspaceFileStatus::Deleted, true, false)
+        } else {
+            status_for(index_ch, worktree_ch)
+        };
+        let literal_spec = format!(":(literal){effective_repo_path}");
         let (unified_diff, additions, deletions) = if untracked {
             if resolve_contained_untracked_path(workspace_root, &rel_path).is_none() {
                 continue;
@@ -777,9 +823,13 @@ pub(crate) fn list_workspace_diffs(
             let (diff, adds) = build_untracked_diff(workspace_root, &rel_path);
             (diff, adds, 0)
         } else {
-            let mut diff_out = run_git(root, &["diff", "--", &repo_rel_path])?;
-            if diff_out.stdout.is_empty() && staged {
-                diff_out = run_git(root, &["diff", "--cached", "--", &repo_rel_path])?;
+            let mut diff_out = if force_deleted {
+                run_git(root, &["diff", "--cached", "--", &literal_spec])?
+            } else {
+                run_git(root, &["diff", "--", &literal_spec])?
+            };
+            if diff_out.stdout.is_empty() && staged && !force_deleted {
+                diff_out = run_git(root, &["diff", "--cached", "--", &literal_spec])?;
             }
             let raw_diff = String::from_utf8_lossy(&diff_out.stdout);
             let bounded = truncate_utf8(&raw_diff, MAX_DIFF_BYTES_PER_FILE);
@@ -804,8 +854,9 @@ pub(crate) fn accept_workspace_file(
     relative_path: &Path,
 ) -> Result<String, HarnessError> {
     ensure_git_repo(root)?;
-    let rel_str = relative_path.to_string_lossy().into_owned();
-    let out = run_git(root, &["add", "--", &rel_str])?;
+    let rel_str = relative_path.to_string_lossy().replace('\\', "/");
+    let literal_spec = format!(":(literal){rel_str}");
+    let out = run_git(root, &["add", "--", &literal_spec])?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(HarnessError::InvalidState(format!(
@@ -821,9 +872,18 @@ pub(crate) fn revert_workspace_file(
     untracked: bool,
 ) -> Result<String, HarnessError> {
     ensure_git_repo(root)?;
-    let rel_str = relative_path.to_string_lossy().into_owned();
+    let rel_str = relative_path.to_string_lossy().replace('\\', "/");
+    let literal_spec = format!(":(literal){rel_str}");
     if untracked {
-        let out = run_git(root, &["clean", "-f", "--", &rel_str])?;
+        let status_check = run_git(root, &["status", "--porcelain=v1", "--", &literal_spec])?;
+        let status_text = String::from_utf8_lossy(&status_check.stdout);
+        let still_untracked = status_text.lines().any(|line| line.starts_with("?? "));
+        if !still_untracked {
+            return Err(HarnessError::InvalidState(format!(
+                "file `{rel_str}` is no longer untracked; refresh workspace status and retry"
+            )));
+        }
+        let out = run_git(root, &["clean", "-f", "--", &literal_spec])?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             return Err(HarnessError::InvalidState(format!(
@@ -835,9 +895,12 @@ pub(crate) fn revert_workspace_file(
     let head_spec = format!("HEAD:{rel_str}");
     let in_head = run_git(root, &["cat-file", "-e", &head_spec])?;
     if in_head.status.success() {
-        let restore = run_git(root, &["restore", "--staged", "--worktree", "--", &rel_str])?;
+        let restore = run_git(
+            root,
+            &["restore", "--staged", "--worktree", "--", &literal_spec],
+        )?;
         if !restore.status.success() {
-            let checkout = run_git(root, &["checkout", "HEAD", "--", &rel_str])?;
+            let checkout = run_git(root, &["checkout", "HEAD", "--", &literal_spec])?;
             if !checkout.status.success() {
                 let stderr = String::from_utf8_lossy(&checkout.stderr).trim().to_owned();
                 return Err(HarnessError::InvalidState(format!(
@@ -846,14 +909,26 @@ pub(crate) fn revert_workspace_file(
             }
         }
     } else {
-        let reset = run_git(root, &["reset", "--", &rel_str])?;
+        let rename_check = run_git(root, &["status", "--porcelain=v1"])?;
+        let rename_stdout = String::from_utf8_lossy(&rename_check.stdout);
+        let is_staged_rename = rename_stdout.lines().any(|line| {
+            parse_porcelain_line(line).is_some_and(|(idx, _, old_opt, dst)| {
+                idx == 'R' && old_opt.is_some() && dst == rel_str
+            })
+        });
+        if is_staged_rename {
+            return Err(HarnessError::InvalidState(format!(
+                "cannot single-file revert staged rename destination `{rel_str}`; unstage or revert the rename as a pair"
+            )));
+        }
+        let reset = run_git(root, &["reset", "--", &literal_spec])?;
         if !reset.status.success() {
             let stderr = String::from_utf8_lossy(&reset.stderr).trim().to_owned();
             return Err(HarnessError::InvalidState(format!(
                 "git reset failed for `{rel_str}`: {stderr}"
             )));
         }
-        let clean = run_git(root, &["clean", "-f", "--", &rel_str])?;
+        let clean = run_git(root, &["clean", "-f", "--", &literal_spec])?;
         if !clean.status.success() {
             let stderr = String::from_utf8_lossy(&clean.stderr).trim().to_owned();
             return Err(HarnessError::InvalidState(format!(
@@ -877,12 +952,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_pathspec_metacharacters_for_literal_mutation() {
+    fn validates_literal_and_normalized_paths() {
         assert!(validate_literal_relative_path(":(exclude)*.rs").is_err());
-        assert!(validate_literal_relative_path("*.rs").is_err());
-        assert!(validate_literal_relative_path("src/*.rs").is_err());
-        assert!(validate_literal_relative_path("src/file?.rs").is_err());
-        assert!(validate_literal_relative_path("src/[a].rs").is_err());
+        assert!(validate_literal_relative_path("src/[id].tsx").is_ok());
+        assert!(validate_literal_relative_path("-notes.txt").is_ok());
+        assert_eq!(
+            validate_relative_path("./src/lib.rs").ok(),
+            Some(PathBuf::from("src/lib.rs"))
+        );
         assert!(validate_literal_relative_path("src/lib.rs").is_ok());
     }
 }

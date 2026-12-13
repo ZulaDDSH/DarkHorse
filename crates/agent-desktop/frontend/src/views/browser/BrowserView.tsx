@@ -97,16 +97,11 @@ export function BrowserView({
     try {
       const docked = await browserDockActiveTab(bounds);
       if (seq !== dockSeqRef.current) return;
-      if (docked.id !== effectiveActiveId) return;
       const latestTabs = tabsRef.current;
       if (!latestTabs.some((t) => t.id === docked.id)) return;
-      const latestActiveId = activeTabIdRef.current;
-      const stillActive =
-        latestTabs.find((t) => t.id === latestActiveId)?.id ?? latestTabs[0]?.id ?? "";
-      if (stillActive !== docked.id) return;
       onChangeTabs(
         latestTabs.map((t) => (t.id === docked.id ? docked : t)),
-        latestActiveId,
+        docked.id,
       );
     } catch (err) {
       if (lastDockedBoundsRef.current === key) {

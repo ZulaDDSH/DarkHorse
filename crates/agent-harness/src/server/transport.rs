@@ -98,15 +98,24 @@ impl WsServer {
         addr: &str,
         runtime: Arc<HarnessRuntime>,
     ) -> Result<(SocketAddr, JoinHandle<Result<(), HarnessError>>), HarnessError> {
-        let requested: SocketAddr = addr.parse().map_err(|_| {
-            HarnessError::InvalidState("invalid bind address; expected host:port".to_owned())
-        })?;
-        if !requested.ip().is_loopback() {
+        let resolved: Vec<SocketAddr> = match addr.parse::<SocketAddr>() {
+            Ok(sock) => vec![sock],
+            Err(_) => tokio::net::lookup_host(addr)
+                .await
+                .map_err(|_| {
+                    HarnessError::InvalidState(
+                        "invalid bind address; expected host:port".to_owned(),
+                    )
+                })?
+                .collect(),
+        };
+        if resolved.is_empty() || resolved.iter().any(|sock| !sock.ip().is_loopback()) {
             return Err(HarnessError::PolicyDenied {
                 action: "server/bind".to_owned(),
                 reason: "refusing to bind WS server to a non-loopback address".to_owned(),
             });
         }
+        let requested = resolved[0];
         let listener = TcpListener::bind(requested).await?;
         let bound_addr = listener.local_addr()?;
         if let Err(err) = runtime.recover_incomplete_turns() {
@@ -160,22 +169,39 @@ async fn ws_upgrade_handler(
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     State(runtime): State<Arc<HarnessRuntime>>,
 ) -> impl IntoResponse {
-    if let Some(Extension(info)) = &peer
-        && !is_loopback_peer(&info.0)
-    {
+    let loopback_peer = peer
+        .as_ref()
+        .is_none_or(|Extension(info)| is_loopback_peer(&info.0));
+    if !loopback_peer {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if let Some(value) = headers.get(axum::http::header::ORIGIN)
-        && let Ok(origin) = value.to_str()
+    let origin_header = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok());
+    if let Some(origin) = origin_header
         && !is_allowed_origin(origin)
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, runtime))
+    let trusted_local = loopback_peer
+        && match origin_header {
+            None => true,
+            Some(origin) => origin.starts_with("tauri://") || origin.starts_with("app://"),
+        };
+    let dispatch_origin = if trusted_local {
+        DispatchOrigin::Trusted
+    } else {
+        DispatchOrigin::Remote
+    };
+    ws.on_upgrade(move |socket| handle_ws_connection(socket, runtime, dispatch_origin))
         .into_response()
 }
 
-async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
+async fn handle_ws_connection(
+    socket: WebSocket,
+    runtime: Arc<HarnessRuntime>,
+    origin: DispatchOrigin,
+) {
     let (mut sink, mut stream) = socket.split();
     let mut events = runtime.subscribe();
 
@@ -186,7 +212,7 @@ async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
                     Some(Ok(Message::Text(text))) => {
                         let resp = match serde_json::from_str::<RpcMessage>(text.as_str()) {
                             Ok(RpcMessage::Request(req)) => {
-                                dispatch_request_as(&runtime, req, DispatchOrigin::Remote)
+                                dispatch_request_as(&runtime, req, origin)
                             }
                             Ok(_) => continue,
                             Err(err) => {

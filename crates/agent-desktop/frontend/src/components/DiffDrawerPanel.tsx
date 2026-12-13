@@ -47,6 +47,7 @@ export function DiffDrawerPanel({
   const [error, setError] = useState<string | null>(null);
   const [expandedPath, setExpandedPath] = useState<string | null>(null);
   const [busyPath, setBusyPath] = useState<string | null>(null);
+  const [confirmRevertPath, setConfirmRevertPath] = useState<string | null>(null);
 
   const loadDiffs = useCallback(async () => {
     setLoading(true);
@@ -86,14 +87,7 @@ export function DiffDrawerPanel({
   };
 
   const handleRevert = async (file: WorkspaceDiffFile) => {
-    const confirmed = window.confirm(
-      file.untracked
-        ? `Remove untracked file ${file.path}? This cannot be undone.`
-        : `Discard changes to ${file.path} and restore it from HEAD? This cannot be undone.`,
-    );
-    if (!confirmed) {
-      return;
-    }
+    setConfirmRevertPath(null);
     setBusyPath(file.path);
     try {
       const msg = await gitRevertFile(file.path, file.untracked, workspacePath, true);
@@ -186,31 +180,57 @@ export function DiffDrawerPanel({
                 </div>
               </div>
 
-              <div className="flex items-center justify-end gap-1.5 border-t border-white/[0.05] bg-[#101218] px-2.5 py-1.5">
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => void handleAccept(file)}
-                  title="Stage this file in git"
-                  className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-45"
-                >
-                  <Check className="h-3 w-3" />
-                  <span>Accept</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => void handleRevert(file)}
-                  title={
-                    file.untracked
-                      ? "Remove this untracked file"
-                      : "Discard changes and restore file from HEAD"
-                  }
-                  className="inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/15 px-2 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-45"
-                >
-                  <Undo2 className="h-3 w-3" />
-                  <span>Revert</span>
-                </button>
+              <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-white/[0.05] bg-[#101218] px-2.5 py-1.5">
+                {confirmRevertPath === file.path ? (
+                  <>
+                    <span className="text-[11px] text-rose-200">
+                      {file.untracked ? "Remove untracked file?" : "Discard changes?"}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleRevert(file)}
+                      className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/20 px-2 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-45"
+                    >
+                      Confirm Revert
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setConfirmRevertPath(null)}
+                      className="rounded-md border border-white/[0.08] bg-[#141720] px-2 py-1 text-[11px] text-slate-300 transition hover:text-white disabled:opacity-45"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleAccept(file)}
+                      title="Stage this file in git"
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-45"
+                    >
+                      <Check className="h-3 w-3" />
+                      <span>Accept</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setConfirmRevertPath(file.path)}
+                      title={
+                        file.untracked
+                          ? "Remove this untracked file"
+                          : "Discard changes and restore file from HEAD"
+                      }
+                      className="inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/15 px-2 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-45"
+                    >
+                      <Undo2 className="h-3 w-3" />
+                      <span>Revert</span>
+                    </button>
+                  </>
+                )}
               </div>
 
               {isOpen && (
