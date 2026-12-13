@@ -302,14 +302,40 @@ impl PluginStore {
     }
 }
 
+fn query_token_variants(token: &str) -> Vec<&str> {
+    match token {
+        "c++" | "cpp" | "cxx" => vec!["c++", "cpp", "cxx", "clang", "cmake"],
+        "c#" | "csharp" => vec!["c#", "csharp", "dotnet"],
+        "ts" | "typescript" => vec!["ts", "typescript"],
+        "js" | "javascript" => vec!["js", "javascript", "node"],
+        "py" | "python" => vec!["py", "python"],
+        "pg" | "postgres" | "postgresql" => vec!["pg", "postgres", "postgresql"],
+        "k8s" | "kubernetes" => vec!["k8s", "kubernetes"],
+        _ => vec![token],
+    }
+}
+
 fn matches_query(item: &DiscoveredPlugin, query: &str) -> bool {
     let m = &item.manifest;
-    m.id.to_ascii_lowercase().contains(query)
-        || m.name.to_ascii_lowercase().contains(query)
-        || m.description.to_ascii_lowercase().contains(query)
-        || m.tags
-            .iter()
-            .any(|tag| tag.to_ascii_lowercase().contains(query))
+    let id = m.id.to_ascii_lowercase();
+    let name = m.name.to_ascii_lowercase();
+    let desc = m.description.to_ascii_lowercase();
+    let author = m.author.to_ascii_lowercase();
+    let tags: Vec<String> = m.tags.iter().map(|t| t.to_ascii_lowercase()).collect();
+
+    let tokens: Vec<&str> = query.split_whitespace().filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    tokens.into_iter().all(|token| {
+        query_token_variants(token).into_iter().any(|needle| {
+            id.contains(needle)
+                || name.contains(needle)
+                || desc.contains(needle)
+                || author.contains(needle)
+                || tags.iter().any(|tag| tag.contains(needle))
+        })
+    })
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), PluginError> {

@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Boxes,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Cpu,
   Download,
   FileCode2,
@@ -22,6 +24,91 @@ import type {
 } from "../lib/types";
 
 type KindFilter = "all" | PluginKind;
+type PluginPageTab = "available" | "installed";
+const PLUGINS_PER_PAGE = 10;
+
+function buildPageNumbers(current: number, total: number): Array<number | "ellipsis"> {
+  if (total <= 7) {
+    return Array.from({ length: total }, (_, idx) => idx + 1);
+  }
+  const pages: Array<number | "ellipsis"> = [1];
+  const start = Math.max(2, current - 1);
+  const end = Math.min(total - 1, current + 1);
+  if (start > 2) pages.push("ellipsis");
+  for (let p = start; p <= end; p += 1) pages.push(p);
+  if (end < total - 1) pages.push("ellipsis");
+  pages.push(total);
+  return pages;
+}
+
+function PaginationBar({
+  page,
+  totalPages,
+  totalItems,
+  pageSize,
+  onPageChange,
+}: {
+  page: number;
+  totalPages: number;
+  totalItems: number;
+  pageSize: number;
+  onPageChange: (next: number) => void;
+}) {
+  if (totalItems === 0) return null;
+  const startIdx = (page - 1) * pageSize + 1;
+  const endIdx = Math.min(totalItems, page * pageSize);
+  const numbers = buildPageNumbers(page, totalPages);
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 pt-2 text-xs text-[#9AA2B1]">
+      <span className="font-mono text-[11px]">
+        Showing {startIdx}–{endIdx} of {totalItems}
+      </span>
+      {totalPages > 1 && (
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            disabled={page <= 1}
+            onClick={() => onPageChange(page - 1)}
+            className="inline-flex items-center gap-1 rounded-md border border-[#2D313A] bg-[#141518] px-2.5 py-1 text-[11px] text-[#ECEEF2] transition hover:bg-[#202329] disabled:opacity-40"
+          >
+            <ChevronLeft className="h-3.5 w-3.5" />
+            <span>Prev</span>
+          </button>
+          {numbers.map((entry, idx) =>
+            entry === "ellipsis" ? (
+              <span key={`e-${idx}`} className="px-1.5 text-[#687080]">
+                …
+              </span>
+            ) : (
+              <button
+                key={entry}
+                type="button"
+                onClick={() => onPageChange(entry)}
+                aria-current={entry === page ? "page" : undefined}
+                className={`min-w-[28px] rounded-md border px-2 py-1 font-mono text-[11px] transition ${
+                  entry === page
+                    ? "border-indigo-400/60 bg-indigo-500/25 font-semibold text-indigo-100"
+                    : "border-[#2D313A] bg-[#141518] text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
+                }`}
+              >
+                {entry}
+              </button>
+            ),
+          )}
+          <button
+            type="button"
+            disabled={page >= totalPages}
+            onClick={() => onPageChange(page + 1)}
+            className="inline-flex items-center gap-1 rounded-md border border-[#2D313A] bg-[#141518] px-2.5 py-1 text-[11px] text-[#ECEEF2] transition hover:bg-[#202329] disabled:opacity-40"
+          >
+            <span>Next</span>
+            <ChevronRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 
 interface PluginsViewProps {
   harnessConnected: boolean;
@@ -81,8 +168,12 @@ export function PluginsView({
 }: PluginsViewProps) {
   const [registryUrl, setRegistryUrl] = useState("");
   const [showCustomRegistry, setShowCustomRegistry] = useState(false);
+  const [pageTab, setPageTab] = useState<PluginPageTab>("available");
   const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
+  const [availablePage, setAvailablePage] = useState(1);
+  const [installedPage, setInstalledPage] = useState(1);
 
   const [available, setAvailable] = useState<RegistryPluginEntry[]>([]);
   const [installed, setInstalled] = useState<InstalledPluginInfo[]>([]);
@@ -142,13 +233,25 @@ export function PluginsView({
   );
 
   useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchQuery);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    setAvailablePage(1);
+    setInstalledPage(1);
+  }, [debouncedQuery, kindFilter, pageTab]);
+
+  useEffect(() => {
     if (!harnessConnected) {
       setErrorSource("list");
       setLoadError("Harness offline — sync, install, and refresh are unavailable until agent-harness connects.");
       return;
     }
-    void refreshPlugins(kindFilter, searchQuery);
-  }, [harnessConnected, kindFilter, searchQuery, refreshPlugins]);
+    void refreshPlugins(kindFilter, debouncedQuery);
+  }, [harnessConnected, kindFilter, debouncedQuery, refreshPlugins]);
 
   const handleSync = async () => {
     setSyncing(true);
@@ -244,6 +347,28 @@ export function PluginsView({
       );
     });
   }, [installed, kindFilter, searchQuery]);
+
+  const installedTotalPages = Math.max(1, Math.ceil(filteredInstalled.length / PLUGINS_PER_PAGE));
+  const safeInstalledPage = Math.min(installedPage, installedTotalPages);
+  const pagedInstalled = useMemo(
+    () =>
+      filteredInstalled.slice(
+        (safeInstalledPage - 1) * PLUGINS_PER_PAGE,
+        safeInstalledPage * PLUGINS_PER_PAGE,
+      ),
+    [filteredInstalled, safeInstalledPage],
+  );
+
+  const availableTotalPages = Math.max(1, Math.ceil(available.length / PLUGINS_PER_PAGE));
+  const safeAvailablePage = Math.min(availablePage, availableTotalPages);
+  const pagedAvailable = useMemo(
+    () =>
+      available.slice(
+        (safeAvailablePage - 1) * PLUGINS_PER_PAGE,
+        safeAvailablePage * PLUGINS_PER_PAGE,
+      ),
+    [available, safeAvailablePage],
+  );
 
   const installedById = useMemo(() => {
     const map = new Map<string, InstalledPluginInfo>();
@@ -345,40 +470,80 @@ export function PluginsView({
           </section>
         )}
 
-        <section className="flex w-full flex-col gap-3 md:flex-row md:items-center md:justify-between">
+        <section className="flex w-full flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-2.5">
+            <div className="flex items-center gap-1.5" role="tablist" aria-label="Plugin pages">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={pageTab === "available"}
+                onClick={() => setPageTab("available")}
+                className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                  pageTab === "available"
+                    ? "bg-[#262A32] text-white"
+                    : "text-slate-400 hover:bg-[#141720] hover:text-slate-200"
+                }`}
+              >
+                <Boxes className="h-3.5 w-3.5 text-indigo-400" />
+                <span>Available Plugins</span>
+                <span className="rounded-full bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                  {available.length}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={pageTab === "installed"}
+                onClick={() => setPageTab("installed")}
+                className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                  pageTab === "installed"
+                    ? "bg-[#262A32] text-white"
+                    : "text-slate-400 hover:bg-[#141720] hover:text-slate-200"
+                }`}
+              >
+                <Package className="h-3.5 w-3.5 text-emerald-400" />
+                <span>Installed Plugins</span>
+                <span className="rounded-full bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                  {filteredInstalled.length}
+                </span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Plugin kind filter">
+              {KIND_FILTERS.map((filter) => {
+                const active = kindFilter === filter.id;
+                return (
+                  <button
+                    key={filter.id}
+                    type="button"
+                    onClick={() => setKindFilter(filter.id)}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                      active
+                        ? "border-indigo-500/40 bg-indigo-500/20 text-indigo-200"
+                        : "border-white/[0.08] bg-[#141720] text-slate-400 hover:bg-[#1b1f2b] hover:text-slate-200"
+                    }`}
+                  >
+                    {filter.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-white/[0.08] bg-[#141720] px-3 py-2">
             <Search className="h-4 w-4 shrink-0 text-slate-400" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search plugins by name, id, author, description, or tag..."
+              placeholder="Search plugins (e.g. C++, Rust, Python, GitHub, Postgres, Playwright)..."
               aria-label="Search plugins"
               className="w-full bg-transparent text-xs text-white outline-none placeholder:text-slate-500"
             />
           </div>
-
-          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Plugin kind filter">
-            {KIND_FILTERS.map((filter) => {
-              const active = kindFilter === filter.id;
-              return (
-                <button
-                  key={filter.id}
-                  type="button"
-                  onClick={() => setKindFilter(filter.id)}
-                  className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-                    active
-                      ? "border-indigo-500/40 bg-indigo-500/20 text-indigo-200"
-                      : "border-white/[0.08] bg-[#141720] text-slate-400 hover:bg-[#1b1f2b] hover:text-slate-200"
-                  }`}
-                >
-                  {filter.label}
-                </button>
-              );
-            })}
-          </div>
         </section>
 
+        {pageTab === "installed" && (
         <section className="w-full space-y-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -400,7 +565,7 @@ export function PluginsView({
             </div>
           ) : (
             <div className="w-full divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#141518]">
-              {filteredInstalled.map((item) => {
+              {pagedInstalled.map((item) => {
                 const isBusy = busyPluginId === item.manifest.id;
                 const badge = kindBadge(item.manifest.kind);
                 return (
@@ -461,8 +626,17 @@ export function PluginsView({
               })}
             </div>
           )}
+          <PaginationBar
+            page={safeInstalledPage}
+            totalPages={installedTotalPages}
+            totalItems={filteredInstalled.length}
+            pageSize={PLUGINS_PER_PAGE}
+            onPageChange={setInstalledPage}
+          />
         </section>
+        )}
 
+        {pageTab === "available" && (
         <section className="w-full space-y-2.5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -481,7 +655,7 @@ export function PluginsView({
             </div>
           ) : (
             <div className="w-full divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#141518]">
-              {available.map((entry) => {
+              {pagedAvailable.map((entry) => {
                 const id = entry.manifest.id;
                 const installedInfo = installedById.get(id);
                 const isInstalled = entry.installed || Boolean(installedInfo);
@@ -574,7 +748,15 @@ export function PluginsView({
               })}
             </div>
           )}
+          <PaginationBar
+            page={safeAvailablePage}
+            totalPages={availableTotalPages}
+            totalItems={available.length}
+            pageSize={PLUGINS_PER_PAGE}
+            onPageChange={setAvailablePage}
+          />
         </section>
+        )}
       </div>
     </div>
   );

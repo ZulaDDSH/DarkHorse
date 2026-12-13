@@ -396,6 +396,7 @@ fn curated_mcp_plugins() -> Vec<DiscoveredPlugin> {
     ]
 }
 
+#[allow(clippy::too_many_lines)]
 fn curated_skill_plugins() -> Vec<DiscoveredPlugin> {
     vec![
         curated_skill(
@@ -453,6 +454,74 @@ fn curated_skill_plugins() -> Vec<DiscoveredPlugin> {
 - Secrets stay in the credential store; never log tokens or keys.\n\
 - Symlinks and `../` traversal in plugin/file payloads are rejected.\n\
 - Auth flows use PKCE S256, unpredictable state, and loopback-only redirects.\n",
+        ),
+        curated_skill(
+            "cpp-systems-pack",
+            "C / C++ Systems & CMake Skill Pack",
+            "1.0.0",
+            "Modern C++20/23, CMake, Clang/MSVC diagnostics, sanitizers (ASan/UBSan), and memory-safety workflow rules.",
+            &[
+                "c++",
+                "cpp",
+                "cxx",
+                "c",
+                "cmake",
+                "clang",
+                "msvc",
+                "gdb",
+                "lldb",
+                "native",
+                "skill-pack",
+                "curated",
+            ],
+            "\
+# C / C++ Systems Engineering\n\
+\n\
+- Prefer RAII, `std::unique_ptr`, `std::span`, and `std::string_view` over raw owning pointers.\n\
+- Build with `-Wall -Wextra -Wpedantic` (or `/W4`) and run ASan/UBSan on test targets.\n\
+- Keep headers minimal; forward-declare where possible and guard public ABI boundaries.\n\
+- Verify CMake presets, Ninja builds, and `ctest --output-on-failure` before reporting done.\n",
+        ),
+        curated_skill(
+            "rust-systems-pack",
+            "Rust Cargo & Clippy Skill Pack",
+            "1.0.0",
+            "Zero-unsafe Rust patterns, workspace Clippy discipline, structured errors, and async safety checks.",
+            &[
+                "rust",
+                "cargo",
+                "clippy",
+                "tokio",
+                "systems",
+                "skill-pack",
+                "curated",
+            ],
+            "\
+# Rust Systems Engineering\n\
+\n\
+- Avoid `unsafe` and `.unwrap()`/`.expect()` in non-test code; return typed errors.\n\
+- Never hold a `std::sync::MutexGuard` across `.await`.\n\
+- Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test`.\n",
+        ),
+        curated_skill(
+            "python-dev-pack",
+            "Python & Pytest Skill Pack",
+            "1.0.0",
+            "Typed Python 3.11+, Ruff/mypy hygiene, virtual environments, and fast pytest verification.",
+            &[
+                "python",
+                "py",
+                "pytest",
+                "ruff",
+                "mypy",
+                "skill-pack",
+                "curated",
+            ],
+            "\
+# Python Development\n\
+\n\
+- Type-annotate public signatures and keep functions small and testable.\n\
+- Verify with `ruff check`, `mypy`, and `pytest` inside the project's virtual environment.\n",
         ),
     ]
 }
@@ -941,6 +1010,22 @@ pub async fn fetch_live_mcp_plugins() -> Result<Vec<DiscoveredPlugin>, PluginErr
     fetch_live_mcp_plugins_from(MCP_REGISTRY_URL).await
 }
 
+fn normalize_live_search_query(query: &str) -> String {
+    let lower = query.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "c++" | "cxx" => "cpp".to_owned(),
+        "c#" => "csharp".to_owned(),
+        "ts" => "typescript".to_owned(),
+        "js" => "javascript".to_owned(),
+        "py" => "python".to_owned(),
+        "pg" => "postgres".to_owned(),
+        "k8s" => "kubernetes".to_owned(),
+        "node.js" => "node".to_owned(),
+        "next.js" => "nextjs".to_owned(),
+        _ => lower,
+    }
+}
+
 pub async fn search_live_mcp_plugins(query: &str) -> Result<Vec<DiscoveredPlugin>, PluginError> {
     if is_offline_registry() {
         return Ok(Vec::new());
@@ -949,15 +1034,14 @@ pub async fn search_live_mcp_plugins(query: &str) -> Result<Vec<DiscoveredPlugin
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
+    let remote_query = normalize_live_search_query(trimmed);
     let mut url = url::Url::parse("https://registry.modelcontextprotocol.io/v0/servers")
         .map_err(|e| PluginError::InvalidManifest(format!("live registry url: {e}")))?;
     url.query_pairs_mut()
-        .append_pair("search", trimmed)
-        .append_pair("limit", "20");
+        .append_pair("search", &remote_query)
+        .append_pair("limit", "40");
     let body = fetch_live_registry_body(url.as_str()).await?;
-    let plugins = parse_live_registry_json(&body)?;
-    store_live_cache(Instant::now(), &plugins);
-    Ok(plugins)
+    parse_live_registry_json(&body)
 }
 
 pub fn merge_curated_and_live(
