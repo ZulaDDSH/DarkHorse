@@ -77,10 +77,12 @@ fn main() -> anyhow::Result<()> {
 
     info!(url = %config.harness_url, "launching DarkHorse Studio Tauri v2 shell");
     let setup_bridge = bridge.clone();
+    let browser_manager = BrowserTabManager::with_default_storage();
+    let setup_browser = browser_manager.clone();
     let result = tauri::Builder::default()
         .manage(TauriState {
             bridge,
-            browser: BrowserTabManager::with_default_storage(),
+            browser: browser_manager,
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
@@ -146,6 +148,24 @@ fn main() -> anyhow::Result<()> {
             );
 
             let app_handle = app.handle().clone();
+            let reaper_app = app_handle.clone();
+            let reaper_browser = setup_browser.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let _ = agent_desktop::browser::suspend_idle_webviews(
+                        &reaper_app,
+                        &reaper_browser,
+                        std::time::Duration::from_secs(
+                            agent_desktop::browser::DEFAULT_IDLE_SUSPEND_SECS,
+                        ),
+                    )
+                    .await;
+                }
+            });
             let bridge_for_ws = setup_bridge.clone();
             let embedded_config = config.clone();
             tauri::async_runtime::spawn(async move {
