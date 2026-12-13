@@ -16,6 +16,22 @@ export interface SlashCommandDef {
 
 export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
+    command: "/goal",
+    usage: "/goal <objective>",
+    description: "Run an autonomous goal loop that reviews each turn and sends follow-ups until complete (/goal stop to halt)",
+    scope: "all",
+    takesArgs: true,
+    handler: "local",
+  },
+  {
+    command: "/btw",
+    usage: "/btw [message]",
+    description: "Open a side chat that watches and talks with the main chat without interrupting it",
+    scope: "all",
+    takesArgs: true,
+    handler: "local",
+  },
+  {
     command: "/help",
     usage: "/help",
     description: "List available slash commands for the active provider",

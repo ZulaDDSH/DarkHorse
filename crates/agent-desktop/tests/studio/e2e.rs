@@ -217,6 +217,7 @@ async fn harness_ws_and_studio_bridge_stream_turns_approvals_and_hierarchy() {
                 input: "run the verification command".to_owned(),
                 model: None,
                 compact_at_tokens: None,
+                access_mode: None,
             },
         ))
         .await

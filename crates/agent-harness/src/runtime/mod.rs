@@ -1,6 +1,7 @@
 mod checkpoint;
 mod connectors;
 mod fork_model;
+mod goal;
 mod memory;
 mod plugins;
 mod recovery;
@@ -18,7 +19,7 @@ use agent_core::{
     StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, truncate_head_tail,
 };
 use agent_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent, ItemId,
+    AccessMode, ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent, ItemId,
     McpServerConfig, ThreadCreateParams, ThreadId, ThreadListParams, ThreadSummary,
     ToolOutputEnvelope, TurnId,
 };
@@ -57,6 +58,7 @@ pub struct HarnessRuntime {
     provider: Arc<dyn LlmProvider>,
     tools: Arc<ToolRegistry>,
     policy: Arc<PolicyEngine>,
+    access_mode: Mutex<AccessMode>,
     approvals: Arc<ApprovalBroker>,
     sessions: JsonlSessionStore,
     checkpoints: CheckpointStore,
@@ -66,6 +68,7 @@ pub struct HarnessRuntime {
     auth_resolver: Option<Arc<AuthResolver>>,
     mcp_servers: Mutex<Vec<McpServerConfig>>,
     active_turns: Mutex<HashMap<TurnId, (ThreadId, watch::Sender<bool>)>>,
+    active_goals: Mutex<HashMap<ThreadId, (String, watch::Sender<bool>)>>,
     thread_models: Mutex<HashMap<ThreadId, ThreadModelState>>,
     hierarchy: Option<Arc<HierarchyService>>,
     plugins: PluginStore,
@@ -95,10 +98,16 @@ impl HarnessRuntime {
         let (event_tx, _) = broadcast::channel(512);
         let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
         let memory = MemoryStore::for_workspace(&config.workspace_dir);
+        let initial_access_mode = if policy.policy().read_only {
+            AccessMode::ReadOnly
+        } else {
+            AccessMode::WorkspaceWrite
+        };
         Self {
             provider,
             tools,
             policy,
+            access_mode: Mutex::new(initial_access_mode),
             approvals,
             sessions,
             checkpoints,
@@ -108,6 +117,7 @@ impl HarnessRuntime {
             auth_resolver: None,
             mcp_servers: Mutex::new(Vec::new()),
             active_turns: Mutex::new(HashMap::new()),
+            active_goals: Mutex::new(HashMap::new()),
             thread_models: Mutex::new(HashMap::new()),
             hierarchy: None,
             plugins: PluginStore::default_home(),
@@ -154,6 +164,19 @@ impl HarnessRuntime {
 
     pub fn policy(&self) -> &Arc<PolicyEngine> {
         &self.policy
+    }
+
+    pub fn access_mode(&self) -> AccessMode {
+        self.access_mode
+            .lock()
+            .map_or(AccessMode::WorkspaceWrite, |guard| *guard)
+    }
+
+    pub fn set_access_mode(&self, mode: AccessMode) -> AccessMode {
+        if let Ok(mut guard) = self.access_mode.lock() {
+            *guard = mode;
+        }
+        mode
     }
 
     pub fn approvals(&self) -> &Arc<ApprovalBroker> {
@@ -427,6 +450,27 @@ impl HarnessRuntime {
         tool_name: &str,
         arguments: Value,
     ) -> Result<ToolOutputEnvelope, HarnessError> {
+        self.execute_tool_with_access_mode(
+            thread_id,
+            turn_id,
+            item_id,
+            tool_name,
+            arguments,
+            self.access_mode(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn execute_tool_with_access_mode(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        item_id: &ItemId,
+        tool_name: &str,
+        arguments: Value,
+        access_mode: AccessMode,
+    ) -> Result<ToolOutputEnvelope, HarnessError> {
         if self.journal_has_completed_tool_for_item(thread_id, item_id) {
             return Err(HarnessError::InvalidState(format!(
                 "tool `{tool_name}` item `{item_id}` already completed; refusing to re-execute on resume"
@@ -438,7 +482,8 @@ impl HarnessRuntime {
             .get(tool_name)
             .ok_or_else(|| agent_core::CoreError::ToolNotFound(tool_name.to_owned()))?;
 
-        let decision = self.evaluate_tool_policy(tool.approval_kind(), tool_name, &arguments);
+        let decision =
+            self.evaluate_tool_policy(tool.approval_kind(), tool_name, &arguments, access_mode);
 
         match decision {
             PolicyDecision::Allow => {}
@@ -548,7 +593,7 @@ impl HarnessRuntime {
         input: String,
         model_override: Option<String>,
     ) -> Result<String, HarnessError> {
-        self.run_turn_with_input(thread_id, turn_id, Some(input), model_override, None)
+        self.run_turn_with_input(thread_id, turn_id, Some(input), model_override, None, None)
             .await
     }
 
@@ -566,6 +611,27 @@ impl HarnessRuntime {
             Some(input),
             model_override,
             compact_at_tokens,
+            None,
+        )
+        .await
+    }
+
+    pub async fn run_turn_with_access_mode(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        input: String,
+        model_override: Option<String>,
+        compact_at_tokens: Option<u64>,
+        access_mode: Option<AccessMode>,
+    ) -> Result<String, HarnessError> {
+        self.run_turn_with_input(
+            thread_id,
+            turn_id,
+            Some(input),
+            model_override,
+            compact_at_tokens,
+            access_mode,
         )
         .await
     }
@@ -575,7 +641,7 @@ impl HarnessRuntime {
         thread_id: &ThreadId,
         turn_id: &TurnId,
     ) -> Result<String, HarnessError> {
-        self.run_turn_with_input(thread_id, turn_id, None, None, None)
+        self.run_turn_with_input(thread_id, turn_id, None, None, None, None)
             .await
     }
 
@@ -669,6 +735,7 @@ impl HarnessRuntime {
         input: Option<String>,
         model_override: Option<String>,
         compact_at_tokens: Option<u64>,
+        access_mode_override: Option<AccessMode>,
     ) -> Result<String, HarnessError> {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
@@ -686,6 +753,7 @@ impl HarnessRuntime {
                 input,
                 model_override,
                 compact_at_tokens,
+                access_mode_override,
                 cancel_rx,
             )
             .await;
@@ -723,7 +791,7 @@ impl HarnessRuntime {
         result
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn run_turn_inner(
         &self,
         thread_id: &ThreadId,
@@ -731,6 +799,7 @@ impl HarnessRuntime {
         input: Option<String>,
         model_override: Option<String>,
         compact_at_tokens: Option<u64>,
+        access_mode_override: Option<AccessMode>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, HarnessError> {
         let model = self.promote_and_resolve_turn_model(thread_id, model_override)?;
@@ -886,13 +955,16 @@ impl HarnessRuntime {
                     });
                 }
                 let item_id = ItemId::new(call.id.clone());
+                let effective_access_mode =
+                    access_mode_override.unwrap_or_else(|| self.access_mode());
                 let envelope = self
-                    .execute_tool_with_policy(
+                    .execute_tool_with_access_mode(
                         thread_id,
                         turn_id,
                         &item_id,
                         &call.name,
                         call.arguments,
+                        effective_access_mode,
                     )
                     .await?;
                 let content = serde_json::to_string(&envelope)?;
@@ -908,15 +980,25 @@ impl HarnessRuntime {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn evaluate_tool_policy(
         &self,
         approval_kind: Option<ApprovalKind>,
         tool_name: &str,
         arguments: &Value,
+        access_mode: AccessMode,
     ) -> PolicyDecision {
         match tool_name {
             "memory_search" => return self.policy.evaluate_memory_read(),
             "memory_save" | "memory_delete" | "memory_pin" => {
+                if access_mode == AccessMode::ReadOnly {
+                    return PolicyDecision::Deny {
+                        reason: format!("access mode is read-only; `{tool_name}` is disabled"),
+                    };
+                }
+                if access_mode == AccessMode::FullAccess {
+                    return PolicyDecision::Allow;
+                }
                 let scope = arguments.get("scope").and_then(Value::as_str).map_or(
                     agent_protocol::MemoryScope::Project,
                     |s| match s {
@@ -932,26 +1014,60 @@ impl HarnessRuntime {
         }
         match approval_kind {
             Some(ApprovalKind::FileWrite) => {
+                if access_mode == AccessMode::ReadOnly {
+                    return PolicyDecision::Deny {
+                        reason: "access mode is read-only; file writes are disabled".to_owned(),
+                    };
+                }
                 let path = arguments
                     .get("path")
                     .and_then(Value::as_str)
                     .map(PathBuf::from);
                 match path {
-                    Some(p) => self.policy.evaluate_file_write(&p),
+                    Some(p) => {
+                        let base = self.policy.evaluate_file_write(&p);
+                        if access_mode == AccessMode::FullAccess
+                            && matches!(base, PolicyDecision::RequireApproval { .. })
+                        {
+                            PolicyDecision::Allow
+                        } else {
+                            base
+                        }
+                    }
                     None => PolicyDecision::Deny {
                         reason: format!("tool `{tool_name}` missing required `path` argument"),
                     },
                 }
             }
             Some(ApprovalKind::ShellCommand) => {
+                if access_mode == AccessMode::ReadOnly {
+                    return PolicyDecision::Deny {
+                        reason: "access mode is read-only; shell commands are disabled".to_owned(),
+                    };
+                }
                 let cmd = arguments
                     .get("command")
                     .or_else(|| arguments.get("cmd"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                self.policy.evaluate_shell(cmd)
+                let base = self.policy.evaluate_shell(cmd);
+                if access_mode == AccessMode::FullAccess
+                    && matches!(base, PolicyDecision::RequireApproval { .. })
+                {
+                    PolicyDecision::Allow
+                } else {
+                    base
+                }
             }
             Some(ApprovalKind::NetworkAccess) => {
+                if access_mode == AccessMode::ReadOnly {
+                    return PolicyDecision::Deny {
+                        reason: "access mode is read-only; network access is disabled".to_owned(),
+                    };
+                }
+                if access_mode == AccessMode::FullAccess {
+                    return PolicyDecision::Allow;
+                }
                 let url = arguments
                     .get("url")
                     .and_then(Value::as_str)
@@ -959,6 +1075,16 @@ impl HarnessRuntime {
                 self.policy.evaluate_network(url)
             }
             Some(ApprovalKind::McpTool) => {
+                if access_mode == AccessMode::ReadOnly {
+                    return PolicyDecision::Deny {
+                        reason: format!(
+                            "access mode is read-only; MCP tool `{tool_name}` is disabled"
+                        ),
+                    };
+                }
+                if access_mode == AccessMode::FullAccess {
+                    return PolicyDecision::Allow;
+                }
                 let server = arguments
                     .get("server")
                     .and_then(Value::as_str)
@@ -967,16 +1093,30 @@ impl HarnessRuntime {
             }
             None => {
                 if let Some(path_str) = arguments.get("path").and_then(Value::as_str) {
-                    self.policy.evaluate_file_read(&PathBuf::from(path_str))
+                    if access_mode == AccessMode::FullAccess {
+                        PolicyDecision::Allow
+                    } else {
+                        self.policy.evaluate_file_read(&PathBuf::from(path_str))
+                    }
                 } else {
                     PolicyDecision::Allow
                 }
             }
-            _ => PolicyDecision::RequireApproval {
-                kind: ApprovalKind::McpTool,
-                summary: format!("Invoke tool `{tool_name}`"),
-                details: json!({ "tool": tool_name, "arguments": arguments }),
-            },
+            _ => {
+                if access_mode == AccessMode::ReadOnly {
+                    PolicyDecision::Deny {
+                        reason: format!("access mode is read-only; `{tool_name}` is disabled"),
+                    }
+                } else if access_mode == AccessMode::FullAccess {
+                    PolicyDecision::Allow
+                } else {
+                    PolicyDecision::RequireApproval {
+                        kind: ApprovalKind::McpTool,
+                        summary: format!("Invoke tool `{tool_name}`"),
+                        details: json!({ "tool": tool_name, "arguments": arguments }),
+                    }
+                }
+            }
         }
     }
 
@@ -997,5 +1137,102 @@ impl HarnessRuntime {
         env.stdout = out_t.content;
         env.stderr = err_t.content;
         env
+    }
+}
+
+#[cfg(test)]
+mod access_mode_tests {
+    use std::sync::Arc;
+
+    use agent_core::{ContextCompactor, JsonlSessionStore, MockProvider, ToolRegistry};
+    use agent_protocol::{AccessMode, ApprovalKind};
+    use serde_json::json;
+
+    use super::{HarnessConfig, HarnessRuntime};
+    use crate::approval::ApprovalBroker;
+    use crate::policy::{PolicyDecision, PolicyEngine, SandboxPolicy};
+
+    fn test_runtime(root: &std::path::Path) -> Result<HarnessRuntime, Box<dyn std::error::Error>> {
+        let policy = PolicyEngine::new(SandboxPolicy::workspace_default(root.to_path_buf()))?;
+        Ok(HarnessRuntime::new(
+            Arc::new(MockProvider::new(Vec::new())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(policy),
+            Arc::new(ApprovalBroker::default()),
+            JsonlSessionStore::new(root.join("sessions")),
+            ContextCompactor::new(32_000, 8),
+            HarnessConfig::new(root.to_path_buf(), "test-model"),
+        ))
+    }
+
+    #[test]
+    fn access_modes_enforce_read_only_workspace_write_and_full_access()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let rt = test_runtime(tmp.path())?;
+        assert_eq!(rt.access_mode(), AccessMode::WorkspaceWrite);
+
+        let write_args = json!({ "path": "hello.txt" });
+        let shell_args = json!({ "command": "echo hi" });
+        let danger_shell = json!({ "command": "rm -rf /" });
+
+        assert!(matches!(
+            rt.evaluate_tool_policy(
+                Some(ApprovalKind::FileWrite),
+                "write_file",
+                &write_args,
+                AccessMode::ReadOnly,
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            rt.evaluate_tool_policy(
+                Some(ApprovalKind::ShellCommand),
+                "shell",
+                &shell_args,
+                AccessMode::ReadOnly,
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            rt.evaluate_tool_policy(
+                Some(ApprovalKind::FileWrite),
+                "write_file",
+                &write_args,
+                AccessMode::WorkspaceWrite,
+            ),
+            PolicyDecision::RequireApproval { .. }
+        ));
+        assert_eq!(
+            rt.evaluate_tool_policy(
+                Some(ApprovalKind::FileWrite),
+                "write_file",
+                &write_args,
+                AccessMode::FullAccess,
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            rt.evaluate_tool_policy(
+                Some(ApprovalKind::ShellCommand),
+                "shell",
+                &shell_args,
+                AccessMode::FullAccess,
+            ),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            rt.evaluate_tool_policy(
+                Some(ApprovalKind::ShellCommand),
+                "shell",
+                &danger_shell,
+                AccessMode::FullAccess,
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+
+        rt.set_access_mode(AccessMode::FullAccess);
+        assert_eq!(rt.access_mode(), AccessMode::FullAccess);
+        Ok(())
     }
 }

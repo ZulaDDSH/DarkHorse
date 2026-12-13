@@ -13,7 +13,7 @@ pub mod plugins;
 pub mod recovery;
 pub mod rpc;
 
-pub use approval::{ApprovalDecision, ApprovalKind, ApprovalRequest};
+pub use approval::{AccessMode, ApprovalDecision, ApprovalKind, ApprovalRequest};
 pub use checkpoint::{CheckpointInfo, CheckpointStorageKind};
 pub use codec::{DEFAULT_MAX_LINE_BYTES, StdioCodec};
 pub use connectors::{
@@ -44,16 +44,18 @@ pub use rpc::methods::{
     ConnectorOAuthStartParams, ConnectorOAuthStartResult, ConnectorStatusParams,
     ConnectorStatusResult, ConnectorSwitchAccountParams, ConnectorSwitchAccountResult,
     ConnectorUpdateCliParams, ConnectorUpdateCliResult, ControlPlanParams, ControlPlanResult,
-    ControlRunParams, ControlRunResult, ControlStatusParams, ControlStatusResult,
-    HierarchySnapshotParams, HierarchySnapshotResult, ImportedChatMessage, McpAddParams,
-    McpAddResult, McpListParams, McpListResult, McpRemoveParams, McpRemoveResult, McpToggleParams,
-    McpToggleResult, MemoryDeleteParams, MemoryDeleteResult, MemoryListParams, MemoryListResult,
-    MemoryPinParams, MemoryPinResult, MemorySaveParams, MemorySaveResult, MemorySearchParams,
-    MemorySearchResult, PluginInstallParams, PluginInstallResult, PluginListAvailableParams,
-    PluginListAvailableResult, PluginListInstalledParams, PluginListInstalledResult,
-    PluginRegistrySyncParams, PluginRegistrySyncResult, PluginSetEnabledParams,
-    PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult, ProjectCreateParams,
-    ProjectCreateResult, ProjectListParams, ProjectListResult, ProjectView, SessionCreateParams,
+    ControlRunParams, ControlRunResult, ControlStatusParams, ControlStatusResult, GoalStartParams,
+    GoalStartResult, GoalStopParams, GoalStopResult, HierarchySnapshotParams,
+    HierarchySnapshotResult, ImportedChatMessage, McpAddParams, McpAddResult, McpListParams,
+    McpListResult, McpRemoveParams, McpRemoveResult, McpToggleParams, McpToggleResult,
+    MemoryDeleteParams, MemoryDeleteResult, MemoryListParams, MemoryListResult, MemoryPinParams,
+    MemoryPinResult, MemorySaveParams, MemorySaveResult, MemorySearchParams, MemorySearchResult,
+    PluginInstallParams, PluginInstallResult, PluginListAvailableParams, PluginListAvailableResult,
+    PluginListInstalledParams, PluginListInstalledResult, PluginRegistrySyncParams,
+    PluginRegistrySyncResult, PluginSetEnabledParams, PluginSetEnabledResult,
+    PluginUninstallParams, PluginUninstallResult, PolicySetAccessModeParams,
+    PolicySetAccessModeResult, ProjectCreateParams, ProjectCreateResult, ProjectListParams,
+    ProjectListResult, ProjectView, PromptEnhanceParams, PromptEnhanceResult, SessionCreateParams,
     SessionCreateResult, SessionListParams, SessionListResult, SessionView, SwarmRunParams,
     SwarmRunResult, ThreadCompactParams, ThreadCompactResult, ThreadCreateParams,
     ThreadCreateResult, ThreadForkParams, ThreadForkResult, ThreadImportMessagesParams,

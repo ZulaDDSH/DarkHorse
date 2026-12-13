@@ -6,8 +6,10 @@ import {
   KeyRound,
   LogOut,
   Plus,
+  Power,
   RefreshCw,
   Server,
+  Sparkles,
   Terminal,
   Trash2,
   X,
@@ -861,11 +863,11 @@ export function ConnectorsView({
           {mcpError && <div className="mb-2 text-[12px] text-rose-300">{mcpError}</div>}
 
           {mcpServers.length === 0 ? (
-            <div className="studio-card p-8 text-center text-[13px] text-[#687080]">
-              No MCP servers configured yet.
+            <div className="w-full rounded-xl border border-dashed border-white/[0.08] bg-[#11131a] px-5 py-8 text-center text-xs text-slate-400">
+              No MCP servers configured yet. Add one above or connect an app below.
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            <div className="w-full divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#141518]">
               {mcpServers.map((srv) => {
                 const transportBadge =
                   srv.transport.transport === "stdio" ? "stdio" : "streamable-http";
@@ -876,41 +878,70 @@ export function ConnectorsView({
                 return (
                   <div
                     key={srv.name}
-                    className="studio-card flex items-center justify-between gap-4 p-4"
+                    className="flex items-center justify-between gap-4 px-3.5 py-2.5 transition hover:bg-[#202329]"
                   >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <strong className="text-[14px] text-[#ECEEF2]">{srv.name}</strong>
-                        <span className="rounded bg-[#262A32] px-2 py-0.5 font-mono text-[11px] text-[#9AA2B1]">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="truncate text-[13px] font-medium text-[#ECEEF2]">
+                          {srv.name}
+                        </span>
+                        <span className="rounded bg-[#262A32] px-1.5 py-0.5 font-mono text-[10px] text-[#9AA2B1]">
                           {transportBadge}
                         </span>
+                        <span
+                          className={`inline-flex items-center gap-1 text-[10.5px] font-medium ${
+                            srv.enabled ? "text-emerald-300" : "text-[#9AA2B1]"
+                          }`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              srv.enabled ? "bg-emerald-400" : "bg-slate-600"
+                            }`}
+                          />
+                          {srv.enabled ? "Enabled" : "Disabled"}
+                        </span>
                       </div>
-                      <div className="mt-1 truncate font-mono text-[12px] text-[#9AA2B1]">
+                      <p className="mt-0.5 truncate font-mono text-[11.5px] text-[#9AA2B1]">
                         {detail}
-                      </div>
+                      </p>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex shrink-0 items-center gap-1.5">
                       <button
                         type="button"
                         disabled={mcpPendingName === srv.name}
-                        onClick={() => void handleMcpAction(srv.name, async () => { await onToggleMcp(srv.name, !srv.enabled); await onRefreshMcp(); })}
-                        className={`rounded-lg border px-3 py-1.5 text-[13px] font-medium transition disabled:opacity-50 ${
+                        onClick={() =>
+                          void handleMcpAction(srv.name, async () => {
+                            await onToggleMcp(srv.name, !srv.enabled);
+                            await onRefreshMcp();
+                          })
+                        }
+                        className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-50 ${
                           srv.enabled
-                            ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
-                            : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                            ? "border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                            : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
                         }`}
                       >
-                        {mcpPendingName === srv.name ? "Saving…" : srv.enabled ? "Enabled" : "Disabled"}
+                        <Power className="h-3 w-3 shrink-0" />
+                        {mcpPendingName === srv.name
+                          ? "Saving…"
+                          : srv.enabled
+                            ? "Disable"
+                            : "Enable"}
                       </button>
                       <button
                         type="button"
                         disabled={mcpPendingName === srv.name}
-                        onClick={() => void handleMcpAction(srv.name, async () => { await onRemoveMcp(srv.name); await onRefreshMcp(); })}
+                        onClick={() =>
+                          void handleMcpAction(srv.name, async () => {
+                            await onRemoveMcp(srv.name);
+                            await onRefreshMcp();
+                          })
+                        }
                         title={`Remove ${srv.name}`}
-                        className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 transition hover:bg-rose-500/25 disabled:opacity-50"
+                        className="inline-flex items-center justify-center rounded-md border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Trash2 className="h-3.5 w-3.5 shrink-0" />
                       </button>
                     </div>
                   </div>
@@ -918,6 +949,162 @@ export function ConnectorsView({
               })}
             </div>
           )}
+        </section>
+
+        <section>
+          <div className="mb-3 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-indigo-400" />
+              <h2 className="text-[14px] font-semibold text-[#ECEEF2]">
+                Apps &amp; Service Connectors (Google Workspace, Productivity &amp; Dev)
+              </h2>
+            </div>
+          </div>
+          <div className="w-full divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#141518]">
+            {[
+              {
+                name: "google-workspace",
+                label: "Google Workspace (Drive, Docs, Gmail, Calendar)",
+                category: "Google Apps",
+                description: "Read & search Google Drive, Docs, Sheets, Gmail, and Calendar via MCP.",
+                command: "npx",
+                args: ["-y", "@modelcontextprotocol/server-gdrive"],
+              },
+              {
+                name: "gmail",
+                label: "Gmail",
+                category: "Google Apps",
+                description: "Search, read, draft, and send Gmail messages via MCP.",
+                command: "npx",
+                args: ["-y", "@gongrzhe/server-gmail-autoauth-mcp"],
+              },
+              {
+                name: "google-calendar",
+                label: "Google Calendar",
+                category: "Google Apps",
+                description: "List events, check availability, and create calendar invites via MCP.",
+                command: "npx",
+                args: ["-y", "@cocal/google-calendar-mcp"],
+              },
+              {
+                name: "notion",
+                label: "Notion",
+                category: "Productivity",
+                description: "Search, read, and update Notion pages and databases.",
+                command: "npx",
+                args: ["-y", "@notionhq/notion-mcp-server"],
+              },
+              {
+                name: "linear",
+                label: "Linear",
+                category: "Project Management",
+                description: "Manage Linear issues, projects, and cycles.",
+                command: "npx",
+                args: ["-y", "mcp-remote", "https://mcp.linear.app/sse"],
+              },
+              {
+                name: "slack",
+                label: "Slack",
+                category: "Communication",
+                description: "Read channels, search threads, and post Slack messages.",
+                command: "npx",
+                args: ["-y", "@modelcontextprotocol/server-slack"],
+              },
+              {
+                name: "figma",
+                label: "Figma",
+                category: "Design",
+                description: "Inspect Figma frames, components, and design tokens.",
+                command: "npx",
+                args: ["-y", "figma-developer-mcp"],
+              },
+              {
+                name: "playwright",
+                label: "Playwright Browser",
+                category: "Automation",
+                description: "Control a browser for testing, screenshots, and web inspection.",
+                command: "npx",
+                args: ["-y", "@playwright/mcp@latest"],
+              },
+            ].map((preset) => {
+              const existing = mcpServers.find(
+                (s) => s.name.toLowerCase() === preset.name.toLowerCase(),
+              );
+              const isBusy = mcpPendingName === preset.name;
+              return (
+                <div
+                  key={preset.name}
+                  className="flex items-center justify-between gap-4 px-3.5 py-2.5 transition hover:bg-[#202329]"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate text-[13px] font-medium text-[#ECEEF2]">
+                        {preset.label}
+                      </span>
+                      <span className="rounded bg-[#262A32] px-1.5 py-0.5 text-[10px] font-medium text-[#9AA2B1]">
+                        {preset.category}
+                      </span>
+                      {existing && (
+                        <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-emerald-300">
+                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                          Connected
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 truncate text-[12px] text-[#9AA2B1]">
+                      {preset.description}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {existing ? (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          void handleMcpAction(preset.name, async () => {
+                            await onToggleMcp(existing.name, !existing.enabled);
+                            await onRefreshMcp();
+                          })
+                        }
+                        className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-50 ${
+                          existing.enabled
+                            ? "border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                            : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
+                        }`}
+                      >
+                        <Power className="h-3 w-3 shrink-0" />
+                        {existing.enabled ? "Disable" : "Enable"}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          void handleMcpAction(preset.name, async () => {
+                            await onAddMcp({
+                              name: preset.name,
+                              enabled: true,
+                              transport: {
+                                transport: "stdio",
+                                command: preset.command,
+                                args: preset.args,
+                                env: {},
+                              },
+                            });
+                            await onRefreshMcp();
+                          })
+                        }
+                        className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-1 text-[11.5px] font-semibold text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-50"
+                      >
+                        <Plus className="h-3 w-3 shrink-0" />
+                        {isBusy ? "Connecting…" : "Connect"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </section>
       </div>
 

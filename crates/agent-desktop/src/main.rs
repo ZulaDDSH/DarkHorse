@@ -98,6 +98,7 @@ fn main() -> anyhow::Result<()> {
             commands::git_workspace_diffs,
             commands::git_accept_file,
             commands::git_revert_file,
+            commands::workspace_list_files,
             commands::browser_open_tab,
             commands::browser_close_tab,
             commands::browser_focus_tab,
@@ -119,7 +120,13 @@ fn main() -> anyhow::Result<()> {
             commands::plugin_uninstall,
             commands::plugin_set_enabled,
             commands::discover_external_chats,
-            commands::read_external_chat
+            commands::read_external_chat,
+            commands::hooks_list,
+            commands::hooks_discover,
+            commands::hooks_save,
+            commands::hooks_import,
+            commands::hooks_toggle,
+            commands::hooks_delete
         ])
         .setup(move |app| {
             let labels: Vec<String> = app.webview_windows().keys().cloned().collect();

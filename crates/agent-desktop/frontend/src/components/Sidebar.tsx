@@ -33,6 +33,7 @@ import {
   type EntityMetaStore,
 } from "../lib/entityMeta";
 import { deduplicateProjects, folderBasename } from "./NewThreadModal";
+import { UsageMeterPopover } from "./UsageMeterPopover";
 import type { StudioSnapshot, StudioViewId, ThreadView } from "../lib/types";
 
 interface SidebarProps {
@@ -58,6 +59,7 @@ interface SidebarProps {
   onNewConversationInProject: (projectId: string) => void;
   onNavigateView: (view: StudioViewId) => void;
   onSearchThreads?: () => void;
+  onRefreshConnectors?: () => Promise<void>;
   entityMetaStore?: EntityMetaStore;
   onEntityMetaChange?: (store: EntityMetaStore) => void;
 }
@@ -352,6 +354,7 @@ export function Sidebar({
   onNewConversationInProject,
   onNavigateView,
   onSearchThreads,
+  onRefreshConnectors,
   entityMetaStore,
   onEntityMetaChange,
 }: SidebarProps) {
@@ -399,6 +402,9 @@ export function Sidebar({
   const normalizePath = (p?: string | null) =>
     (p ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 
+  const isBtwThread = (title?: string | null) =>
+    (title ?? "").trimStart().startsWith("[btw]");
+
   const threadById = new Map(snapshot.threads.map((t) => [t.summary.thread_id, t]));
   const projectThreadIds = new Set<string>();
   const extraThreadsByProject = new Map<string, Array<{ thread: { id: string; title: string; parent_thread_id?: string | null; updated_at: string }; sessionId: string }>>();
@@ -410,6 +416,7 @@ export function Sidebar({
     }
   }
   for (const th of snapshot.threads) {
+    if (isBtwThread(th.summary.title)) continue;
     if (projectThreadIds.has(th.summary.thread_id)) continue;
     const thWs = normalizePath(th.summary.workspace_dir);
     if (!thWs) continue;
@@ -430,7 +437,7 @@ export function Sidebar({
     }
   }
   const standaloneThreads = snapshot.threads.filter(
-    (t) => !projectThreadIds.has(t.summary.thread_id),
+    (t) => !projectThreadIds.has(t.summary.thread_id) && !isBtwThread(t.summary.title),
   );
 
   const approvalCount = snapshot.pending_approvals.length;
@@ -556,7 +563,11 @@ export function Sidebar({
                   sv.threads.map((th) => ({ thread: th, sessionId: sv.session.id })),
                 ),
                 ...(extraThreadsByProject.get(pv.project.id) ?? []),
-              ].filter((entry) => !metaStore.threads[entry.thread.id]?.archived);
+              ].filter(
+                (entry) =>
+                  !metaStore.threads[entry.thread.id]?.archived &&
+                  !isBtwThread(entry.thread.title),
+              );
               const projSelected = selectedProjectId === pv.project.id;
 
               return (
@@ -838,6 +849,13 @@ export function Sidebar({
       </div>
 
       <div className="flex shrink-0 items-center gap-1 border-t border-[#2D313A] px-2 py-1.5">
+        <UsageMeterPopover
+          connectors={snapshot.connectors}
+          modelUsage={snapshot.model_usage ?? []}
+          threads={snapshot.threads}
+          onRefresh={onRefreshConnectors}
+          onOpenConnectors={() => onNavigateView("connectors")}
+        />
         <button type="button" onClick={() => onNavigateView("browser")} title="Browser" className={`flex flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-[13px] transition ${activeView === "browser" ? "bg-[#262A32] font-medium text-[#ECEEF2]" : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"}`}>
           <Globe className="h-4 w-4 shrink-0" />
           <span>Browser</span>

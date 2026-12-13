@@ -204,4 +204,44 @@ pub enum HarnessEvent {
         truncated_frames: usize,
         rewound_at: DateTime<Utc>,
     },
+
+    GoalStarted {
+        thread_id: ThreadId,
+        goal_id: String,
+        goal: String,
+        max_iterations: u32,
+        started_at: DateTime<Utc>,
+    },
+
+    GoalReviewing {
+        thread_id: ThreadId,
+        goal_id: String,
+        iteration: u32,
+        max_iterations: u32,
+        message: String,
+    },
+
+    GoalFollowUpSent {
+        thread_id: ThreadId,
+        goal_id: String,
+        iteration: u32,
+        max_iterations: u32,
+        prompt: String,
+    },
+
+    GoalCompleted {
+        thread_id: ThreadId,
+        goal_id: String,
+        iterations: u32,
+        summary: String,
+        completed_at: DateTime<Utc>,
+    },
+
+    GoalStopped {
+        thread_id: ThreadId,
+        goal_id: String,
+        iterations: u32,
+        reason: String,
+        stopped_at: DateTime<Utc>,
+    },
 }

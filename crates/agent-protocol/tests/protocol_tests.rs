@@ -353,6 +353,7 @@ fn approval_and_connector_types_round_trip() -> TestResult {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn rpc_method_payloads_round_trip() -> TestResult {
     let now = Utc::now();
     let thread_id = ThreadId::new_v4();
@@ -404,6 +405,13 @@ fn rpc_method_payloads_round_trip() -> TestResult {
         input: "Implement workspace".to_owned(),
         model: None,
         compact_at_tokens: Some(120_000),
+        access_mode: Some(agent_protocol::AccessMode::FullAccess),
+    })?;
+    round_trip(&agent_protocol::PolicySetAccessModeParams {
+        mode: agent_protocol::AccessMode::ReadOnly,
+    })?;
+    round_trip(&agent_protocol::PolicySetAccessModeResult {
+        mode: agent_protocol::AccessMode::FullAccess,
     })?;
     round_trip(&TurnStartResult {
         thread_id: thread_id.clone(),

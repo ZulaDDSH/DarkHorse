@@ -85,6 +85,8 @@ export function createOfflineSnapshot(reason?: string): StudioSnapshot {
     diffs: [],
     plan_markdown: "",
     hierarchy: { projects: [] },
+    access_mode: "workspace_write",
+    model_usage: [],
   };
 }
 
@@ -342,6 +344,17 @@ export async function gitRevertFile(
     workspace: workspace ?? null,
     path,
     untracked,
+  });
+}
+
+export async function workspaceListFiles(
+  workspace?: string | null,
+  query?: string | null,
+): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<string[]>("workspace_list_files", {
+    workspace: workspace ?? null,
+    query: query ?? null,
   });
 }
 
@@ -651,4 +664,94 @@ export async function readExternalChat(
     source,
     id_or_path: idOrPath,
   });
+}
+
+const LOCAL_HOOKS_KEY = "darkhorse.hooks.v1";
+
+function readLocalHooks(): import("./types").HookConfig[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_HOOKS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalHooks(hooks: import("./types").HookConfig[]): void {
+  try {
+    localStorage.setItem(LOCAL_HOOKS_KEY, JSON.stringify(hooks));
+  } catch {
+    void 0;
+  }
+}
+
+export async function hooksList(): Promise<import("./types").HookConfig[]> {
+  if (!isTauriRuntime()) return readLocalHooks();
+  return invoke<import("./types").HookConfig[]>("hooks_list");
+}
+
+export async function hooksDiscover(
+  workspace?: string | null,
+): Promise<import("./types").HookConfig[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<import("./types").HookConfig[]>("hooks_discover", {
+    workspace: workspace ?? null,
+  });
+}
+
+export async function hooksSave(
+  hook: import("./types").HookConfig,
+): Promise<import("./types").HookConfig[]> {
+  if (!isTauriRuntime()) {
+    const list = readLocalHooks();
+    const next = list.some((h) => h.id === hook.id)
+      ? list.map((h) => (h.id === hook.id ? hook : h))
+      : [...list, hook];
+    writeLocalHooks(next);
+    return next;
+  }
+  return invoke<import("./types").HookConfig[]>("hooks_save", { hook });
+}
+
+export async function hooksImport(
+  hooks: import("./types").HookConfig[],
+): Promise<import("./types").HookConfig[]> {
+  if (!isTauriRuntime()) {
+    const list = readLocalHooks();
+    const seen = new Set(list.map((h) => `${h.event}:${h.matcher ?? ""}:${h.command}`));
+    const merged = [...list];
+    for (const h of hooks) {
+      const k = `${h.event}:${h.matcher ?? ""}:${h.command}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        merged.push(h);
+      }
+    }
+    writeLocalHooks(merged);
+    return merged;
+  }
+  return invoke<import("./types").HookConfig[]>("hooks_import", { hooks });
+}
+
+export async function hooksToggle(
+  id: string,
+  enabled: boolean,
+): Promise<import("./types").HookConfig[]> {
+  if (!isTauriRuntime()) {
+    const next = readLocalHooks().map((h) => (h.id === id ? { ...h, enabled } : h));
+    writeLocalHooks(next);
+    return next;
+  }
+  return invoke<import("./types").HookConfig[]>("hooks_toggle", { id, enabled });
+}
+
+export async function hooksDelete(id: string): Promise<import("./types").HookConfig[]> {
+  if (!isTauriRuntime()) {
+    const next = readLocalHooks().filter((h) => h.id !== id);
+    writeLocalHooks(next);
+    return next;
+  }
+  return invoke<import("./types").HookConfig[]>("hooks_delete", { id });
 }

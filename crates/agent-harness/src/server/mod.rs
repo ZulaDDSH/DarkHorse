@@ -6,20 +6,22 @@ use agent_protocol::{
     ConnectorConfigureResult, ConnectorLogoutParams, ConnectorLogoutResult,
     ConnectorOAuthStartParams, ConnectorStatusParams, ConnectorStatusResult,
     ConnectorSwitchAccountParams, ConnectorSwitchAccountResult, ConnectorUpdateCliParams,
-    ControlPlanParams, ControlRunParams, ControlStatusParams, HierarchySnapshotParams,
-    JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpAddParams, McpAddResult,
-    McpListParams, McpListResult, McpRemoveParams, McpRemoveResult, McpToggleParams,
-    McpToggleResult, MemoryDeleteParams, MemoryListParams, MemoryPinParams, MemorySaveParams,
-    MemorySearchParams, PluginInstallParams, PluginInstallResult, PluginListAvailableParams,
-    PluginListAvailableResult, PluginListInstalledParams, PluginListInstalledResult,
-    PluginRegistrySyncParams, PluginSetEnabledParams, PluginSetEnabledResult,
-    PluginUninstallParams, PluginUninstallResult, ProjectCreateParams, ProjectCreateResult,
-    ProjectListParams, ProjectListResult, RpcMessage, SessionCreateParams, SessionCreateResult,
-    SessionListParams, SessionListResult, StdioCodec, ThreadCompactParams, ThreadCreateParams,
-    ThreadCreateResult, ThreadForkParams, ThreadImportMessagesParams, ThreadInfoParams,
-    ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult,
-    ThreadRewindParams, ThreadSetModelParams, TurnCancelParams, TurnCancelResult, TurnId,
-    TurnStartParams, TurnStartResult,
+    ControlPlanParams, ControlRunParams, ControlStatusParams, GoalStartParams, GoalStopParams,
+    GoalStopResult, HierarchySnapshotParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, McpAddParams, McpAddResult, McpListParams, McpListResult, McpRemoveParams,
+    McpRemoveResult, McpToggleParams, McpToggleResult, MemoryDeleteParams, MemoryListParams,
+    MemoryPinParams, MemorySaveParams, MemorySearchParams, PluginInstallParams,
+    PluginInstallResult, PluginListAvailableParams, PluginListAvailableResult,
+    PluginListInstalledParams, PluginListInstalledResult, PluginRegistrySyncParams,
+    PluginSetEnabledParams, PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
+    PolicySetAccessModeParams, PolicySetAccessModeResult, ProjectCreateParams, ProjectCreateResult,
+    ProjectListParams, ProjectListResult, PromptEnhanceParams, PromptEnhanceResult, RpcMessage,
+    SessionCreateParams, SessionCreateResult, SessionListParams, SessionListResult, StdioCodec,
+    ThreadCompactParams, ThreadCreateParams, ThreadCreateResult, ThreadForkParams,
+    ThreadImportMessagesParams, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
+    ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
+    ThreadSetModelParams, TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams,
+    TurnStartResult,
 };
 use agent_protocol::{error_codes, methods::names};
 use axum::extract::State;
@@ -150,12 +152,13 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                 let turn_clone = turn_id.clone();
                 tokio::spawn(async move {
                     if let Err(err) = rt
-                        .run_turn_with_options(
+                        .run_turn_with_access_mode(
                             &tid,
                             &turn_clone,
                             params.input,
                             params.model,
                             params.compact_at_tokens,
+                            params.access_mode,
                         )
                         .await
                     {
@@ -179,6 +182,22 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             }
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::GOAL_START => match parse_params::<GoalStartParams>(params_val) {
+            Ok(params) => match runtime.start_goal(params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::GOAL_STOP => match parse_params::<GoalStopParams>(params_val) {
+            Ok(params) => {
+                let stopped = runtime.stop_goal(&params.thread_id);
+                ok_response(id, &GoalStopResult { stopped })
+            }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
         names::APPROVAL_RESPOND => match parse_params::<ApprovalRespondParams>(params_val) {
             Ok(params) => {
                 let accepted = runtime.resolve_approval(&params.approval_id, params.decision);
@@ -186,6 +205,15 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             }
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::POLICY_SET_ACCESS_MODE => {
+            match parse_params::<PolicySetAccessModeParams>(params_val) {
+                Ok(params) => {
+                    let mode = runtime.set_access_mode(params.mode);
+                    ok_response(id, &PolicySetAccessModeResult { mode })
+                }
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
         names::CONNECTOR_STATUS => match parse_params::<ConnectorStatusParams>(params_val) {
             Ok(params) => {
                 let mut connectors = runtime.connector_statuses();
@@ -527,6 +555,18 @@ pub async fn dispatch_request_async(
         names::CONNECTOR_UPDATE_CLI => match parse_params::<ConnectorUpdateCliParams>(params_val) {
             Ok(params) => match runtime.update_connector_cli_async(&params.provider).await {
                 Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::PROMPT_ENHANCE => match parse_params::<PromptEnhanceParams>(params_val) {
+            Ok(params) => match runtime
+                .enhance_prompt(&params.prompt, params.model.as_deref())
+                .await
+            {
+                Ok(enhanced_prompt) => ok_response(id, &PromptEnhanceResult { enhanced_prompt }),
                 Err(err) => {
                     JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
                 }

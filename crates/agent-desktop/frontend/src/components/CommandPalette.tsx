@@ -8,6 +8,7 @@ import {
   KeyRound,
   Layers,
   MessageSquare,
+  MessageSquareDashed,
   Network,
   Plus,
   RefreshCw,
@@ -27,6 +28,7 @@ interface CommandPaletteProps {
   onSelectThread: (threadId: string) => void;
   onSelectSession: (projectId: string, sessionId: string) => void;
   onCreateThread: () => void;
+  onOpenBtw?: (initialPrompt?: string) => void;
   onRefresh: () => void;
 }
 
@@ -46,12 +48,30 @@ export function CommandPalette({
   onSelectThread,
   onSelectSession,
   onCreateThread,
+  onOpenBtw,
   onRefresh,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
 
   const items = useMemo<PaletteItem[]>(() => {
     const list: PaletteItem[] = [
+      ...(onOpenBtw
+        ? [
+            {
+              id: "action-btw",
+              label: query.trim().toLowerCase().startsWith("/btw ")
+                ? `/btw ${query.trim().slice(5).trim()}`
+                : "/btw — Open Side Chat (non-interrupting)",
+              category: "Actions",
+              icon: <MessageSquareDashed className="h-3.5 w-3.5 text-indigo-400" />,
+              run: () => {
+                const q = query.trim();
+                const prompt = q.toLowerCase().startsWith("/btw ") ? q.slice(5).trim() : undefined;
+                onOpenBtw(prompt);
+              },
+            },
+          ]
+        : []),
       {
         id: "view-chat",
         label: "Go to Chat",

@@ -437,6 +437,7 @@ async fn websocket_and_stdio_servers_round_trip_jsonrpc() -> TestResult {
             input: "Say hi".to_owned(),
             model: None,
             compact_at_tokens: None,
+            access_mode: None,
         },
     )?;
     ws.send(WsMessage::Text(

@@ -7,7 +7,9 @@ use serde_json::Value;
 
 use super::StudioStore;
 use super::bounded::push_bounded;
-use super::types::{MAX_ITEMS_PER_THREAD, ThreadItem, ThreadTelemetry, ThreadView};
+use super::types::{
+    MAX_ITEMS_PER_THREAD, ModelUsageEntry, ThreadItem, ThreadTelemetry, ThreadView,
+};
 
 impl StudioStore {
     pub fn merge_thread_summaries(&mut self, summaries: Vec<ThreadSummary>) {
@@ -27,6 +29,7 @@ impl StudioStore {
                     active_model: None,
                     pending_model: None,
                     recovery_state: None,
+                    active_goal: None,
                     telemetry: ThreadTelemetry::default(),
                     items: Vec::new(),
                 });
@@ -54,6 +57,7 @@ impl StudioStore {
                 active_model: info.active_model.clone(),
                 pending_model: info.pending_model.clone(),
                 recovery_state: None,
+                active_goal: None,
                 telemetry: ThreadTelemetry::default(),
                 items: Vec::new(),
             });
@@ -244,6 +248,7 @@ impl StudioStore {
                 active_model: None,
                 pending_model: None,
                 recovery_state: None,
+                active_goal: None,
                 telemetry: ThreadTelemetry::default(),
                 items: Vec::new(),
             })
@@ -323,6 +328,32 @@ impl StudioStore {
                     .unwrap_or(0)
                     .saturating_add(delta_cost),
             );
+        }
+
+        let model_key = model.trim();
+        if !model_key.is_empty() {
+            let entry = self
+                .model_usage
+                .entry(model_key.to_owned())
+                .or_insert_with(|| ModelUsageEntry {
+                    model: model_key.to_owned(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    requests: 0,
+                    cost_micro_usd: 0,
+                    last_used_at: ts,
+                });
+            entry.input_tokens = entry.input_tokens.saturating_add(total_input);
+            entry.output_tokens = entry.output_tokens.saturating_add(output_tokens);
+            entry.cached_input_tokens = entry
+                .cached_input_tokens
+                .saturating_add(cache_read_input_tokens);
+            entry.requests = entry.requests.saturating_add(1);
+            if let Some(delta_cost) = step_cost {
+                entry.cost_micro_usd = entry.cost_micro_usd.saturating_add(delta_cost);
+            }
+            entry.last_used_at = ts;
         }
     }
 

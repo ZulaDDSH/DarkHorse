@@ -16,9 +16,9 @@ use agent_protocol::methods::names;
 use agent_protocol::{
     ConnectorStatusParams, ConnectorStatusResult, HarnessEvent, HierarchySnapshotParams,
     HierarchySnapshotResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    McpAddResult, McpListParams, McpListResult, McpRemoveResult, McpToggleResult, RequestId,
-    RpcMessage, ThreadCreateResult, ThreadForkResult, ThreadId, ThreadListParams, ThreadListResult,
-    ThreadRewindResult, ThreadSetModelResult, TurnId,
+    McpAddResult, McpListParams, McpListResult, McpRemoveResult, McpToggleResult,
+    PolicySetAccessModeResult, RequestId, RpcMessage, ThreadCreateResult, ThreadForkResult,
+    ThreadId, ThreadListParams, ThreadListResult, ThreadRewindResult, ThreadSetModelResult, TurnId,
 };
 use agent_swarm::{AgentRole, AgentScope, SubAgentTask, SwarmBudget, SwarmCoordinator, SwarmPlan};
 use agent_tools::register_builtin_tools;
@@ -935,6 +935,13 @@ impl DesktopApp {
                         serde_json::from_value::<HierarchySnapshotResult>(result.clone())
                     {
                         store.set_hierarchy(parsed);
+                    }
+                }
+                names::POLICY_SET_ACCESS_MODE => {
+                    if let Ok(parsed) =
+                        serde_json::from_value::<PolicySetAccessModeResult>(result.clone())
+                    {
+                        store.set_access_mode(parsed.mode);
                     }
                 }
                 _ => {}

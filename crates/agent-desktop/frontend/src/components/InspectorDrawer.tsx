@@ -22,6 +22,8 @@ interface InspectorDrawerProps {
   activeSession: SessionView | null;
   workspacePath: string | null;
   diffCount: number;
+  selectedDiffFile?: string | null;
+  selectedDiffFileSeq?: number;
   onChangeTab: (tab: InspectorTab) => void;
   onDiffCountChange: (count: number) => void;
   onNotify: (message: string, isError?: boolean) => void;
@@ -50,6 +52,8 @@ export function InspectorDrawer({
   activeSession,
   workspacePath,
   diffCount,
+  selectedDiffFile = null,
+  selectedDiffFileSeq = 0,
   onChangeTab,
   onDiffCountChange,
   onNotify,
@@ -160,6 +164,8 @@ export function InspectorDrawer({
         <DiffDrawerPanel
           workspacePath={workspacePath}
           refreshSignal={snapshot.diffs.length}
+          selectedFilePath={selectedDiffFile}
+          selectedFileSeq={selectedDiffFileSeq}
           onNotify={onNotify}
           onCountChange={onDiffCountChange}
         />

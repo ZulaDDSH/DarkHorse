@@ -11,18 +11,33 @@ import {
   GitBranch,
   GitFork,
   History,
+  Loader2,
   Network,
+  Paperclip,
   Play,
   Plus,
   RotateCcw,
   Send,
   Square,
   Terminal,
+  Wand2,
   X,
 } from "lucide-react";
+import { AccessControlPicker } from "../components/AccessControlPicker";
+import {
+  AttachmentStrip,
+  AtFileMenu,
+  CheckeredFlagIcon,
+  formatAttachmentsForPrompt,
+  readUploadedFiles,
+  useAtFileMention,
+  type ComposerAttachment,
+} from "../components/ComposerAttachments";
 import { ComposerCard, type ComposerMode } from "../components/ComposerCard";
+import { FileEditsBubble } from "../components/FileEditsBubble";
 import { MarkdownBlock } from "../components/MarkdownBlock";
 import { ModelPicker } from "../components/ModelPicker";
+import { ThreadHooksButton, ThreadMcpButton } from "../components/ThreadToolsPopover";
 import { VirtualMessageList } from "../components/VirtualMessageList";
 import {
   getEntityColorDef,
@@ -45,8 +60,11 @@ import {
   type SlashCommandDef,
 } from "../lib/slashCommands";
 import type {
+  AccessMode,
   AutoContextLevel,
   ConnectorStatus,
+  HookConfig,
+  McpServerConfig,
   ProviderKind,
   SessionView,
   ThreadItem,
@@ -95,6 +113,21 @@ interface ChatViewProps {
   onRunSwarm?: (objective: string) => Promise<void>;
   onStartOAuth?: (provider: ProviderKind) => Promise<void>;
   onLogoutConnector?: (provider: ProviderKind) => Promise<void>;
+  accessMode: AccessMode;
+  onAccessModeChange: (mode: AccessMode) => void;
+  diffRefreshSignal?: number;
+  onOpenFileDiff?: (filePath: string) => void;
+  onDiffCountChange?: (count: number) => void;
+  onOpenBtw?: (initialPrompt?: string) => Promise<void> | void;
+  onStartGoal?: (goal: string) => Promise<void>;
+  onStopGoal?: (threadId: string) => Promise<void>;
+  onEnhancePrompt?: (draft: string, model?: string) => Promise<string | null>;
+  hooks?: HookConfig[];
+  onToggleHook?: (id: string, enabled: boolean) => Promise<void>;
+  onRefreshHooks?: () => Promise<void>;
+  mcpServers?: McpServerConfig[];
+  onToggleMcp?: (name: string, enabled: boolean) => Promise<void>;
+  onRefreshMcp?: () => Promise<void>;
   swarmPanel?: ReactNode;
   swarmCounts?: { active: number; total: number };
 }
@@ -337,6 +370,21 @@ export function ChatView({
   onRunSwarm,
   onStartOAuth,
   onLogoutConnector,
+  accessMode,
+  onAccessModeChange,
+  diffRefreshSignal = 0,
+  onOpenFileDiff,
+  onDiffCountChange,
+  onOpenBtw,
+  onStartGoal,
+  onStopGoal,
+  onEnhancePrompt,
+  hooks = [],
+  onToggleHook,
+  onRefreshHooks,
+  mcpServers = [],
+  onToggleMcp,
+  onRefreshMcp,
   swarmPanel,
   swarmCounts,
 }: ChatViewProps) {
@@ -348,6 +396,18 @@ export function ChatView({
   const [slashNotice, setSlashNotice] = useState<{ title: string; body: string } | null>(null);
   const [activeSlashDismissed, setActiveSlashDismissed] = useState(false);
   const [activeSlashIndex, setActiveSlashIndex] = useState(0);
+  const [activeAtDismissed, setActiveAtDismissed] = useState(false);
+  const [activeAtIndex, setActiveAtIndex] = useState(0);
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [goalMode, setGoalMode] = useState(false);
+  const [autoResponder, setAutoResponder] = useState(false);
+  const [showAutoResponderModal, setShowAutoResponderModal] = useState(false);
+  const [enhancingPrompt, setEnhancingPrompt] = useState(false);
+  const [activeDrag, setActiveDrag] = useState(false);
+  const activeFileInputRef = useRef<HTMLInputElement | null>(null);
+  const prevStreamingRef = useRef(false);
+  const userCancelledRef = useRef(false);
+  const autoResponderStepsRef = useRef(0);
   const activeThread = thread;
   const items = activeThread?.items ?? [];
   const draftKey = activeThread?.summary.thread_id ?? selectedThreadId ?? "__default__";
@@ -393,8 +453,145 @@ export function ChatView({
     () => detectActiveSlashProvider(pendingModel || activeModel),
     [activeModel, pendingModel],
   );
-  const isFreebuffActive = Boolean(freebuffConnector?.connected) && activeSlashProvider === "freebuff";
+  const activeWorkspace = activeThread?.summary.workspace_dir ?? defaultWorkspace ?? null;
+  const effectiveActiveModel = (pendingModel || activeModel || "").trim();
+  const effectiveModelLower = effectiveActiveModel.toLowerCase();
+  const isFreebuffActive = useMemo(() => {
+    if (!freebuffConnector?.connected || !effectiveActiveModel) return false;
+    if (
+      effectiveModelLower.startsWith("freebuff") ||
+      effectiveModelLower.includes("fbc/")
+    ) {
+      return true;
+    }
+    const freebuffModels = new Set(
+      [
+        freebuffConnector.model,
+        ...(freebuffConnector.available_models ?? []),
+      ]
+        .filter((m): m is string => Boolean(m && m.trim()))
+        .map((m) => m.trim().toLowerCase()),
+    );
+    if (!freebuffModels.has(effectiveModelLower)) return false;
+    const ownedByOther = connectors.some((c) => {
+      if (!c.connected) return false;
+      if (c.provider.kind === "custom" && c.provider.name.trim().toLowerCase() === "freebuff") {
+        return false;
+      }
+      return (
+        c.model?.trim().toLowerCase() === effectiveModelLower ||
+        (c.available_models ?? []).some((m) => m.trim().toLowerCase() === effectiveModelLower)
+      );
+    });
+    return !ownedByOther;
+  }, [connectors, effectiveActiveModel, effectiveModelLower, freebuffConnector]);
   const visibleFreebuffUsage = isFreebuffActive ? freebuffUsage : null;
+
+  const { mention: activeAtMention, matches: activeAtMatches } = useAtFileMention(
+    draftText,
+    activeWorkspace,
+    activeAtDismissed ||
+      (draftText.trimStart().startsWith("/") && !draftText.trimStart().includes("\n")),
+  );
+  const showActiveAtMenu = Boolean(activeAtMention) && activeAtMatches.length > 0;
+
+  const applyActiveAt = (relPath: string) => {
+    if (!activeAtMention) return;
+    const before = draftText.slice(0, activeAtMention.startIndex);
+    onDraftChange(draftKey, `${before}@${relPath} `);
+    setActiveAtDismissed(true);
+    setActiveAtIndex(0);
+  };
+
+  const handleAddAttachments = useCallback((items: ComposerAttachment[]) => {
+    setAttachments((prev) => [...prev, ...items]);
+  }, []);
+
+  const handleRemoveAttachment = useCallback((id: string) => {
+    setAttachments((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const handleActiveFiles = async (files: FileList | File[]) => {
+    if (files.length === 0) return;
+    const parsed = await readUploadedFiles(files);
+    if (parsed.length > 0) handleAddAttachments(parsed);
+  };
+
+  const handleToggleAutoResponder = useCallback((nextChecked: boolean) => {
+    if (!nextChecked) {
+      setAutoResponder(false);
+      autoResponderStepsRef.current = 0;
+      return;
+    }
+    let alreadySeen = false;
+    try {
+      alreadySeen = localStorage.getItem("darkhorse.autoResponderNoticeSeen") === "1";
+    } catch {
+      alreadySeen = false;
+    }
+    setAutoResponder(true);
+    autoResponderStepsRef.current = 0;
+    if (!alreadySeen) {
+      setShowAutoResponderModal(true);
+    }
+  }, []);
+
+  const handleConfirmAutoResponderModal = () => {
+    try {
+      localStorage.setItem("darkhorse.autoResponderNoticeSeen", "1");
+    } catch {
+      void 0;
+    }
+    setShowAutoResponderModal(false);
+    setAutoResponder(true);
+  };
+
+  const handleCancelAutoResponderModal = () => {
+    setShowAutoResponderModal(false);
+    setAutoResponder(false);
+  };
+
+  const handleEnhanceCurrentPrompt = useCallback(async () => {
+    const trimmed = draftText.trim();
+    if (!trimmed || !onEnhancePrompt || enhancingPrompt) return;
+    setEnhancingPrompt(true);
+    try {
+      const enhanced = await onEnhancePrompt(trimmed, effectiveActiveModel || undefined);
+      if (enhanced && enhanced.trim()) {
+        onDraftChange(draftKey, enhanced.trim());
+      }
+    } finally {
+      setEnhancingPrompt(false);
+    }
+  }, [draftKey, draftText, effectiveActiveModel, enhancingPrompt, onDraftChange, onEnhancePrompt]);
+
+  useEffect(() => {
+    const wasStreaming = prevStreamingRef.current;
+    prevStreamingRef.current = isStreaming;
+    if (!wasStreaming || isStreaming) return;
+    if (userCancelledRef.current) {
+      userCancelledRef.current = false;
+      return;
+    }
+    if (!autoResponder || !activeThread) return;
+    const activeGoalStatus = activeThread.active_goal?.status;
+    if (activeGoalStatus === "running" || activeGoalStatus === "reviewing") return;
+    if (autoResponderStepsRef.current >= 10) {
+      setAutoResponder(false);
+      return;
+    }
+    autoResponderStepsRef.current += 1;
+    const tid = activeThread.summary.thread_id;
+    const modelForContinue = effectiveActiveModel || undefined;
+    const timer = window.setTimeout(() => {
+      void onSendPrompt(
+        tid,
+        "Continue working on the remaining steps from your last response. Verify your changes with tests or checks, and if everything is fully complete, state clearly that the task is finished.",
+        modelForContinue,
+      );
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [activeThread, autoResponder, effectiveActiveModel, isStreaming, onSendPrompt]);
   const activeSlashTyping = useMemo(() => {
     const trimmed = draftText.trimStart();
     return trimmed.startsWith("/") && !trimmed.includes("\n") && !/\s/.test(trimmed);
@@ -498,6 +695,33 @@ export function ChatView({
         freebuffUsage?.summary_text ? `Freebuff: ${freebuffUsage.summary_text}` : null,
       ].filter(Boolean);
       setSlashNotice({ title: "Session Status", body: lines.join("\n") });
+      return true;
+    }
+
+    if (command === "/goal") {
+      if (!args) {
+        setSlashNotice({
+          title: "Goal Mode Usage",
+          body: "Usage: /goal <objective>\nRuns autonomously, reviewing after each turn and sending follow-ups until the goal is complete.\nUse /goal stop to halt an active goal.",
+        });
+        return true;
+      }
+      if (args.toLowerCase() === "stop") {
+        if (activeThread && onStopGoal) {
+          await onStopGoal(activeThread.summary.thread_id);
+        } else {
+          setSlashNotice({ title: "No Active Goal", body: "There is no active thread to stop." });
+        }
+        return true;
+      }
+      if (onStartGoal) {
+        await onStartGoal(args);
+      }
+      return true;
+    }
+
+    if (command === "/btw") {
+      await onOpenBtw?.(args || undefined);
       return true;
     }
 
@@ -688,30 +912,42 @@ export function ChatView({
 
   const handleSend = async () => {
     const text = draftText.trim();
-    if (!text) return;
+    if (!text && attachments.length === 0) return;
     setBusy(true);
     try {
-      if (text.startsWith("/")) {
+      if (text.startsWith("/") && attachments.length === 0) {
         const handledLocally = await executeSlashCommand(text);
         if (handledLocally) {
           onDraftChange(draftKey, "");
           return;
         }
       }
-      if (onSendMessage && mode !== "chat") {
-        await onSendMessage(text, mode);
+      const attachmentBlock = formatAttachmentsForPrompt(attachments);
+      const finalPrompt = [attachmentBlock, text].filter(Boolean).join("\n\n");
+      if (goalMode && onStartGoal) {
+        await onStartGoal(finalPrompt);
         onDraftChange(draftKey, "");
+        setAttachments([]);
+        setGoalMode(false);
+        return;
+      }
+      if (onSendMessage && mode !== "chat") {
+        await onSendMessage(finalPrompt, mode);
+        onDraftChange(draftKey, "");
+        setAttachments([]);
         return;
       }
       if (!activeThread) {
         if (onSendMessage) {
-          await onSendMessage(text, mode);
+          await onSendMessage(finalPrompt, mode);
           onDraftChange(draftKey, "");
+          setAttachments([]);
         }
         return;
       }
-      await onSendPrompt(activeThread.summary.thread_id, text, activeModel || undefined);
+      await onSendPrompt(activeThread.summary.thread_id, finalPrompt, activeModel || undefined);
       onDraftChange(draftKey, "");
+      setAttachments([]);
     } finally {
       setBusy(false);
     }
@@ -993,11 +1229,29 @@ export function ChatView({
               </pre>
             </div>
           )}
+          {onOpenFileDiff && (
+            <div className="mx-auto w-full max-w-[780px]">
+              <FileEditsBubble
+                workspacePath={defaultWorkspace ?? null}
+                refreshSignal={diffRefreshSignal + turnCount}
+                onSelectFile={onOpenFileDiff}
+                onCountChange={onDiffCountChange}
+              />
+            </div>
+          )}
           <ComposerCard
             value={draftText}
             onChange={(value) => onDraftChange(draftKey, value)}
             mode={mode}
             onModeChange={setMode}
+            goalMode={goalMode}
+            onToggleGoalMode={onStartGoal ? () => setGoalMode((v) => !v) : undefined}
+            autoResponder={autoResponder}
+            onToggleAutoResponder={handleToggleAutoResponder}
+            enhancingPrompt={enhancingPrompt}
+            onEnhancePrompt={onEnhancePrompt ? () => void handleEnhanceCurrentPrompt() : undefined}
+            accessMode={accessMode}
+            onAccessModeChange={onAccessModeChange}
             model={activeModel}
             availableModels={availableModels}
             pendingModel={pendingModel}
@@ -1007,6 +1261,10 @@ export function ChatView({
             contextTokens={contextTokens}
             maxTokens={maxContextTokens}
             freebuffUsage={visibleFreebuffUsage}
+            workspacePath={activeWorkspace}
+            attachments={attachments}
+            onAddAttachments={handleAddAttachments}
+            onRemoveAttachment={handleRemoveAttachment}
             onRefreshUsage={() => void onRefreshConnectors?.()}
             onOpenConnectors={() => onOpenSettings?.("connectors")}
             onSubmit={() => void handleSend()}
@@ -1017,6 +1275,13 @@ export function ChatView({
                 draftText ? `${draftText}\n@${fileName} ` : `@${fileName} `,
               )
             }
+            hooks={hooks}
+            onToggleHook={onToggleHook}
+            onRefreshHooks={onRefreshHooks}
+            onOpenHooksSettings={() => onOpenSettings?.("hooks")}
+            mcpServers={mcpServers}
+            onToggleMcp={onToggleMcp}
+            onRefreshMcp={onRefreshMcp}
           />
           <div className="mt-4 flex w-full flex-wrap items-center justify-center gap-2">
             {STARTER_PROMPTS.map((starter) => (
@@ -1138,9 +1403,10 @@ export function ChatView({
           {activeThread?.active_turn_id && (
             <button
               type="button"
-              onClick={() =>
-                onCancelTurn(activeThread.summary.thread_id, activeThread.active_turn_id!)
-              }
+              onClick={() => {
+                userCancelledRef.current = true;
+                void onCancelTurn(activeThread.summary.thread_id, activeThread.active_turn_id!);
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/25"
             >
               <Square className="h-3 w-3" /> Cancel Turn
@@ -1156,6 +1422,64 @@ export function ChatView({
           </button>
         </div>
       </div>
+
+      {activeThread?.active_goal && (
+        <div
+          className={`flex w-full flex-wrap items-center justify-between gap-3 border-b px-6 py-2 text-xs ${
+            activeThread.active_goal.status === "completed"
+              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+              : activeThread.active_goal.status === "stopped"
+                ? "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                : "border-indigo-500/35 bg-indigo-500/10 text-indigo-100"
+          }`}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            <CheckeredFlagIcon
+              className={`h-4 w-4 shrink-0 ${
+                activeThread.active_goal.status === "running" ||
+                activeThread.active_goal.status === "reviewing"
+                  ? "animate-pulse text-amber-300"
+                  : activeThread.active_goal.status === "completed"
+                    ? "text-emerald-300"
+                    : "text-amber-300"
+              }`}
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono text-[10.5px] font-semibold uppercase tracking-wider">
+                  {activeThread.active_goal.status === "reviewing"
+                    ? `Goal Reviewing · ${activeThread.active_goal.iteration}/${activeThread.active_goal.max_iterations}`
+                    : activeThread.active_goal.status === "running"
+                      ? `Goal Loop · ${activeThread.active_goal.iteration}/${activeThread.active_goal.max_iterations}`
+                      : activeThread.active_goal.status === "completed"
+                        ? `Goal Complete (${activeThread.active_goal.iteration} iter)`
+                        : `Goal Stopped (${activeThread.active_goal.iteration} iter)`}
+                </span>
+                <span className="truncate font-medium text-[#ECEEF2]" title={activeThread.active_goal.goal}>
+                  {activeThread.active_goal.goal}
+                </span>
+              </div>
+              {activeThread.active_goal.last_summary && (
+                <div className="mt-0.5 truncate text-[11px] opacity-85" title={activeThread.active_goal.last_summary}>
+                  {activeThread.active_goal.last_summary}
+                </div>
+              )}
+            </div>
+          </div>
+          {(activeThread.active_goal.status === "running" ||
+            activeThread.active_goal.status === "reviewing") &&
+            onStopGoal && (
+              <button
+                type="button"
+                onClick={() => void onStopGoal(activeThread.summary.thread_id)}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11.5px] font-semibold text-rose-200 transition hover:bg-rose-500/30"
+              >
+                <Square className="h-3 w-3" />
+                <span>Stop Goal</span>
+              </button>
+            )}
+        </div>
+      )}
 
       {recovery &&
         (recovery.rehydrated_approvals > 0 ||
@@ -1215,11 +1539,29 @@ export function ChatView({
                 </pre>
               </div>
             )}
+            {onOpenFileDiff && (
+              <FileEditsBubble
+                workspacePath={
+                  activeThread?.summary.workspace_dir ?? defaultWorkspace ?? null
+                }
+                refreshSignal={diffRefreshSignal + (telemetry?.tool_calls ?? 0) + turnCount}
+                onSelectFile={onOpenFileDiff}
+                onCountChange={onDiffCountChange}
+              />
+            )}
             <ComposerCard
               value={draftText}
               onChange={(value) => onDraftChange(draftKey, value)}
               mode={mode}
               onModeChange={setMode}
+              goalMode={goalMode}
+              onToggleGoalMode={onStartGoal ? () => setGoalMode((v) => !v) : undefined}
+              autoResponder={autoResponder}
+              onToggleAutoResponder={handleToggleAutoResponder}
+              enhancingPrompt={enhancingPrompt}
+              onEnhancePrompt={onEnhancePrompt ? () => void handleEnhanceCurrentPrompt() : undefined}
+              accessMode={accessMode}
+              onAccessModeChange={onAccessModeChange}
               model={activeModel}
               availableModels={availableModels}
               pendingModel={pendingModel}
@@ -1229,6 +1571,10 @@ export function ChatView({
               contextTokens={contextTokens}
               maxTokens={maxContextTokens}
               freebuffUsage={visibleFreebuffUsage}
+              workspacePath={activeWorkspace}
+              attachments={attachments}
+              onAddAttachments={handleAddAttachments}
+              onRemoveAttachment={handleRemoveAttachment}
               onRefreshUsage={() => void onRefreshConnectors?.()}
               onOpenConnectors={() => onOpenSettings?.("connectors")}
               onSubmit={() => void handleSend()}
@@ -1247,6 +1593,13 @@ export function ChatView({
                   draftText ? `${draftText}\n@${fileName} ` : `@${fileName} `,
                 )
               }
+              hooks={hooks}
+              onToggleHook={onToggleHook}
+              onRefreshHooks={onRefreshHooks}
+              onOpenHooksSettings={() => onOpenSettings?.("hooks")}
+              mcpServers={mcpServers}
+              onToggleMcp={onToggleMcp}
+              onRefreshMcp={onRefreshMcp}
             />
             <div className="mt-4 flex w-full flex-wrap items-center justify-center gap-2">
               {STARTER_PROMPTS.map((starter) => (
@@ -1290,6 +1643,18 @@ export function ChatView({
 
       {items.length > 0 && (
         <div className="w-full border-t border-[#2D313A] bg-[#141518] px-6 py-3.5">
+        {onOpenFileDiff && (
+          <FileEditsBubble
+            workspacePath={
+              activeThread?.summary.workspace_dir ?? defaultWorkspace ?? null
+            }
+            refreshSignal={
+              diffRefreshSignal + (telemetry?.tool_calls ?? 0) + turnCount
+            }
+            onSelectFile={onOpenFileDiff}
+            onCountChange={onDiffCountChange}
+          />
+        )}
         <div className="mb-2 flex w-full flex-wrap items-center justify-between gap-3 px-0.5 font-mono text-[11px] text-[#9AA2B1]">
           <div className="flex flex-wrap items-center gap-3.5">
             <div ref={compactPopoverRef} className="relative inline-flex items-center">
@@ -1464,7 +1829,33 @@ export function ChatView({
           </div>
         )}
 
-        <div className={`relative w-full rounded-xl border border-[#2D313A] bg-[#191B1F] p-2.5 focus-within:border-indigo-500/60 ${!hasRealModels ? "opacity-65" : ""}`}>
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setActiveDrag(true);
+          }}
+          onDragLeave={() => setActiveDrag(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setActiveDrag(false);
+            if (e.dataTransfer.files?.length) {
+              void handleActiveFiles(e.dataTransfer.files);
+            }
+          }}
+          className={`relative w-full rounded-xl border bg-[#191B1F] p-2.5 transition-colors ${
+            activeDrag
+              ? "border-indigo-400 bg-[#202430]"
+              : goalMode
+                ? "border-amber-400/50 focus-within:border-amber-400/70"
+                : "border-[#2D313A] focus-within:border-indigo-500/60"
+          } ${!hasRealModels ? "opacity-65" : ""}`}
+        >
+          {goalMode && (
+            <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-amber-200">
+              <CheckeredFlagIcon className="h-3 w-3 text-amber-300" />
+              <span>Goal Mode active — runs autonomously until complete</span>
+            </div>
+          )}
           {!hasRealModels && (
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[12px] text-amber-200">
               <span>No provider connected — connect a provider in Settings → Connectors &amp; MCP to provide a model.</span>
@@ -1504,17 +1895,19 @@ export function ChatView({
                         e.preventDefault();
                         applyActiveSlash(item);
                       }}
-                      className={`flex w-full items-center justify-between gap-3 px-3 py-1.5 text-left text-[12px] transition ${
+                      className={`flex w-full items-start justify-between gap-3 px-3 py-2 text-left text-[12px] transition ${
                         selected ? "bg-indigo-500/20 text-[#ECEEF2]" : "text-[#ECEEF2] hover:bg-[#262A32]"
                       }`}
                     >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span className="shrink-0 font-mono font-semibold text-indigo-300">
+                      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <span className="font-mono font-semibold text-indigo-300">
                           {item.usage}
                         </span>
-                        <span className="truncate text-[#9AA2B1]">{item.description}</span>
+                        <span className="whitespace-normal break-words text-[11.5px] leading-snug text-[#9AA2B1]">
+                          {item.description}
+                        </span>
                       </div>
-                      <span className="shrink-0 rounded bg-[#262A32] px-1.5 py-0.5 text-[10px] font-medium text-[#9AA2B1]">
+                      <span className="mt-0.5 shrink-0 rounded bg-[#262A32] px-1.5 py-0.5 text-[10px] font-medium text-[#9AA2B1]">
                         {scopeLabel(item.scope)}
                       </span>
                     </button>
@@ -1523,13 +1916,46 @@ export function ChatView({
               </div>
             </div>
           )}
+          {showActiveAtMenu && (
+            <AtFileMenu
+              matches={activeAtMatches}
+              selectedIndex={activeAtIndex}
+              onSelect={applyActiveAt}
+            />
+          )}
+          <AttachmentStrip
+            attachments={attachments}
+            onRemove={handleRemoveAttachment}
+          />
+          <input
+            ref={activeFileInputRef}
+            type="file"
+            multiple
+            accept="image/*,.txt,.md,.json,.ts,.tsx,.js,.jsx,.rs,.py,.go,.toml,.yaml,.yml,.html,.css,.sql,.csv,.pdf,.log,*/*"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files && e.target.files.length > 0) {
+                void handleActiveFiles(e.target.files);
+                e.target.value = "";
+              }
+            }}
+          />
           <textarea
             rows={2}
             value={draftText}
             onChange={(e) => {
               setActiveSlashDismissed(false);
               setActiveSlashIndex(0);
+              setActiveAtDismissed(false);
+              setActiveAtIndex(0);
               onDraftChange(draftKey, e.target.value);
+            }}
+            onPaste={(e) => {
+              const items = e.clipboardData?.files;
+              if (items && items.length > 0) {
+                e.preventDefault();
+                void handleActiveFiles(items);
+              }
             }}
             onKeyDown={(e) => {
               if (showActiveSlashMenu) {
@@ -1563,20 +1989,129 @@ export function ChatView({
                   }
                 }
               }
+              if (showActiveAtMenu) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setActiveAtIndex((i) => (i + 1) % activeAtMatches.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setActiveAtIndex((i) => (i - 1 + activeAtMatches.length) % activeAtMatches.length);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setActiveAtDismissed(true);
+                  return;
+                }
+                if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                  const chosen = activeAtMatches[activeAtIndex];
+                  if (chosen) {
+                    e.preventDefault();
+                    applyActiveAt(chosen);
+                    return;
+                  }
+                }
+              }
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 void handleSend();
               }
             }}
             placeholder={
-              activeThread
-                ? "Message DarkHorse... (type / for slash commands, Enter to send, Shift+Enter for newline)"
-                : "Create a thread first, type / for slash commands, or enter an objective for Plan DAG..."
+              goalMode
+                ? "Describe the goal to run autonomously until complete… (@ for files, drop/paste images)"
+                : activeThread
+                  ? "Message DarkHorse… (/ for commands, @ for files, drop or paste images)"
+                  : "Create a thread first, type / for slash commands, or enter an objective for Plan DAG..."
             }
             className="w-full resize-none bg-transparent px-1.5 py-1 text-sm text-[#ECEEF2] outline-none placeholder:text-[#687080]"
           />
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#2D313A] pt-2">
-            <div className="flex flex-wrap items-center gap-1.5">
+          <div className="mt-2 flex items-center justify-between gap-2 border-t border-[#2D313A] pt-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => activeFileInputRef.current?.click()}
+                title="Upload images or files (or drag-and-drop / paste)"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#2D313A] bg-[#202329] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+              >
+                <Paperclip className="h-3.5 w-3.5" />
+              </button>
+              <AccessControlPicker
+                mode={accessMode}
+                onChange={onAccessModeChange}
+                compact
+              />
+              {onToggleHook && (
+                <ThreadHooksButton
+                  hooks={hooks}
+                  onToggleHook={onToggleHook}
+                  onRefreshHooks={onRefreshHooks}
+                  onOpenHooksSettings={() => onOpenSettings?.("hooks")}
+                  compact
+                />
+              )}
+              {onToggleMcp && (
+                <ThreadMcpButton
+                  mcpServers={mcpServers}
+                  onToggleMcp={onToggleMcp}
+                  onRefreshMcp={onRefreshMcp}
+                  onOpenMcpSettings={() => onOpenSettings?.("connectors")}
+                  compact
+                />
+              )}
+              {onStartGoal && (
+                <button
+                  type="button"
+                  onClick={() => setGoalMode((v) => !v)}
+                  aria-pressed={goalMode}
+                  title={
+                    goalMode
+                      ? "Goal Mode active — click to switch back to normal chat"
+                      : "Enable Goal Mode (/goal) — run autonomously until complete"
+                  }
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] font-medium transition ${
+                    goalMode
+                      ? "border-amber-400/50 bg-amber-500/20 text-amber-200"
+                      : "border-[#2D313A] bg-[#202329] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                  }`}
+                >
+                  <CheckeredFlagIcon className="h-3.5 w-3.5 shrink-0" />
+                  <span>Goal</span>
+                </button>
+              )}
+              {onEnhancePrompt && (
+                <button
+                  type="button"
+                  disabled={enhancingPrompt || !hasRealModels || !draftText.trim()}
+                  onClick={() => void handleEnhanceCurrentPrompt()}
+                  title="Enhance prompt with your selected model"
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#2D313A] bg-[#202329] text-indigo-300 transition hover:border-indigo-400/40 hover:bg-[#262A32] hover:text-indigo-200 disabled:opacity-40"
+                >
+                  {enhancingPrompt ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Wand2 className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              )}
+              <label
+                title="Auto-responder: automatically keeps prompting your selected model when a turn finishes"
+                className={`inline-flex cursor-pointer select-none items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] font-medium transition ${
+                  autoResponder
+                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                    : "border-[#2D313A] bg-[#202329] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={autoResponder}
+                  onChange={(e) => handleToggleAutoResponder(e.target.checked)}
+                  className="h-3 w-3 accent-emerald-400"
+                />
+                <span>Auto</span>
+              </label>
               <button
                 type="button"
                 disabled={busy || !draftText.trim() || !activeSession}
@@ -1628,15 +2163,87 @@ export function ChatView({
 
             <button
               type="button"
-              disabled={busy || !draftText.trim() || (!hasRealModels && !draftText.trim().startsWith("/")) || (!activeThread && !draftText.trim().startsWith("/"))}
+              disabled={
+                busy ||
+                (!draftText.trim() && attachments.length === 0) ||
+                (!hasRealModels && !draftText.trim().startsWith("/")) ||
+                (!activeThread && !draftText.trim().startsWith("/"))
+              }
               onClick={() => void handleSend()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3.5 py-1.5 text-xs font-semibold text-[#141518] transition hover:bg-white disabled:opacity-40"
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition disabled:opacity-40 ${
+                goalMode
+                  ? "bg-amber-400 text-[#141518] hover:bg-amber-300"
+                  : "bg-[#ECEEF2] text-[#141518] hover:bg-white"
+              }`}
             >
-              <Send className="h-3.5 w-3.5" />
-              Send
+              {goalMode ? (
+                <CheckeredFlagIcon className="h-3.5 w-3.5" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              {goalMode ? "Start Goal" : "Send"}
             </button>
           </div>
         </div>
+        </div>
+      )}
+      {showAutoResponderModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          onClick={handleCancelAutoResponderModal}
+        >
+          <div
+            role="dialog"
+            aria-label="Auto-Responder vs Goal Mode"
+            className="w-full max-w-md overflow-hidden rounded-xl border border-[#3a404d] bg-[#141720] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <CheckeredFlagIcon className="h-4 w-4 text-amber-300" />
+                <span>Tip: /goal works better for full tasks</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleCancelAutoResponderModal}
+                className="rounded p-1 text-slate-400 hover:bg-white/[0.08] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-2.5 p-4 text-[12.5px] leading-relaxed text-slate-300">
+              <p>
+                <strong className="text-amber-200">Goal Mode (/goal)</strong> is usually better for
+                multi-step work because it reviews everything done after each turn against your
+                original goal, writes targeted follow-up prompts, and stops automatically when
+                verified complete.
+              </p>
+              <p>
+                <strong className="text-emerald-200">Auto-Responder</strong> is a simpler
+                auto-continue switch: whenever your selected model stops a turn, it automatically
+                sends a continue prompt to keep it working until you uncheck it or cancel the turn.
+              </p>
+              <p className="text-[11px] text-slate-400">
+                This notice is only shown once.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2 border-t border-white/[0.07] bg-[#101218] px-4 py-3">
+              <button
+                type="button"
+                onClick={handleCancelAutoResponderModal}
+                className="rounded-lg border border-white/[0.1] px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-[#1b1f2b]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmAutoResponderModal}
+                className="rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+              >
+                OK, Keep Auto-Responder On
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </>,

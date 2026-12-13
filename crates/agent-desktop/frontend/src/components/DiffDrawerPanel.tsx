@@ -14,6 +14,8 @@ import type { WorkspaceDiffFile } from "../lib/types";
 interface DiffDrawerPanelProps {
   workspacePath: string | null;
   refreshSignal: number;
+  selectedFilePath?: string | null;
+  selectedFileSeq?: number;
   onNotify: (message: string, isError?: boolean) => void;
   onCountChange?: (count: number) => void;
 }
@@ -39,16 +41,28 @@ function statusPill(status: string, untracked: boolean): { code: string; classNa
 export function DiffDrawerPanel({
   workspacePath,
   refreshSignal,
+  selectedFilePath = null,
+  selectedFileSeq = 0,
   onNotify,
   onCountChange,
 }: DiffDrawerPanelProps) {
   const [files, setFiles] = useState<WorkspaceDiffFile[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [expandedPath, setExpandedPath] = useState<string | null>(null);
+  const [expandedPath, setExpandedPath] = useState<string | null>(selectedFilePath);
   const [busyPath, setBusyPath] = useState<string | null>(null);
   const [confirmRevertPath, setConfirmRevertPath] = useState<string | null>(null);
   const [hasLoaded, setHasLoaded] = useState(false);
+  const fileCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    if (!selectedFilePath) return;
+    setExpandedPath(selectedFilePath);
+    const el = fileCardRefs.current[selectedFilePath];
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [selectedFilePath, selectedFileSeq, files]);
 
   const loadSeqRef = useRef(0);
   const workspaceRef = useRef(workspacePath);
@@ -197,7 +211,14 @@ export function DiffDrawerPanel({
           return (
             <div
               key={file.path}
-              className="min-w-0 overflow-hidden rounded-xl border border-white/[0.08] bg-[#0d0f15]"
+              ref={(el) => {
+                fileCardRefs.current[file.path] = el;
+              }}
+              className={`min-w-0 overflow-hidden rounded-xl border bg-[#0d0f15] ${
+                selectedFilePath === file.path
+                  ? "border-indigo-400/50 ring-1 ring-indigo-400/25"
+                  : "border-white/[0.08]"
+              }`}
             >
               <div className="flex min-w-0 items-center justify-between gap-1.5 px-2.5 py-2">
                 <button

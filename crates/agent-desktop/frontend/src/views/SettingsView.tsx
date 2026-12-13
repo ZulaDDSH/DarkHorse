@@ -7,10 +7,12 @@ import {
   Globe,
   KeyRound,
   Palette,
+  RefreshCw,
   RotateCcw,
   ScrollText,
   Search,
   SlidersHorizontal,
+  Webhook,
   X,
 } from "lucide-react";
 import AppearanceSettingsPanel from "../components/AppearanceSettingsPanel";
@@ -26,6 +28,7 @@ import type { AppSettingsState } from "../lib/types";
 
 export interface SettingsSections {
   connectors?: ReactNode;
+  hooks?: ReactNode;
   memory?: ReactNode;
   plugins?: ReactNode;
   diffs?: ReactNode;
@@ -34,24 +37,11 @@ export interface SettingsSections {
   archive?: ReactNode;
 }
 
-interface SettingsViewProps {
-  settings: AppSettingsState;
-  availableModels?: string[];
-  onUpdateSetting: <K extends keyof AppSettingsState>(
-    key: K,
-    value: AppSettingsState[K],
-  ) => void;
-  onResetSettings: () => void;
-  appearancePrefs?: AppearancePrefs;
-  onAppearanceChange?: (prefs: AppearancePrefs) => void;
-  sections?: SettingsSections;
-  onNotify?: (message: string, isError?: boolean) => void;
-}
-
-type SettingsCategory =
+export type SettingsCategory =
   | "general"
   | "appearance"
   | "connectors"
+  | "hooks"
   | "memory"
   | "plugins"
   | "diffs"
@@ -59,10 +49,28 @@ type SettingsCategory =
   | "archive"
   | "logs";
 
+interface SettingsViewProps {
+  settings: AppSettingsState;
+  availableModels?: string[];
+  initialCategory?: SettingsCategory;
+  initialCategorySeq?: number;
+  onUpdateSetting: <K extends keyof AppSettingsState>(
+    key: K,
+    value: AppSettingsState[K],
+  ) => void;
+  onResetSettings: () => void;
+  onRefreshCategory?: (category: SettingsCategory) => Promise<void> | void;
+  appearancePrefs?: AppearancePrefs;
+  onAppearanceChange?: (prefs: AppearancePrefs) => void;
+  sections?: SettingsSections;
+  onNotify?: (message: string, isError?: boolean) => void;
+}
+
 const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <SlidersHorizontal className="h-4 w-4" /> },
   { id: "appearance", label: "Appearance", icon: <Palette className="h-4 w-4" /> },
   { id: "connectors", label: "Connectors & MCP", icon: <KeyRound className="h-4 w-4" /> },
+  { id: "hooks", label: "Hooks", icon: <Webhook className="h-4 w-4" /> },
   { id: "memory", label: "Memory", icon: <Brain className="h-4 w-4" /> },
   { id: "plugins", label: "Plugins", icon: <Boxes className="h-4 w-4" /> },
   { id: "diffs", label: "Diffs & Approvals", icon: <FileDiff className="h-4 w-4" /> },
@@ -221,18 +229,39 @@ function EmptyCategory({ label }: { label: string }) {
 export function SettingsView({
   settings,
   availableModels = [],
+  initialCategory,
+  initialCategorySeq = 0,
   onUpdateSetting,
   onResetSettings,
+  onRefreshCategory,
   appearancePrefs,
   onAppearanceChange,
   sections,
   onNotify,
 }: SettingsViewProps) {
   const [query, setQuery] = useState("");
-  const [category, setCategory] = useState<SettingsCategory>("general");
+  const [category, setCategory] = useState<SettingsCategory>(initialCategory ?? "general");
+  const [refreshingCategory, setRefreshingCategory] = useState(false);
   const [diffsTab, setDiffsTab] = useState<"diffs" | "approvals">("diffs");
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searching = query.trim().length > 0;
+
+  useEffect(() => {
+    if (initialCategory) {
+      setCategory(initialCategory);
+      setQuery("");
+    }
+  }, [initialCategory, initialCategorySeq]);
+
+  const handleHeaderRefresh = async () => {
+    if (!onRefreshCategory || refreshingCategory) return;
+    setRefreshingCategory(true);
+    try {
+      await onRefreshCategory(category);
+    } finally {
+      setRefreshingCategory(false);
+    }
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -344,6 +373,20 @@ export function SettingsView({
                 {filtered.length} / {SETTINGS_REGISTRY.length}
               </span>
             )}
+            {onRefreshCategory && (
+              <button
+                type="button"
+                disabled={refreshingCategory}
+                onClick={() => void handleHeaderRefresh()}
+                title={`Refresh ${CATEGORIES.find((c) => c.id === category)?.label ?? "settings"}`}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 py-1.5 text-[12px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32] disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${refreshingCategory ? "animate-spin" : ""}`}
+                />
+                Refresh
+              </button>
+            )}
             <button
               type="button"
               onClick={onResetSettings}
@@ -428,6 +471,10 @@ export function SettingsView({
         ) : category === "connectors" ? (
           <div className="min-h-0 w-full flex-1 overflow-hidden">
             {sections?.connectors ?? <EmptyCategory label="Connectors & MCP" />}
+          </div>
+        ) : category === "hooks" ? (
+          <div className="min-h-0 w-full flex-1 overflow-hidden">
+            {sections?.hooks ?? <EmptyCategory label="Hooks" />}
           </div>
         ) : category === "memory" ? (
           <div className="min-h-0 w-full flex-1 overflow-hidden">

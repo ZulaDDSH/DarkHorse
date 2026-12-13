@@ -203,6 +203,15 @@ export interface ThreadTelemetry {
   total_tool_duration_ms: number;
 }
 
+export interface ActiveGoalState {
+  goal_id: string;
+  goal: string;
+  status: "running" | "reviewing" | "completed" | "stopped" | string;
+  iteration: number;
+  max_iterations: number;
+  last_summary?: string | null;
+}
+
 export interface ThreadView {
   summary: ThreadSummary;
   status_label: string;
@@ -210,6 +219,7 @@ export interface ThreadView {
   active_model?: string | null;
   pending_model?: string | null;
   recovery?: ThreadRecoveryState | null;
+  active_goal?: ActiveGoalState | null;
   telemetry?: ThreadTelemetry | null;
   items: ThreadItem[];
 }
@@ -446,6 +456,18 @@ export interface HealthResponse {
   uptime_secs: number;
 }
 
+export type AccessMode = "read_only" | "workspace_write" | "full_access";
+
+export interface ModelUsageEntry {
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  requests: number;
+  cost_micro_usd: number;
+  last_used_at: string;
+}
+
 export interface StudioSnapshot {
   harness_url: string;
   harness_connected: boolean;
@@ -464,6 +486,8 @@ export interface StudioSnapshot {
   plan_markdown: string;
   hierarchy: HierarchySnapshotResult;
   recovery_summary?: ThreadRecoveryState | null;
+  access_mode?: AccessMode;
+  model_usage?: ModelUsageEntry[];
 }
 
 export interface JsonRpcError {
@@ -559,4 +583,16 @@ export interface PluginUninstallResult {
 
 export interface PluginSetEnabledResult {
   plugin: InstalledPluginInfo;
+}
+
+export interface HookConfig {
+  id: string;
+  name: string;
+  event: string;
+  matcher?: string | null;
+  command: string;
+  enabled: boolean;
+  source: string;
+  source_path?: string | null;
+  description?: string | null;
 }

@@ -2,7 +2,7 @@ use agent_protocol::{HarnessEvent, SubAgentId, ThreadId, ThreadSummary};
 use chrono::{DateTime, Utc};
 
 use super::StudioStore;
-use super::types::{PendingApproval, TaskStatus, ThreadTelemetry, ThreadView};
+use super::types::{ActiveGoalState, PendingApproval, TaskStatus, ThreadTelemetry, ThreadView};
 
 impl StudioStore {
     #[allow(clippy::too_many_lines)]
@@ -34,6 +34,7 @@ impl StudioStore {
                         active_model: None,
                         pending_model: None,
                         recovery_state: None,
+                        active_goal: None,
                         telemetry: ThreadTelemetry::default(),
                         items: Vec::new(),
                     });
@@ -335,6 +336,129 @@ impl StudioStore {
                     format!(
                         "Thread {thread_id} rewound to frame #{frame_id} ({restored_files} file(s) restored)"
                     ),
+                );
+            }
+            HarnessEvent::GoalStarted {
+                thread_id,
+                goal_id,
+                goal,
+                max_iterations,
+                started_at,
+            } => {
+                {
+                    let thread = self.ensure_thread(thread_id, *started_at);
+                    thread.active_goal = Some(ActiveGoalState {
+                        goal_id: goal_id.clone(),
+                        goal: goal.clone(),
+                        status: "running".to_owned(),
+                        iteration: 1,
+                        max_iterations: *max_iterations,
+                        last_summary: None,
+                    });
+                    "Goal Running".clone_into(&mut thread.status_label);
+                }
+                self.push_system_note(
+                    thread_id,
+                    format!("Goal started (max {max_iterations} iterations): {goal}"),
+                    *started_at,
+                );
+            }
+            HarnessEvent::GoalReviewing {
+                thread_id,
+                goal_id,
+                iteration,
+                max_iterations,
+                message,
+            } => {
+                {
+                    let thread = self.ensure_thread(thread_id, now);
+                    if let Some(ref mut g) = thread.active_goal
+                        && g.goal_id == *goal_id
+                    {
+                        "reviewing".clone_into(&mut g.status);
+                        g.iteration = *iteration;
+                        g.max_iterations = *max_iterations;
+                        g.last_summary = Some(message.clone());
+                    }
+                    "Goal Reviewing".clone_into(&mut thread.status_label);
+                }
+                self.push_system_note(
+                    thread_id,
+                    format!("[Goal Review {iteration}/{max_iterations}] {message}"),
+                    now,
+                );
+            }
+            HarnessEvent::GoalFollowUpSent {
+                thread_id,
+                goal_id,
+                iteration,
+                max_iterations,
+                prompt,
+            } => {
+                {
+                    let thread = self.ensure_thread(thread_id, now);
+                    if let Some(ref mut g) = thread.active_goal
+                        && g.goal_id == *goal_id
+                    {
+                        "running".clone_into(&mut g.status);
+                        g.iteration = *iteration;
+                        g.max_iterations = *max_iterations;
+                        g.last_summary = Some(prompt.clone());
+                    }
+                    "Goal Running".clone_into(&mut thread.status_label);
+                }
+                self.push_system_note(
+                    thread_id,
+                    format!("[Goal Follow-Up {iteration}/{max_iterations}] {prompt}"),
+                    now,
+                );
+            }
+            HarnessEvent::GoalCompleted {
+                thread_id,
+                goal_id,
+                iterations,
+                summary,
+                completed_at,
+            } => {
+                {
+                    let thread = self.ensure_thread(thread_id, *completed_at);
+                    if let Some(ref mut g) = thread.active_goal
+                        && g.goal_id == *goal_id
+                    {
+                        "completed".clone_into(&mut g.status);
+                        g.iteration = *iterations;
+                        g.last_summary = Some(summary.clone());
+                    }
+                    "Goal Complete".clone_into(&mut thread.status_label);
+                }
+                self.push_system_note(
+                    thread_id,
+                    format!("Goal completed in {iterations} iteration(s): {summary}"),
+                    *completed_at,
+                );
+            }
+            HarnessEvent::GoalStopped {
+                thread_id,
+                goal_id,
+                iterations,
+                reason,
+                stopped_at,
+            } => {
+                {
+                    let thread = self.ensure_thread(thread_id, *stopped_at);
+                    if let Some(ref mut g) = thread.active_goal
+                        && g.goal_id == *goal_id
+                    {
+                        "stopped".clone_into(&mut g.status);
+                        g.iteration = *iterations;
+                        g.last_summary = Some(reason.clone());
+                    }
+                    "Goal Stopped".clone_into(&mut thread.status_label);
+                }
+                self.push_system_note(
+                    thread_id,
+                    format!("Goal stopped after {iterations} iteration(s): {reason}"),
+                    *stopped_at,
                 );
             }
             _ => {}

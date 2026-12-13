@@ -10,6 +10,7 @@ import {
   Globe,
   KeyRound,
   MessageSquare,
+  MessageSquareDashed,
   Minus,
   Network,
   PanelLeftOpen,
@@ -23,6 +24,11 @@ import {
 } from "lucide-react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { ArchiveSettingsPanel } from "./components/ArchiveSettingsPanel";
+import { HooksSettingsPanel } from "./components/HooksSettingsPanel";
+import {
+  BtwSideChatDrawer,
+  buildMainChatContextSnapshot,
+} from "./components/BtwSideChatDrawer";
 import { clampCompactTokens } from "./lib/modelLimits";
 import type { ExternalChatMessage } from "./lib/tauri";
 import { CommandPalette } from "./components/CommandPalette";
@@ -44,6 +50,11 @@ import {
   browserListTabs,
   createOfflineSnapshot,
   getSnapshot,
+  hooksDelete,
+  hooksImport,
+  hooksList,
+  hooksSave,
+  hooksToggle,
   isTauriRuntime,
   listenHarnessEvents,
   memoryDelete,
@@ -72,6 +83,8 @@ import type {
   McpServerConfig,
   MemoryScope,
   PluginKind,
+  AccessMode,
+  HookConfig,
   ProviderKind,
   SessionView,
   StudioSnapshot,
@@ -104,7 +117,7 @@ import { ConnectorsView } from "./views/ConnectorsView";
 import { DiffsView } from "./views/DiffsView";
 import { MemoryView } from "./views/MemoryView";
 import { PluginsView } from "./views/PluginsView";
-import { SettingsView } from "./views/SettingsView";
+import { SettingsView, type SettingsCategory } from "./views/SettingsView";
 import { SwarmBoardView } from "./views/SwarmBoardView";
 
 interface ToastState {
@@ -135,6 +148,24 @@ export function App() {
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("session");
   const [liveDiffCount, setLiveDiffCount] = useState(0);
+  const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
+  const [selectedDiffFileSeq, setSelectedDiffFileSeq] = useState(0);
+  const [btwOpen, setBtwOpen] = useState(false);
+  const [btwThreadByMain, setBtwThreadByMain] = useState<Record<string, string>>({});
+  const [hooks, setHooks] = useState<HookConfig[]>([]);
+  const [settingsCategory, setSettingsCategory] = useState<SettingsCategory | undefined>(undefined);
+  const [settingsCategorySeq, setSettingsCategorySeq] = useState(0);
+  const [accessMode, setAccessMode] = useState<AccessMode>(() => {
+    try {
+      const saved = localStorage.getItem("darkhorse.accessMode");
+      if (saved === "read_only" || saved === "workspace_write" || saved === "full_access") {
+        return saved;
+      }
+    } catch {
+      return "workspace_write";
+    }
+    return "workspace_write";
+  });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [newConvOpen, setNewConvOpen] = useState(false);
   const [rewindConflict, setRewindConflict] = useState<{
@@ -662,6 +693,146 @@ export function App() {
     [handleNewConversationInProject, navigateView, runRpcActionOrThrow, snapshot.workspace],
   );
 
+  const handleRefreshHooks = useCallback(async () => {
+    try {
+      const list = await hooksList();
+      setHooks(list);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    void hooksList()
+      .then((list) => setHooks(list))
+      .catch(() => {});
+  }, []);
+
+  const handleSaveHook = useCallback(
+    async (hook: HookConfig) => {
+      try {
+        const next = await hooksSave(hook);
+        setHooks(next);
+        showToast(`Saved hook "${hook.name}"`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleImportHooks = useCallback(
+    async (incoming: HookConfig[]) => {
+      try {
+        const next = await hooksImport(incoming);
+        setHooks(next);
+        showToast(
+          `Imported ${incoming.length} hook${incoming.length === 1 ? "" : "s"}`,
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleToggleHook = useCallback(
+    async (id: string, enabled: boolean) => {
+      try {
+        const next = await hooksToggle(id, enabled);
+        setHooks(next);
+        const target = next.find((h) => h.id === id);
+        showToast(`${enabled ? "Enabled" : "Disabled"} hook "${target?.name ?? id}"`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleDeleteHook = useCallback(
+    async (id: string) => {
+      try {
+        const next = await hooksDelete(id);
+        setHooks(next);
+        showToast("Deleted hook");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleOpenSettingsCategory = useCallback(
+    (cat: SettingsCategory) => {
+      setSettingsCategory(cat);
+      setSettingsCategorySeq((n) => n + 1);
+      navigateView("settings");
+    },
+    [navigateView],
+  );
+
+  const handleRefreshSettingsCategory = useCallback(
+    async (cat: SettingsCategory) => {
+      if (cat === "hooks") {
+        await handleRefreshHooks();
+        showToast("Hooks refreshed");
+        return;
+      }
+      if (cat === "connectors") {
+        await Promise.all([
+          runRpcAction("connector/status", {}),
+          runRpcAction("mcp/list", { include_disabled: true }),
+        ]);
+        showToast("Connectors & MCP refreshed");
+        return;
+      }
+      if (cat === "plugins") {
+        await runRpcAction("plugin/registry_sync", {});
+        await refreshSnapshot();
+        showToast("Plugins refreshed");
+        return;
+      }
+      await refreshSnapshot();
+      showToast("Settings refreshed");
+    },
+    [handleRefreshHooks, refreshSnapshot, runRpcAction, showToast],
+  );
+
+  const handleAccessModeChange = useCallback(
+    async (mode: AccessMode) => {
+      setAccessMode(mode);
+      try {
+        localStorage.setItem("darkhorse.accessMode", mode);
+      } catch {
+        return;
+      }
+      const label =
+        mode === "full_access"
+          ? "Full access"
+          : mode === "read_only"
+            ? "Read-only"
+            : "Ask before edits";
+      await runRpcAction("policy/set_access_mode", { mode }, `Access control: ${label}`);
+    },
+    [runRpcAction],
+  );
+
+  useEffect(() => {
+    if (!snapshot.harness_connected) return;
+    if (snapshot.access_mode && snapshot.access_mode !== accessMode) {
+      void sendRpc("policy/set_access_mode", { mode: accessMode }).catch(() => {});
+    }
+  }, [accessMode, snapshot.access_mode, snapshot.harness_connected]);
+
+  const handleOpenFileDiff = useCallback((filePath: string) => {
+    setSelectedDiffFile(filePath);
+    setSelectedDiffFileSeq((n) => n + 1);
+    setBtwOpen(false);
+    setInspectorTab("diffs");
+    setInspectorOpen(true);
+  }, []);
+
   const handleSendPrompt = useCallback(
     async (threadId: string, prompt: string, model?: string) => {
       const resolvedModel =
@@ -671,13 +842,14 @@ export function App() {
       await runRpcAction("turn/start", {
         thread_id: threadId,
         input: prompt,
+        access_mode: accessMode,
         ...(resolvedModel ? { model: resolvedModel } : {}),
         ...(customCompact != null
           ? { compact_at_tokens: clampCompactTokens(resolvedModel, customCompact) }
           : {}),
       });
     },
-    [availableModels, compactAtTokensByThread, runRpcAction, selectedModel],
+    [accessMode, availableModels, compactAtTokensByThread, runRpcAction, selectedModel],
   );
 
   const handleModalSubmit = useCallback(
@@ -783,12 +955,14 @@ export function App() {
         thread_id: threadId,
         input: finalInput,
         model: effectiveModel,
+        access_mode: mode === "plan" ? "read_only" : accessMode,
         ...(customCompact != null
           ? { compact_at_tokens: clampCompactTokens(effectiveModel, customCompact) }
           : {}),
       });
     },
     [
+      accessMode,
       activeSession,
       activeThread?.active_model,
       activeThread?.summary.thread_id,
@@ -868,6 +1042,175 @@ export function App() {
       await runRpcAction("turn/cancel", { thread_id: threadId, turn_id: turnId }, "Turn stopped");
     },
     [runRpcAction],
+  );
+
+  const handleStartGoal = useCallback(
+    async (goal: string) => {
+      const trimmed = goal.trim();
+      if (!trimmed) return;
+      const effectiveModel = (
+        pendingModel ||
+        selectedModel ||
+        activeThread?.active_model ||
+        availableModels[0] ||
+        ""
+      ).trim();
+
+      let threadId: string | undefined = activeThread?.summary.thread_id;
+      if (!threadId) {
+        const autoTitle = `Goal: ${trimmed.split("\n")[0].slice(0, 38)}`;
+        const created = await runRpcAction("thread/create", {
+          title: autoTitle,
+          workspace_dir: activeWorkspacePath ?? undefined,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(activeSession?.session.id ? { session_id: activeSession.session.id } : {}),
+        });
+        void sendRpc("hierarchy/snapshot", {}).catch(() => {});
+        threadId = (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread
+          ?.thread_id;
+        if (!threadId) return;
+        setSelectedThreadId(threadId);
+      }
+
+      const customCompact =
+        compactAtTokensByThread[threadId] ?? compactAtTokensByThread.__default__ ?? null;
+      await runRpcAction(
+        "goal/start",
+        {
+          thread_id: threadId,
+          goal: trimmed,
+          access_mode: accessMode,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(customCompact != null
+            ? { compact_at_tokens: clampCompactTokens(effectiveModel, customCompact) }
+            : {}),
+        },
+        "Autonomous goal loop started",
+      );
+    },
+    [
+      accessMode,
+      activeSession?.session.id,
+      activeThread?.active_model,
+      activeThread?.summary.thread_id,
+      activeWorkspacePath,
+      availableModels,
+      compactAtTokensByThread,
+      pendingModel,
+      runRpcAction,
+      selectedModel,
+    ],
+  );
+
+  const handleStopGoal = useCallback(
+    async (threadId: string) => {
+      await runRpcAction("goal/stop", { thread_id: threadId }, "Goal loop stopped");
+    },
+    [runRpcAction],
+  );
+
+  const handleEnhancePrompt = useCallback(
+    async (draft: string, model?: string): Promise<string | null> => {
+      const effectiveModel = (
+        model ||
+        pendingModel ||
+        selectedModel ||
+        activeThread?.active_model ||
+        availableModels[0] ||
+        ""
+      ).trim();
+      const res = await runRpcAction(
+        "prompt/enhance",
+        {
+          prompt: draft,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+        },
+        "Prompt enhanced",
+      );
+      const enhanced = (res?.result as { enhanced_prompt?: string } | undefined)?.enhanced_prompt;
+      return enhanced?.trim() || null;
+    },
+    [activeThread?.active_model, availableModels, pendingModel, runRpcAction, selectedModel],
+  );
+
+  const mainBtwKey = activeThread?.summary.thread_id ?? "__default__";
+  const activeBtwThreadId = btwThreadByMain[mainBtwKey] ?? null;
+  const activeBtwThread = useMemo(
+    () =>
+      activeBtwThreadId
+        ? (snapshot.threads.find((t) => t.summary.thread_id === activeBtwThreadId) ?? null)
+        : null,
+    [activeBtwThreadId, snapshot.threads],
+  );
+
+  const handleSendBtwPrompt = useCallback(
+    async (prompt: string) => {
+      const effectiveModel = (
+        pendingModel ||
+        selectedModel ||
+        activeThread?.active_model ||
+        availableModels[0] ||
+        ""
+      ).trim();
+      let btwTid = btwThreadByMain[mainBtwKey];
+      if (!btwTid || !snapshot.threads.some((t) => t.summary.thread_id === btwTid)) {
+        const mainTitle = activeThread?.summary.title || "Main Chat";
+        const created = await runRpcAction("thread/create", {
+          title: `[btw] ${mainTitle}`,
+          workspace_dir: activeWorkspacePath ?? undefined,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(activeSession?.session.id ? { session_id: activeSession.session.id } : {}),
+        });
+        btwTid =
+          (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread?.thread_id ??
+          "";
+        if (!btwTid) return;
+        setBtwThreadByMain((prev) => ({ ...prev, [mainBtwKey]: btwTid }));
+      }
+      const contextPrefix = buildMainChatContextSnapshot(activeThread);
+      const wrappedInput = `${contextPrefix}\n\n${prompt}`;
+      await runRpcAction("turn/start", {
+        thread_id: btwTid,
+        input: wrappedInput,
+        access_mode: "read_only",
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+      });
+    },
+    [
+      activeSession?.session.id,
+      activeThread,
+      activeWorkspacePath,
+      availableModels,
+      btwThreadByMain,
+      mainBtwKey,
+      pendingModel,
+      runRpcAction,
+      selectedModel,
+      snapshot.threads,
+    ],
+  );
+
+  const handleOpenBtw = useCallback(
+    async (initialPrompt?: string) => {
+      setInspectorOpen(false);
+      setBtwOpen(true);
+      if (initialPrompt && initialPrompt.trim()) {
+        await handleSendBtwPrompt(initialPrompt.trim());
+      }
+    },
+    [handleSendBtwPrompt],
+  );
+
+  const handleSendBtwToMain = useCallback(
+    async (message: string) => {
+      if (!activeThread) {
+        showToast("No active main thread to send to", true);
+        return;
+      }
+      await handleSendPrompt(activeThread.summary.thread_id, message);
+      showToast("Sent note to main chat");
+    },
+    [activeThread, handleSendPrompt, showToast],
   );
 
   const handleDraftChange = useCallback((threadKey: string, text: string) => {
@@ -1364,6 +1707,9 @@ export function App() {
         onNewConversationInProject={(pid) => void handleNewConversationInProject(pid)}
         onNavigateView={navigateView}
         onSearchThreads={() => setPaletteOpen(true)}
+        onRefreshConnectors={() =>
+          runRpcAction("connector/status", {}, "Usage & connectors refreshed").then(() => {})
+        }
         entityMetaStore={entityMetaStore}
         onEntityMetaChange={setEntityMetaStore}
       />
@@ -1422,9 +1768,33 @@ export function App() {
             <button
               type="button"
               onClick={() => {
+                if (btwOpen) {
+                  setBtwOpen(false);
+                } else {
+                  setInspectorOpen(false);
+                  setBtwOpen(true);
+                }
+              }}
+              title="Toggle /btw Side Chat (watches main chat without interrupting it)"
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[13px] font-medium transition ${
+                btwOpen
+                  ? "border-indigo-400/45 bg-indigo-500/20 text-indigo-200"
+                  : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+              }`}
+            >
+              <MessageSquareDashed className="h-3.5 w-3.5" />
+              <span className="font-mono text-[12px]">/btw</span>
+              {activeBtwThread?.active_turn_id && (
+                <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-400" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
                 if (inspectorOpen && inspectorTab === "diffs") {
                   setInspectorOpen(false);
                 } else {
+                  setBtwOpen(false);
                   setInspectorTab("diffs");
                   setInspectorOpen(true);
                 }
@@ -1450,6 +1820,7 @@ export function App() {
                 if (inspectorOpen && inspectorTab === "session") {
                   setInspectorOpen(false);
                 } else {
+                  setBtwOpen(false);
                   setInspectorTab("session");
                   setInspectorOpen(true);
                 }
@@ -1591,12 +1962,14 @@ export function App() {
                 runRpcAction("connector/status", {}, "Connectors refreshed").then(() => {})
               }
               onOpenSettings={(section) => {
-                if (section === "memory") {
-                  navigateView("memory");
+                if (section === "hooks") {
+                  handleOpenSettingsCategory("hooks");
+                } else if (section === "memory") {
+                  handleOpenSettingsCategory("memory");
                 } else if (section === "connectors") {
-                  navigateView("connectors");
+                  handleOpenSettingsCategory("connectors");
                 } else if (section === "diffs") {
-                  navigateView("approvals");
+                  handleOpenSettingsCategory("diffs");
                 } else {
                   navigateView("settings");
                 }
@@ -1608,6 +1981,25 @@ export function App() {
               onLogoutConnector={async (provider) => {
                 await handleLogoutConnector(provider);
               }}
+              accessMode={accessMode}
+              onAccessModeChange={(nextMode) => void handleAccessModeChange(nextMode)}
+              diffRefreshSignal={snapshot.diffs.length}
+              onOpenFileDiff={handleOpenFileDiff}
+              onDiffCountChange={setLiveDiffCount}
+              onOpenBtw={handleOpenBtw}
+              onStartGoal={handleStartGoal}
+              onStopGoal={handleStopGoal}
+              onEnhancePrompt={handleEnhancePrompt}
+              hooks={hooks}
+              onToggleHook={handleToggleHook}
+              onRefreshHooks={handleRefreshHooks}
+              mcpServers={snapshot.mcp_servers}
+              onToggleMcp={handleToggleMcp}
+              onRefreshMcp={() =>
+                runRpcAction("mcp/list", { include_disabled: true }, "MCP servers refreshed").then(
+                  () => {},
+                )
+              }
               swarmPanel={
                 <SwarmBoardView snapshot={snapshot} activeSession={activeSession} onRunSwarm={(objective) => handleRunSwarm(objective, activeSession?.session.id ?? null)} />
               }
@@ -1668,8 +2060,11 @@ export function App() {
             <SettingsView
               settings={appSettings}
               availableModels={availableModels}
+              initialCategory={settingsCategory}
+              initialCategorySeq={settingsCategorySeq}
               onUpdateSetting={handleUpdateSetting}
               onResetSettings={handleResetSettings}
+              onRefreshCategory={handleRefreshSettingsCategory}
               appearancePrefs={appearancePrefs}
               onAppearanceChange={handleAppearanceChange}
               onNotify={showToast}
@@ -1692,6 +2087,18 @@ export function App() {
                     onAddMcp={handleAddMcp}
                     onRemoveMcp={handleRemoveMcp}
                     onToggleMcp={handleToggleMcp}
+                  />
+                ),
+                hooks: (
+                  <HooksSettingsPanel
+                    hooks={hooks}
+                    workspacePath={activeWorkspacePath}
+                    onRefreshHooks={handleRefreshHooks}
+                    onSaveHook={handleSaveHook}
+                    onImportHooks={handleImportHooks}
+                    onToggleHook={handleToggleHook}
+                    onDeleteHook={handleDeleteHook}
+                    onNotify={showToast}
                   />
                 ),
                 memory: (
@@ -1771,10 +2178,32 @@ export function App() {
         activeSession={activeSession}
         workspacePath={activeWorkspacePath}
         diffCount={liveDiffCount}
+        selectedDiffFile={selectedDiffFile}
+        selectedDiffFileSeq={selectedDiffFileSeq}
         onChangeTab={setInspectorTab}
         onDiffCountChange={setLiveDiffCount}
         onNotify={showToast}
         onClose={() => setInspectorOpen(false)}
+      />
+
+      <BtwSideChatDrawer
+        open={btwOpen}
+        mainThread={activeThread}
+        btwThread={activeBtwThread}
+        activeModel={
+          (
+            pendingModel ||
+            selectedModel ||
+            activeThread?.active_model ||
+            availableModels[0] ||
+            ""
+          ).trim()
+        }
+        hasRealModels={availableModels.length > 0}
+        onSendBtwPrompt={handleSendBtwPrompt}
+        onCancelBtwTurn={handleCancelTurn}
+        onSendToMainChat={handleSendBtwToMain}
+        onClose={() => setBtwOpen(false)}
       />
 
       {rewindConflict && (
@@ -1861,6 +2290,7 @@ export function App() {
           setSelectedSessionId(sid);
         }}
         onCreateThread={handleOpenNewConversationModal}
+        onOpenBtw={(prompt) => void handleOpenBtw(prompt)}
         onRefresh={() => void refreshSnapshot()}
       />
 

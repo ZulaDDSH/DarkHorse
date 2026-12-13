@@ -491,6 +491,19 @@ pub async fn git_revert_file(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub async fn workspace_list_files(
+    workspace: Option<String>,
+    query: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<Vec<String>, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
+    tokio::task::spawn_blocking(move || crate::git::list_workspace_files(&root, query.as_deref()))
+        .await
+        .map_err(|err| format!("workspace file listing failed: {err}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn memory_list(
     scope: Option<MemoryScope>,
     project_id: Option<ProjectId>,
@@ -600,6 +613,76 @@ pub async fn read_external_chat(
     })
     .await
     .map_err(|err| format!("chat read failed: {err}"))?
+}
+
+#[tauri::command]
+pub async fn hooks_list() -> Result<Vec<crate::hooks::HookConfig>, String> {
+    tokio::task::spawn_blocking(crate::hooks::list_hooks)
+        .await
+        .map_err(|err| format!("hooks list failed: {err}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hooks_discover(
+    workspace: Option<String>,
+) -> Result<Vec<crate::hooks::HookConfig>, String> {
+    tokio::task::spawn_blocking(move || {
+        let ws_path = workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        crate::hooks::discover_machine_hooks(ws_path.as_deref())
+    })
+    .await
+    .map_err(|err| format!("hooks discovery failed: {err}"))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hooks_save(
+    hook: crate::hooks::HookConfig,
+) -> Result<Vec<crate::hooks::HookConfig>, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = crate::hooks::default_hooks_store_path();
+        crate::hooks::upsert_hook_at(&path, hook)
+    })
+    .await
+    .map_err(|err| format!("hooks save failed: {err}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hooks_import(
+    hooks: Vec<crate::hooks::HookConfig>,
+) -> Result<Vec<crate::hooks::HookConfig>, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = crate::hooks::default_hooks_store_path();
+        crate::hooks::import_hooks_at(&path, hooks)
+    })
+    .await
+    .map_err(|err| format!("hooks import failed: {err}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hooks_toggle(
+    id: String,
+    enabled: bool,
+) -> Result<Vec<crate::hooks::HookConfig>, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = crate::hooks::default_hooks_store_path();
+        crate::hooks::toggle_hook_at(&path, &id, enabled)
+    })
+    .await
+    .map_err(|err| format!("hooks toggle failed: {err}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hooks_delete(id: String) -> Result<Vec<crate::hooks::HookConfig>, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = crate::hooks::default_hooks_store_path();
+        crate::hooks::delete_hook_at(&path, &id)
+    })
+    .await
+    .map_err(|err| format!("hooks delete failed: {err}"))?
 }
 
 pub fn spawn_event_forwarder<F>(bridge: DesktopApp, emit_snapshot: F) -> JoinHandle<()>

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::approval::ApprovalDecision;
+use crate::approval::{AccessMode, ApprovalDecision};
 use crate::connectors::{AuthMode, ConnectorStatus, McpServerConfig, ProviderKind};
 use crate::hierarchy::{Project, Session, SessionStatus, TaskDag, ThreadInfo};
 use crate::ids::{ApprovalId, ProjectId, SessionId, SubAgentId, ThreadId, TurnId};
@@ -14,7 +14,11 @@ pub mod names {
     pub const THREAD_RESUME: &str = "thread/resume";
     pub const TURN_START: &str = "turn/start";
     pub const TURN_CANCEL: &str = "turn/cancel";
+    pub const GOAL_START: &str = "goal/start";
+    pub const GOAL_STOP: &str = "goal/stop";
+    pub const PROMPT_ENHANCE: &str = "prompt/enhance";
     pub const APPROVAL_RESPOND: &str = "approval/respond";
+    pub const POLICY_SET_ACCESS_MODE: &str = "policy/set_access_mode";
     pub const CONNECTOR_STATUS: &str = "connector/status";
     pub const CONNECTOR_CONFIGURE: &str = "connector/configure";
     pub const CONNECTOR_LOGOUT: &str = "connector/logout";
@@ -116,6 +120,8 @@ pub struct TurnStartParams {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_at_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AccessMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +150,16 @@ pub struct ApprovalRespondParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRespondResult {
     pub accepted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicySetAccessModeParams {
+    pub mode: AccessMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicySetAccessModeResult {
+    pub mode: AccessMode,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -651,4 +667,47 @@ pub struct ThreadImportMessagesParams {
 pub struct ThreadImportMessagesResult {
     pub thread_id: ThreadId,
     pub imported_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalStartParams {
+    pub thread_id: ThreadId,
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_at_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AccessMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_iterations: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalStartResult {
+    pub goal_id: String,
+    pub thread_id: ThreadId,
+    pub max_iterations: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalStopParams {
+    pub thread_id: ThreadId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalStopResult {
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptEnhanceParams {
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptEnhanceResult {
+    pub enhanced_prompt: String,
 }
