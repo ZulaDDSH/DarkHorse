@@ -5,6 +5,7 @@ use std::os::windows::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+#[allow(unused_mut)]
 fn git_command() -> Command {
     let mut cmd = Command::new("git");
     #[cfg(windows)]

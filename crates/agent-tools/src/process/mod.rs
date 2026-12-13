@@ -31,10 +31,10 @@ pub fn kill_process_tree(pid: u32) {
 
 #[cfg(not(windows))]
 pub fn kill_process_tree(pid: u32) {
-    let pgid = format!("-{pid}");
+    let group_target = format!("-{pid}");
     let pid_str = pid.to_string();
     let _ = Command::new("kill")
-        .args(["-TERM", &pgid])
+        .args(["-TERM", &group_target])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -47,7 +47,7 @@ pub fn kill_process_tree(pid: u32) {
         .status();
     std::thread::sleep(std::time::Duration::from_millis(120));
     let _ = Command::new("kill")
-        .args(["-KILL", &pgid])
+        .args(["-KILL", &group_target])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
