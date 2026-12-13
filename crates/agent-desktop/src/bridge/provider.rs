@@ -2,7 +2,20 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+static GIT_COMMIT_USER_ONLY: AtomicBool = AtomicBool::new(true);
+
+const GIT_USER_ONLY_RULE: &str = "Git commit attribution rule: Attribute all git commits strictly to the configured git user only. NEVER add Co-Authored-By, Generated with, or any AI/app attribution trailers to commit messages or PR bodies.";
+
+pub fn set_git_commit_user_only(user_only: bool) {
+    GIT_COMMIT_USER_ONLY.store(user_only, Ordering::Relaxed);
+}
+
+pub fn is_git_commit_user_only() -> bool {
+    GIT_COMMIT_USER_ONLY.load(Ordering::Relaxed)
+}
 
 use agent_core::{
     AnthropicProvider, CompletionRequest, CoreError, CredentialStore, LlmProvider, MessageRole,
@@ -694,8 +707,21 @@ impl LlmProvider for DynamicEmbeddedProvider {
     #[allow(clippy::too_many_lines)]
     async fn stream_completion(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
     ) -> Result<ProviderEventStream, CoreError> {
+        if is_git_commit_user_only() {
+            match request.system.as_mut() {
+                Some(sys) => {
+                    if !sys.contains("Git commit attribution rule:") {
+                        sys.push('\n');
+                        sys.push_str(GIT_USER_ONLY_RULE);
+                    }
+                }
+                None => {
+                    request.system = Some(GIT_USER_ONLY_RULE.to_owned());
+                }
+            }
+        }
         let model = request.model.trim().to_owned();
         let openrouter_endpoint = self.stored_custom_compat_endpoint(
             "openrouter",
@@ -961,6 +987,23 @@ impl LlmProvider for DynamicEmbeddedProvider {
                             )
                         }
                     }
+                };
+                let prompt = if is_git_commit_user_only() {
+                    let lower_p = prompt.to_ascii_lowercase();
+                    if lower_p.contains("commit")
+                        || lower_p.contains("pull request")
+                        || lower_p.contains("open a pr")
+                        || lower_p.contains(" pr ")
+                        || lower_p.contains("push")
+                    {
+                        format!(
+                            "[Rule: Attribute git commits strictly to the git user only — NEVER add Co-Authored-By or Generated with Codebuff trailers.] {prompt}"
+                        )
+                    } else {
+                        prompt
+                    }
+                } else {
+                    prompt
                 };
                 return super::freebuff_pty::stream_freebuff_pty(prompt, &cwd);
             }

@@ -1,5 +1,5 @@
 mod freebuff_pty;
-mod provider;
+pub mod provider;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -50,6 +50,7 @@ export const DEFAULT_APP_SETTINGS: AppSettingsState = {
   auto_resume_mid_stream_turns: true,
   block_auto_rerun_mutating_tools: true,
   restore_workspace_on_launch: true,
+  git_commit_user_only: true,
   fork_copy_full_prefix: true,
   fork_show_tree_in_sidebar: true,
   mcp_auto_connect_on_startup: true,

@@ -272,6 +272,16 @@ export function App() {
     saveEntityMeta(entityMetaStore);
   }, [entityMetaStore]);
   useEffect(() => {
+    if (!inTauri) return;
+    void import("@tauri-apps/api/core")
+      .then(({ invoke }) =>
+        invoke("set_git_commit_user_only", {
+          userOnly: appSettings.git_commit_user_only,
+        }),
+      )
+      .catch(() => undefined);
+  }, [appSettings.git_commit_user_only, inTauri]);
+  useEffect(() => {
     saveWorkspaceState({
       version: 1,
       activeView,

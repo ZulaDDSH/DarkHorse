@@ -99,6 +99,7 @@ fn main() -> anyhow::Result<()> {
             commands::git_revert_file,
             commands::workspace_list_files,
             commands::inspect_repo_agents_dir,
+            commands::set_git_commit_user_only,
             commands::browser_open_tab,
             commands::browser_close_tab,
             commands::browser_focus_tab,

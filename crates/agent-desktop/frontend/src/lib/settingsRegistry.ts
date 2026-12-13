@@ -185,6 +185,18 @@ export const SETTINGS_REGISTRY: SettingSchemaItem[] = [
     },
   },
   {
+    id: "git-commit-user-only",
+    section: "Recovery & Workspace",
+    title: "Commit as User Only (No AI Co-Author)",
+    description:
+      "Always attribute git commits and PRs strictly to your git user — never append Co-Authored-By or Generated-with AI trailers.",
+    keywords: ["git", "commit", "author", "co-authored-by", "attribution", "user", "vibe", "pr"],
+    control: {
+      type: "toggle",
+      key: "git_commit_user_only",
+    },
+  },
+  {
     id: "mcp-auto-connect",
     section: "Connectors & MCP",
     title: "Auto-Connect Enabled MCP Servers",

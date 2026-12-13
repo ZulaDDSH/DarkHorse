@@ -861,6 +861,11 @@ pub async fn memory_voice_ingest(
     forward_typed_rpc(&state, names::MEMORY_VOICE_INGEST, &params).await
 }
 
+#[tauri::command]
+pub fn set_git_commit_user_only(user_only: bool) {
+    crate::bridge::provider::set_git_commit_user_only(user_only);
+}
+
 pub fn spawn_event_forwarder<F>(bridge: DesktopApp, emit_snapshot: F) -> JoinHandle<()>
 where
     F: Fn(StudioSnapshot) + Send + 'static,

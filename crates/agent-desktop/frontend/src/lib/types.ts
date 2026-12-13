@@ -36,6 +36,7 @@ export interface AppSettingsState {
   auto_resume_mid_stream_turns: boolean;
   block_auto_rerun_mutating_tools: boolean;
   restore_workspace_on_launch: boolean;
+  git_commit_user_only: boolean;
   fork_copy_full_prefix: boolean;
   fork_show_tree_in_sidebar: boolean;
   mcp_auto_connect_on_startup: boolean;
