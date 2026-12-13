@@ -6,19 +6,20 @@ use agent_protocol::{
     ConnectorConfigureResult, ConnectorLogoutParams, ConnectorLogoutResult,
     ConnectorOAuthStartParams, ConnectorStatusParams, ConnectorStatusResult,
     ConnectorSwitchAccountParams, ConnectorSwitchAccountResult, ConnectorUpdateCliParams,
-    ControlStatusParams, HierarchySnapshotParams, JsonRpcError, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, McpAddParams, McpAddResult, McpListParams, McpListResult,
-    McpRemoveParams, McpRemoveResult, McpToggleParams, McpToggleResult, MemoryDeleteParams,
-    MemoryListParams, MemoryPinParams, MemorySaveParams, MemorySearchParams, PluginInstallParams,
-    PluginInstallResult, PluginListAvailableParams, PluginListAvailableResult,
-    PluginListInstalledParams, PluginListInstalledResult, PluginRegistrySyncParams,
-    PluginSetEnabledParams, PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
-    ProjectCreateParams, ProjectCreateResult, ProjectListParams, ProjectListResult, RpcMessage,
-    SessionCreateParams, SessionCreateResult, SessionListParams, SessionListResult, StdioCodec,
-    ThreadCompactParams, ThreadCreateParams, ThreadCreateResult, ThreadForkParams,
-    ThreadInfoParams, ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams,
-    ThreadResumeResult, ThreadRewindParams, ThreadSetModelParams, TurnCancelParams,
-    TurnCancelResult, TurnId, TurnStartParams, TurnStartResult,
+    ControlPlanParams, ControlRunParams, ControlStatusParams, HierarchySnapshotParams,
+    JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpAddParams, McpAddResult,
+    McpListParams, McpListResult, McpRemoveParams, McpRemoveResult, McpToggleParams,
+    McpToggleResult, MemoryDeleteParams, MemoryListParams, MemoryPinParams, MemorySaveParams,
+    MemorySearchParams, PluginInstallParams, PluginInstallResult, PluginListAvailableParams,
+    PluginListAvailableResult, PluginListInstalledParams, PluginListInstalledResult,
+    PluginRegistrySyncParams, PluginSetEnabledParams, PluginSetEnabledResult,
+    PluginUninstallParams, PluginUninstallResult, ProjectCreateParams, ProjectCreateResult,
+    ProjectListParams, ProjectListResult, RpcMessage, SessionCreateParams, SessionCreateResult,
+    SessionListParams, SessionListResult, StdioCodec, ThreadCompactParams, ThreadCreateParams,
+    ThreadCreateResult, ThreadForkParams, ThreadImportMessagesParams, ThreadInfoParams,
+    ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult,
+    ThreadRewindParams, ThreadSetModelParams, TurnCancelParams, TurnCancelResult, TurnId,
+    TurnStartParams, TurnStartResult,
 };
 use agent_protocol::{error_codes, methods::names};
 use axum::extract::State;
@@ -120,6 +121,18 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::THREAD_IMPORT_MESSAGES => {
+            match parse_params::<ThreadImportMessagesParams>(params_val) {
+                Ok(params) => match runtime.import_thread_messages(params) {
+                    Ok(result) => ok_response(id, &result),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
         names::THREAD_SET_MODEL => match parse_params::<ThreadSetModelParams>(params_val) {
             Ok(params) => match runtime.set_thread_model(params) {
                 Ok(result) => ok_response(id, &result),
@@ -311,6 +324,32 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                     Err(err) => JsonRpcResponse::err(
                         Some(id),
                         JsonRpcError::internal_error(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            },
+        },
+        names::CONTROL_PLAN => match runtime.hierarchy() {
+            None => hierarchy_unavailable(id),
+            Some(service) => match parse_params::<ControlPlanParams>(params_val) {
+                Ok(params) => match service.plan_session(params) {
+                    Ok(planned) => ok_response(id, &planned),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            },
+        },
+        names::CONTROL_RUN => match runtime.hierarchy() {
+            None => hierarchy_unavailable(id),
+            Some(service) => match parse_params::<ControlRunParams>(params_val) {
+                Ok(params) => match service.run_session(params) {
+                    Ok(ran) => ok_response(id, &ran),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
                     ),
                 },
                 Err(err) => JsonRpcResponse::err(Some(id), err),

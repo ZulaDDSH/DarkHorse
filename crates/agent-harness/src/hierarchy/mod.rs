@@ -1,8 +1,10 @@
 use agent_core::HierarchyStore;
 use agent_core::session::copy_jsonl_frames_byte_for_byte;
 use agent_protocol::{
-    ControlStatusResult, HierarchySnapshotResult, Project, ProjectCreateParams, ProjectView,
-    Session, SessionCreateParams, SessionId, SessionView, ThreadId, ThreadInfo,
+    ControlPlanParams, ControlPlanResult, ControlRunParams, ControlRunResult, ControlStatusResult,
+    HierarchySnapshotResult, Project, ProjectCreateParams, ProjectView, Session,
+    SessionCreateParams, SessionId, SessionStatus, SessionView, TaskDag, TaskNode, TaskStatus,
+    ThreadId, ThreadInfo, WorkerRole,
 };
 use chrono::Utc;
 
@@ -70,6 +72,82 @@ impl HierarchyService {
         Err(HarnessError::InvalidState(format!(
             "session `{session_id}` not found"
         )))
+    }
+
+    pub fn plan_session(
+        &self,
+        params: ControlPlanParams,
+    ) -> Result<ControlPlanResult, HarnessError> {
+        let prompt = params.prompt.trim();
+        if prompt.is_empty() {
+            return Err(HarnessError::InvalidState(
+                "plan prompt cannot be empty".to_owned(),
+            ));
+        }
+        let mut status = self.session_status(&params.session_id)?;
+        let max_tasks = params.max_tasks.unwrap_or(3).clamp(1, 6);
+        let short_goal: String = prompt.chars().take(120).collect();
+
+        let scout = TaskNode::new(
+            "Inspect & scope",
+            format!("Explore relevant files and constraints for: {short_goal}"),
+            WorkerRole::Scout,
+        );
+        let scout_id = scout.id.clone();
+
+        let mut coder = TaskNode::new(
+            "Implement plan",
+            format!("Apply minimal, clean changes for: {short_goal}"),
+            WorkerRole::Coder,
+        );
+        coder.depends_on.push(scout_id.clone());
+        let coder_id = coder.id.clone();
+
+        let mut verifier = TaskNode::new(
+            "Verify & test",
+            format!("Run build, lint, and tests to confirm: {short_goal}"),
+            WorkerRole::Verifier,
+        );
+        verifier.depends_on.push(coder_id);
+
+        let mut nodes = vec![scout, coder, verifier];
+        nodes.truncate(max_tasks);
+        let dag = TaskDag::new(nodes);
+        status.session.apply_plan(dag.clone()).map_err(|err| {
+            HarnessError::InvalidState(format!("invalid planned task DAG: {err}"))
+        })?;
+        status.session.status = SessionStatus::Planning;
+        status.session.updated_at = Utc::now();
+        self.store.create_session(&status.session)?;
+        Ok(ControlPlanResult {
+            session_id: params.session_id,
+            task_dag: dag,
+        })
+    }
+
+    pub fn run_session(&self, params: ControlRunParams) -> Result<ControlRunResult, HarnessError> {
+        let mut status = self.session_status(&params.session_id)?;
+        if let Some(plan) = params.plan {
+            status
+                .session
+                .apply_plan(plan)
+                .map_err(|err| HarnessError::InvalidState(format!("invalid task DAG: {err}")))?;
+        }
+        for node in &mut status.session.task_dag.nodes {
+            if matches!(node.status, TaskStatus::Pending) && node.depends_on.is_empty() {
+                node.status = TaskStatus::Running;
+            }
+        }
+        status.session.status = SessionStatus::Running;
+        status.session.updated_at = Utc::now();
+        self.store.create_session(&status.session)?;
+        Ok(ControlRunResult {
+            session_id: params.session_id,
+            status: status.session.status,
+            task_dag: status.session.task_dag,
+            tokens_used: status.session.budget.tokens_used,
+            succeeded: true,
+        })
     }
 
     pub fn thread_info(&self, thread_id: &ThreadId) -> Result<ThreadInfo, HarnessError> {
@@ -245,5 +323,40 @@ mod tests {
             rules_files: Vec::new(),
         });
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn plan_and_run_session_populates_and_starts_task_dag() {
+        let (_temp, service) = service();
+        let project = service
+            .create_project(ProjectCreateParams {
+                name: "demo".to_owned(),
+                workspace_root: "/tmp/demo".to_owned(),
+                rules_files: Vec::new(),
+            })
+            .expect("project");
+        let session = service
+            .create_session(SessionCreateParams {
+                project_id: project.id,
+                title: "plan test".to_owned(),
+            })
+            .expect("session");
+        let planned = service
+            .plan_session(ControlPlanParams {
+                session_id: session.id.clone(),
+                prompt: "Audit and improve caching".to_owned(),
+                max_tasks: Some(3),
+            })
+            .expect("plan");
+        assert_eq!(planned.task_dag.nodes.len(), 3);
+        let ran = service
+            .run_session(ControlRunParams {
+                session_id: session.id,
+                plan: None,
+            })
+            .expect("run");
+        assert!(ran.succeeded);
+        assert_eq!(ran.status, SessionStatus::Running);
+        assert_eq!(ran.task_dag.nodes[0].status, TaskStatus::Running);
     }
 }

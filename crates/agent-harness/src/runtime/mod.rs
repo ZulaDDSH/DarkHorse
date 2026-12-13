@@ -310,6 +310,59 @@ impl HarnessRuntime {
         })
     }
 
+    pub fn import_thread_messages(
+        &self,
+        params: agent_protocol::ThreadImportMessagesParams,
+    ) -> Result<agent_protocol::ThreadImportMessagesResult, HarnessError> {
+        let _ = self.sessions.load(&params.thread_id)?;
+        let mut imported_count = 0usize;
+        let turn_id = TurnId::new_v4();
+        for msg in params.messages.into_iter().take(400) {
+            let text = msg.content.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let role = msg.role.trim().to_ascii_lowercase();
+            let item_id = ItemId::new_v4();
+            let now = Utc::now();
+            if role == "user" {
+                let chat_msg = ChatMessage::user(text.to_owned());
+                self.sessions
+                    .append(&params.thread_id, &SessionRecord::Message(chat_msg))?;
+                let _ = self.event_tx.send(HarnessEvent::UserMessage {
+                    thread_id: params.thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item_id,
+                    text: text.to_owned(),
+                    timestamp: now,
+                });
+                imported_count += 1;
+            } else if role == "assistant" || role == "model" {
+                let chat_msg = ChatMessage::assistant(text.to_owned());
+                self.sessions
+                    .append(&params.thread_id, &SessionRecord::Message(chat_msg))?;
+                let _ = self.event_tx.send(HarnessEvent::TextDelta {
+                    thread_id: params.thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item_id,
+                    delta: text.to_owned(),
+                });
+                imported_count += 1;
+            }
+        }
+        if imported_count > 0 {
+            let _ = self.event_tx.send(HarnessEvent::TurnCompleted {
+                thread_id: params.thread_id.clone(),
+                turn_id,
+                completed_at: Utc::now(),
+            });
+        }
+        Ok(agent_protocol::ThreadImportMessagesResult {
+            thread_id: params.thread_id,
+            imported_count,
+        })
+    }
+
     pub fn cancel_turn(&self, turn_id: &TurnId) -> bool {
         let sender = self
             .active_turns

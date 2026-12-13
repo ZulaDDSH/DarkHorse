@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  Archive,
   Brain,
   Boxes,
   FileDiff,
@@ -30,6 +31,7 @@ export interface SettingsSections {
   diffs?: ReactNode;
   approvals?: ReactNode;
   browser?: ReactNode;
+  archive?: ReactNode;
 }
 
 interface SettingsViewProps {
@@ -54,6 +56,7 @@ type SettingsCategory =
   | "plugins"
   | "diffs"
   | "browser"
+  | "archive"
   | "logs";
 
 const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
@@ -64,6 +67,7 @@ const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
   { id: "plugins", label: "Plugins", icon: <Boxes className="h-4 w-4" /> },
   { id: "diffs", label: "Diffs & Approvals", icon: <FileDiff className="h-4 w-4" /> },
   { id: "browser", label: "Browser", icon: <Globe className="h-4 w-4" /> },
+  { id: "archive", label: "Archive & Import", icon: <Archive className="h-4 w-4" /> },
   { id: "logs", label: "Logs", icon: <ScrollText className="h-4 w-4" /> },
 ];
 
@@ -436,6 +440,10 @@ export function SettingsView({
         ) : category === "browser" ? (
           <div className="min-h-0 w-full flex-1 overflow-hidden">
             {sections?.browser ?? <EmptyCategory label="Browser" />}
+          </div>
+        ) : category === "archive" ? (
+          <div className="min-h-0 w-full flex-1 overflow-hidden">
+            {sections?.archive ?? <EmptyCategory label="Archive & Import" />}
           </div>
         ) : category === "logs" ? (
           <div className="min-h-0 w-full flex-1 overflow-hidden">

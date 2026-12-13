@@ -38,6 +38,7 @@ pub mod names {
     pub const THREAD_FORK: &str = "thread/fork";
     pub const THREAD_REWIND: &str = "thread/rewind";
     pub const THREAD_COMPACT: &str = "thread/compact";
+    pub const THREAD_IMPORT_MESSAGES: &str = "thread/import_messages";
     pub const THREAD_SET_MODEL: &str = "thread/set_model";
     pub const HIERARCHY_SNAPSHOT: &str = "hierarchy/snapshot";
     pub const MEMORY_LIST: &str = "memory/list";
@@ -632,4 +633,22 @@ pub struct ThreadCompactResult {
     pub after_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadImportMessagesParams {
+    pub thread_id: ThreadId,
+    pub messages: Vec<ImportedChatMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadImportMessagesResult {
+    pub thread_id: ThreadId,
+    pub imported_count: usize,
 }

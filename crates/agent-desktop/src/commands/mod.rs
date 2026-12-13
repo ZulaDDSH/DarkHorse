@@ -582,6 +582,26 @@ pub async fn memory_pin(
     forward_typed_rpc(&state, names::MEMORY_PIN, &params).await
 }
 
+#[tauri::command]
+pub async fn discover_external_chats() -> Result<Vec<crate::importer::ExternalChatSummary>, String>
+{
+    tokio::task::spawn_blocking(crate::importer::discover_external_chats)
+        .await
+        .map_err(|err| format!("chat discovery failed: {err}"))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn read_external_chat(
+    source: String,
+    id_or_path: String,
+) -> Result<Vec<crate::importer::ExternalChatMessage>, String> {
+    tokio::task::spawn_blocking(move || {
+        crate::importer::read_external_chat_messages(&source, &id_or_path)
+    })
+    .await
+    .map_err(|err| format!("chat read failed: {err}"))?
+}
+
 pub fn spawn_event_forwarder<F>(bridge: DesktopApp, emit_snapshot: F) -> JoinHandle<()>
 where
     F: Fn(StudioSnapshot) + Send + 'static,

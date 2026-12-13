@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  Archive,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -369,7 +370,19 @@ export function Sidebar({
     return null;
   }
 
-  const projects = deduplicateProjects(snapshot.hierarchy?.projects ?? []);
+  const projects = deduplicateProjects(snapshot.hierarchy?.projects ?? []).filter(
+    (pv) => !metaStore.projects[pv.project.id]?.archived,
+  );
+  const archiveEntity = (kind: EntityMetaKind, id: string) => {
+    const existing =
+      kind === "project" ? metaStore.projects[id] : metaStore.threads[id];
+    const next = setEntityMeta(kind, id, {
+      ...existing,
+      archived: true,
+      archivedAt: new Date().toISOString(),
+    });
+    applyMetaStore(next);
+  };
   const isProjectOpen = (id: string) => expandedProjects[id] ?? true;
 
   const normalizePath = (p?: string | null) =>
@@ -532,7 +545,7 @@ export function Sidebar({
                   sv.threads.map((th) => ({ thread: th, sessionId: sv.session.id })),
                 ),
                 ...(extraThreadsByProject.get(pv.project.id) ?? []),
-              ];
+              ].filter((entry) => !metaStore.threads[entry.thread.id]?.archived);
               const projSelected = selectedProjectId === pv.project.id;
 
               return (
@@ -609,6 +622,15 @@ export function Sidebar({
                     >
                       <MessageSquare className="h-3 w-3" />
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => archiveEntity("project", pv.project.id)}
+                      title={`Archive project ${displayName}`}
+                      aria-label={`Archive project ${displayName}`}
+                      className="rounded p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-amber-300 focus:opacity-100 group-hover:opacity-100"
+                    >
+                      <Archive className="h-3.5 w-3.5" />
+                    </button>
                   </div>
 
                   {open && projThreads.length > 0 && (
@@ -678,6 +700,15 @@ export function Sidebar({
                             >
                               <Pencil className="h-3.5 w-3.5" />
                             </button>
+                            <button
+                              type="button"
+                              onClick={() => archiveEntity("thread", thread.id)}
+                              title={`Archive thread ${label}`}
+                              aria-label={`Archive thread ${label}`}
+                              className="shrink-0 rounded p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-amber-300 focus:opacity-100 group-hover:opacity-100"
+                            >
+                              <Archive className="h-3.5 w-3.5" />
+                            </button>
                             {customizeTarget?.kind === "thread" && customizeTarget.id === thread.id && (
                               <EntityMetaPopover
                                 target={{ kind: "thread", id: thread.id, fallbackName: label }}
@@ -706,7 +737,7 @@ export function Sidebar({
             <div className="px-2.5 py-1.5 text-[13px] text-[#687080]">No standalone threads</div>
           ) : (
             flattenThreadTree(
-              standaloneThreads,
+              standaloneThreads.filter((t) => !metaStore.threads[t.summary.thread_id]?.archived),
               (t) => t.summary.thread_id,
               (t) => t.summary.parent_thread_id,
               showForkTree,
@@ -761,6 +792,15 @@ export function Sidebar({
                     className={`shrink-0 rounded p-1 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2] ${thCustomizing ? "opacity-100" : "opacity-0 focus:opacity-100 group-hover:opacity-100"}`}
                   >
                     <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => archiveEntity("thread", id)}
+                    title={`Archive thread ${thDisplayName}`}
+                    aria-label={`Archive thread ${thDisplayName}`}
+                    className="shrink-0 rounded p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-amber-300 focus:opacity-100 group-hover:opacity-100"
+                  >
+                    <Archive className="h-3.5 w-3.5" />
                   </button>
                   {thCustomizing && (
                     <EntityMetaPopover

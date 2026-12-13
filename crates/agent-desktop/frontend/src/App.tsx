@@ -22,7 +22,9 @@ import {
   X,
 } from "lucide-react";
 import { ApprovalModal } from "./components/ApprovalModal";
+import { ArchiveSettingsPanel } from "./components/ArchiveSettingsPanel";
 import { clampCompactTokens } from "./lib/modelLimits";
+import type { ExternalChatMessage } from "./lib/tauri";
 import { CommandPalette } from "./components/CommandPalette";
 import type { ComposerMode } from "./components/ComposerCard";
 import { InspectorDrawer, type InspectorTab } from "./components/InspectorDrawer";
@@ -738,23 +740,21 @@ export function App() {
       const effectiveModel =
         (pendingModel || selectedModel || activeThread?.active_model || availableModels[0] || "").trim();
       if (mode === "plan" || mode === "auto") {
-        if (!activeSession) {
-          showToast("Open or select a project workspace first", true);
-          return;
-        }
-        await runRpcAction(
-          "control/plan",
-          { session_id: activeSession.session.id, prompt },
-          mode === "plan" ? "Plan created" : undefined,
-        );
-        if (mode === "auto") {
+        if (activeSession) {
           await runRpcAction(
-            "control/run",
-            { session_id: activeSession.session.id },
-            "Execution started",
+            "control/plan",
+            { session_id: activeSession.session.id, prompt },
+            mode === "plan" ? "Task DAG planned" : undefined,
           );
+          if (mode === "auto") {
+            await runRpcAction(
+              "control/run",
+              { session_id: activeSession.session.id },
+              "Execution started",
+            );
+          }
+          void sendRpc("hierarchy/snapshot", {}).catch(() => {});
         }
-        return;
       }
 
       let threadId: string | undefined = activeThread?.summary.thread_id;
@@ -775,9 +775,13 @@ export function App() {
 
       const customCompact =
         compactAtTokensByThread[threadId] ?? compactAtTokensByThread.__default__ ?? null;
+      const finalInput =
+        mode === "plan"
+          ? `[PLAN MODE — READ-ONLY]\nAnalyze the request below and produce a clear, numbered step-by-step implementation plan listing exact files to inspect or change, key risks, and verification steps. Do not modify files or run destructive commands yet.\n\nRequest:\n${prompt}`
+          : prompt;
       await runRpcAction("turn/start", {
         thread_id: threadId,
-        input: prompt,
+        input: finalInput,
         model: effectiveModel,
         ...(customCompact != null
           ? { compact_at_tokens: clampCompactTokens(effectiveModel, customCompact) }
@@ -794,8 +798,69 @@ export function App() {
       pendingModel,
       runRpcAction,
       selectedModel,
-      showToast,
     ],
+  );
+
+  const handleImportExternalChat = useCallback(
+    async (params: {
+      title: string;
+      workspaceDir: string | null;
+      source: string;
+      messages: ExternalChatMessage[];
+    }) => {
+      const norm = (p?: string | null) =>
+        (p ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+      let targetProjectId: string | null = null;
+      let targetSessionId: string | null = null;
+      const cleanDir = params.workspaceDir?.trim() || null;
+
+      if (cleanDir) {
+        const wanted = norm(cleanDir);
+        const existing = uniqueProjects.find((pv) => norm(pv.project.workspace_root) === wanted);
+        if (existing) {
+          targetProjectId = existing.project.id;
+          targetSessionId = existing.sessions[0]?.session.id ?? null;
+        } else {
+          const projName = folderBasename(cleanDir) || "Imported Project";
+          const projRes = await runRpcActionOrThrow("project/create", {
+            name: projName,
+            workspace_root: cleanDir,
+          });
+          targetProjectId =
+            (projRes?.result as { project?: { id?: string } } | undefined)?.project?.id ?? null;
+        }
+        if (targetProjectId && !targetSessionId) {
+          const sessRes = await runRpcActionOrThrow("session/create", {
+            project_id: targetProjectId,
+            title: "Imported",
+          });
+          targetSessionId =
+            (sessRes?.result as { session?: { id?: string } } | undefined)?.session?.id ?? null;
+        }
+      }
+
+      const effectiveModel = (selectedModel || availableModels[0] || "").trim() || undefined;
+      const created = await runRpcActionOrThrow("thread/create", {
+        title: params.title || `Imported (${params.source})`,
+        workspace_dir: cleanDir ?? snapshot.workspace ?? undefined,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        ...(targetSessionId ? { session_id: targetSessionId } : {}),
+      });
+      const threadId = (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread
+        ?.thread_id;
+      if (!threadId) throw new Error("Failed to create thread for imported chat");
+
+      await runRpcActionOrThrow("thread/import_messages", {
+        thread_id: threadId,
+        messages: params.messages,
+      });
+      void sendRpc("hierarchy/snapshot", {}).catch(() => {});
+      if (targetProjectId) setSelectedProjectId(targetProjectId);
+      if (targetSessionId) setSelectedSessionId(targetSessionId);
+      setSelectedThreadId(threadId);
+      showToast(`Imported "${params.title}" (${params.messages.length} messages)`);
+    },
+    [availableModels, runRpcActionOrThrow, selectedModel, showToast, snapshot.workspace, uniqueProjects],
   );
 
   const handleCancelTurn = useCallback(
@@ -1640,6 +1705,25 @@ export function App() {
                     <DiffsView diffs={snapshot.diffs} planMarkdown={snapshot.plan_markdown} activeSession={activeSession} workspacePath={activeWorkspacePath} />
                     <ApprovalsView approvals={snapshot.pending_approvals} onRespond={handleApprovalRespond} />
                   </div>
+                ),
+                archive: (
+                  <ArchiveSettingsPanel
+                    snapshot={snapshot}
+                    entityMetaStore={entityMetaStore}
+                    onEntityMetaChange={setEntityMetaStore}
+                    onOpenThread={(tid) => {
+                      setSelectedThreadId(tid);
+                      navigateView("chat");
+                    }}
+                    onOpenProject={(pid) => {
+                      setSelectedProjectId(pid);
+                      const proj = uniqueProjects.find((p) => p.project.id === pid);
+                      if (proj?.sessions[0]) setSelectedSessionId(proj.sessions[0].session.id);
+                      navigateView("chat");
+                    }}
+                    onImportChat={handleImportExternalChat}
+                    onNotify={showToast}
+                  />
                 ),
               }}
             />

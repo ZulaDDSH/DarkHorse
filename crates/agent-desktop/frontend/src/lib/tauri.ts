@@ -621,3 +621,34 @@ export async function pluginSetEnabled(
   assertTauriForPlugin("plugin/set_enabled");
   return invoke<PluginSetEnabledResult>("plugin_set_enabled", { pluginId, enabled });
 }
+
+export interface ExternalChatSummary {
+  id: string;
+  source: string;
+  title: string;
+  workspace_dir?: string | null;
+  message_count: number;
+  updated_at: string;
+  file_path: string;
+}
+
+export interface ExternalChatMessage {
+  role: string;
+  content: string;
+}
+
+export async function discoverExternalChats(): Promise<ExternalChatSummary[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ExternalChatSummary[]>("discover_external_chats");
+}
+
+export async function readExternalChat(
+  source: string,
+  idOrPath: string,
+): Promise<ExternalChatMessage[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ExternalChatMessage[]>("read_external_chat", {
+    source,
+    id_or_path: idOrPath,
+  });
+}

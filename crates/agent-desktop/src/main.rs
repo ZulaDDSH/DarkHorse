@@ -117,7 +117,9 @@ fn main() -> anyhow::Result<()> {
             commands::plugin_list_installed,
             commands::plugin_install,
             commands::plugin_uninstall,
-            commands::plugin_set_enabled
+            commands::plugin_set_enabled,
+            commands::discover_external_chats,
+            commands::read_external_chat
         ])
         .setup(move |app| {
             let labels: Vec<String> = app.webview_windows().keys().cloned().collect();

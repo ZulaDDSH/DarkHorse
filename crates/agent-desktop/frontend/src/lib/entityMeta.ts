@@ -42,6 +42,8 @@ export interface EntityMeta {
   customName?: string;
   color?: EntityColor;
   icon?: EntityIcon;
+  archived?: boolean;
+  archivedAt?: string;
 }
 
 export type EntityMetaKind = "project" | "thread";
@@ -96,6 +98,12 @@ export function sanitizeEntityMeta(raw: unknown): EntityMeta | undefined {
   }
   if (typeof source.icon === "string" && ICON_IDS.has(source.icon)) {
     meta.icon = source.icon as EntityIcon;
+  }
+  if (source.archived === true) {
+    meta.archived = true;
+    if (typeof source.archivedAt === "string" && source.archivedAt.trim()) {
+      meta.archivedAt = source.archivedAt.trim();
+    }
   }
   return Object.keys(meta).length > 0 ? meta : undefined;
 }
@@ -162,6 +170,10 @@ export function setEntityMeta(kind: EntityMetaKind, id: string, meta: EntityMeta
   if (trimmedName) clean.customName = trimmedName.slice(0, 120);
   if (meta.color && COLOR_IDS.has(meta.color)) clean.color = meta.color;
   if (meta.icon && ICON_IDS.has(meta.icon)) clean.icon = meta.icon;
+  if (meta.archived === true) {
+    clean.archived = true;
+    if (meta.archivedAt?.trim()) clean.archivedAt = meta.archivedAt.trim();
+  }
   const bucket = kind === "project" ? "projects" : "threads";
   const prev = getCachedStore();
   const nextBucket = { ...prev[bucket] };
