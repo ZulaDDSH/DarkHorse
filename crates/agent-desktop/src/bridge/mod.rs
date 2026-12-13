@@ -191,8 +191,6 @@ impl DesktopApp {
                 let mut store = app.store.write().await;
                 store.set_harness_status(HarnessConnectionState::Connected, None);
             }
-            app.broadcast_status().await;
-            let _ = app.refresh_from_harness().await;
             let mut events = runtime2.subscribe();
             let dispatch_app = app.clone();
             let dispatch_runtime = Arc::clone(&runtime2);
@@ -208,6 +206,8 @@ impl DesktopApp {
                     let _ = dispatch_app.handle_rpc_message(resp).await;
                 }
             });
+            app.broadcast_status().await;
+            let _ = app.refresh_from_harness().await;
             loop {
                 match events.recv().await {
                     Ok(event) if !matches!(event, HarnessEvent::SwarmProgress { .. }) => {
