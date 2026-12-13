@@ -90,11 +90,8 @@ impl StudioStore {
     pub fn snapshot(&self) -> StudioSnapshot {
         let mut threads: Vec<ThreadView> = self.threads.values().cloned().collect();
         threads.sort_by_key(|view| std::cmp::Reverse(view.summary.updated_at));
-        for (idx, thread) in threads.iter_mut().enumerate() {
-            if idx >= super::types::MAX_WARM_THREADS_IN_SNAPSHOT && thread.active_turn_id.is_none()
-            {
-                thread.items.clear();
-            } else if thread.items.len() > super::types::MAX_ITEMS_PER_THREAD {
+        for thread in &mut threads {
+            if thread.items.len() > super::types::MAX_ITEMS_PER_THREAD {
                 let excess = thread.items.len() - super::types::MAX_ITEMS_PER_THREAD;
                 thread.items.drain(0..excess);
             }
