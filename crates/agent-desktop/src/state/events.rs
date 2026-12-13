@@ -13,6 +13,20 @@ impl StudioStore {
         }
     }
 
+    pub fn stop_active_goal(&mut self, thread_id: &str, reason: &str) {
+        if let Some(thread) = self.threads.get_mut(thread_id) {
+            thread.active_turn_id = None;
+            if let Some(ref mut g) = thread.active_goal
+                && (g.status == "running" || g.status == "reviewing")
+            {
+                "stopped".clone_into(&mut g.status);
+                g.last_summary = Some(reason.to_owned());
+            }
+            "Goal Stopped".clone_into(&mut thread.status_label);
+            thread.summary.updated_at = Utc::now();
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     pub fn apply_harness_event(&mut self, event: &HarnessEvent) {
         let now = Utc::now();
@@ -454,6 +468,7 @@ impl StudioStore {
             } => {
                 {
                     let thread = self.ensure_thread(thread_id, *stopped_at);
+                    thread.active_turn_id = None;
                     if let Some(ref mut g) = thread.active_goal
                         && g.goal_id == *goal_id
                     {

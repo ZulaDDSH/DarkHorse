@@ -15,20 +15,22 @@ const SPARKY_PROVIDER_ORDER = [
   "Anthropic",
   "OpenAI",
   "DeepSeek",
+  "Gemini",
   "Meta",
-  "Google / Gemini",
   "xAI",
-  "OpenCode / Other",
+  "OpenCode",
+  "Other",
 ] as const;
 
 type SparkyProviderGroup = (typeof SPARKY_PROVIDER_ORDER)[number];
+type SparkyProviderFilter = "All" | SparkyProviderGroup;
 
 const RECOMMENDED_RE = /haiku|flash|mini|sonnet|deepseek-chat/i;
 
 function classifySparkyProvider(model: string): SparkyProviderGroup {
   const m = model.trim().toLowerCase();
-  if (m.startsWith("opencode/") || m.startsWith("opencode-go/")) {
-    return "OpenCode / Other";
+  if (m.startsWith("opencode/") || m.startsWith("opencode-go/") || m.includes("opencode")) {
+    return "OpenCode";
   }
   if (m.includes("claude") || m.includes("anthropic")) {
     return "Anthropic";
@@ -48,16 +50,37 @@ function classifySparkyProvider(model: string): SparkyProviderGroup {
   if (m.includes("deepseek")) {
     return "DeepSeek";
   }
+  if (m.includes("gemini") || m.startsWith("google/")) {
+    return "Gemini";
+  }
   if (m.includes("llama") || m.startsWith("meta/") || m.includes("meta-llama")) {
     return "Meta";
-  }
-  if (m.includes("gemini") || m.startsWith("google/")) {
-    return "Google / Gemini";
   }
   if (m.includes("grok") || m.startsWith("xai/") || m.startsWith("x-ai/")) {
     return "xAI";
   }
-  return "OpenCode / Other";
+  return "Other";
+}
+
+function providerTagClass(provider: SparkyProviderGroup): string {
+  switch (provider) {
+    case "Anthropic":
+      return "border-amber-400/25 bg-amber-500/10 text-amber-200";
+    case "OpenAI":
+      return "border-emerald-400/25 bg-emerald-500/10 text-emerald-200";
+    case "DeepSeek":
+      return "border-sky-400/25 bg-sky-500/10 text-sky-200";
+    case "Gemini":
+      return "border-blue-400/25 bg-blue-500/10 text-blue-200";
+    case "Meta":
+      return "border-indigo-400/25 bg-indigo-500/10 text-indigo-200";
+    case "xAI":
+      return "border-rose-400/25 bg-rose-500/10 text-rose-200";
+    case "OpenCode":
+      return "border-violet-400/25 bg-violet-500/10 text-violet-200";
+    default:
+      return "border-white/[0.1] bg-white/[0.04] text-slate-300";
+  }
 }
 
 function formatModelLabel(model: string): string {
@@ -101,6 +124,7 @@ export function SparkyModelPicker({
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [providerFilter, setProviderFilter] = useState<SparkyProviderFilter>("All");
   const [highlighted, setHighlighted] = useState(0);
 
   const uniqueModels = useMemo(() => {
@@ -116,22 +140,40 @@ export function SparkyModelPicker({
     return list;
   }, [availableModels]);
 
+  const providerCounts = useMemo(() => {
+    const counts = new Map<SparkyProviderGroup, number>();
+    for (const m of uniqueModels) {
+      const p = classifySparkyProvider(m);
+      counts.set(p, (counts.get(p) ?? 0) + 1);
+    }
+    return SPARKY_PROVIDER_ORDER.map((provider) => ({
+      provider,
+      count: counts.get(provider) ?? 0,
+    })).filter((item) => item.count > 0);
+  }, [uniqueModels]);
+
   const filteredModels = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return uniqueModels;
     return uniqueModels.filter((m) => {
       const provider = classifySparkyProvider(m);
+      if (providerFilter !== "All" && provider !== providerFilter) {
+        return false;
+      }
+      if (!q) return true;
       return (
         m.toLowerCase().includes(q) ||
         provider.toLowerCase().includes(q) ||
         formatModelLabel(m).toLowerCase().includes(q)
       );
     });
-  }, [query, uniqueModels]);
+  }, [providerFilter, query, uniqueModels]);
 
   const recommendedModels = useMemo(
-    () => filteredModels.filter((m) => RECOMMENDED_RE.test(m)),
-    [filteredModels],
+    () =>
+      providerFilter === "All"
+        ? filteredModels.filter((m) => RECOMMENDED_RE.test(m))
+        : [],
+    [filteredModels, providerFilter],
   );
 
   const groupedSections = useMemo(
@@ -201,6 +243,7 @@ export function SparkyModelPicker({
     if (isDisabled) return;
     if (!open) {
       setQuery("");
+      setProviderFilter("All");
       setHighlighted(0);
     }
     setOpen((prev) => !prev);
@@ -238,9 +281,9 @@ export function SparkyModelPicker({
         aria-expanded={open}
         title={activeModel ? `Sparky model: ${activeModel}` : "Select Sparky model"}
         onClick={handleToggle}
-        className="inline-flex max-w-[230px] items-center gap-1.5 rounded-md border border-[#2D313A] bg-[#1C1F26] px-2 py-1 text-[11.5px] font-medium text-[#ECEEF2] transition hover:border-sky-400/50 hover:bg-[#232732] disabled:cursor-not-allowed disabled:opacity-50"
+        className="inline-flex max-w-[260px] items-center gap-1.5 rounded-md border border-[#2D313A] bg-[#1C1F26] px-2.5 py-1 text-[11.5px] font-medium text-[#ECEEF2] transition hover:border-sky-400/50 hover:bg-[#232732] disabled:cursor-not-allowed disabled:opacity-50"
       >
-        <Cpu className="h-3 w-3 shrink-0 text-sky-400" />
+        <Cpu className="h-3.5 w-3.5 shrink-0 text-sky-400" />
         <span className="truncate">{triggerLabel}</span>
         <ChevronDown
           className={`h-3 w-3 shrink-0 text-[#9AA2B1] transition-transform ${open ? "rotate-180" : ""}`}
@@ -251,11 +294,11 @@ export function SparkyModelPicker({
         <div
           onKeyDown={handleKeyDown}
           style={{ backgroundColor: "#14161c", backdropFilter: "none" }}
-          className={`absolute z-50 w-[320px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-[#3a404d] shadow-2xl ${
+          className={`absolute z-50 w-[340px] max-w-[90vw] overflow-hidden rounded-xl border border-[#3a404d] shadow-2xl ${
             placement === "top" ? "bottom-full mb-1.5" : "top-full mt-1.5"
           } ${align === "right" ? "right-0" : "left-0"}`}
         >
-          <div className="border-b border-[#2D313A] p-2">
+          <div className="space-y-2 border-b border-[#2D313A] p-2.5">
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#687080]" />
               <input
@@ -277,20 +320,91 @@ export function SparkyModelPicker({
                   onClick={() => {
                     setQuery("");
                     setHighlighted(0);
+                    searchRef.current?.focus();
                   }}
                   title="Clear search"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[#9AA2B1] hover:text-[#ECEEF2]"
+                  aria-label="Clear search"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[#9AA2B1] hover:bg-[#232732] hover:text-[#ECEEF2]"
                 >
                   <X className="h-3 w-3" />
                 </button>
               )}
             </div>
+
+            {providerCounts.length > 0 && (
+              <div
+                className="flex flex-wrap items-center gap-1"
+                role="tablist"
+                aria-label="Filter models by provider"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={providerFilter === "All"}
+                  onClick={() => {
+                    setProviderFilter("All");
+                    setHighlighted(0);
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition ${
+                    providerFilter === "All"
+                      ? "border-sky-400/50 bg-sky-500/20 text-sky-100"
+                      : "border-[#2D313A] bg-[#101216] text-[#9AA2B1] hover:border-[#3a404d] hover:text-[#ECEEF2]"
+                  }`}
+                >
+                  <span>All</span>
+                  <span className="font-mono text-[9.5px] opacity-75">{uniqueModels.length}</span>
+                </button>
+                {providerCounts.map(({ provider, count }) => {
+                  const selected = providerFilter === provider;
+                  return (
+                    <button
+                      key={provider}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      onClick={() => {
+                        setProviderFilter(provider);
+                        setHighlighted(0);
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition ${
+                        selected
+                          ? "border-sky-400/50 bg-sky-500/20 text-sky-100"
+                          : "border-[#2D313A] bg-[#101216] text-[#9AA2B1] hover:border-[#3a404d] hover:text-[#ECEEF2]"
+                      }`}
+                    >
+                      <span>{provider}</span>
+                      <span className="font-mono text-[9.5px] opacity-75">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
-          <div role="listbox" aria-label={ariaLabel} className="max-h-72 overflow-y-auto py-1">
+          <div
+            role="listbox"
+            aria-label={ariaLabel}
+            className="max-h-[380px] overflow-y-auto py-1"
+          >
             {flatOptions.length === 0 ? (
-              <div className="px-3 py-5 text-center text-[12px] text-[#687080]">
-                No models match "{query}"
+              <div className="space-y-2 px-3 py-6 text-center text-[12px] text-[#687080]">
+                <div>
+                  No models match {query ? `"${query}"` : providerFilter}
+                </div>
+                {(query || providerFilter !== "All") && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuery("");
+                      setProviderFilter("All");
+                      setHighlighted(0);
+                      searchRef.current?.focus();
+                    }}
+                    className="rounded-md border border-[#2D313A] bg-[#1C1F26] px-2.5 py-1 text-[11px] font-medium text-[#ECEEF2] transition hover:border-sky-400/40"
+                  >
+                    Clear filter
+                  </button>
+                )}
               </div>
             ) : (
               <>
@@ -307,6 +421,7 @@ export function SparkyModelPicker({
                       const idx = optionCursor++;
                       const isActive = m === activeModel;
                       const isHighlighted = idx === highlighted;
+                      const provider = classifySparkyProvider(m);
                       return (
                         <button
                           key={`rec:${m}`}
@@ -332,7 +447,14 @@ export function SparkyModelPicker({
                               {m}
                             </span>
                           </span>
-                          {isActive && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
+                          <span className="flex shrink-0 items-center gap-1.5">
+                            <span
+                              className={`rounded border px-1.5 py-0.5 text-[9.5px] font-medium ${providerTagClass(provider)}`}
+                            >
+                              {provider}
+                            </span>
+                            {isActive && <Check className="h-3.5 w-3.5 text-emerald-400" />}
+                          </span>
                         </button>
                       );
                     })}
@@ -374,7 +496,14 @@ export function SparkyModelPicker({
                               {m}
                             </span>
                           </span>
-                          {isActive && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
+                          <span className="flex shrink-0 items-center gap-1.5">
+                            <span
+                              className={`rounded border px-1.5 py-0.5 text-[9.5px] font-medium ${providerTagClass(section.provider)}`}
+                            >
+                              {section.provider}
+                            </span>
+                            {isActive && <Check className="h-3.5 w-3.5 text-emerald-400" />}
+                          </span>
                         </button>
                       );
                     })}
@@ -386,7 +515,9 @@ export function SparkyModelPicker({
 
           <div className="flex items-center justify-between border-t border-[#2D313A] px-3 py-1.5 text-[10.5px] text-[#687080]">
             <span>↑↓ navigate · Enter select · Esc close</span>
-            <span className="font-mono">{uniqueModels.length}</span>
+            <span className="font-mono">
+              {filteredModels.length}/{uniqueModels.length}
+            </span>
           </div>
         </div>
       )}

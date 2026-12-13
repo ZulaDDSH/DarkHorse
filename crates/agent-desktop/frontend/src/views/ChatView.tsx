@@ -918,6 +918,7 @@ export function ChatView({
   const [activeAtIndex, setActiveAtIndex] = useState(0);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [goalMode, setGoalMode] = useState(false);
+  const [stoppingGoal, setStoppingGoal] = useState(false);
   const [autoResponder, setAutoResponder] = useState(false);
   const [showAutoResponderModal, setShowAutoResponderModal] = useState(false);
   const [enhancingPrompt, setEnhancingPrompt] = useState(false);
@@ -1679,9 +1680,39 @@ export function ChatView({
   const recovery = activeThread?.recovery;
   const telemetry = activeThread?.telemetry;
   const turnCount = activeThread?.summary.turn_count ?? 0;
-  const budget = activeSession?.session.budget ?? null;
-  const contextTokens = telemetry?.context_tokens || budget?.tokens_used || 0;
-  const maxContextTokens = modelMaxContextTokens(activeModel);
+  const isGoalActive =
+    activeThread?.active_goal?.status === "running" ||
+    activeThread?.active_goal?.status === "reviewing";
+
+  useEffect(() => {
+    if (!isGoalActive) {
+      setStoppingGoal(false);
+    }
+  }, [activeThread?.summary.thread_id, isGoalActive]);
+
+  const handleStopActiveGoal = useCallback(async () => {
+    if (!activeThread || stoppingGoal) return;
+    userCancelledRef.current = true;
+    setStoppingGoal(true);
+    try {
+      const tid = activeThread.summary.thread_id;
+      const turnId = activeThread.active_turn_id;
+      if (onStopGoal) {
+        await onStopGoal(tid);
+      }
+      if (turnId) {
+        await onCancelTurn(tid, turnId);
+      }
+    } finally {
+      setStoppingGoal(false);
+    }
+  }, [activeThread, onCancelTurn, onStopGoal, stoppingGoal]);
+
+  const contextTokens = telemetry?.context_tokens ?? 0;
+  const maxContextTokens = Math.max(
+    modelMaxContextTokens(activeModel),
+    telemetry?.max_context_tokens ?? 0,
+  );
   const modelDefaultCompact = defaultCompactTokens(activeModel);
   const effectiveCompactTokens = clampCompactTokens(activeModel, compactAtTokens);
   const isCustomCompact = compactAtTokens != null;
@@ -2014,16 +2045,28 @@ export function ChatView({
             />
           )}
 
-          {activeThread?.active_turn_id && (
+          {(activeThread?.active_turn_id || isGoalActive) && (
             <button
               type="button"
+              disabled={stoppingGoal}
               onClick={() => {
+                if (isGoalActive) {
+                  void handleStopActiveGoal();
+                  return;
+                }
                 userCancelledRef.current = true;
-                void onCancelTurn(activeThread.summary.thread_id, activeThread.active_turn_id!);
+                if (activeThread?.active_turn_id) {
+                  void onCancelTurn(activeThread.summary.thread_id, activeThread.active_turn_id);
+                }
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/25"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/25 disabled:opacity-50"
             >
-              <Square className="h-3 w-3" /> Cancel Turn
+              {stoppingGoal ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Square className="h-3 w-3" />
+              )}
+              <span>{stoppingGoal ? "Stopping…" : isGoalActive ? "Stop Goal" : "Cancel Turn"}</span>
             </button>
           )}
           <button
@@ -2080,18 +2123,21 @@ export function ChatView({
               )}
             </div>
           </div>
-          {(activeThread.active_goal.status === "running" ||
-            activeThread.active_goal.status === "reviewing") &&
-            onStopGoal && (
-              <button
-                type="button"
-                onClick={() => void onStopGoal(activeThread.summary.thread_id)}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11.5px] font-semibold text-rose-200 transition hover:bg-rose-500/30"
-              >
+          {isGoalActive && onStopGoal && (
+            <button
+              type="button"
+              disabled={stoppingGoal}
+              onClick={() => void handleStopActiveGoal()}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11.5px] font-semibold text-rose-200 transition hover:bg-rose-500/30 disabled:opacity-50"
+            >
+              {stoppingGoal ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
                 <Square className="h-3 w-3" />
-                <span>Stop Goal</span>
-              </button>
-            )}
+              )}
+              <span>{stoppingGoal ? "Stopping…" : "Stop Goal"}</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -2196,13 +2242,17 @@ export function ChatView({
               onOpenConnectors={() => onOpenSettings?.("connectors")}
               onSubmit={() => void handleSend()}
               onStop={
-                activeThread?.active_turn_id
-                  ? () =>
-                      void onCancelTurn(
-                        activeThread.summary.thread_id,
-                        activeThread.active_turn_id!,
-                      )
-                  : undefined
+                isGoalActive
+                  ? () => void handleStopActiveGoal()
+                  : activeThread?.active_turn_id
+                    ? () => {
+                        userCancelledRef.current = true;
+                        void onCancelTurn(
+                          activeThread.summary.thread_id,
+                          activeThread.active_turn_id!,
+                        );
+                      }
+                    : undefined
               }
               onAttachContext={(fileName) =>
                 onDraftChange(
@@ -2778,28 +2828,57 @@ export function ChatView({
               )}
             </div>
 
-            <button
-              type="button"
-              disabled={
-                busy ||
-                (!draftText.trim() && attachments.length === 0) ||
-                (!hasRealModels && !draftText.trim().startsWith("/")) ||
-                (!activeThread && !draftText.trim().startsWith("/"))
-              }
-              onClick={() => void handleSend()}
-              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition disabled:opacity-40 ${
-                goalMode
-                  ? "bg-amber-400 text-[#141518] hover:bg-amber-300"
-                  : "bg-[#ECEEF2] text-[#141518] hover:bg-white"
-              }`}
-            >
-              {goalMode ? (
-                <CheckeredFlagIcon className="h-3.5 w-3.5" />
-              ) : (
-                <Send className="h-3.5 w-3.5" />
+            <div className="flex shrink-0 items-center gap-1.5">
+              {(isGoalActive || activeThread?.active_turn_id) && (
+                <button
+                  type="button"
+                  disabled={stoppingGoal}
+                  onClick={() => {
+                    if (isGoalActive) {
+                      void handleStopActiveGoal();
+                      return;
+                    }
+                    userCancelledRef.current = true;
+                    if (activeThread?.active_turn_id) {
+                      void onCancelTurn(
+                        activeThread.summary.thread_id,
+                        activeThread.active_turn_id,
+                      );
+                    }
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/20 px-3 py-1.5 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/30 disabled:opacity-50"
+                >
+                  {stoppingGoal ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Square className="h-3 w-3" />
+                  )}
+                  <span>{stoppingGoal ? "Stopping…" : isGoalActive ? "Stop Goal" : "Stop"}</span>
+                </button>
               )}
-              {goalMode ? "Start Goal" : "Send"}
-            </button>
+              <button
+                type="button"
+                disabled={
+                  busy ||
+                  (!draftText.trim() && attachments.length === 0) ||
+                  (!hasRealModels && !draftText.trim().startsWith("/")) ||
+                  (!activeThread && !draftText.trim().startsWith("/"))
+                }
+                onClick={() => void handleSend()}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition disabled:opacity-40 ${
+                  goalMode
+                    ? "bg-amber-400 text-[#141518] hover:bg-amber-300"
+                    : "bg-[#ECEEF2] text-[#141518] hover:bg-white"
+                }`}
+              >
+                {goalMode ? (
+                  <CheckeredFlagIcon className="h-3.5 w-3.5" />
+                ) : (
+                  <Send className="h-3.5 w-3.5" />
+                )}
+                {goalMode ? "Start Goal" : "Send"}
+              </button>
+            </div>
           </div>
         </div>
         </div>

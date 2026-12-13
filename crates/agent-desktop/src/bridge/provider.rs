@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use agent_core::{
     AnthropicProvider, CompletionRequest, CoreError, CredentialStore, LlmProvider, MessageRole,
@@ -26,21 +26,38 @@ enum CliStreamFormat {
 
 type OpenCodeSessionMap = Arc<Mutex<HashMap<String, (String, usize)>>>;
 type OpenCodeSessionSlot = (OpenCodeSessionMap, String, usize);
+type ClaudeStepUsage = (u64, u64, u64, u64);
 
 #[derive(Debug, Clone)]
 pub(super) struct DynamicEmbeddedProvider {
     cred_store: CredentialStore,
-    workspace_dir: PathBuf,
+    workspace_dir: Arc<RwLock<PathBuf>>,
     opencode_sessions: OpenCodeSessionMap,
 }
 
 impl DynamicEmbeddedProvider {
-    pub(super) fn new(cred_store: CredentialStore, workspace_dir: PathBuf) -> Self {
+    pub(super) fn new(cred_store: CredentialStore, workspace_dir: Arc<RwLock<PathBuf>>) -> Self {
         Self {
             cred_store,
             workspace_dir,
             opencode_sessions: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn resolve_request_cwd(&self, request: &CompletionRequest) -> PathBuf {
+        if let Some(sys) = request.system.as_deref() {
+            for line in sys.lines() {
+                if let Some(rest) = line.trim().strip_prefix("Working directory:") {
+                    let candidate = PathBuf::from(rest.trim());
+                    if candidate.is_dir() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        self.workspace_dir
+            .read()
+            .map_or_else(|_| PathBuf::from("."), |guard| guard.clone())
     }
 
     fn opencode_session_key(model: &str, request: &CompletionRequest) -> String {
@@ -286,7 +303,12 @@ impl DynamicEmbeddedProvider {
         out
     }
 
-    fn parse_claude_line(line: &str, saw_stream_deltas: &mut bool) -> Vec<StreamEvent> {
+    #[allow(clippy::too_many_lines)]
+    fn parse_claude_line(
+        line: &str,
+        saw_stream_deltas: &mut bool,
+        last_step_usage: &mut Option<ClaudeStepUsage>,
+    ) -> Vec<StreamEvent> {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return Vec::new();
         };
@@ -308,6 +330,27 @@ impl DynamicEmbeddedProvider {
                 }
             }
             "assistant" => {
+                if let Some(usage) = value.pointer("/message/usage") {
+                    let uncached_in = usage
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let output = usage
+                        .get("output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_read = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_create = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if uncached_in > 0 || cache_read > 0 || cache_create > 0 || output > 0 {
+                        *last_step_usage = Some((uncached_in, output, cache_read, cache_create));
+                    }
+                }
                 if !*saw_stream_deltas
                     && let Some(blocks) =
                         value.pointer("/message/content").and_then(Value::as_array)
@@ -330,23 +373,29 @@ impl DynamicEmbeddedProvider {
                 {
                     out.push(StreamEvent::TextDelta(result_text.to_owned()));
                 }
-                if let Some(usage) = value.get("usage") {
-                    let uncached_in = usage
-                        .get("input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let output = usage
-                        .get("output_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let cache_read = usage
-                        .get("cache_read_input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let cache_create = usage
-                        .get("cache_creation_input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                let usage_tuple = (*last_step_usage).or_else(|| {
+                    value.get("usage").map(|usage| {
+                        (
+                            usage
+                                .get("input_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            usage
+                                .get("output_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            usage
+                                .get("cache_read_input_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            usage
+                                .get("cache_creation_input_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                        )
+                    })
+                });
+                if let Some((uncached_in, output, cache_read, cache_create)) = usage_tuple {
                     let total_in = uncached_in
                         .saturating_add(cache_read)
                         .saturating_add(cache_create);
@@ -416,7 +465,15 @@ impl DynamicEmbeddedProvider {
                 CliStreamFormat::PlainText => {
                     let mut buf = [0u8; 4096];
                     loop {
-                        match stdout.read(&mut buf).await {
+                        let read_res = tokio::select! {
+                            biased;
+                            () = tx.closed() => {
+                                let _ = child.kill().await;
+                                return;
+                            }
+                            res = stdout.read(&mut buf) => res,
+                        };
+                        match read_res {
                             Ok(0) => break,
                             Ok(n) => {
                                 let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
@@ -443,10 +500,19 @@ impl DynamicEmbeddedProvider {
                     let mut reader = BufReader::new(stdout);
                     let mut line = String::new();
                     let mut saw_stream_deltas = false;
+                    let mut last_step_usage: Option<ClaudeStepUsage> = None;
                     let mut captured_session_id: Option<String> = None;
                     loop {
                         line.clear();
-                        match reader.read_line(&mut line).await {
+                        let read_res = tokio::select! {
+                            biased;
+                            () = tx.closed() => {
+                                let _ = child.kill().await;
+                                return;
+                            }
+                            res = reader.read_line(&mut line) => res,
+                        };
+                        match read_res {
                             Ok(0) => break,
                             Ok(_) => {
                                 let trimmed = line.trim();
@@ -457,9 +523,11 @@ impl DynamicEmbeddedProvider {
                                     CliStreamFormat::OpenCodeJson => {
                                         Self::parse_opencode_line(trimmed, &mut captured_session_id)
                                     }
-                                    CliStreamFormat::ClaudeStreamJson => {
-                                        Self::parse_claude_line(trimmed, &mut saw_stream_deltas)
-                                    }
+                                    CliStreamFormat::ClaudeStreamJson => Self::parse_claude_line(
+                                        trimmed,
+                                        &mut saw_stream_deltas,
+                                        &mut last_step_usage,
+                                    ),
                                     CliStreamFormat::PlainText => Vec::new(),
                                 };
                                 for ev in events {
@@ -607,11 +675,12 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     Self::extract_cli_prompt(&request),
                 )
             };
+            let cwd = self.resolve_request_cwd(&request);
             return Self::stream_cli_command(
                 "opencode",
                 &args,
                 prompt,
-                &self.workspace_dir,
+                &cwd,
                 "opencode",
                 CliStreamFormat::OpenCodeJson,
                 Some((Arc::clone(&self.opencode_sessions), session_key, msg_count)),
@@ -638,6 +707,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     .stream_completion(request)
                     .await;
             }
+            let cwd = self.resolve_request_cwd(&request);
             let prompt = Self::extract_cli_prompt(&request);
             return Self::stream_cli_command(
                 "claude",
@@ -651,7 +721,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     model,
                 ],
                 prompt,
-                &self.workspace_dir,
+                &cwd,
                 "claude",
                 CliStreamFormat::ClaudeStreamJson,
                 None,
@@ -673,12 +743,13 @@ impl LlmProvider for DynamicEmbeddedProvider {
             if let Some((secret, _)) = self.stored_api_secret(&ProviderKind::OpenAi) {
                 return OpenAiProvider::new(secret).stream_completion(request).await;
             }
+            let cwd = self.resolve_request_cwd(&request);
             let prompt = Self::extract_cli_prompt(&request);
             return Self::stream_cli_command(
                 "codex",
                 &["exec".to_owned(), "--model".to_owned(), model],
                 prompt,
-                &self.workspace_dir,
+                &cwd,
                 "codex",
                 CliStreamFormat::PlainText,
                 None,
@@ -778,6 +849,13 @@ impl LlmProvider for DynamicEmbeddedProvider {
 pub(super) fn embedded_provider_with_store(
     cred_store: CredentialStore,
     workspace_dir: PathBuf,
+) -> Arc<dyn LlmProvider> {
+    embedded_provider_with_shared_workspace(cred_store, Arc::new(RwLock::new(workspace_dir)))
+}
+
+pub(super) fn embedded_provider_with_shared_workspace(
+    cred_store: CredentialStore,
+    workspace_dir: Arc<RwLock<PathBuf>>,
 ) -> Arc<dyn LlmProvider> {
     Arc::new(DynamicEmbeddedProvider::new(cred_store, workspace_dir))
 }

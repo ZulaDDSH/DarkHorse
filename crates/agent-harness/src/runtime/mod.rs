@@ -211,6 +211,42 @@ impl HarnessRuntime {
         &self.config
     }
 
+    pub fn resolve_thread_workspace(&self, thread_id: &ThreadId) -> PathBuf {
+        if let Ok((summary, _)) = self.sessions.resume_thread(thread_id)
+            && let Some(ws) = summary.workspace_dir.as_deref()
+        {
+            let trimmed = ws.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_dir() {
+                    return path;
+                }
+            }
+        }
+        if let Some(hierarchy) = self.hierarchy()
+            && let Ok(info) = hierarchy.thread_info(thread_id)
+            && let Ok(project) = hierarchy.store().load_project(&info.project_id)
+        {
+            let trimmed = project.workspace_root.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_dir() {
+                    return path;
+                }
+            }
+        }
+        self.config.workspace_dir.clone()
+    }
+
+    fn policy_for_workspace(&self, workspace_dir: &std::path::Path) -> Option<PolicyEngine> {
+        if workspace_dir == self.config.workspace_dir {
+            return None;
+        }
+        let mut policy = self.policy.policy().clone();
+        policy.workspace_root = workspace_dir.to_path_buf();
+        PolicyEngine::new(policy).ok()
+    }
+
     pub fn checkpoints(&self) -> &CheckpointStore {
         &self.checkpoints
     }
@@ -531,8 +567,16 @@ impl HarnessRuntime {
             .get(tool_name)
             .ok_or_else(|| agent_core::CoreError::ToolNotFound(tool_name.to_owned()))?;
 
-        let decision =
-            self.evaluate_tool_policy(tool.approval_kind(), tool_name, &arguments, access_mode);
+        let thread_workspace = self.resolve_thread_workspace(thread_id);
+        let thread_policy = self.policy_for_workspace(&thread_workspace);
+        let policy_ref = thread_policy.as_ref().unwrap_or(&self.policy);
+        let decision = Self::evaluate_tool_policy_with(
+            policy_ref,
+            tool.approval_kind(),
+            tool_name,
+            &arguments,
+            access_mode,
+        );
 
         match decision {
             PolicyDecision::Allow => {}
@@ -604,11 +648,7 @@ impl HarnessRuntime {
             self.record_checkpoint_at_current_frame(thread_id);
         }
 
-        let ctx = ToolContext::new(
-            self.config.workspace_dir.clone(),
-            thread_id.clone(),
-            turn_id.clone(),
-        );
+        let ctx = ToolContext::new(thread_workspace, thread_id.clone(), turn_id.clone());
 
         let (envelope, is_error) = match tool.execute(arguments, &ctx).await {
             Ok(raw) => (self.bound_tool_output(raw), false),
@@ -889,7 +929,8 @@ impl HarnessRuntime {
             self.record_checkpoint_at_current_frame(thread_id);
         }
 
-        let rules = SkillLoader::load_workspace_rules(&self.config.workspace_dir)?;
+        let thread_workspace = self.resolve_thread_workspace(thread_id);
+        let rules = SkillLoader::load_workspace_rules(&thread_workspace)?;
         let pinned_memory = self.pinned_memory_prefix_for_thread(thread_id);
         let plugin_prefix = self.render_enabled_skill_pack_prefix()?;
         let mut sections: Vec<String> = Vec::new();
@@ -904,6 +945,7 @@ impl HarnessRuntime {
         }
         let mut tool_specs = self.tools.list_specs();
         if !tool_specs.is_empty() {
+            sections.push(format!("Working directory: {}", thread_workspace.display()));
             sections.push(batch::BATCH_TOOL_SYSTEM_GUIDANCE.to_owned());
             if !tool_specs
                 .iter()
@@ -1055,7 +1097,7 @@ impl HarnessRuntime {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn evaluate_tool_policy(
         &self,
         approval_kind: Option<ApprovalKind>,
@@ -1063,9 +1105,26 @@ impl HarnessRuntime {
         arguments: &Value,
         access_mode: AccessMode,
     ) -> PolicyDecision {
+        Self::evaluate_tool_policy_with(
+            &self.policy,
+            approval_kind,
+            tool_name,
+            arguments,
+            access_mode,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn evaluate_tool_policy_with(
+        policy: &PolicyEngine,
+        approval_kind: Option<ApprovalKind>,
+        tool_name: &str,
+        arguments: &Value,
+        access_mode: AccessMode,
+    ) -> PolicyDecision {
         match tool_name {
             "memory_search" | "memory_read" | "memory_commitments" => {
-                return self.policy.evaluate_memory_read();
+                return policy.evaluate_memory_read();
             }
             "memory_save" | "memory_delete" | "memory_pin" => {
                 if access_mode == AccessMode::ReadOnly {
@@ -1083,9 +1142,7 @@ impl HarnessRuntime {
                         _ => agent_protocol::MemoryScope::Project,
                     },
                 );
-                return self
-                    .policy
-                    .evaluate_memory_write(tool_name, scope, arguments);
+                return policy.evaluate_memory_write(tool_name, scope, arguments);
             }
             _ => {}
         }
@@ -1102,7 +1159,7 @@ impl HarnessRuntime {
                     .map(PathBuf::from);
                 match path {
                     Some(p) => {
-                        let base = self.policy.evaluate_file_write(&p);
+                        let base = policy.evaluate_file_write(&p);
                         if access_mode == AccessMode::FullAccess
                             && matches!(base, PolicyDecision::RequireApproval { .. })
                         {
@@ -1127,7 +1184,7 @@ impl HarnessRuntime {
                     .or_else(|| arguments.get("cmd"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let base = self.policy.evaluate_shell(cmd);
+                let base = policy.evaluate_shell(cmd);
                 if access_mode == AccessMode::FullAccess
                     && matches!(base, PolicyDecision::RequireApproval { .. })
                 {
@@ -1149,7 +1206,7 @@ impl HarnessRuntime {
                     .get("url")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                self.policy.evaluate_network(url)
+                policy.evaluate_network(url)
             }
             Some(ApprovalKind::McpTool) => {
                 if access_mode == AccessMode::ReadOnly {
@@ -1166,14 +1223,14 @@ impl HarnessRuntime {
                     .get("server")
                     .and_then(Value::as_str)
                     .unwrap_or("mcp");
-                self.policy.evaluate_mcp_tool(server, tool_name, arguments)
+                policy.evaluate_mcp_tool(server, tool_name, arguments)
             }
             None => {
                 if let Some(path_str) = arguments.get("path").and_then(Value::as_str) {
                     if access_mode == AccessMode::FullAccess {
                         PolicyDecision::Allow
                     } else {
-                        self.policy.evaluate_file_read(&PathBuf::from(path_str))
+                        policy.evaluate_file_read(&PathBuf::from(path_str))
                     }
                 } else {
                     PolicyDecision::Allow

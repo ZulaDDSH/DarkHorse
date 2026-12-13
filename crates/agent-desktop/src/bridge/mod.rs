@@ -112,6 +112,7 @@ impl DesktopApp {
         self.broadcast_tx.subscribe()
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn boot_embedded_harness(
         &self,
         workspace: Option<&std::path::Path>,
@@ -146,14 +147,18 @@ impl DesktopApp {
                 CredentialStore::new(workspace_dir.join(".darkhorse").join("credentials.json"))
             }
         };
+        let shared_workspace = Arc::new(std::sync::RwLock::new(workspace_dir.clone()));
         let runtime = Arc::new(
             HarnessRuntime::new(
-                provider::embedded_provider_with_store(cred_store.clone(), workspace_dir.clone()),
+                provider::embedded_provider_with_shared_workspace(
+                    cred_store.clone(),
+                    Arc::clone(&shared_workspace),
+                ),
                 Arc::new(registry),
                 policy,
                 Arc::new(ApprovalBroker::default()),
                 sessions,
-                ContextCompactor::new(100_000, 12),
+                ContextCompactor::new(200_000, 12),
                 HarnessConfig::new(workspace_dir.clone(), ""),
             )
             .with_hierarchy_store(HierarchyStore::new(
@@ -183,12 +188,38 @@ impl DesktopApp {
             let mut events = runtime2.subscribe();
             let dispatch_app = app.clone();
             let dispatch_runtime = Arc::clone(&runtime2);
+            let dispatch_workspace = Arc::clone(&shared_workspace);
             tokio::spawn(async move {
                 while let Some(req) = rx.recv().await {
                     let app_clone = dispatch_app.clone();
                     let rt_clone = Arc::clone(&dispatch_runtime);
+                    let ws_clone = Arc::clone(&dispatch_workspace);
                     tokio::spawn(async move {
                         let method = req.method.clone();
+                        if let Some(params) = req.params.as_ref() {
+                            let resolved_ws = if method == names::THREAD_CREATE {
+                                params
+                                    .get("workspace_dir")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(PathBuf::from)
+                                    .filter(|p| p.is_dir())
+                            } else if method == names::TURN_START || method == names::GOAL_START {
+                                params
+                                    .get("thread_id")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(|tid| {
+                                        rt_clone.resolve_thread_workspace(&ThreadId::new(tid))
+                                    })
+                                    .filter(|p| p.is_dir())
+                            } else {
+                                None
+                            };
+                            if let Some(dir) = resolved_ws
+                                && let Ok(mut guard) = ws_clone.write()
+                            {
+                                *guard = dir;
+                            }
+                        }
                         let resp = if method == names::SWARM_RUN {
                             app_clone.handle_swarm_run(&rt_clone, &req)
                         } else {
@@ -495,6 +526,18 @@ impl DesktopApp {
             {
                 let mut store = self.store.write().await;
                 store.clear_active_turn(thread_id, "Idle");
+            }
+            self.broadcast_notification("desktop/snapshot", json!(null));
+        } else if method == names::GOAL_STOP
+            && let Some(thread_id) = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("thread_id"))
+                .and_then(serde_json::Value::as_str)
+        {
+            {
+                let mut store = self.store.write().await;
+                store.stop_active_goal(thread_id, "Stopped by user");
             }
             self.broadcast_notification("desktop/snapshot", json!(null));
         }

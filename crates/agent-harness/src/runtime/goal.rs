@@ -84,6 +84,18 @@ fn default_follow_up_prompt(goal: &str, summary: &str) -> String {
     )
 }
 
+async fn wait_for_stop(stop_rx: &mut watch::Receiver<bool>) {
+    if *stop_rx.borrow() {
+        return;
+    }
+    while stop_rx.changed().await.is_ok() {
+        if *stop_rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars).collect();
     if text.chars().count() > max_chars {
@@ -186,7 +198,7 @@ impl HarnessRuntime {
         compact_at_tokens: Option<u64>,
         access_mode: Option<agent_protocol::AccessMode>,
         max_iterations: u32,
-        stop_rx: watch::Receiver<bool>,
+        mut stop_rx: watch::Receiver<bool>,
     ) {
         let _ = self.event_tx.send(HarnessEvent::GoalStarted {
             thread_id: thread_id.clone(),
@@ -215,16 +227,28 @@ impl HarnessRuntime {
             }
 
             let turn_id = TurnId::new_v4();
-            let turn_result = self
-                .run_turn_with_access_mode(
+            let turn_result = tokio::select! {
+                biased;
+                () = wait_for_stop(&mut stop_rx) => {
+                    let _ = self.cancel_turn(&turn_id);
+                    self.emit_goal_stopped(
+                        &thread_id,
+                        &goal_id,
+                        completed_iterations,
+                        "Stopped by user".to_owned(),
+                    );
+                    self.cleanup_goal_handle(&thread_id, &goal_id);
+                    return;
+                }
+                res = self.run_turn_with_access_mode(
                     &thread_id,
                     &turn_id,
                     next_prompt,
                     model_override.clone(),
                     compact_at_tokens,
                     access_mode,
-                )
-                .await;
+                ) => res,
+            };
 
             completed_iterations = iteration;
 
@@ -288,7 +312,7 @@ impl HarnessRuntime {
                     &goal,
                     &review_model,
                     &assistant_output,
-                    &stop_rx,
+                    &mut stop_rx,
                 )
                 .await
             {
@@ -367,7 +391,7 @@ impl HarnessRuntime {
         goal: &str,
         model: &str,
         latest_output: &str,
-        stop_rx: &watch::Receiver<bool>,
+        stop_rx: &mut watch::Receiver<bool>,
     ) -> Result<GoalReviewDecision, HarnessError> {
         let mut transcript_lines = Vec::new();
         if let Ok(records) = self.sessions.load(thread_id) {
@@ -394,7 +418,11 @@ impl HarnessRuntime {
             }
         }
 
-        let review_system = "You are a strict autonomous goal-completion reviewer. Inspect the goal and the work done so far. Decide whether the goal is genuinely 100% complete and verified, or whether more work/testing/fixing is still needed. Respond ONLY with a single JSON object (no markdown fences) with keys: {\"complete\": boolean, \"summary\": string, \"follow_up_prompt\": string}. If complete is false, follow_up_prompt MUST be a concrete, actionable prompt telling the agent exactly what to do next to finish the goal.";
+        let thread_workspace = self.resolve_thread_workspace(thread_id);
+        let review_system = format!(
+            "Working directory: {}\n\nYou are a strict autonomous goal-completion reviewer. Inspect the goal and the work done so far. Decide whether the goal is genuinely 100% complete and verified, or whether more work/testing/fixing is still needed. Respond ONLY with a single JSON object (no markdown fences) with keys: {{\"complete\": boolean, \"summary\": string, \"follow_up_prompt\": string}}. If complete is false, follow_up_prompt MUST be a concrete, actionable prompt telling the agent exactly what to do next to finish the goal.",
+            thread_workspace.display()
+        );
 
         let review_user = format!(
             "{review_system}\n\nORIGINAL GOAL:\n{goal}\n\nRECENT TRANSCRIPT:\n{}\n\nLATEST ASSISTANT OUTPUT:\n{}\n\nReturn strict JSON now.",
@@ -404,23 +432,40 @@ impl HarnessRuntime {
 
         let req = CompletionRequest {
             model: model.to_owned(),
-            system: Some(review_system.to_owned()),
+            system: Some(review_system),
             messages: vec![ChatMessage::user(review_user)],
             tools: Vec::new(),
             max_tokens: Some(800),
             temperature: Some(0.1),
         };
 
-        let mut stream = self.provider.stream_completion(req).await?;
-        let mut raw = String::new();
-        while let Some(item) = stream.next().await {
-            if *stop_rx.borrow() {
+        let mut stream = tokio::select! {
+            biased;
+            () = wait_for_stop(stop_rx) => {
                 return Ok(GoalReviewDecision {
                     complete: false,
                     summary: "Stopped by user".to_owned(),
                     follow_up_prompt: String::new(),
                 });
             }
+            res = self.provider.stream_completion(req) => res?,
+        };
+        let mut raw = String::new();
+        loop {
+            let next_item = tokio::select! {
+                biased;
+                () = wait_for_stop(stop_rx) => {
+                    return Ok(GoalReviewDecision {
+                        complete: false,
+                        summary: "Stopped by user".to_owned(),
+                        follow_up_prompt: String::new(),
+                    });
+                }
+                item = stream.next() => item,
+            };
+            let Some(item) = next_item else {
+                break;
+            };
             if let StreamEvent::TextDelta(delta) = item? {
                 raw.push_str(&delta);
             }

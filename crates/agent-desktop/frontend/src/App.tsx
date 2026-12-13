@@ -534,9 +534,9 @@ export function App() {
     snapshot.pending_approvals.length;
 
   const activeWorkspacePath =
-    activeThread?.summary.workspace_dir ||
-    activeProject?.project.workspace_root ||
-    snapshot.workspace ||
+    activeThread?.summary.workspace_dir?.trim() ||
+    activeProject?.project.workspace_root?.trim() ||
+    snapshot.workspace?.trim() ||
     null;
 
   const runRpcAction = useCallback(
@@ -1185,6 +1185,7 @@ export function App() {
           thread_id: threadId,
           goal: trimmed,
           access_mode: accessMode,
+          ...(activeWorkspacePath ? { workspace_dir: activeWorkspacePath } : {}),
           ...(effectiveModel ? { model: effectiveModel } : {}),
           ...(customCompact != null
             ? { compact_at_tokens: clampCompactTokens(effectiveModel, customCompact) }
@@ -1209,9 +1210,14 @@ export function App() {
 
   const handleStopGoal = useCallback(
     async (threadId: string) => {
+      const targetThread = snapshot.threads.find((t) => t.summary.thread_id === threadId);
+      const activeTurnId = targetThread?.active_turn_id ?? null;
       await runRpcAction("goal/stop", { thread_id: threadId }, "Goal loop stopped");
+      if (activeTurnId) {
+        await runRpcAction("turn/cancel", { thread_id: threadId, turn_id: activeTurnId });
+      }
     },
-    [runRpcAction],
+    [runRpcAction, snapshot.threads],
   );
 
   const handleEnhancePrompt = useCallback(
@@ -1320,43 +1326,31 @@ export function App() {
   );
 
   const sparkySelectableModels = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
+    const freebuffOnly = new Set<string>();
+    const nonFreebuff = new Set<string>();
     for (const connector of snapshot.connectors) {
       if (!connector.connected) continue;
-      if (
+      const isFreebuff =
         connector.provider.kind === "custom" &&
-        connector.provider.name.toLowerCase().includes("freebuff")
-      ) {
-        continue;
-      }
-      const liveModels = (connector.available_models ?? [])
+        connector.provider.name.toLowerCase().includes("freebuff");
+      const models = [connector.model, ...(connector.available_models ?? [])]
         .map((m) => m?.trim())
-        .filter(
-          (m): m is string =>
-            Boolean(m && !/^m-[0-9a-f]{6,}$/i.test(m) && !/freebuff|fbc\//i.test(m)),
-        );
-      for (const trimmed of liveModels) {
-        if (!seen.has(trimmed)) {
-          seen.add(trimmed);
-          out.push(trimmed);
-        }
-      }
-      if (liveModels.length === 0) {
-        const current = connector.model?.trim();
-        if (
-          current &&
-          !/^m-[0-9a-f]{6,}$/i.test(current) &&
-          !/freebuff|fbc\//i.test(current) &&
-          !seen.has(current)
-        ) {
-          seen.add(current);
-          out.push(current);
+        .filter((m): m is string => Boolean(m));
+      for (const m of models) {
+        if (isFreebuff) {
+          freebuffOnly.add(m.toLowerCase());
+        } else {
+          nonFreebuff.add(m.toLowerCase());
         }
       }
     }
-    return out;
-  }, [snapshot.connectors]);
+    return effectiveAvailableModels.filter((m) => {
+      const lower = m.trim().toLowerCase();
+      if (!lower || /freebuff|fbc\//i.test(lower)) return false;
+      if (freebuffOnly.has(lower) && !nonFreebuff.has(lower)) return false;
+      return true;
+    });
+  }, [effectiveAvailableModels, snapshot.connectors]);
 
   const archivedThreadIds = useMemo(() => {
     const set = new Set<string>();

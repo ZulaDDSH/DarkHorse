@@ -7,12 +7,14 @@ export function modelMaxContextTokens(model?: string | null): number {
   if (
     lower.includes("gpt-4.1") ||
     lower.includes("gemini") ||
+    lower.includes("llama-4") ||
     lower.includes("hy4") ||
     lower.includes("muse-ember") ||
     lower.includes("muse-spark") ||
     lower.includes("nemotron-3.5-super") ||
     lower.includes("tidepool") ||
-    (lower.includes("claude") && lower.includes("1m"))
+    ((lower.includes("claude") || lower.includes("sonnet") || lower.includes("opus")) &&
+      lower.includes("1m"))
   ) {
     return 1_048_576;
   }
@@ -31,6 +33,9 @@ export function modelMaxContextTokens(model?: string | null): number {
   }
   if (
     lower.includes("claude") ||
+    lower.includes("sonnet") ||
+    lower.includes("opus") ||
+    lower.includes("haiku") ||
     lower.includes("o1") ||
     lower.includes("o3") ||
     lower.includes("o4") ||
@@ -42,7 +47,7 @@ export function modelMaxContextTokens(model?: string | null): number {
   ) {
     return 200_000;
   }
-  if (lower.includes("gpt-4o") || lower.includes("gpt-4-")) return 128_000;
+  if (lower.includes("gpt-4o") || lower.includes("gpt-4-") || lower.includes("llama")) return 128_000;
   return 200_000;
 }
 

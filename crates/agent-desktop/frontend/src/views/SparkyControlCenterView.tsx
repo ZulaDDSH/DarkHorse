@@ -50,6 +50,22 @@ interface SparkyControlCenterViewProps {
 }
 
 type StateFilter = "all" | MonitoredThreadState;
+type ControlViewMode = "split" | "chats" | "console";
+
+const QUICK_BRIEF_ACTIONS = [
+  {
+    label: "Brief All Chats",
+    prompt: "Give me a full status briefing across all my chats",
+  },
+  {
+    label: "What's Blocked?",
+    prompt: "What is blocked or waiting on my approval?",
+  },
+  {
+    label: "Recent Errors",
+    prompt: "Are any chats hitting build or test errors?",
+  },
+] as const;
 
 const BRIEFING_PROMPTS = [
   "Give me a full status briefing across all my chats",
@@ -88,6 +104,7 @@ export function SparkyControlCenterView({
   onSendToActiveChat,
 }: SparkyControlCenterViewProps) {
   const [filter, setFilter] = useState<StateFilter>("all");
+  const [viewMode, setViewMode] = useState<ControlViewMode>("split");
   const [search, setSearch] = useState("");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -296,6 +313,34 @@ export function SparkyControlCenterView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <div
+              role="tablist"
+              aria-label="Sparky Control Center layout"
+              className="flex items-center rounded-lg border border-white/[0.1] bg-[#090c14]/90 p-0.5 text-[11.5px]"
+            >
+              {(
+                [
+                  ["split", "Split"],
+                  ["chats", "Chats"],
+                  ["console", "Console"],
+                ] as [ControlViewMode, string][]
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === mode}
+                  onClick={() => setViewMode(mode)}
+                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                    viewMode === mode
+                      ? "bg-sky-500/25 text-sky-100"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               onClick={onOpenSwarmBoard}
@@ -363,7 +408,12 @@ export function SparkyControlCenterView({
           </div>
         </div>
 
-        <div className="mt-4 grid min-h-0 flex-1 grid-cols-1 gap-4 xl:grid-cols-[1.15fr_0.85fr]">
+        <div
+          className={`mt-4 grid min-h-0 flex-1 grid-cols-1 gap-4 ${
+            viewMode === "split" ? "xl:grid-cols-[1.15fr_0.85fr]" : ""
+          }`}
+        >
+          {viewMode !== "console" && (
           <section className="flex min-h-0 flex-col rounded-2xl border border-white/[0.09] bg-[#0c101b]/78 backdrop-blur-md">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] px-4 py-3">
               <div className="flex items-center gap-2">
@@ -415,23 +465,44 @@ export function SparkyControlCenterView({
               )}
             </div>
           </section>
+          )}
 
+          {viewMode !== "chats" && (
           <section className="flex min-h-0 flex-col rounded-2xl border border-white/[0.09] bg-[#0c101b]/82 backdrop-blur-md">
-            <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] px-4 py-3">
               <div className="flex items-center gap-2">
                 <Sparkles className="h-4 w-4 text-sky-400" />
                 <h2 className="text-[14px] font-semibold text-white">Sparky Briefing Console</h2>
               </div>
               {availableModels.length > 0 && (
-                <SparkyModelPicker
-                  model={sparkyModel}
-                  availableModels={availableModels}
-                  onChange={onChangeSparkyModel}
-                  placement="bottom"
-                  align="right"
-                  ariaLabel="Sparky Control Center model"
-                />
+                <div className="shrink-0">
+                  <SparkyModelPicker
+                    model={sparkyModel}
+                    availableModels={availableModels}
+                    onChange={onChangeSparkyModel}
+                    placement="bottom"
+                    align="right"
+                    ariaLabel="Sparky Control Center model"
+                  />
+                </div>
               )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-white/[0.06] bg-[#090c14]/65 px-4 py-2">
+              <span className="mr-1 text-[10.5px] font-semibold uppercase tracking-wider text-slate-500">
+                Quick Brief
+              </span>
+              {QUICK_BRIEF_ACTIONS.map((action) => (
+                <button
+                  key={action.label}
+                  type="button"
+                  disabled={!hasRealModels || sending}
+                  onClick={() => void handleSend(action.prompt)}
+                  className="rounded-full border border-white/[0.1] bg-[#121726]/90 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-sky-400/45 hover:bg-sky-500/15 hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {action.label}
+                </button>
+              ))}
             </div>
 
             <div ref={scrollRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
@@ -592,6 +663,7 @@ export function SparkyControlCenterView({
               </div>
             </div>
           </section>
+          )}
         </div>
       </div>
     </div>
