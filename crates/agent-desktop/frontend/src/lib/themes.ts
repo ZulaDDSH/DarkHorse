@@ -62,7 +62,7 @@ export const DEFAULT_APPEARANCE_PREFS: AppearancePrefs = {
   themeId: "midnight",
   wallpaperId: "none",
   customWallpaperUrl: "",
-  wallpaperOpacity: 0.32,
+  wallpaperOpacity: 0.72,
   wallpaperBlur: 0,
 };
 
@@ -135,7 +135,7 @@ export function sanitizeAppearancePrefs(raw: unknown): AppearancePrefs {
     themeId,
     wallpaperId,
     customWallpaperUrl: typeof source.customWallpaperUrl === "string" ? source.customWallpaperUrl : "",
-    wallpaperOpacity: clampNumber(source.wallpaperOpacity, DEFAULT_APPEARANCE_PREFS.wallpaperOpacity, 0, 0.6),
+    wallpaperOpacity: clampNumber(source.wallpaperOpacity, DEFAULT_APPEARANCE_PREFS.wallpaperOpacity, 0, 1),
     wallpaperBlur: clampNumber(source.wallpaperBlur, DEFAULT_APPEARANCE_PREFS.wallpaperBlur, 0, 16),
   };
 }

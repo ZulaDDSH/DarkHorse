@@ -7,11 +7,13 @@ import {
   KeyRound,
   Palette,
   RotateCcw,
+  ScrollText,
   Search,
   SlidersHorizontal,
   X,
 } from "lucide-react";
 import AppearanceSettingsPanel from "../components/AppearanceSettingsPanel";
+import { LogsSettingsPanel } from "../components/LogsSettingsPanel";
 import {
   SETTINGS_REGISTRY,
   SETTINGS_SECTIONS,
@@ -40,6 +42,7 @@ interface SettingsViewProps {
   appearancePrefs?: AppearancePrefs;
   onAppearanceChange?: (prefs: AppearancePrefs) => void;
   sections?: SettingsSections;
+  onNotify?: (message: string, isError?: boolean) => void;
 }
 
 type SettingsCategory =
@@ -49,7 +52,8 @@ type SettingsCategory =
   | "memory"
   | "plugins"
   | "diffs"
-  | "browser";
+  | "browser"
+  | "logs";
 
 const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <SlidersHorizontal className="h-4 w-4" /> },
@@ -59,6 +63,7 @@ const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
   { id: "plugins", label: "Plugins", icon: <Boxes className="h-4 w-4" /> },
   { id: "diffs", label: "Diffs & Approvals", icon: <FileDiff className="h-4 w-4" /> },
   { id: "browser", label: "Browser", icon: <Globe className="h-4 w-4" /> },
+  { id: "logs", label: "Logs", icon: <ScrollText className="h-4 w-4" /> },
 ];
 
 function SettingRow({
@@ -192,6 +197,7 @@ export function SettingsView({
   appearancePrefs,
   onAppearanceChange,
   sections,
+  onNotify,
 }: SettingsViewProps) {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<SettingsCategory>("general");
@@ -398,6 +404,10 @@ export function SettingsView({
         ) : category === "browser" ? (
           <div className="min-h-0 w-full flex-1 overflow-hidden">
             {sections?.browser ?? <EmptyCategory label="Browser" />}
+          </div>
+        ) : category === "logs" ? (
+          <div className="min-h-0 w-full flex-1 overflow-hidden">
+            <LogsSettingsPanel onNotify={onNotify} />
           </div>
         ) : (
           <div className="flex min-h-0 w-full flex-1 flex-col overflow-hidden">

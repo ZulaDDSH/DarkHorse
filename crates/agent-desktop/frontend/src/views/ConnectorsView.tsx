@@ -183,14 +183,6 @@ export function ConnectorsView({
       const authorizeUrl = (res as { authorize_url?: string; auth_url?: string } | undefined)?.authorize_url ?? (res as { auth_url?: string } | undefined)?.auth_url ?? null;
       if (authorizeUrl) {
         setOauthWaitingUrl(authorizeUrl);
-        try {
-          await openExternalUrl(authorizeUrl);
-        } catch (openErr) {
-          setOauthErrorKey(key);
-          setOauthError(
-            `Could not launch default browser automatically: ${openErr instanceof Error ? openErr.message : String(openErr)}`,
-          );
-        }
       } else {
         setOauthWaitingUrl(null);
         setOauthPendingKey(null);

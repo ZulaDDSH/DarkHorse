@@ -129,6 +129,36 @@ export async function pickFolder(): Promise<string | null> {
   return invoke<string | null>("pick_folder");
 }
 
+export interface BackendAppLogEntry {
+  id: number;
+  timestamp: string;
+  level: string;
+  source: string;
+  target: string;
+  message: string;
+}
+
+export async function getAppLogs(): Promise<BackendAppLogEntry[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<BackendAppLogEntry[]>("get_app_logs");
+}
+
+export async function clearAppLogs(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("clear_app_logs");
+}
+
+export async function uploadLogsGithubIssue(title: string, body: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("GitHub CLI upload requires the desktop runtime.");
+  }
+  return invoke<string>("upload_logs_github_issue", { title, body });
+}
+
 export async function openExternalUrl(url: string): Promise<void> {
   if (!url.startsWith("https://") && !url.startsWith("http://")) {
     throw new Error("Only http:// and https:// URLs can be opened externally.");

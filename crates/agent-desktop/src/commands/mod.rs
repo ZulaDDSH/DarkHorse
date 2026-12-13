@@ -19,6 +19,7 @@ use crate::git::{
     WorkspaceDiffFile, accept_workspace_file, list_workspace_diffs, resolve_workspace_root,
     revert_workspace_file,
 };
+use crate::logs::{AppLogEntry, AppLogStore};
 use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
 
 pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
@@ -27,6 +28,7 @@ pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
 pub struct TauriState {
     pub bridge: DesktopApp,
     pub browser: BrowserTabManager,
+    pub logs: AppLogStore,
 }
 
 #[tauri::command]
@@ -170,8 +172,16 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
     }
 
     #[cfg(target_os = "windows")]
-    let status = tokio::process::Command::new("rundll32.exe")
-        .args(["url.dll,FileProtocolHandler", trimmed])
+    let status = tokio::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "Start-Process -FilePath $env:DH_OPEN_URL",
+        ])
+        .env("DH_OPEN_URL", trimmed)
         .status()
         .await
         .map_err(|err| format!("failed to launch browser: {err}"))?;
@@ -195,6 +205,70 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn get_app_logs(state: State<'_, TauriState>) -> Vec<AppLogEntry> {
+    state.logs.list()
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn clear_app_logs(state: State<'_, TauriState>) -> Result<(), String> {
+    state.logs.clear();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn upload_logs_github_issue(title: String, body: String) -> Result<String, String> {
+    let clean_title = title.trim();
+    let final_title = if clean_title.is_empty() {
+        "DarkHorse Studio diagnostic logs"
+    } else {
+        clean_title
+    };
+    let mut child = tokio::process::Command::new("gh")
+        .args([
+            "issue",
+            "create",
+            "--repo",
+            "ZulaDDSH/DarkHorse",
+            "--title",
+            final_title,
+            "--body-file",
+            "-",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("GitHub CLI (`gh`) is unavailable: {err}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(body.as_bytes()).await;
+    }
+
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|err| format!("failed waiting for `gh issue create`: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("`gh issue create` failed with status {}", output.status)
+        } else {
+            stderr
+        });
+    }
+
+    let url = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if url.starts_with("https://") || url.starts_with("http://") {
+        let _ = open_external_url(url.clone()).await;
+    }
+    Ok(url)
 }
 
 #[tauri::command]

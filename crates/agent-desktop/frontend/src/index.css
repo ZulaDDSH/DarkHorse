@@ -93,19 +93,19 @@
 
 :root[data-wallpaper-active="true"] .bg-\[\#141518\],
 :root[data-wallpaper-active="true"] .bg-\[\#141518\]\/95 {
-  background-color: color-mix(in srgb, var(--dh-bg) 68%, transparent) !important;
+  background-color: color-mix(in srgb, var(--dh-bg) 26%, transparent) !important;
 }
 
 :root[data-wallpaper-active="true"] .bg-\[\#16181D\],
 :root[data-wallpaper-active="true"] .bg-\[\#191B1F\],
 :root[data-wallpaper-active="true"] .bg-\[\#1C1F26\],
 :root[data-wallpaper-active="true"] .bg-\[\#202329\] {
-  background-color: color-mix(in srgb, var(--dh-surface) 74%, transparent) !important;
+  background-color: color-mix(in srgb, var(--dh-surface) 44%, transparent) !important;
 }
 
 :root[data-wallpaper-active="true"] aside,
 :root[data-wallpaper-active="true"] header {
-  backdrop-filter: blur(10px);
+  backdrop-filter: blur(8px);
 }
 
 @keyframes spinRing {

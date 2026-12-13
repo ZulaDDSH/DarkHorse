@@ -187,8 +187,8 @@ export default function AppearanceSettingsPanel({ prefs, onChange }: AppearanceS
               <span className="text-xs font-medium">Opacity</span>
               <span className="rounded-md px-2 py-0.5 font-mono text-[11px]" style={{ backgroundColor: activeTheme.variables["--dh-accent-soft"], color: accent }}>{Math.round(prefs.wallpaperOpacity * 100)}%</span>
             </span>
-            <input type="range" min={0} max={0.6} step={0.01} value={prefs.wallpaperOpacity} disabled={!hasActiveWallpaper} onChange={(event) => onChange({ ...prefs, wallpaperOpacity: Number(event.target.value) })} className="mt-2 w-full cursor-pointer disabled:cursor-not-allowed" style={{ accentColor: accent }} aria-label="Wallpaper opacity" />
-            <span className="mt-1 flex justify-between text-[10px] text-[var(--dh-muted)]"><span>Hidden</span><span>Subtle</span></span>
+            <input type="range" min={0} max={1} step={0.01} value={prefs.wallpaperOpacity} disabled={!hasActiveWallpaper} onChange={(event) => onChange({ ...prefs, wallpaperOpacity: Number(event.target.value) })} className="mt-2 w-full cursor-pointer disabled:cursor-not-allowed" style={{ accentColor: accent }} aria-label="Wallpaper opacity" />
+            <span className="mt-1 flex justify-between text-[10px] text-[var(--dh-muted)]"><span>Hidden</span><span>Full</span></span>
           </label>
           <label className={`block ${hasActiveWallpaper ? "" : "opacity-50"}`}>
             <span className="flex items-center justify-between gap-3">

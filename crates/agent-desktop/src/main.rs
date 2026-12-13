@@ -3,14 +3,16 @@
 use std::path::PathBuf;
 
 use agent_desktop::{
-    BrowserTabManager, DesktopApp, DesktopConfig, LocalHarness, TauriState, commands,
-    spawn_tauri_event_bridge,
+    AppLogLayer, AppLogStore, BrowserTabManager, DesktopApp, DesktopConfig, LocalHarness,
+    TauriState, commands, spawn_tauri_event_bridge,
 };
 use clap::Parser;
 use tauri::Manager;
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -31,9 +33,17 @@ struct Cli {
 
 #[allow(clippy::too_many_lines)]
 fn main() -> anyhow::Result<()> {
-    let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("agent_desktop=info,darkhorse_desktop=info"));
-    tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new(
+            "agent_desktop=info,darkhorse_desktop=info,agent_harness=info,agent_core=warn",
+        )
+    });
+    let log_store = AppLogStore::new();
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(AppLogLayer::new(log_store.clone()))
+        .init();
 
     let cli = Cli::parse();
     let config = match cli.harness_url.clone() {
@@ -69,6 +79,7 @@ fn main() -> anyhow::Result<()> {
         .manage(TauriState {
             bridge,
             browser: BrowserTabManager::with_default_storage(),
+            logs: log_store,
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
@@ -77,6 +88,9 @@ fn main() -> anyhow::Result<()> {
             commands::get_config,
             commands::pick_folder,
             commands::open_external_url,
+            commands::get_app_logs,
+            commands::clear_app_logs,
+            commands::upload_logs_github_issue,
             commands::thread_fork,
             commands::thread_set_model,
             commands::thread_rewind,

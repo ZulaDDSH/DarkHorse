@@ -36,6 +36,7 @@ import {
   type NewThreadSelection,
 } from "./components/NewThreadModal";
 import { deriveThreadTitle, Sidebar } from "./components/Sidebar";
+import { installGlobalLogCapture, logAppEvent } from "./lib/appLogger";
 import {
   browserListTabs,
   createOfflineSnapshot,
@@ -230,7 +231,12 @@ export function App() {
     setHistoryIndex((idx) => Math.min(viewHistory.length - 1, idx + 1));
   }, [viewHistory.length]);
   const showToast = useCallback((message: string, isError = false) => {
+    logAppEvent(isError ? "error" : "info", "studio.toast", message);
     setToast({ message, isError });
+  }, []);
+
+  useEffect(() => {
+    installGlobalLogCapture();
   }, []);
 
   useEffect(() => {
@@ -1154,7 +1160,7 @@ export function App() {
   void navTabs;
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#141518] text-[#ECEEF2]">
+    <div className="relative h-screen w-screen overflow-hidden bg-[var(--dh-bg)] text-[var(--dh-text)]">
       {getWallpaperStyle(appearancePrefs) && (
         <div
           aria-hidden="true"
@@ -1453,6 +1459,7 @@ export function App() {
               onResetSettings={handleResetSettings}
               appearancePrefs={appearancePrefs}
               onAppearanceChange={handleAppearanceChange}
+              onNotify={showToast}
               sections={{
                 connectors: (
                   <ConnectorsView
