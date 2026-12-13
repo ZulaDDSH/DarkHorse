@@ -19,6 +19,7 @@ import {
   parseRichTranscript,
   type ExtractedCliTool,
   type FileEditBlock,
+  type RichTranscriptBlock,
   type TodoEntry,
 } from "../lib/cliTranscriptParser";
 
@@ -723,13 +724,45 @@ function FileEditCard({
   );
 }
 
+function findFollowupContextSnippet(label: string, answerText: string): string | null {
+  const words = label
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3);
+  if (words.length === 0 || !answerText.trim()) return null;
+
+  const candidates = answerText
+    .split(/\n+/)
+    .map((l) => l.replace(/^[-*•\d.]+\s*/, "").trim())
+    .filter((l) => l.length >= 24 && l.length <= 260);
+
+  let bestLine: string | null = null;
+  let bestScore = 0;
+  for (const line of candidates) {
+    const lower = line.toLowerCase();
+    let score = 0;
+    for (const w of words) {
+      if (lower.includes(w)) score += 1;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestLine = line;
+    }
+  }
+  if (!bestLine || bestScore === 0) return null;
+  const clean = bestLine.replace(/\s{2,}/g, " ").trim();
+  return clean.length > 140 ? `${clean.slice(0, 137)}…` : clean;
+}
+
 function FollowupsCard({
   title,
   items,
+  answerContext,
   onSendFollowup,
 }: {
   title: string;
   items: string[];
+  answerContext?: string;
   onSendFollowup?: (prompt: string) => void;
 }) {
   const [sentIndex, setSentIndex] = useState<number | "all" | null>(null);
@@ -778,7 +811,10 @@ function FollowupsCard({
           const isSent = sentIndex === idx || sentIndex === "all";
           const splitMatch = item.match(/^([^:—–-]{2,48})\s*(?:—|–|:|\s-\s)\s*(.+)$/);
           const label = splitMatch ? splitMatch[1].trim() : item;
-          const detail = splitMatch ? splitMatch[2].trim() : null;
+          const detail =
+            (splitMatch ? splitMatch[2].trim() : null) ??
+            findFollowupContextSnippet(label, answerContext ?? "") ??
+            "Click Run to have the assistant implement and verify this follow-up.";
           return (
             <button
               key={idx}
@@ -812,70 +848,170 @@ function FollowupsCard({
   );
 }
 
+function renderSingleBlock(
+  block: RichTranscriptBlock,
+  key: string,
+  answerContext: string,
+  onOpenToolsTab?: () => void,
+  onSendFollowup?: (prompt: string) => void,
+) {
+  if (block.type === "thinking") {
+    return <ThinkingAccordion key={key} content={block.content} />;
+  }
+  if (block.type === "todo_list") {
+    return <TodoListCard key={key} title={block.title} items={block.items} />;
+  }
+  if (block.type === "file_edit") {
+    return <FileEditCard key={key} edit={block.edit} onOpenToolsTab={onOpenToolsTab} />;
+  }
+  if (block.type === "followups") {
+    return (
+      <FollowupsCard
+        key={key}
+        title={block.title}
+        items={block.items}
+        answerContext={answerContext}
+        onSendFollowup={onSendFollowup}
+      />
+    );
+  }
+  if (block.type === "tool_group") {
+    return <ToolGroupBar key={key} tools={block.tools} onOpenToolsTab={onOpenToolsTab} />;
+  }
+  const segments = parseMarkdownSegments(block.content);
+  return (
+    <div key={key} className="space-y-1">
+      {segments.map((seg, sIdx) =>
+        seg.type === "code" ? (
+          <CodeFence key={`${key}-c-${sIdx}`} lang={seg.lang ?? "text"} content={seg.content} />
+        ) : (
+          <div key={`${key}-t-${sIdx}`} className="space-y-1">
+            {renderMarkdownTextBlock(seg.content, `${key}-${sIdx}`)}
+          </div>
+        ),
+      )}
+    </div>
+  );
+}
+
+function ActivityTraceDrawer({
+  steps,
+  toolCount,
+  editCount,
+  onOpenToolsTab,
+}: {
+  steps: RichTranscriptBlock[];
+  toolCount: number;
+  editCount: number;
+  onOpenToolsTab?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div className="mb-2.5 overflow-hidden rounded-xl border border-[#2A303E] bg-[#141720]">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left text-[12px] text-[#C4CCE0] transition hover:text-white"
+        >
+          {open ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
+          )}
+          <Wrench className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+          <span className="font-medium text-[#EEF1F8]">
+            Worked through {steps.length} step{steps.length === 1 ? "" : "s"}
+          </span>
+          <span className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-[#8E98AE]">
+            {toolCount > 0 && (
+              <span className="rounded bg-[#1D2230] px-1.5 py-[1px] text-sky-300">
+                {toolCount} tool{toolCount === 1 ? "" : "s"}
+              </span>
+            )}
+            {editCount > 0 && (
+              <span className="rounded bg-emerald-500/15 px-1.5 py-[1px] text-emerald-300">
+                {editCount} edit{editCount === 1 ? "" : "s"}
+              </span>
+            )}
+          </span>
+          <span className="text-[11px] text-[#7D869B]">{open ? "Hide" : "Show steps"}</span>
+        </button>
+        {onOpenToolsTab && toolCount > 0 && (
+          <button
+            type="button"
+            onClick={onOpenToolsTab}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-400/25 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-300 transition hover:bg-sky-500/20 hover:text-sky-200"
+          >
+            <span>Tools ({toolCount})</span>
+            <ArrowUpRight className="h-3 w-3" />
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="space-y-1.5 border-t border-white/[0.06] bg-[#101219] px-3 py-2.5">
+          {steps.map((step, idx) => renderSingleBlock(step, `trace-${idx}`, "", onOpenToolsTab))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function MarkdownBlock({
   text,
   sourceId,
   onOpenToolsTab,
   onSendFollowup,
 }: MarkdownBlockProps) {
-  const { blocks } = useMemo(() => parseRichTranscript(text, sourceId), [sourceId, text]);
+  const { blocks, tools } = useMemo(() => parseRichTranscript(text, sourceId), [sourceId, text]);
+
+  const { workSteps, visibleBlocks, answerContext, editCount } = useMemo(() => {
+    let lastWorkIdx = -1;
+    let edits = 0;
+    for (let i = 0; i < blocks.length; i += 1) {
+      const t = blocks[i].type;
+      if (t === "tool_group" || t === "file_edit" || t === "thinking") {
+        lastWorkIdx = i;
+      }
+      if (t === "file_edit") edits += 1;
+    }
+
+    const hasFinalAnswerAfterWork =
+      lastWorkIdx >= 0 &&
+      blocks
+        .slice(lastWorkIdx + 1)
+        .some((b) => b.type === "markdown" || b.type === "todo_list" || b.type === "followups");
+
+    const collapseTrace = lastWorkIdx >= 2 && hasFinalAnswerAfterWork;
+    const trace = collapseTrace ? blocks.slice(0, lastWorkIdx + 1) : [];
+    const rest = collapseTrace ? blocks.slice(lastWorkIdx + 1) : blocks;
+    const answerText = rest
+      .filter((b): b is Extract<RichTranscriptBlock, { type: "markdown" }> => b.type === "markdown")
+      .map((b) => b.content)
+      .join("\n");
+
+    return {
+      workSteps: trace,
+      visibleBlocks: rest,
+      answerContext: answerText,
+      editCount: edits,
+    };
+  }, [blocks]);
 
   return (
     <div className="space-y-1.5 text-[14px] leading-[1.55] text-[#E6EAF2]">
-      {blocks.map((block, bIdx) => {
-        if (block.type === "thinking") {
-          return <ThinkingAccordion key={`think-${bIdx}`} content={block.content} />;
-        }
-        if (block.type === "todo_list") {
-          return <TodoListCard key={`todo-${bIdx}`} title={block.title} items={block.items} />;
-        }
-        if (block.type === "file_edit") {
-          return (
-            <FileEditCard
-              key={`edit-${bIdx}`}
-              edit={block.edit}
-              onOpenToolsTab={onOpenToolsTab}
-            />
-          );
-        }
-        if (block.type === "followups") {
-          return (
-            <FollowupsCard
-              key={`followups-${bIdx}`}
-              title={block.title}
-              items={block.items}
-              onSendFollowup={onSendFollowup}
-            />
-          );
-        }
-        if (block.type === "tool_group") {
-          return (
-            <ToolGroupBar
-              key={`tools-${bIdx}`}
-              tools={block.tools}
-              onOpenToolsTab={onOpenToolsTab}
-            />
-          );
-        }
-        const segments = parseMarkdownSegments(block.content);
-        return (
-          <div key={`md-${bIdx}`} className="space-y-1">
-            {segments.map((seg, sIdx) =>
-              seg.type === "code" ? (
-                <CodeFence
-                  key={`code-${bIdx}-${sIdx}`}
-                  lang={seg.lang ?? "text"}
-                  content={seg.content}
-                />
-              ) : (
-                <div key={`txt-${bIdx}-${sIdx}`} className="space-y-1">
-                  {renderMarkdownTextBlock(seg.content, `${bIdx}-${sIdx}`)}
-                </div>
-              ),
-            )}
-          </div>
-        );
-      })}
+      {workSteps.length > 0 && (
+        <ActivityTraceDrawer
+          steps={workSteps}
+          toolCount={tools.length}
+          editCount={editCount}
+          onOpenToolsTab={onOpenToolsTab}
+        />
+      )}
+      {visibleBlocks.map((block, bIdx) =>
+        renderSingleBlock(block, `vis-${bIdx}`, answerContext, onOpenToolsTab, onSendFollowup),
+      )}
     </div>
   );
 }

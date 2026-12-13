@@ -52,7 +52,7 @@ const EXIT_CODE_RE = /^[A-Za-z0-9_]*exit(?:_code)?=\d+\s*$/i;
 const SHOW_MORE_RE = /\bShow\s+\d+\s+more\s+lines?\b/i;
 const SHELL_BANNER_RE = /^(?:={3,}|-{3,})\s*[A-Za-z0-9 _/-]+\s*(?:={3,}|-{3,})$/;
 const COMPILER_OR_DIFF_RE =
-  /^(?:warning:|error(?:\[[A-Z0-9]+\])?:|note:|help:|-->\s+\S+:\d+:\d+|diff --git\s+|index\s+[0-9a-f]+\.\.[0-9a-f]+|@@\s+-\d+|\d+\s+files?\s+changed,\s+|running\s+\d+\s+tests?\b|test\s+\S+\s+\.\.\.\s+(?:ok|FAILED|ignored)\b|fmt=\d+\b)/i;
+  /^(?:warning:|error(?:\[[A-Z0-9]+\])?:|note:|help:|-->\s+\S+:\d+:\d+|diff --git\s+|Diff in\s+|index\s+[0-9a-f]+\.\.[0-9a-f]+|@@\s+-\d+|\d+\s+files?\s+changed,\s+|running\s+\d+\s+tests?\b|test\s+\S+\s+\.\.\.\s+(?:ok|FAILED|ignored)\b|(?:fmt|clippy|test)=\d+\b)/i;
 const DIFF_STAT_LINE_RE = /\|\s+\d+\s+[+-]+/;
 const WC_OR_GREP_LINE_RE =
   /^(?:\s*\d+\s+(?:src\/|crates\/|total\b)|\S+:\d+:\s*.*|\S+\s+\(\d+\s+results?\))$/;
@@ -701,7 +701,18 @@ export function parseRichTranscript(
 
   flushTools();
   flushMarkdown();
-  return { blocks, tools: allTools };
+
+  const followupsBlocks: RichTranscriptBlock[] = [];
+  const mainBlocks: RichTranscriptBlock[] = [];
+  for (const b of blocks) {
+    if (b.type === "followups") {
+      followupsBlocks.push(b);
+    } else {
+      mainBlocks.push(b);
+    }
+  }
+  const ordered = [...mainBlocks, ...followupsBlocks];
+  return { blocks: ordered, tools: allTools };
 }
 
 export function extractedToolsToToolCallItems(
