@@ -605,3 +605,25 @@ async fn plugin_marketplace_bridge_forwards_rpcs_and_errors() {
     let _ = shutdown_tx.send(true);
     harness_handle.abort();
 }
+
+#[tokio::test]
+async fn embedded_boot_failure_reports_disconnected_with_the_reason() {
+    let desktop = DesktopApp::new(DesktopConfig::default());
+    assert!(desktop.config().is_embedded());
+    assert_eq!(
+        desktop.health().await.harness_status,
+        HarnessConnectionState::Connecting
+    );
+
+    desktop
+        .note_harness_failure("embedded harness failed to start: no policy".to_owned())
+        .await;
+
+    let health = desktop.health().await;
+    assert!(!health.harness_connected);
+    assert_eq!(health.harness_status, HarnessConnectionState::Disconnected);
+    assert_eq!(
+        health.last_error.as_deref(),
+        Some("embedded harness failed to start: no policy")
+    );
+}

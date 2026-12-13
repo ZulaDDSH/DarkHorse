@@ -16,6 +16,7 @@ pub struct AnthropicProvider {
     secret: String,
     auth_mode: AuthMode,
     http: Client,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl AnthropicProvider {
@@ -25,6 +26,7 @@ impl AnthropicProvider {
             secret: secret.into(),
             auth_mode,
             http: Client::new(),
+            extra_headers: Vec::new(),
         }
     }
 
@@ -33,6 +35,12 @@ impl AnthropicProvider {
             .into()
             .trim_end_matches('/')
             .clone_into(&mut self.base_url);
+        self
+    }
+
+    #[must_use]
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
         self
     }
 
@@ -168,6 +176,9 @@ impl LlmProvider for AnthropicProvider {
                 .bearer_auth(&self.secret)
                 .header("anthropic-beta", "oauth-2025-04-20"),
         };
+        for (name, value) in &self.extra_headers {
+            req = req.header(name.as_str(), value.as_str());
+        }
 
         let resp = req.send().await?;
         let status = resp.status();
@@ -230,6 +241,7 @@ pub struct OpenAiProvider {
     secret: String,
     kind: ProviderKind,
     http: Client,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl OpenAiProvider {
@@ -239,6 +251,7 @@ impl OpenAiProvider {
             secret: secret.into(),
             kind: ProviderKind::OpenAi,
             http: Client::new(),
+            extra_headers: Vec::new(),
         }
     }
 
@@ -247,6 +260,12 @@ impl OpenAiProvider {
             .into()
             .trim_end_matches('/')
             .clone_into(&mut self.base_url);
+        self
+    }
+
+    #[must_use]
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
         self
     }
 
@@ -344,6 +363,9 @@ impl LlmProvider for OpenAiProvider {
         if !self.secret.is_empty() {
             req = req.bearer_auth(&self.secret);
         }
+        for (name, value) in &self.extra_headers {
+            req = req.header(name.as_str(), value.as_str());
+        }
 
         let resp = req.send().await?;
         let status = resp.status();
@@ -405,6 +427,12 @@ impl OpenAiCompatibleProvider {
         let mut inner = OpenAiProvider::new(secret).with_base_url(base_url);
         inner.kind = ProviderKind::OpenAiCompatible;
         Self { inner }
+    }
+
+    #[must_use]
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.inner = self.inner.with_header(name, value);
+        self
     }
 }
 

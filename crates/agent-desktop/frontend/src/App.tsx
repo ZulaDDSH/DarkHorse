@@ -45,6 +45,14 @@ import {
   shouldAttachAllChatsContext,
 } from "./lib/sparkyMonitor";
 import { clampCompactTokens } from "./lib/modelLimits";
+import {
+  loadModelPrefs,
+  saveModelPrefs,
+  showAllModels,
+  toggleFavoriteModel,
+  toggleHiddenModel,
+  type ModelPrefs,
+} from "./lib/modelPrefs";
 import type { ExternalChatMessage } from "./lib/tauri";
 import { CommandPalette } from "./components/CommandPalette";
 import type { ComposerMode } from "./components/ComposerCard";
@@ -339,9 +347,14 @@ export function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const id = window.setTimeout(() => setToast(null), 4000);
+    const ms = toast.isError ? 4500 : 2400;
+    const id = window.setTimeout(() => setToast(null), ms);
     return () => window.clearTimeout(id);
   }, [toast]);
+
+  useEffect(() => {
+    setToast((prev) => (prev && !prev.isError ? null : prev));
+  }, [activeView]);
 
   const applySnapshot = useCallback((next: StudioSnapshot) => {
     setSnapshot(next);
@@ -506,37 +519,56 @@ export function App() {
     }
   }, [activeThread?.active_turn_id, pendingModel]);
 
-  const availableModels = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
+  const [providerModelsCache, setProviderModelsCache] = useState<Record<string, string[]>>(() => {
+    try {
+      const raw = localStorage.getItem("darkhorse.providerModelsCache.v1");
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const out: Record<string, string[]> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (Array.isArray(v)) {
+          const clean = v.filter(
+            (m): m is string => typeof m === "string" && m.trim().length > 0,
+          );
+          if (clean.length > 0) out[k] = clean;
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  });
+
+  const liveModelsByProvider = useMemo(() => {
+    const map: Record<string, string[]> = {};
     for (const connector of snapshot.connectors) {
       if (!connector.connected) continue;
-      const isOpencode =
-        connector.provider.kind === "custom" &&
-        connector.provider.name.trim().toLowerCase() === "opencode";
+      const key =
+        connector.provider.kind === "custom"
+          ? `custom:${connector.provider.name.trim().toLowerCase()}`
+          : connector.provider.kind;
+      const isOpencode = key === "custom:opencode";
       const liveModels = (connector.available_models ?? [])
         .map((m) => m?.trim())
         .filter((m): m is string => Boolean(m && !/^m-[0-9a-f]{6,}$/i.test(m)))
         .map((m) =>
-          isOpencode && !m.toLowerCase().startsWith("opencode/") && !m.toLowerCase().startsWith("opencode-go/")
+          isOpencode &&
+          !m.toLowerCase().startsWith("opencode/") &&
+          !m.toLowerCase().startsWith("opencode-go/")
             ? `opencode/${m}`
             : m,
         );
-      for (const trimmed of liveModels) {
-        if (!seen.has(trimmed)) {
-          seen.add(trimmed);
-          out.push(trimmed);
-        }
-      }
-      if (liveModels.length === 0) {
+      const list = [...liveModels];
+      if (list.length === 0) {
         const current = connector.model?.trim();
-        if (current && !/^m-[0-9a-f]{6,}$/i.test(current) && !seen.has(current)) {
-          seen.add(current);
-          out.push(current);
+        if (current && !/^m-[0-9a-f]{6,}$/i.test(current)) {
+          list.push(current);
         }
       }
+      map[key] = Array.from(new Set(list));
     }
-    return out;
+    return map;
   }, [snapshot.connectors]);
 
   const connectorsLoading = useMemo(() => {
@@ -547,6 +579,55 @@ export function App() {
     );
   }, [snapshot.connectors, snapshot.harness_connected]);
 
+  useEffect(() => {
+    if (connectorsLoading) return;
+    setProviderModelsCache((prev) => {
+      let changed = false;
+      const next: Record<string, string[]> = { ...prev };
+      for (const [key, live] of Object.entries(liveModelsByProvider)) {
+        if (live.length === 0) continue;
+        const existing = prev[key] ?? [];
+        const merged = live;
+        if (
+          merged.length !== existing.length ||
+          merged.some((m, i) => m !== existing[i])
+        ) {
+          next[key] = merged;
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      try {
+        localStorage.setItem("darkhorse.providerModelsCache.v1", JSON.stringify(next));
+      } catch {
+        void 0;
+      }
+      return next;
+    });
+  }, [connectorsLoading, liveModelsByProvider]);
+
+  const availableModels = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const connector of snapshot.connectors) {
+      if (!connector.connected) continue;
+      const key =
+        connector.provider.kind === "custom"
+          ? `custom:${connector.provider.name.trim().toLowerCase()}`
+          : connector.provider.kind;
+      const live = liveModelsByProvider[key] ?? [];
+      const cached = providerModelsCache[key] ?? [];
+      const merged = live.length > 0 ? live : cached;
+      for (const trimmed of merged) {
+        if (!seen.has(trimmed)) {
+          seen.add(trimmed);
+          out.push(trimmed);
+        }
+      }
+    }
+    return out;
+  }, [liveModelsByProvider, providerModelsCache, snapshot.connectors]);
+
   const [cachedModels, setCachedModels] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem("darkhorse.cachedModels");
@@ -556,6 +637,32 @@ export function App() {
       return [];
     }
   });
+
+  const [modelPrefs, setModelPrefs] = useState<ModelPrefs>(() => loadModelPrefs());
+
+  const handleToggleFavoriteModel = useCallback((model: string) => {
+    setModelPrefs((prev) => {
+      const next = toggleFavoriteModel(prev, model);
+      saveModelPrefs(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleHiddenModel = useCallback((model: string) => {
+    setModelPrefs((prev) => {
+      const next = toggleHiddenModel(prev, model);
+      saveModelPrefs(next);
+      return next;
+    });
+  }, []);
+
+  const handleShowAllModels = useCallback(() => {
+    setModelPrefs((prev) => {
+      const next = showAllModels(prev);
+      saveModelPrefs(next);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     if (!connectorsLoading) {
@@ -572,13 +679,26 @@ export function App() {
     availableModels.length > 0 ? availableModels : connectorsLoading ? cachedModels : [];
 
   useEffect(() => {
-    if (
-      effectiveAvailableModels.length > 0 &&
-      (!selectedModel || !effectiveAvailableModels.includes(selectedModel))
-    ) {
-      setSelectedModel(effectiveAvailableModels[0]);
+    if (effectiveAvailableModels.length === 0) return;
+    if (selectedModel && effectiveAvailableModels.includes(selectedModel)) return;
+    const preferred =
+      (appSettings.default_model.trim() &&
+      effectiveAvailableModels.includes(appSettings.default_model.trim())
+        ? appSettings.default_model.trim()
+        : "") ||
+      modelPrefs.favorites.find((m) => effectiveAvailableModels.includes(m)) ||
+      effectiveAvailableModels.find((m) => !modelPrefs.hidden.includes(m)) ||
+      effectiveAvailableModels[0];
+    if (preferred) {
+      setSelectedModel(preferred);
     }
-  }, [effectiveAvailableModels, selectedModel]);
+  }, [
+    appSettings.default_model,
+    effectiveAvailableModels,
+    modelPrefs.favorites,
+    modelPrefs.hidden,
+    selectedModel,
+  ]);
 
   const activeModalApproval = useMemo(() => {
     return (
@@ -915,11 +1035,24 @@ export function App() {
     [navigateView],
   );
 
+  const handleRefreshConnectors = useCallback(async () => {
+    await runRpcAction("connector/status", {});
+  }, [runRpcAction]);
+
+  const handleRefreshConnectorsWithToast = useCallback(async () => {
+    await runRpcAction("connector/status", {}, "Connectors refreshed");
+  }, [runRpcAction]);
+
   const handleRefreshSettingsCategory = useCallback(
     async (cat: SettingsCategory) => {
       if (cat === "hooks") {
         await handleRefreshHooks();
         showToast("Hooks refreshed");
+        return;
+      }
+      if (cat === "models") {
+        await runRpcAction("connector/status", {});
+        showToast("Models refreshed");
         return;
       }
       if (cat === "connectors") {
@@ -983,8 +1116,15 @@ export function App() {
         showToast(slashResolved.error, true);
         return;
       }
+      const targetThread = snapshot.threads.find((t) => t.summary.thread_id === threadId);
+      const threadActiveModel =
+        targetThread?.active_model?.trim() || targetThread?.summary.active_model?.trim() || "";
       const resolvedModel =
-        model?.trim() || selectedModel.trim() || availableModels[0]?.trim() || undefined;
+        model?.trim() ||
+        threadActiveModel ||
+        selectedModel.trim() ||
+        availableModels[0]?.trim() ||
+        undefined;
       const customCompact =
         compactAtTokensByThread[threadId] ?? compactAtTokensByThread.__default__ ?? null;
       await runRpcAction(
@@ -1001,7 +1141,15 @@ export function App() {
         slashResolved?.toastMessage,
       );
     },
-    [accessMode, availableModels, compactAtTokensByThread, runRpcAction, selectedModel, showToast],
+    [
+      accessMode,
+      availableModels,
+      compactAtTokensByThread,
+      runRpcAction,
+      selectedModel,
+      showToast,
+      snapshot.threads,
+    ],
   );
 
   const handleModalSubmit = useCallback(
@@ -1066,8 +1214,14 @@ export function App() {
         showToast(slashResolved.error, true);
         return;
       }
-      const effectiveModel =
-        (pendingModel || selectedModel || activeThread?.active_model || availableModels[0] || "").trim();
+      const effectiveModel = (
+        pendingModel ||
+        activeThread?.active_model ||
+        activeThread?.summary.active_model ||
+        selectedModel ||
+        availableModels[0] ||
+        ""
+      ).trim();
       if (mode === "plan" || mode === "auto") {
         if (activeSession) {
           await runRpcAction(
@@ -1213,8 +1367,9 @@ export function App() {
       if (!trimmed) return;
       const effectiveModel = (
         pendingModel ||
-        selectedModel ||
         activeThread?.active_model ||
+        activeThread?.summary.active_model ||
+        selectedModel ||
         availableModels[0] ||
         ""
       ).trim();
@@ -1283,8 +1438,9 @@ export function App() {
       const effectiveModel = (
         model ||
         pendingModel ||
-        selectedModel ||
         activeThread?.active_model ||
+        activeThread?.summary.active_model ||
+        selectedModel ||
         availableModels[0] ||
         ""
       ).trim();
@@ -1316,8 +1472,9 @@ export function App() {
     async (prompt: string) => {
       const effectiveModel = (
         pendingModel ||
-        selectedModel ||
         activeThread?.active_model ||
+        activeThread?.summary.active_model ||
+        selectedModel ||
         availableModels[0] ||
         ""
       ).trim();
@@ -2248,9 +2405,7 @@ export function App() {
         onNewConversationInProject={(pid) => void handleNewConversationInProject(pid)}
         onNavigateView={navigateView}
         onSearchThreads={() => setPaletteOpen(true)}
-        onRefreshConnectors={() =>
-          runRpcAction("connector/status", {}, "Usage & connectors refreshed").then(() => {})
-        }
+        onRefreshConnectors={handleRefreshConnectorsWithToast}
         entityMetaStore={entityMetaStore}
         onEntityMetaChange={setEntityMetaStore}
         sparkyRadar={sparkyRadar}
@@ -2479,6 +2634,11 @@ export function App() {
               defaultWorkspace={snapshot.workspace}
               defaultModel={appSettings.default_model}
               availableModels={effectiveAvailableModels}
+              favoriteModels={modelPrefs.favorites}
+              hiddenModels={modelPrefs.hidden}
+              onToggleFavoriteModel={handleToggleFavoriteModel}
+              onToggleHiddenModel={handleToggleHiddenModel}
+              onShowAllModels={handleShowAllModels}
               connectorsLoading={connectorsLoading}
               allowMidTurnModelSwitch={appSettings.allow_mid_turn_model_switch}
               virtualizeThreshold={appSettings.chat_virtualize_threshold}
@@ -2525,9 +2685,7 @@ export function App() {
               onSetThreadModel={handleSetThreadModel}
               onPlanDag={handlePlanDag}
               onRunControl={handleRunControl}
-              onRefreshConnectors={() =>
-                runRpcAction("connector/status", {}, "Connectors refreshed").then(() => {})
-              }
+              onRefreshConnectors={handleRefreshConnectors}
               onOpenSettings={(section) => {
                 if (section === "hooks") {
                   handleOpenSettingsCategory("hooks");
@@ -2639,9 +2797,7 @@ export function App() {
             <ConnectorsView
               connectors={snapshot.connectors}
               mcpServers={snapshot.mcp_servers}
-              onRefreshConnectors={() =>
-                runRpcAction("connector/status", {}, "Connectors refreshed").then(() => {})
-              }
+              onRefreshConnectors={handleRefreshConnectors}
               onRefreshMcp={() =>
                 runRpcAction("mcp/list", { include_disabled: true }, "MCP servers refreshed").then(
                   () => {},
@@ -2664,7 +2820,12 @@ export function App() {
           {activeView === "settings" && (
             <SettingsView
               settings={appSettings}
-              availableModels={availableModels}
+              availableModels={effectiveAvailableModels}
+              favoriteModels={modelPrefs.favorites}
+              hiddenModels={modelPrefs.hidden}
+              onToggleFavoriteModel={handleToggleFavoriteModel}
+              onToggleHiddenModel={handleToggleHiddenModel}
+              onShowAllModels={handleShowAllModels}
               initialCategory={settingsCategory}
               initialCategorySeq={settingsCategorySeq}
               onUpdateSetting={handleUpdateSetting}
@@ -2672,13 +2833,14 @@ export function App() {
               onRefreshCategory={handleRefreshSettingsCategory}
               appearancePrefs={appearancePrefs}
               onAppearanceChange={handleAppearanceChange}
+              onBackToChat={() => navigateView("chat")}
               onNotify={showToast}
               sections={{
                 connectors: (
                   <ConnectorsView
                     connectors={snapshot.connectors}
                     mcpServers={snapshot.mcp_servers}
-                    onRefreshConnectors={() => runRpcAction("connector/status", {}, "Connectors refreshed").then(() => {})}
+                    onRefreshConnectors={handleRefreshConnectorsWithToast}
                     onRefreshMcp={() => runRpcAction("mcp/list", { include_disabled: true }, "MCP servers refreshed").then(() => {})}
                     onConfigureConnector={handleConfigureConnector}
                     onLogoutConnector={handleLogoutConnector}
@@ -3065,16 +3227,19 @@ export function App() {
       )}
 
       {toast && (
-        <div
+        <button
+          type="button"
           role="status"
-          className={`fixed right-5 bottom-5 z-50 max-w-md rounded-lg border px-3.5 py-2.5 text-[13px] ${
+          onClick={() => setToast(null)}
+          title="Click to dismiss"
+          className={`fixed top-14 left-1/2 z-50 -translate-x-1/2 max-w-md cursor-pointer rounded-xl border px-4 py-2 text-[12.5px] shadow-xl transition hover:opacity-90 ${
             toast.isError
-              ? "border-rose-500/40 bg-[#24191c] text-rose-200"
-              : "border-[#2D313A] bg-[#202329] text-[#ECEEF2]"
+              ? "border-rose-500/45 bg-[#24191c] text-rose-200"
+              : "border-[#343A46] bg-[#1C1F27] text-[#ECEEF2]"
           }`}
         >
           {toast.message}
-        </div>
+        </button>
       )}
       </div>
     </div>

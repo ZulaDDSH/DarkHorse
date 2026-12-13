@@ -58,7 +58,10 @@ enum ModelRoute {
 
 fn classify_model_route(model: &str, has_openrouter: bool) -> ModelRoute {
     let lower = model.trim().to_ascii_lowercase();
-    if lower.starts_with("opencode/") || lower.starts_with("opencode-go/") {
+    if lower.starts_with("opencode/")
+        || lower.starts_with("opencode-go/")
+        || lower.starts_with("opencode_go/")
+    {
         return ModelRoute::OpenCode;
     }
     if super::freebuff_pty::is_freebuff_model(&lower) {
@@ -105,6 +108,53 @@ fn normalize_openai_compat_base_url(base_url: &str) -> String {
     }
 }
 
+const OPENCODE_ZEN_BASE_URL: &str = "https://opencode.ai/zen/v1";
+const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
+
+fn is_opencode_go_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("opencode-go/") || lower.starts_with("opencode_go/")
+}
+
+fn opencode_uses_anthropic_messages(bare_model: &str) -> bool {
+    let lower = bare_model.trim().to_ascii_lowercase();
+    lower.starts_with("claude") || lower.starts_with("minimax")
+}
+
+fn opencode_request_header_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("req_darkhorse_{nanos:x}")
+}
+
+fn resolve_opencode_base_url(model: &str, stored_base_url: &str) -> String {
+    let normalized = normalize_openai_compat_base_url(stored_base_url);
+    if is_opencode_go_model(model) && normalized.eq_ignore_ascii_case("https://opencode.ai/zen") {
+        normalize_openai_compat_base_url(OPENCODE_GO_BASE_URL)
+    } else {
+        normalized
+    }
+}
+
+fn is_opencode_go_balance_error(err: &CoreError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("402")
+        && (msg.contains("go subscription")
+            || msg.contains("opencode go")
+            || msg.contains("billed from your balance"))
+}
+
+fn opencode_session_header_id(session_key: &str) -> String {
+    // FNV-1a: the session id must be stable per conversation for routing and caching.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in session_key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("ses_darkhorse_{hash:016x}")
+}
+
 fn strip_opencode_model_prefix(model: &str) -> String {
     let trimmed = model.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -112,6 +162,8 @@ fn strip_opencode_model_prefix(model: &str) -> String {
         trimmed["opencode/".len()..].to_owned()
     } else if lower.starts_with("opencode-go/") {
         trimmed["opencode-go/".len()..].to_owned()
+    } else if lower.starts_with("opencode_go/") {
+        trimmed["opencode_go/".len()..].to_owned()
     } else {
         trimmed.to_owned()
     }
@@ -737,19 +789,57 @@ impl LlmProvider for DynamicEmbeddedProvider {
 
         match classify_model_route(&model, openrouter_endpoint.is_some()) {
             ModelRoute::OpenCode => {
+                let session_key = Self::opencode_session_key(&model, &request);
                 if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
                     "opencode",
-                    "https://opencode.ai/zen/v1",
+                    OPENCODE_ZEN_BASE_URL,
                     Some("OPENCODE_API_KEY"),
                 ) {
+                    let opencode_session_id = opencode_session_header_id(&session_key);
+                    let opencode_request_id = opencode_request_header_id();
                     let mut api_request = request;
                     api_request.model = strip_opencode_model_prefix(&model);
-                    let normalized_base = normalize_openai_compat_base_url(&base_url);
-                    return OpenAiCompatibleProvider::new(normalized_base, secret)
-                        .stream_completion(api_request)
-                        .await;
+                    let normalized_base = resolve_opencode_base_url(&model, &base_url);
+                    let use_anthropic = opencode_uses_anthropic_messages(&api_request.model);
+                    let primary = if use_anthropic {
+                        AnthropicProvider::new(secret.clone(), AuthMode::ApiKey)
+                            .with_base_url(normalized_base.clone())
+                            .with_header("x-opencode-session", opencode_session_id.clone())
+                            .with_header("x-opencode-request", opencode_request_id.clone())
+                            .stream_completion(api_request.clone())
+                            .await
+                    } else {
+                        OpenAiCompatibleProvider::new(normalized_base.clone(), secret.clone())
+                            .with_header("x-opencode-session", opencode_session_id.clone())
+                            .with_header("x-opencode-request", opencode_request_id.clone())
+                            .stream_completion(api_request.clone())
+                            .await
+                    };
+                    match primary {
+                        Ok(stream) => return Ok(stream),
+                        Err(err)
+                            if is_opencode_go_balance_error(&err)
+                                && normalized_base
+                                    .eq_ignore_ascii_case("https://opencode.ai/zen") =>
+                        {
+                            let go_base = normalize_openai_compat_base_url(OPENCODE_GO_BASE_URL);
+                            if use_anthropic {
+                                return AnthropicProvider::new(secret, AuthMode::ApiKey)
+                                    .with_base_url(go_base)
+                                    .with_header("x-opencode-session", opencode_session_id)
+                                    .with_header("x-opencode-request", opencode_request_id)
+                                    .stream_completion(api_request)
+                                    .await;
+                            }
+                            return OpenAiCompatibleProvider::new(go_base, secret)
+                                .with_header("x-opencode-session", opencode_session_id)
+                                .with_header("x-opencode-request", opencode_request_id)
+                                .stream_completion(api_request)
+                                .await;
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
-                let session_key = Self::opencode_session_key(&model, &request);
                 let msg_count = request.messages.len();
                 let reuse_session = self.opencode_sessions.lock().ok().and_then(|guard| {
                     guard
@@ -1147,6 +1237,41 @@ mod tests {
             normalize_openai_compat_base_url("https://openrouter.ai/api/v1"),
             "https://openrouter.ai/api"
         );
+        assert_eq!(
+            super::resolve_opencode_base_url(
+                "opencode-go/big-pickle",
+                "https://opencode.ai/zen/v1"
+            ),
+            "https://opencode.ai/zen/go"
+        );
+        assert_eq!(
+            super::resolve_opencode_base_url(
+                "opencode/gpt-5.1-codex",
+                "https://opencode.ai/zen/v1"
+            ),
+            "https://opencode.ai/zen"
+        );
+        assert_eq!(
+            super::resolve_opencode_base_url(
+                "opencode-go/big-pickle",
+                "https://opencode.ai/zen/go/v1"
+            ),
+            "https://opencode.ai/zen/go"
+        );
+        assert!(super::opencode_uses_anthropic_messages("claude-sonnet-4-5"));
+        assert!(super::opencode_uses_anthropic_messages("minimax-m2.5"));
+        assert!(!super::opencode_uses_anthropic_messages(
+            "deepseek-v4.1-flash"
+        ));
+        assert_eq!(
+            strip_opencode_model_prefix("opencode_go/glm-5.2"),
+            "glm-5.2"
+        );
+        assert!(super::is_opencode_go_balance_error(
+            &CoreError::InvalidConfig(
+                "provider `openai` returned HTTP 402: This model is from OpenCode API, which is billed from your balance, not your Go subscription.".to_owned(),
+            )
+        ));
     }
 
     #[test]
