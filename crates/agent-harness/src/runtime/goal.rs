@@ -397,7 +397,7 @@ impl HarnessRuntime {
         let review_system = "You are a strict autonomous goal-completion reviewer. Inspect the goal and the work done so far. Decide whether the goal is genuinely 100% complete and verified, or whether more work/testing/fixing is still needed. Respond ONLY with a single JSON object (no markdown fences) with keys: {\"complete\": boolean, \"summary\": string, \"follow_up_prompt\": string}. If complete is false, follow_up_prompt MUST be a concrete, actionable prompt telling the agent exactly what to do next to finish the goal.";
 
         let review_user = format!(
-            "ORIGINAL GOAL:\n{goal}\n\nRECENT TRANSCRIPT:\n{}\n\nLATEST ASSISTANT OUTPUT:\n{}\n\nReturn strict JSON now.",
+            "{review_system}\n\nORIGINAL GOAL:\n{goal}\n\nRECENT TRANSCRIPT:\n{}\n\nLATEST ASSISTANT OUTPUT:\n{}\n\nReturn strict JSON now.",
             transcript_lines.join("\n\n"),
             truncate_chars(latest_output, 1_500)
         );
@@ -476,10 +476,14 @@ impl HarnessRuntime {
 
         let system = "You are a concise, expert prompt enhancer for an AI coding assistant. Rewrite the user's draft prompt so it is crystal clear, specific, structured, and actionable while preserving 100% of their original intent and any @file mentions or constraints. Return ONLY the improved prompt text with no preamble, no quotes, and no explanation.";
 
+        let user_prompt = format!(
+            "Rewrite and improve the following draft prompt for a coding assistant. Fix typos, clarify intent, and make it structured and actionable while preserving all original intent and @file mentions. Do NOT answer the prompt or write code — output ONLY the improved prompt text with no preamble or quotes.\n\nDraft prompt:\n{trimmed}"
+        );
+
         let req = CompletionRequest {
             model,
             system: Some(system.to_owned()),
-            messages: vec![ChatMessage::user(trimmed.to_owned())],
+            messages: vec![ChatMessage::user(user_prompt)],
             tools: Vec::new(),
             max_tokens: Some(1_024),
             temperature: Some(0.3),
@@ -493,7 +497,14 @@ impl HarnessRuntime {
             }
         }
 
-        let enhanced = out.trim().to_owned();
+        let enhanced = out
+            .trim()
+            .trim_start_matches("```markdown")
+            .trim_start_matches("```text")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim()
+            .to_owned();
         if enhanced.is_empty() {
             Ok(trimmed.to_owned())
         } else {

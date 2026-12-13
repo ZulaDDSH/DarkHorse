@@ -126,60 +126,118 @@ export function AttachmentStrip({
   attachments: ComposerAttachment[];
   onRemove: (id: string) => void;
 }) {
+  const [lightboxImage, setLightboxImage] = useState<ComposerAttachment | null>(null);
+
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setLightboxImage(null);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [lightboxImage]);
+
   if (attachments.length === 0) return null;
   return (
-    <div className="mb-2 flex flex-wrap items-center gap-2">
-      {attachments.map((att) =>
-        att.kind === "image" && att.previewUrl ? (
-          <div
-            key={att.id}
-            className="group relative flex items-center gap-2 rounded-lg border border-[#2D313A] bg-[#141518] p-1 pr-2.5"
-            title={`${att.name} (${formatFileSize(att.size)})`}
-          >
-            <img
-              src={att.previewUrl}
-              alt={att.name}
-              className="h-11 w-11 shrink-0 rounded-md object-cover ring-1 ring-white/10"
-            />
-            <div className="min-w-0 max-w-[130px]">
-              <div className="truncate text-[11.5px] font-medium text-[#ECEEF2]">{att.name}</div>
-              <div className="flex items-center gap-1 font-mono text-[10px] text-[#687080]">
-                <ImageIcon className="h-2.5 w-2.5 text-sky-400" />
-                <span>{formatFileSize(att.size)}</span>
-              </div>
+    <>
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        {attachments.map((att) =>
+          att.kind === "image" && att.previewUrl ? (
+            <div
+              key={att.id}
+              className="group relative flex items-center gap-2 rounded-lg border border-[#2D313A] bg-[#141518] p-1 pr-2.5 transition hover:border-indigo-400/50"
+              title={`${att.name} (${formatFileSize(att.size)}) — click to preview`}
+            >
+              <button
+                type="button"
+                onClick={() => setLightboxImage(att)}
+                className="flex min-w-0 items-center gap-2 text-left"
+              >
+                <img
+                  src={att.previewUrl}
+                  alt={att.name}
+                  className="h-11 w-11 shrink-0 rounded-md object-cover ring-1 ring-white/10 transition group-hover:ring-indigo-400/60"
+                />
+                <div className="min-w-0 max-w-[130px]">
+                  <div className="truncate text-[11.5px] font-medium text-[#ECEEF2]">
+                    {att.name}
+                  </div>
+                  <div className="flex items-center gap-1 font-mono text-[10px] text-[#687080]">
+                    <ImageIcon className="h-2.5 w-2.5 text-sky-400" />
+                    <span>{formatFileSize(att.size)}</span>
+                  </div>
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (lightboxImage?.id === att.id) setLightboxImage(null);
+                  onRemove(att.id);
+                }}
+                aria-label={`Remove ${att.name}`}
+                className="absolute -right-1.5 -top-1.5 flex h-4.5 w-4.5 items-center justify-center rounded-full border border-[#3a404d] bg-[#191B1F] text-[#9AA2B1] transition hover:bg-rose-500/80 hover:text-white"
+              >
+                <X className="h-2.5 w-2.5" />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => onRemove(att.id)}
-              aria-label={`Remove ${att.name}`}
-              className="absolute -right-1.5 -top-1.5 flex h-4.5 w-4.5 items-center justify-center rounded-full border border-[#3a404d] bg-[#191B1F] text-[#9AA2B1] transition hover:bg-rose-500/80 hover:text-white"
+          ) : (
+            <div
+              key={att.id}
+              className="inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#141518] px-2.5 py-1.5 text-[11.5px] text-[#ECEEF2]"
+              title={`${att.name} (${formatFileSize(att.size)})`}
             >
-              <X className="h-2.5 w-2.5" />
-            </button>
-          </div>
-        ) : (
+              <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+              <span className="min-w-0 truncate">{att.name}</span>
+              <span className="shrink-0 font-mono text-[10px] text-[#687080]">
+                {formatFileSize(att.size)}
+              </span>
+              <button
+                type="button"
+                onClick={() => onRemove(att.id)}
+                aria-label={`Remove ${att.name}`}
+                className="ml-0.5 shrink-0 rounded p-0.5 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-rose-300"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          ),
+        )}
+      </div>
+
+      {lightboxImage?.previewUrl && (
+        <div
+          role="dialog"
+          aria-label={`Preview ${lightboxImage.name}`}
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-[90] flex flex-col items-center justify-center bg-black/80 p-6 backdrop-blur-sm"
+        >
           <div
-            key={att.id}
-            className="inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#141518] px-2.5 py-1.5 text-[11.5px] text-[#ECEEF2]"
-            title={`${att.name} (${formatFileSize(att.size)})`}
+            onClick={(e) => e.stopPropagation()}
+            className="relative flex max-h-[90vh] max-w-[92vw] flex-col items-center gap-2"
           >
-            <FileText className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-            <span className="min-w-0 truncate">{att.name}</span>
-            <span className="shrink-0 font-mono text-[10px] text-[#687080]">
-              {formatFileSize(att.size)}
-            </span>
             <button
               type="button"
-              onClick={() => onRemove(att.id)}
-              aria-label={`Remove ${att.name}`}
-              className="ml-0.5 shrink-0 rounded p-0.5 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-rose-300"
+              onClick={() => setLightboxImage(null)}
+              aria-label="Close image preview"
+              className="absolute -right-3 -top-3 flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-[#14161c] text-white shadow-lg transition hover:bg-rose-500"
             >
-              <X className="h-3 w-3" />
+              <X className="h-4 w-4" />
             </button>
+            <img
+              src={lightboxImage.previewUrl}
+              alt={lightboxImage.name}
+              className="max-h-[82vh] max-w-[88vw] rounded-xl border border-white/15 object-contain shadow-2xl"
+            />
+            <div className="rounded-full border border-white/10 bg-[#14161c]/90 px-3 py-1 font-mono text-[11.5px] text-slate-300">
+              {lightboxImage.name} · {formatFileSize(lightboxImage.size)} · Click outside or press Esc to close
+            </div>
           </div>
-        ),
+        </div>
       )}
-    </div>
+    </>
   );
 }
 

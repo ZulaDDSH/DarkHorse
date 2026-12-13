@@ -185,14 +185,18 @@ impl DesktopApp {
             let dispatch_runtime = Arc::clone(&runtime2);
             tokio::spawn(async move {
                 while let Some(req) = rx.recv().await {
-                    let method = req.method.clone();
-                    let resp = if method == names::SWARM_RUN {
-                        dispatch_app.handle_swarm_run(&dispatch_runtime, &req)
-                    } else {
-                        dispatch_request_async(&dispatch_runtime, req).await
-                    };
-                    dispatch_app.apply_rpc_response(&method, &resp).await;
-                    let _ = dispatch_app.handle_rpc_message(resp).await;
+                    let app_clone = dispatch_app.clone();
+                    let rt_clone = Arc::clone(&dispatch_runtime);
+                    tokio::spawn(async move {
+                        let method = req.method.clone();
+                        let resp = if method == names::SWARM_RUN {
+                            app_clone.handle_swarm_run(&rt_clone, &req)
+                        } else {
+                            dispatch_request_async(&rt_clone, req).await
+                        };
+                        app_clone.apply_rpc_response(&method, &resp).await;
+                        let _ = app_clone.handle_rpc_message(resp).await;
+                    });
                 }
             });
             app.broadcast_status().await;
@@ -514,7 +518,13 @@ impl DesktopApp {
             });
         }
 
-        match tokio::time::timeout(REQUEST_TIMEOUT, resp_rx).await {
+        let timeout_duration =
+            if method == names::PROMPT_ENHANCE || method == names::CONNECTOR_UPDATE_CLI {
+                Duration::from_secs(90)
+            } else {
+                REQUEST_TIMEOUT
+            };
+        match tokio::time::timeout(timeout_duration, resp_rx).await {
             Ok(Ok(response)) => {
                 self.apply_rpc_response(&method, &response).await;
                 Ok(response)
