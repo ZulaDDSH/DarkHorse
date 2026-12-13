@@ -28,6 +28,7 @@ pub use commands::{
     memory_organize, memory_pin, memory_save, memory_search, memory_voice_ingest,
     open_external_url, pick_folder, plugin_install, plugin_list_available, plugin_list_installed,
     plugin_registry_sync, plugin_set_enabled, plugin_uninstall, read_external_chat, send_rpc,
+    skill_draft_from_thread, skill_list, skill_read, skill_save, skill_set_enabled,
     spawn_event_forwarder, spawn_tauri_event_bridge, thread_fork, thread_rewind, thread_set_model,
     upload_logs_github_issue, workspace_list_files,
 };

@@ -7,6 +7,7 @@ mod goal;
 mod memory;
 mod plugins;
 mod recovery;
+mod skills;
 
 pub use coalescer::{DEFAULT_COALESCE_INTERVAL, DEFAULT_COALESCE_MAX_BYTES, DeltaCoalescer};
 pub use fork_model::ThreadModelState;
@@ -20,12 +21,13 @@ use std::sync::{Arc, Mutex};
 use agent_core::{
     AuthResolver, ChatMessage, CheckpointStore, CompletionRequest, ContextCompactor,
     JsonlSessionStore, LlmProvider, MemoryStore, PluginStore, SessionRecord, SkillLoader,
-    StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, truncate_head_tail,
+    StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, load_effective_hooks,
+    truncate_head_tail,
 };
 use agent_protocol::{
-    AccessMode, ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent, ItemId,
-    McpServerConfig, ThreadCreateParams, ThreadId, ThreadListParams, ThreadSummary,
-    ToolOutputEnvelope, TurnId,
+    AccessMode, ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent,
+    HookEvent, ItemId, McpServerConfig, ThreadCreateParams, ThreadId, ThreadListParams,
+    ThreadSummary, ToolOutputEnvelope, TurnId,
 };
 use chrono::Utc;
 use futures_util::StreamExt as _;
@@ -92,6 +94,7 @@ pub struct HarnessRuntime {
     thread_workspaces: Mutex<HashMap<ThreadId, PathBuf>>,
     hierarchy: Option<Arc<HierarchyService>>,
     plugins: PluginStore,
+    global_dir: Option<PathBuf>,
     event_tx: broadcast::Sender<HarnessEvent>,
     config: HarnessConfig,
 }
@@ -143,6 +146,7 @@ impl HarnessRuntime {
             thread_workspaces: Mutex::new(HashMap::new()),
             hierarchy: None,
             plugins: PluginStore::default_home(),
+            global_dir: None,
             event_tx,
             config,
         }
@@ -150,6 +154,12 @@ impl HarnessRuntime {
 
     pub fn with_memory_store(mut self, memory: MemoryStore) -> Self {
         self.memory = memory;
+        self
+    }
+
+    pub fn with_global_dir(mut self, global_dir: PathBuf) -> Self {
+        self.plugins = PluginStore::new(global_dir.join("plugins"));
+        self.global_dir = Some(global_dir);
         self
     }
 
@@ -678,6 +688,39 @@ impl HarnessRuntime {
             }
         }
 
+        let effective_hooks =
+            load_effective_hooks(&self.skills_global_dir(), &thread_workspace).unwrap_or_default();
+        if !effective_hooks.is_empty() {
+            let pre_outcome = crate::hooks::run_lifecycle_hooks(
+                &effective_hooks,
+                HookEvent::PreToolUse,
+                tool_name,
+                &arguments,
+                &thread_workspace,
+                None,
+            )
+            .await?;
+            for record in pre_outcome.records {
+                let hook_evt = HarnessEvent::HookExecuted {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item_id: item_id.clone(),
+                    record,
+                    timestamp: Utc::now(),
+                };
+                let _ = self.event_tx.send(hook_evt.clone());
+                let _ = self
+                    .sessions
+                    .append(thread_id, &SessionRecord::Event(hook_evt));
+            }
+            if let Some(reason) = pre_outcome.denied_reason {
+                return Err(HarnessError::PolicyDenied {
+                    action: tool_name.to_owned(),
+                    reason,
+                });
+            }
+        }
+
         let started_event = HarnessEvent::ToolCallStarted {
             thread_id: thread_id.clone(),
             turn_id: turn_id.clone(),
@@ -690,9 +733,9 @@ impl HarnessRuntime {
             .sessions
             .append(thread_id, &SessionRecord::Event(started_event));
 
-        let ctx = ToolContext::new(thread_workspace, thread_id.clone(), turn_id.clone());
+        let ctx = ToolContext::new(thread_workspace.clone(), thread_id.clone(), turn_id.clone());
 
-        let (envelope, is_error) = match tool.execute(arguments, &ctx).await {
+        let (envelope, is_error) = match tool.execute(arguments.clone(), &ctx).await {
             Ok(raw) => (self.bound_tool_output(raw), false),
             Err(err) => {
                 let err_env =
@@ -700,6 +743,32 @@ impl HarnessRuntime {
                 (self.bound_tool_output(err_env), true)
             }
         };
+
+        if !is_error && !effective_hooks.is_empty() {
+            let result_summary = Some(envelope.stdout.chars().take(500).collect::<String>());
+            let post_outcome = crate::hooks::run_lifecycle_hooks(
+                &effective_hooks,
+                HookEvent::PostToolUse,
+                tool_name,
+                &arguments,
+                &thread_workspace,
+                result_summary,
+            )
+            .await?;
+            for record in post_outcome.records {
+                let hook_evt = HarnessEvent::HookExecuted {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item_id: item_id.clone(),
+                    record,
+                    timestamp: Utc::now(),
+                };
+                let _ = self.event_tx.send(hook_evt.clone());
+                let _ = self
+                    .sessions
+                    .append(thread_id, &SessionRecord::Event(hook_evt));
+            }
+        }
 
         let completed_event = HarnessEvent::ToolCallCompleted {
             thread_id: thread_id.clone(),
@@ -1013,6 +1082,9 @@ impl HarnessRuntime {
         if let Some(prefix) = plugin_prefix {
             sections.push(prefix);
         }
+        if let Some(catalog) = self.render_compact_skill_catalog_prefix(&thread_workspace) {
+            sections.push(catalog);
+        }
         let mut tool_specs = self.tools.list_specs();
         if !tool_specs.is_empty() {
             sections.push(format!("Working directory: {}", thread_workspace.display()));
@@ -1023,6 +1095,7 @@ impl HarnessRuntime {
             {
                 tool_specs.push(batch::batch_tool_spec());
             }
+            tool_specs.sort_by(|a, b| a.name.cmp(&b.name));
         }
         let system_prompt = if sections.is_empty() {
             None

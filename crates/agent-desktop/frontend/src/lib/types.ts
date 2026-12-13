@@ -708,3 +708,25 @@ export interface HookConfig {
   source_path?: string | null;
   description?: string | null;
 }
+
+export type SkillScope = "global" | "project" | "plugin";
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  scope: SkillScope;
+  triggers: string[];
+  tags: string[];
+  allowed_tools: string[];
+  enabled: boolean;
+  path: string;
+}
+
+export interface SkillDraft {
+  name: string;
+  description: string;
+  triggers: string[];
+  tags: string[];
+  allowed_tools: string[];
+  markdown: string;
+}

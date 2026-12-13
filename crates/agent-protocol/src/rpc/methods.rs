@@ -10,6 +10,7 @@ use crate::memory::{
     MemoryKind, MemoryNote, MemoryScope, MemorySearchHit, OrganizeSuggestion,
 };
 use crate::plugins::{InstalledPluginInfo, PluginKind, RegistryPluginEntry};
+use crate::skills::{SkillDraft, SkillScope, SkillSummary};
 
 pub mod names {
     pub const THREAD_CREATE: &str = "thread/create";
@@ -65,6 +66,11 @@ pub mod names {
     pub const PLUGIN_INSTALL: &str = "plugin/install";
     pub const PLUGIN_UNINSTALL: &str = "plugin/uninstall";
     pub const PLUGIN_SET_ENABLED: &str = "plugin/set_enabled";
+    pub const SKILL_LIST: &str = "skill/list";
+    pub const SKILL_READ: &str = "skill/read";
+    pub const SKILL_DRAFT_FROM_THREAD: &str = "skill/draft_from_thread";
+    pub const SKILL_SAVE: &str = "skill/save";
+    pub const SKILL_SET_ENABLED: &str = "skill/set_enabled";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -834,4 +840,61 @@ pub struct PromptEnhanceParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptEnhanceResult {
     pub enhanced_prompt: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillListParams {
+    #[serde(default)]
+    pub include_disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillListResult {
+    pub skills: Vec<SkillSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillReadParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillReadResult {
+    pub skill: SkillSummary,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDraftFromThreadParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDraftFromThreadResult {
+    pub draft: SkillDraft,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSaveParams {
+    pub name: String,
+    pub scope: SkillScope,
+    pub markdown: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSaveResult {
+    pub skill: SkillSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSetEnabledParams {
+    pub name: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSetEnabledResult {
+    pub skill: SkillSummary,
 }

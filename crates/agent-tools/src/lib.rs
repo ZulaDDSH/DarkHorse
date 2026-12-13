@@ -26,7 +26,7 @@ pub use memory::{
     MemorySearchTool,
 };
 pub use plugins::{
-    LoadedSkillPack, LoadedSkillPackFile, load_enabled_mcp_bundles,
+    LoadedSkillPack, LoadedSkillPackFile, SkillReadTool, load_enabled_mcp_bundles,
     load_enabled_mcp_bundles_with_env, load_enabled_skill_packs, load_mcp_bundle_config,
     load_skill_packs_from_store, render_skill_pack_prompt_prefix,
 };

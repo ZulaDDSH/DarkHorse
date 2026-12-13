@@ -61,13 +61,14 @@ fn register_builtin_tools_populates_registry() {
         "memory_save",
         "memory_delete",
         "memory_pin",
+        "skill_read",
     ] {
         assert!(
             names.contains(&expected.to_owned()),
             "missing built-in tool: {expected}"
         );
     }
-    assert_eq!(registry.len(), 14);
+    assert_eq!(registry.len(), 15);
 }
 
 #[tokio::test]

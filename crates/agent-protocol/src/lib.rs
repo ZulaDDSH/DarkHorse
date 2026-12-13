@@ -7,11 +7,13 @@ pub mod connectors;
 pub mod error;
 pub mod events;
 pub mod hierarchy;
+pub mod hooks;
 pub mod ids;
 pub mod memory;
 pub mod plugins;
 pub mod recovery;
 pub mod rpc;
+pub mod skills;
 
 pub use approval::{AccessMode, ApprovalDecision, ApprovalKind, ApprovalRequest};
 pub use checkpoint::{CheckpointInfo, CheckpointStorageKind};
@@ -25,6 +27,10 @@ pub use events::{HarnessEvent, ToolOutputEnvelope};
 pub use hierarchy::{
     BaselineSandbox, HierarchyError, Project, Session, SessionBudget, SessionStatus, TaskDag,
     TaskNode, TaskScope, TaskStatus, ThreadInfo, ThreadRole, WorkerMapping, WorkerRole,
+};
+pub use hooks::{
+    DEFAULT_HOOK_TIMEOUT_MS, HookDefinition, HookEvent, HookExecutionRecord, HookFailurePolicy,
+    HookVerdictKind,
 };
 pub use ids::{
     ApprovalId, ItemId, ProjectId, RequestId, SessionId, SubAgentId, TaskNodeId, ThreadId, TurnId,
@@ -64,14 +70,17 @@ pub use rpc::methods::{
     PolicySetAccessModeParams, PolicySetAccessModeResult, ProjectCreateParams, ProjectCreateResult,
     ProjectListParams, ProjectListResult, ProjectView, PromptEnhanceParams, PromptEnhanceResult,
     SessionCreateParams, SessionCreateResult, SessionListParams, SessionListResult, SessionView,
-    SwarmRunParams, SwarmRunResult, ThreadCompactParams, ThreadCompactResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadForkParams, ThreadForkResult, ThreadImportMessagesParams,
-    ThreadImportMessagesResult, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
-    ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
-    ThreadRewindResult, ThreadSetModelParams, ThreadSetModelResult, ThreadSummary,
-    TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+    SkillDraftFromThreadParams, SkillDraftFromThreadResult, SkillListParams, SkillListResult,
+    SkillReadParams, SkillReadResult, SkillSaveParams, SkillSaveResult, SkillSetEnabledParams,
+    SkillSetEnabledResult, SwarmRunParams, SwarmRunResult, ThreadCompactParams,
+    ThreadCompactResult, ThreadCreateParams, ThreadCreateResult, ThreadForkParams,
+    ThreadForkResult, ThreadImportMessagesParams, ThreadImportMessagesResult, ThreadInfoParams,
+    ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult,
+    ThreadRewindParams, ThreadRewindResult, ThreadSetModelParams, ThreadSetModelResult,
+    ThreadSummary, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
 };
 pub use rpc::{
     JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     RpcMessage, error_codes, methods,
 };
+pub use skills::{SkillDraft, SkillScope, SkillSummary};

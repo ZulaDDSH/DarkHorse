@@ -922,3 +922,48 @@ export async function hooksDelete(id: string): Promise<import("./types").HookCon
   }
   return invoke<import("./types").HookConfig[]>("hooks_delete", { id });
 }
+
+export async function skillList(
+  includeDisabled = true,
+): Promise<import("./types").SkillSummary[]> {
+  if (!isTauriRuntime()) return [];
+  const res = await invoke<JsonRpcResponse>("skill_list", {
+    include_disabled: includeDisabled,
+  });
+  return unwrapRpcResult<{ skills: import("./types").SkillSummary[] }>(res).skills ?? [];
+}
+
+export async function skillRead(
+  name: string,
+): Promise<{ skill: import("./types").SkillSummary; body: string }> {
+  const res = await invoke<JsonRpcResponse>("skill_read", { name });
+  return unwrapRpcResult(res);
+}
+
+export async function skillDraftFromThread(
+  threadId: string,
+  name?: string,
+): Promise<import("./types").SkillDraft> {
+  const res = await invoke<JsonRpcResponse>("skill_draft_from_thread", {
+    thread_id: threadId,
+    name: name ?? null,
+  });
+  return unwrapRpcResult<{ draft: import("./types").SkillDraft }>(res).draft;
+}
+
+export async function skillSave(params: {
+  name: string;
+  scope: import("./types").SkillScope;
+  markdown: string;
+}): Promise<import("./types").SkillSummary> {
+  const res = await invoke<JsonRpcResponse>("skill_save", params);
+  return unwrapRpcResult<{ skill: import("./types").SkillSummary }>(res).skill;
+}
+
+export async function skillSetEnabled(
+  name: string,
+  enabled: boolean,
+): Promise<import("./types").SkillSummary> {
+  const res = await invoke<JsonRpcResponse>("skill_set_enabled", { name, enabled });
+  return unwrapRpcResult<{ skill: import("./types").SkillSummary }>(res).skill;
+}

@@ -16,6 +16,7 @@ import {
   Server,
   Trash2,
 } from "lucide-react";
+import { SkillsTabPanel } from "../components/SkillsTabPanel";
 import type {
   InstalledPluginInfo,
   PluginKind,
@@ -24,7 +25,7 @@ import type {
 } from "../lib/types";
 
 type KindFilter = "all" | PluginKind;
-type PluginPageTab = "available" | "installed";
+type PluginPageTab = "available" | "installed" | "skills";
 const PLUGINS_PER_PAGE = 10;
 
 function buildPageNumbers(current: number, total: number): Array<number | "ellipsis"> {
@@ -476,6 +477,20 @@ export function PluginsView({
               <button
                 type="button"
                 role="tab"
+                aria-selected={pageTab === "skills"}
+                onClick={() => setPageTab("skills")}
+                className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                  pageTab === "skills"
+                    ? "bg-[#262A32] text-white"
+                    : "text-slate-400 hover:bg-[#141720] hover:text-slate-200"
+                }`}
+              >
+                <FileCode2 className="h-3.5 w-3.5 text-sky-400" />
+                <span>Skills (SKILL.md)</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={pageTab === "available"}
                 onClick={() => setPageTab("available")}
                 className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
@@ -542,6 +557,8 @@ export function PluginsView({
             />
           </div>
         </section>
+
+        {pageTab === "skills" && <SkillsTabPanel />}
 
         {pageTab === "installed" && (
         <section className="w-full space-y-3">
