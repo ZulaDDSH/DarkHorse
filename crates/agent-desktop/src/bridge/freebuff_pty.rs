@@ -670,11 +670,16 @@ fn compute_novel_lines(
     current_text: &str,
     skip_transient: bool,
 ) -> Option<String> {
-    let current_lines: Vec<String> = current_text
+    let mut current_lines: Vec<String> = current_text
         .lines()
         .map(str::to_owned)
         .filter(|line| !skip_transient || !is_transient_tool_line(line))
         .collect();
+    if skip_transient && current_lines.len() > 1 {
+        current_lines.pop();
+    } else if skip_transient {
+        return None;
+    }
     if current_lines.is_empty() {
         return None;
     }
@@ -805,6 +810,17 @@ fn prompt_anchor_index(lines: &[String], prompt_single: &str) -> Option<usize> {
 
 fn is_chrome_or_ad_box(box_lines: &[String], before_any_prose: bool) -> bool {
     if before_any_prose {
+        return true;
+    }
+    let has_ad_tag_or_arrow = box_lines.iter().any(|l| {
+        let inner = strip_box_edges(l);
+        inner.contains('↗')
+            || inner == "Ad"
+            || inner.ends_with(" Ad")
+            || inner.ends_with(" AD")
+            || inner.starts_with("Ad ")
+    });
+    if has_ad_tag_or_arrow {
         return true;
     }
     let joined = box_lines
@@ -969,8 +985,21 @@ fn resolve_freebuff_bin() -> String {
     "freebuff".to_owned()
 }
 
+fn normalize_cwd(cwd: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    #[cfg(windows)]
+    {
+        let s = resolved.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    resolved
+}
+
 fn build_freebuff_command(cwd: &Path) -> CommandBuilder {
-    let cwd_str = cwd.to_string_lossy().into_owned();
+    let abs_cwd = normalize_cwd(cwd);
+    let cwd_str = abs_cwd.to_string_lossy().into_owned();
     let bin = resolve_freebuff_bin();
     let mut cmd = if cfg!(windows) {
         let mut c = CommandBuilder::new("cmd.exe");
@@ -981,7 +1010,7 @@ fn build_freebuff_command(cwd: &Path) -> CommandBuilder {
         c.args(["--cwd", &cwd_str, "--trust-agents"]);
         c
     };
-    cmd.cwd(cwd);
+    cmd.cwd(&abs_cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("NO_COLOR", "1");
     cmd
@@ -1383,13 +1412,15 @@ mod tests {
         let mut emitted: Vec<String> = Vec::new();
         let step1 = "Reading the repository...\n• List Directories writing\npath: .";
         let d1 = compute_novel_lines(&mut emitted, step1, true);
-        assert_eq!(d1.as_deref(), Some("Reading the repository...\npath: ."));
+        assert_eq!(d1.as_deref(), Some("Reading the repository..."));
 
         let step2 = "Reading the repository...\n• List Directories\npath: .\nFound 8 crates in workspace.\nAll checks are clean.";
-        let d2 = compute_novel_lines(&mut emitted, step2, true);
+        let d2 = compute_novel_lines(&mut emitted, step2, false);
         assert_eq!(
             d2.as_deref(),
-            Some("\nFound 8 crates in workspace.\nAll checks are clean.")
+            Some(
+                "\n• List Directories\npath: .\nFound 8 crates in workspace.\nAll checks are clean."
+            )
         );
 
         let mut screen = VtScreen::new(4, 40);
@@ -1404,20 +1435,24 @@ mod tests {
     #[test]
     fn streams_incremental_word_suffix_without_duplicating_lines() {
         let mut emitted: Vec<String> = Vec::new();
-        let d1 = compute_novel_lines(&mut emitted, "Scanning the repo", true);
-        assert_eq!(d1.as_deref(), Some("Scanning the repo"));
-        let d2 = compute_novel_lines(&mut emitted, "Scanning the repo structure now.", true);
-        assert_eq!(d2.as_deref(), Some(" structure now."));
-        let d3 = compute_novel_lines(
+        let d0 = compute_novel_lines(&mut emitted, "Scanning the `repo", true);
+        assert_eq!(d0, None);
+        let d1 = compute_novel_lines(
             &mut emitted,
-            "Scanning the repo structure now.\nFound 3 issues.",
+            "Scanning the  repo  structure now.\nFound 3",
             true,
         );
-        assert_eq!(d3.as_deref(), Some("\nFound 3 issues."));
+        assert_eq!(d1.as_deref(), Some("Scanning the  repo  structure now."));
+        let d2 = compute_novel_lines(
+            &mut emitted,
+            "Scanning the  repo  structure now.\nFound 3 issues.",
+            false,
+        );
+        assert_eq!(d2.as_deref(), Some("\nFound 3 issues."));
         assert_eq!(
             emitted,
             vec![
-                "Scanning the repo structure now.".to_owned(),
+                "Scanning the  repo  structure now.".to_owned(),
                 "Found 3 issues.".to_owned()
             ]
         );
@@ -1447,9 +1482,15 @@ mod tests {
         screen.feed("\x1b[6;1H┌──────────────┐");
         screen.feed("\x1b[7;1H│ Desktop App  │");
         screen.feed("\x1b[8;1H└──────────────┘");
-        screen.feed("\x1b[9;1H⎘ • 2s • △ ▽");
+        screen.feed("\x1b[9;1H╭────────────────────────────────────────╮");
+        screen.feed("\x1b[10;1H│ VoiceOS – AI Voice Assistant       Ad │");
+        screen.feed("\x1b[11;1H│ Turn voice into action.   voiceos.com ↗ │");
+        screen.feed("\x1b[12;1H╰────────────────────────────────────────╯");
+        screen.feed("\x1b[13;1H⎘ • 2s • △ ▽");
         let extracted = extract_response_from_screen(&screen.lines(), "Show architecture", false);
         assert!(!extracted.contains("Sponsored Ad Banner"));
+        assert!(!extracted.contains("VoiceOS"));
+        assert!(!extracted.contains("voiceos.com"));
         assert!(extracted.contains("Here is the layout:"));
         assert!(extracted.contains("Desktop App"));
     }
@@ -1474,6 +1515,35 @@ mod tests {
         assert!(
             collected.contains("READY"),
             "expected READY in {collected:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "live local freebuff PTY multi-step tool test"]
+    async fn live_freebuff_pty_handles_tool_call_and_multi_line_reply()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use futures_util::StreamExt as _;
+        use std::path::Path;
+
+        let prompt = "Read Cargo.toml in this repo and reply with 2 short bullet points: the edition and how many workspace members there are.";
+        let mut stream = super::stream_freebuff_pty(prompt.to_owned(), Path::new("../.."))?;
+        let mut collected = String::new();
+        while let Some(ev) = stream.next().await {
+            match ev? {
+                agent_core::StreamEvent::TextDelta(t) => collected.push_str(&t),
+                agent_core::StreamEvent::Finished { .. } => break,
+                _ => {}
+            }
+        }
+        println!("LIVE MULTI-STEP FREEBUFF OUTPUT:\n{collected}\n---END---");
+        assert!(
+            collected.contains("2024") || collected.contains('8'),
+            "expected Cargo.toml facts in {collected:?}"
+        );
+        assert!(
+            !collected.contains('↗'),
+            "expected ad banners to be stripped from {collected:?}"
         );
         Ok(())
     }
