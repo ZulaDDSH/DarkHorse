@@ -273,6 +273,7 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             accounts: Vec::new(),
             active_account_id: None,
             usage: None,
+            available_models: vec!["claude-sonnet-4-6".to_owned()],
         },
         ConnectorStatus {
             provider: ProviderKind::OpenAi,
@@ -284,6 +285,7 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             accounts: Vec::new(),
             active_account_id: None,
             usage: None,
+            available_models: vec!["claude-sonnet-4-6".to_owned()],
         },
         ConnectorStatus {
             provider: ProviderKind::OpenAiCompatible,
@@ -295,6 +297,7 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             accounts: Vec::new(),
             active_account_id: None,
             usage: None,
+            available_models: vec!["claude-sonnet-4-6".to_owned()],
         },
         ConnectorStatus {
             provider: ProviderKind::Custom("local-ollama".to_owned()),
@@ -306,6 +309,7 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             accounts: Vec::new(),
             active_account_id: None,
             usage: None,
+            available_models: vec!["claude-sonnet-4-6".to_owned()],
         },
     ];
     for status in &connectors {

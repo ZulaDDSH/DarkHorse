@@ -296,6 +296,7 @@ export interface ConnectorStatus {
   accounts?: ConnectorAccountSummary[];
   active_account_id?: string | null;
   usage?: ConnectorUsageSummary | null;
+  available_models?: string[];
 }
 
 export type McpTransport =

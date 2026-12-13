@@ -70,6 +70,8 @@ pub struct ConnectorStatus {
     pub active_account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ConnectorUsageSummary>,
+    #[serde(default)]
+    pub available_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

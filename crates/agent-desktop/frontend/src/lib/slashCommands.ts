@@ -85,8 +85,15 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     command: "/memory",
     usage: "/memory [query]",
     description: "Open the Memory panel for global and project memory",
-    scope: "all",
+    scope: "anthropic",
     takesArgs: true,
+    handler: "local",
+  },
+  {
+    command: "/permissions",
+    usage: "/permissions",
+    description: "Inspect and manage tool permission rules",
+    scope: "anthropic",
     handler: "local",
   },
   {
@@ -109,14 +116,6 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     description: "Sign out the active provider account",
     scope: "all",
     handler: "local",
-  },
-  {
-    command: "/compact",
-    usage: "/compact [instructions]",
-    description: "Summarize and compact conversation context",
-    scope: "all",
-    takesArgs: true,
-    handler: "forward",
   },
   {
     command: "/review",
@@ -182,6 +181,132 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     scope: "open_ai_compatible",
     handler: "local",
   },
+  {
+    command: "/clear",
+    usage: "/clear",
+    description: "Clear conversation context for Claude",
+    scope: "anthropic",
+    handler: "forward",
+  },
+  {
+    command: "/permissions",
+    usage: "/permissions",
+    description: "Manage tool permissions",
+    scope: "anthropic",
+    handler: "local",
+  },
+  {
+    command: "/doctor",
+    usage: "/doctor",
+    description: "Run Claude diagnostics",
+    scope: "anthropic",
+    handler: "local",
+  },
+  {
+    command: "/compact",
+    usage: "/compact [instructions]",
+    description: "Compact Claude conversation context",
+    scope: "anthropic",
+    takesArgs: true,
+    handler: "forward",
+  },
+  {
+    command: "/review",
+    usage: "/review [target]",
+    description: "Review changes with Codex",
+    scope: "open_ai",
+    takesArgs: true,
+    handler: "forward",
+  },
+  {
+    command: "/compact",
+    usage: "/compact [instructions]",
+    description: "Compact Codex conversation context",
+    scope: "open_ai",
+    takesArgs: true,
+    handler: "forward",
+  },
+  {
+    command: "/status",
+    usage: "/status",
+    description: "Show Codex session status",
+    scope: "open_ai",
+    handler: "local",
+  },
+  {
+    command: "/model",
+    usage: "/model <model-id>",
+    description: "Switch Codex model",
+    scope: "open_ai",
+    takesArgs: true,
+    handler: "local",
+  },
+  {
+    command: "/init",
+    usage: "/init",
+    description: "Initialize Codex project instructions",
+    scope: "open_ai",
+    handler: "forward",
+  },
+  {
+    command: "/usage",
+    usage: "/usage",
+    description: "Show Freebuff usage and remaining quota",
+    scope: "freebuff",
+    handler: "local",
+  },
+  {
+    command: "/doctor",
+    usage: "/doctor",
+    description: "Run Freebuff diagnostics",
+    scope: "freebuff",
+    handler: "local",
+  },
+  {
+    command: "/login",
+    usage: "/login",
+    description: "Sign in to Freebuff CLI",
+    scope: "freebuff",
+    handler: "local",
+  },
+  {
+    command: "/init",
+    usage: "/init",
+    description: "Initialize Freebuff project instructions",
+    scope: "freebuff",
+    handler: "forward",
+  },
+  {
+    command: "/compact",
+    usage: "/compact [instructions]",
+    description: "Compact Freebuff conversation context",
+    scope: "freebuff",
+    takesArgs: true,
+    handler: "forward",
+  },
+  {
+    command: "/model",
+    usage: "/model <model-id>",
+    description: "Switch OpenAI-Compatible model",
+    scope: "open_ai_compatible",
+    takesArgs: true,
+    handler: "local",
+  },
+  {
+    command: "/status",
+    usage: "/status",
+    description: "Show OpenAI-Compatible endpoint status",
+    scope: "open_ai_compatible",
+    handler: "local",
+  },
+  {
+    command: "/compact",
+    usage: "/compact [instructions]",
+    description: "Compact conversation context for this endpoint",
+    scope: "open_ai_compatible",
+    takesArgs: true,
+    handler: "forward",
+  },
 ];
 
 export function detectActiveSlashProvider(model: string): SlashProviderScope {
@@ -223,13 +348,17 @@ export function filterSlashCommands(
   const trimmed = input.trimStart();
   if (!trimmed.startsWith("/")) return [];
   const firstToken = trimmed.split(/\s+/)[0].toLowerCase();
-  const matches = SLASH_COMMANDS.filter((item) => {
+  const scoped =
+    activeProvider === "all"
+      ? SLASH_COMMANDS
+      : SLASH_COMMANDS.filter((item) => item.scope === "all" || item.scope === activeProvider);
+  const matches = scoped.filter((item) => {
     return (
       item.command.toLowerCase().startsWith(firstToken) ||
       item.description.toLowerCase().includes(firstToken.slice(1))
     );
   });
-  return matches.sort((a, b) => {
+  return [...matches].sort((a, b) => {
     const aExact = a.command.toLowerCase() === firstToken ? 0 : 1;
     const bExact = b.command.toLowerCase() === firstToken ? 0 : 1;
     if (aExact !== bExact) return aExact - bExact;

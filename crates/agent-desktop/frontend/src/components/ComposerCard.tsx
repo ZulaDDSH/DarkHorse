@@ -30,16 +30,6 @@ interface ComposerCardProps {
   onAttachContext: (fileName: string) => void;
 }
 
-const DEFAULT_MODELS = [
-  "claude-sonnet-4-5",
-  "claude-opus-4-1",
-  "gpt-5.2",
-  "o3",
-  "freebuff/default",
-  "freebuff/deepseek-v4.1-flash",
-  "deepseek-reasoner",
-];
-
 function formatResetShort(iso?: string | null): string | null {
   if (!iso) return null;
   const parsed = new Date(iso);
@@ -76,8 +66,9 @@ export function ComposerCard({
   const [slashIndex, setSlashIndex] = useState(0);
 
   const modelList = Array.from(
-    new Set([model, ...availableModels, ...DEFAULT_MODELS].filter(Boolean)),
+    new Set([...availableModels, model, pendingModel ?? ""].filter(Boolean)),
   );
+  const hasRealModels = modelList.length > 0;
   const hasPendingSwitch = Boolean(pendingModel && pendingModel !== model);
   const canSend = !busy && value.trim().length > 0;
   const activeProvider = useMemo(
@@ -251,15 +242,22 @@ export function ComposerCard({
             <Cpu className="h-3.5 w-3.5 shrink-0 text-[#9AA2B1]" />
             <select
               aria-label="Model"
-              value={pendingModel || model}
+              value={hasRealModels ? pendingModel || model : ""}
+              disabled={!hasRealModels}
               onChange={(e) => onModelChange(e.target.value)}
-              className="bg-transparent pr-1 text-[13px] text-[#ECEEF2] outline-none"
+              className="bg-transparent pr-1 text-[13px] text-[#ECEEF2] outline-none disabled:opacity-60"
             >
-              {modelList.map((m) => (
-                <option key={m} value={m} className="bg-[#191B1F] text-[#ECEEF2]">
-                  {m}
+              {hasRealModels ? (
+                modelList.map((m) => (
+                  <option key={m} value={m} className="bg-[#191B1F] text-[#ECEEF2]">
+                    {m}
+                  </option>
+                ))
+              ) : (
+                <option value="" disabled className="bg-[#191B1F] text-[#ECEEF2]">
+                  Connect a provider in Settings
                 </option>
-              ))}
+              )}
             </select>
             {hasPendingSwitch && (
               <span className="rounded bg-[#262A32] px-1.5 py-0.5 text-[11px] font-medium text-amber-300">

@@ -29,7 +29,6 @@ import {
   getEntityIconDef,
   type EntityMetaStore,
 } from "../lib/entityMeta";
-import { MODEL_OPTIONS } from "../lib/settingsRegistry";
 import {
   SLASH_COMMANDS,
   detectActiveSlashProvider,
@@ -297,7 +296,7 @@ export function ChatView({
   connectors = [],
   defaultWorkspace,
   workspaceLabel,
-  defaultModel,
+  defaultModel: _defaultModel,
   availableModels,
   allowMidTurnModelSwitch,
   autoContextLevel,
@@ -340,21 +339,22 @@ export function ChatView({
   const isStreaming = Boolean(activeThread?.active_turn_id);
 
   const activeModel =
-    activeThread?.active_model || activeThread?.summary.active_model || defaultModel;
+    activeThread?.active_model ||
+    activeThread?.summary.active_model ||
+    availableModels[0] ||
+    "";
   const pendingModel =
     activeThread?.pending_model || activeThread?.summary.pending_model || null;
   const hasPendingModelSwitch = Boolean(pendingModel && pendingModel !== activeModel);
 
   const modelChoices = useMemo(() => {
     const map = new Map<string, string>();
-    for (const opt of MODEL_OPTIONS) {
-      map.set(opt.value, opt.label);
-    }
     for (const m of availableModels) {
-      if (m && !map.has(m)) map.set(m, m);
+      const trimmed = m?.trim();
+      if (trimmed && !map.has(trimmed)) map.set(trimmed, trimmed);
     }
-    if (activeModel && !map.has(activeModel)) map.set(activeModel, activeModel);
-    if (pendingModel && !map.has(pendingModel)) map.set(pendingModel, pendingModel);
+    if (activeModel?.trim() && !map.has(activeModel)) map.set(activeModel, activeModel);
+    if (pendingModel?.trim() && !map.has(pendingModel)) map.set(pendingModel, pendingModel);
     return Array.from(map.entries()).map(([value, label]) => ({ value, label }));
   }, [activeModel, availableModels, pendingModel]);
 
@@ -420,7 +420,11 @@ export function ChatView({
     const { command, args } = parsed;
 
     if (command === "/help") {
-      const lines = SLASH_COMMANDS.map(
+      const visible =
+        activeSlashProvider === "all"
+          ? SLASH_COMMANDS
+          : SLASH_COMMANDS.filter((c) => c.scope === "all" || c.scope === activeSlashProvider);
+      const lines = visible.map(
         (c) => `${c.usage.padEnd(22)} [${scopeLabel(c.scope)}] ${c.description}`,
       );
       setSlashNotice({
@@ -486,7 +490,10 @@ export function ChatView({
     if (command === "/models") {
       setSlashNotice({
         title: "Available Models",
-        body: modelChoices.map((m) => `${m.value === activeModel ? "• " : "  "}${m.value} — ${m.label}`).join("\n"),
+        body:
+          modelChoices.length > 0
+            ? modelChoices.map((m) => `${m.value === activeModel ? "• " : "  "}${m.value} — ${m.label}`).join("\n")
+            : "Connect a provider in Settings",
       });
       return true;
     }
@@ -1033,16 +1040,22 @@ export function ChatView({
               <Cpu className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
               <select
                 aria-label="Thread model"
-                disabled={!allowMidTurnModelSwitch && isStreaming}
-                value={pendingModel || activeModel}
+                disabled={modelChoices.length === 0 || (!allowMidTurnModelSwitch && isStreaming)}
+                value={modelChoices.length > 0 ? pendingModel || activeModel : ""}
                 onChange={(e) => void handleModelChange(e.target.value)}
                 className="bg-transparent pr-1 text-xs font-medium text-[#ECEEF2] outline-none disabled:opacity-50"
               >
-                {modelChoices.map((m) => (
-                  <option key={m.value} value={m.value} className="bg-[#191B1F] text-[#ECEEF2]">
-                    {m.label}
+                {modelChoices.length > 0 ? (
+                  modelChoices.map((m) => (
+                    <option key={m.value} value={m.value} className="bg-[#191B1F] text-[#ECEEF2]">
+                      {m.label}
+                    </option>
+                  ))
+                ) : (
+                  <option value="" disabled className="bg-[#191B1F] text-[#ECEEF2]">
+                    Connect a provider in Settings
                   </option>
-                ))}
+                )}
               </select>
               {hasPendingModelSwitch && (
                 <span

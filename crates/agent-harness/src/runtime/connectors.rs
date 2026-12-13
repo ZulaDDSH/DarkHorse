@@ -128,6 +128,7 @@ impl HarnessRuntime {
             accounts: summaries,
             active_account_id: active_id,
             usage: None,
+            available_models: Vec::new(),
         })
     }
 
@@ -142,6 +143,63 @@ impl HarnessRuntime {
                 {
                     status.usage = Some(usage.clone());
                 }
+            }
+        }
+        if offline_registry_enabled() {
+            for status in &mut statuses {
+                if status.connected
+                    && matches!(&status.provider, ProviderKind::Anthropic)
+                    && status.auth_mode != AuthMode::ApiKey
+                {
+                    let mut models = vec![
+                        "claude-sonnet-4-5".to_owned(),
+                        "claude-opus-4-1".to_owned(),
+                        "claude-haiku-4-5".to_owned(),
+                    ];
+                    if let Some(model) = status.model.as_deref().filter(|m| !m.trim().is_empty())
+                        && !models.iter().any(|existing| existing == model)
+                    {
+                        models.push(model.to_owned());
+                    }
+                    status.available_models = models;
+                }
+            }
+            return statuses;
+        }
+        let credentials: Vec<(ProviderKind, Option<StoredToken>, Option<String>)> = statuses
+            .iter()
+            .filter(|status| status.connected)
+            .filter_map(|status| {
+                let store = self.credential_store().ok()?;
+                let token = store.get(&status.provider).ok().flatten();
+                let env_key = match &status.provider {
+                    ProviderKind::Anthropic => env_value("ANTHROPIC_API_KEY"),
+                    ProviderKind::OpenAi => env_value("OPENAI_API_KEY"),
+                    _ => None,
+                };
+                Some((status.provider.clone(), token, env_key))
+            })
+            .collect();
+        for status in &mut statuses {
+            if !status.connected {
+                continue;
+            }
+            let entry = credentials
+                .iter()
+                .find(|(provider, _, _)| provider == &status.provider);
+            let (token, env_key) = match entry {
+                Some((_, token, env_key)) => (token.clone(), env_key.clone()),
+                None => (None, None),
+            };
+            let models = fetch_provider_models_async(
+                &status.provider,
+                token.as_ref(),
+                env_key.as_deref(),
+                status.model.as_deref(),
+            )
+            .await;
+            if !models.is_empty() {
+                status.available_models = models;
             }
         }
         statuses
@@ -1009,6 +1067,278 @@ fn probe_freebuff_cli_account() -> Result<String, HarnessError> {
     })
 }
 
+fn offline_registry_enabled() -> bool {
+    std::env::var("DARKHORSE_OFFLINE_REGISTRY")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn dedup_models(models: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for model in models {
+        let trimmed = model.trim().to_owned();
+        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+            out.push(trimmed);
+        }
+    }
+    out
+}
+
+fn extract_model_ids(
+    body: &serde_json::Value,
+    array_keys: &[&str],
+    id_keys: &[&str],
+) -> Vec<String> {
+    let mut models = Vec::new();
+    for array_key in array_keys {
+        if let Some(rows) = body.get(*array_key).and_then(serde_json::Value::as_array) {
+            for row in rows {
+                for id_key in id_keys {
+                    if let Some(id) = row.get(*id_key).and_then(serde_json::Value::as_str) {
+                        let trimmed = id.trim();
+                        if !trimmed.is_empty() {
+                            models.push(trimmed.to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+            if !models.is_empty() {
+                return models;
+            }
+        }
+    }
+    models
+}
+
+fn is_openai_chat_model(id: &str) -> bool {
+    let lowered = id.trim().to_ascii_lowercase();
+    lowered.starts_with("gpt-")
+        || lowered.starts_with("o1")
+        || lowered.starts_with("o3")
+        || lowered.starts_with("o4")
+        || lowered.starts_with("chatgpt-")
+        || lowered.starts_with("codex")
+}
+
+async fn fetch_json_with_timeout(request: reqwest::RequestBuilder) -> Option<serde_json::Value> {
+    let resp = tokio::time::timeout(Duration::from_secs(3), request.send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    tokio::time::timeout(Duration::from_secs(3), resp.json())
+        .await
+        .ok()?
+        .ok()
+}
+
+fn compat_base_url(token: Option<&StoredToken>, status_model: Option<&str>) -> Option<String> {
+    let _ = status_model;
+    let token = token?;
+    let (base, _) = compat_split(token);
+    base
+}
+
+fn compat_split(token: &StoredToken) -> (Option<String>, Option<String>) {
+    let label = token.account_label.clone();
+    let label_is_url = label.as_deref().is_some_and(|v| {
+        let t = v.trim();
+        t.starts_with("http://") || t.starts_with("https://")
+    });
+    let access_is_url = {
+        let t = token.access_token.trim();
+        t.starts_with("http://") || t.starts_with("https://")
+    };
+    if label_is_url {
+        let key = if token.access_token.trim().is_empty() || access_is_url {
+            token.scope.clone().filter(|v| !v.trim().is_empty())
+        } else {
+            Some(token.access_token.trim().to_owned())
+        };
+        return (label, key);
+    }
+    if access_is_url {
+        return (
+            Some(token.access_token.trim().to_owned()),
+            token
+                .scope
+                .clone()
+                .filter(|v| !v.trim().is_empty() && !v.trim().starts_with("http")),
+        );
+    }
+    if let Some(scope) = token.scope.as_deref().filter(|v| {
+        let t = v.trim();
+        t.starts_with("http://") || t.starts_with("https://")
+    }) {
+        let key = if token.access_token.trim().is_empty() {
+            None
+        } else {
+            Some(token.access_token.trim().to_owned())
+        };
+        return (Some(scope.trim().to_owned()), key);
+    }
+    (None, None)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn fetch_provider_models_async(
+    provider: &ProviderKind,
+    token: Option<&StoredToken>,
+    env_key: Option<&str>,
+    status_model: Option<&str>,
+) -> Vec<String> {
+    if offline_registry_enabled() {
+        return Vec::new();
+    }
+    match provider {
+        ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("freebuff") => {
+            let Some(freebuff_token) = read_freebuff_token() else {
+                return Vec::new();
+            };
+            let Ok(client) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+            else {
+                return Vec::new();
+            };
+            let body = fetch_json_with_timeout(
+                client
+                    .get("https://www.codebuff.com/api/v1/freebuff/models")
+                    .bearer_auth(freebuff_token),
+            )
+            .await;
+            let Some(body) = body else {
+                return Vec::new();
+            };
+            let raw = extract_model_ids(&body, &["rows", "models", "data"], &["key", "id", "name"]);
+            dedup_models(
+                raw.into_iter()
+                    .map(|id| {
+                        if id.trim().to_ascii_lowercase().starts_with("freebuff/") {
+                            id
+                        } else {
+                            format!("freebuff/{id}")
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        ProviderKind::Anthropic => {
+            let api_key = token
+                .filter(|t| {
+                    t.token_type.trim().eq_ignore_ascii_case("apikey")
+                        || t.token_type.trim().eq_ignore_ascii_case("api_key")
+                        || t.token_type.trim().eq_ignore_ascii_case("api-key")
+                })
+                .map(|t| t.access_token.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .or_else(|| env_key.map(str::to_owned));
+            if let Some(api_key) = api_key {
+                let Ok(client) = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                else {
+                    return Vec::new();
+                };
+                let body = fetch_json_with_timeout(
+                    client
+                        .get("https://api.anthropic.com/v1/models")
+                        .header("x-api-key", api_key)
+                        .header("anthropic-version", "2023-06-01"),
+                )
+                .await;
+                if let Some(body) = body {
+                    let models = dedup_models(extract_model_ids(
+                        &body,
+                        &["data", "models"],
+                        &["id", "name"],
+                    ));
+                    if !models.is_empty() {
+                        return models;
+                    }
+                }
+            }
+            let mut models = vec![
+                "claude-sonnet-4-5".to_owned(),
+                "claude-opus-4-1".to_owned(),
+                "claude-haiku-4-5".to_owned(),
+            ];
+            if let Some(existing) = status_model.filter(|m| !m.trim().is_empty())
+                && !models.iter().any(|m| m == existing)
+            {
+                models.push(existing.to_owned());
+            }
+            if let Some(existing) = token
+                .and_then(|t| t.model.as_deref())
+                .filter(|m| !m.trim().is_empty())
+                && !models.iter().any(|m| m == existing)
+            {
+                models.push(existing.to_owned());
+            }
+            models
+        }
+        ProviderKind::OpenAi => {
+            let bearer = token
+                .map(|t| t.access_token.trim().to_owned())
+                .filter(|v| !v.is_empty())
+                .or_else(|| env_key.map(str::to_owned));
+            let Some(bearer) = bearer else {
+                return Vec::new();
+            };
+            let Ok(client) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+            else {
+                return Vec::new();
+            };
+            let body = fetch_json_with_timeout(
+                client
+                    .get("https://api.openai.com/v1/models")
+                    .bearer_auth(bearer),
+            )
+            .await;
+            let Some(body) = body else {
+                return Vec::new();
+            };
+            dedup_models(
+                extract_model_ids(&body, &["data", "models"], &["id", "name"])
+                    .into_iter()
+                    .filter(|id| is_openai_chat_model(id))
+                    .collect(),
+            )
+        }
+        ProviderKind::OpenAiCompatible => {
+            let Some(base_url) = token.and_then(|t| compat_base_url(Some(t), status_model)) else {
+                return Vec::new();
+            };
+            let key = token.and_then(|t| compat_split(t).1);
+            let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
+            let Ok(client) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+            else {
+                return Vec::new();
+            };
+            let mut request = client.get(url);
+            if let Some(key) = key.filter(|v| !v.trim().is_empty()) {
+                request = request.bearer_auth(key);
+            }
+            let Some(body) = fetch_json_with_timeout(request).await else {
+                return Vec::new();
+            };
+            dedup_models(extract_model_ids(
+                &body,
+                &["data", "models"],
+                &["id", "name"],
+            ))
+        }
+        _ => Vec::new(),
+    }
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn freebucks_to_hours(fb: f64) -> u32 {
     ((fb.max(0.0) / 5.0) + 1e-9).floor() as u32
@@ -1027,9 +1357,7 @@ fn freebucks_to_hm(fb: f64) -> String {
     clippy::too_many_lines
 )]
 async fn fetch_freebuff_usage_async() -> Option<ConnectorUsageSummary> {
-    if std::env::var("DARKHORSE_OFFLINE_REGISTRY")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
+    if offline_registry_enabled() {
         return None;
     }
     let token = read_freebuff_token()?;

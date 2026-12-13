@@ -159,7 +159,7 @@ export function App() {
   const [entityMetaStore, setEntityMetaStore] = useState<EntityMetaStore>(() => loadEntityMeta());
   const [appSettings, setAppSettings] = useState<AppSettingsState>(initialWorkspace.settings);
   const [appearancePrefs, setAppearancePrefs] = useState<AppearancePrefs>(() => loadAppearancePrefs());
-  const [selectedModel, setSelectedModel] = useState("claude-sonnet-4-5");
+  const [selectedModel, setSelectedModel] = useState("");
   const [pendingModel, setPendingModel] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalIntent, setModalIntent] = useState<"thread" | "project">("thread");
@@ -266,7 +266,9 @@ export function App() {
     } else if (uniqueProjects.length === 0) {
       setSelectedSessionId(null);
     }
-    const connectedModel = next.connectors.find((c) => c.connected && c.model)?.model;
+    const connectedModel =
+      next.connectors.find((c) => c.connected && c.model)?.model ||
+      next.connectors.flatMap((c) => c.available_models ?? [])[0];
     if (connectedModel) {
       setSelectedModel((prev) => prev || connectedModel);
     }
@@ -368,9 +370,24 @@ export function App() {
   }, [activeThread?.active_turn_id, pendingModel]);
 
   const availableModels = useMemo(() => {
-    return snapshot.connectors
-      .map((c) => c.model)
-      .filter((m): m is string => Boolean(m));
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const connector of snapshot.connectors) {
+      if (!connector.connected) continue;
+      for (const model of connector.available_models ?? []) {
+        const trimmed = model?.trim();
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          out.push(trimmed);
+        }
+      }
+      const current = connector.model?.trim();
+      if (current && !seen.has(current)) {
+        seen.add(current);
+        out.push(current);
+      }
+    }
+    return out;
   }, [snapshot.connectors]);
 
   const activeModalApproval = useMemo(() => {

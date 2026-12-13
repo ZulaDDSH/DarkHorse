@@ -255,6 +255,7 @@ impl AuthResolver {
                 accounts,
                 active_account_id,
                 usage: None,
+                available_models: Vec::new(),
             };
         }
         if self.overrides.auth_mode == Some(AuthMode::Cli)
@@ -274,6 +275,7 @@ impl AuthResolver {
                 accounts,
                 active_account_id,
                 usage: None,
+                available_models: Vec::new(),
             };
         }
         match self.store.get(provider) {
@@ -290,6 +292,7 @@ impl AuthResolver {
                     accounts,
                     active_account_id,
                     usage: None,
+                    available_models: Vec::new(),
                 };
             }
             Ok(Some(token)) => {
@@ -307,6 +310,7 @@ impl AuthResolver {
                     accounts,
                     active_account_id,
                     usage: None,
+                    available_models: Vec::new(),
                 };
             }
             Ok(None) => {}
@@ -321,6 +325,7 @@ impl AuthResolver {
                     accounts,
                     active_account_id,
                     usage: None,
+                    available_models: Vec::new(),
                 };
             }
         }
@@ -335,6 +340,7 @@ impl AuthResolver {
                 accounts,
                 active_account_id,
                 usage: None,
+                available_models: Vec::new(),
             };
         }
         if self.env_api_key(provider).is_some() {
@@ -348,6 +354,7 @@ impl AuthResolver {
                 accounts,
                 active_account_id,
                 usage: None,
+                available_models: Vec::new(),
             };
         }
         if let Some(bin) = self
@@ -367,6 +374,7 @@ impl AuthResolver {
                 accounts,
                 active_account_id,
                 usage: None,
+                available_models: Vec::new(),
             };
         }
         ConnectorStatus {
@@ -379,6 +387,7 @@ impl AuthResolver {
             accounts,
             active_account_id,
             usage: None,
+            available_models: Vec::new(),
         }
     }
 
