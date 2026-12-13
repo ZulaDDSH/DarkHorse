@@ -162,6 +162,11 @@ export function ConnectorsView({
   const [mcpPendingName, setMcpPendingName] = useState<string | null>(null);
 
   const [oauthPendingKey, setOauthPendingKey] = useState<string | null>(null);
+  const [oauthBaseline, setOauthBaseline] = useState<{
+    connected: boolean;
+    count: number;
+    label: string | null;
+  } | null>(null);
   const [oauthWaitingUrl, setOauthWaitingUrl] = useState<string | null>(null);
   const [oauthError, setOauthError] = useState<string | null>(null);
   const [oauthErrorKey, setOauthErrorKey] = useState<string | null>(null);
@@ -304,8 +309,16 @@ export function ConnectorsView({
   useEffect(() => {
     if (!oauthPendingKey) return;
     const match = mergedConnectors.find((c) => providerKey(c.provider) === oauthPendingKey);
-    if (match?.connected) {
+    const currentCount = match?.accounts?.length ?? 0;
+    const currentLabel = match?.account_label ?? null;
+    const completed =
+      match?.connected &&
+      (!oauthBaseline?.connected ||
+        currentCount > oauthBaseline.count ||
+        currentLabel !== oauthBaseline.label);
+    if (completed) {
       setOauthPendingKey(null);
+      setOauthBaseline(null);
       setOauthWaitingUrl(null);
       return;
     }
@@ -313,7 +326,7 @@ export function ConnectorsView({
       void onRefreshConnectors().catch(() => {});
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [mergedConnectors, oauthPendingKey, onRefreshConnectors]);
+  }, [mergedConnectors, oauthBaseline, oauthPendingKey, onRefreshConnectors]);
 
   const startOAuthRequest = async (params: {
     provider: ProviderKind;
@@ -323,6 +336,12 @@ export function ConnectorsView({
     scopes: string[];
   }) => {
     const key = providerKey(params.provider);
+    const existing = mergedConnectors.find((c) => providerKey(c.provider) === key);
+    setOauthBaseline({
+      connected: existing?.connected ?? false,
+      count: existing?.accounts?.length ?? 0,
+      label: existing?.account_label ?? null,
+    });
     setOauthPendingKey(key);
     setOauthError(null);
     setOauthErrorKey(null);
@@ -330,12 +349,13 @@ export function ConnectorsView({
     setCopied(false);
     try {
       const res = await onStartOAuth(params);
-      const authorizeUrl =
-        (res as { authorize_url?: string; auth_url?: string } | undefined)?.authorize_url ??
-        (res as { auth_url?: string } | undefined)?.auth_url ??
-        null;
+      const parsed = res as { authorize_url?: string; auth_url?: string; state?: string } | undefined;
+      const authorizeUrl = parsed?.authorize_url ?? parsed?.auth_url ?? null;
+      const cliLoginPending = parsed?.state === "claude-cli-login" || parsed?.state === "gh-cli-login";
       if (authorizeUrl && authorizeUrl.trim().length > 0) {
         setOauthWaitingUrl(authorizeUrl);
+      } else if (cliLoginPending) {
+        setOauthWaitingUrl(null);
       } else {
         setOauthWaitingUrl(null);
         setOauthPendingKey(null);
@@ -544,14 +564,14 @@ export function ConnectorsView({
                       )}
                     </div>
 
-                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <div className="grid shrink-0 grid-cols-[148px_124px_96px] items-center gap-2">
                       {c.provider.kind !== "open_ai_compatible" ? (
                         <>
                           <button
                             type="button"
                             disabled={isPending}
                             onClick={() => void handleDirectOAuth(c.provider)}
-                            className="inline-flex h-8 min-w-[148px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-3 text-[12px] font-medium text-indigo-100 transition hover:bg-indigo-500/30 disabled:opacity-50"
+                            className="inline-flex h-8 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-3 text-[12px] font-medium text-indigo-100 transition hover:bg-indigo-500/30 disabled:opacity-50"
                           >
                             <ExternalLink className="h-3.5 w-3.5 shrink-0" />
                             {isPending ? "Opening…" : "Connect Browser"}
@@ -559,7 +579,7 @@ export function ConnectorsView({
                           <button
                             type="button"
                             onClick={() => openConfigModal(c.provider)}
-                            className="inline-flex h-8 min-w-[116px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 text-[12px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
+                            className="inline-flex h-8 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 text-[12px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
                           >
                             <Terminal className="h-3.5 w-3.5 shrink-0" />
                             API Key / CLI
@@ -569,22 +589,24 @@ export function ConnectorsView({
                         <button
                           type="button"
                           onClick={() => openConfigModal(c.provider)}
-                          className="inline-flex h-8 min-w-[272px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-3 text-[12px] font-medium text-indigo-100 transition hover:bg-indigo-500/30"
+                          className="col-span-2 inline-flex h-8 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-3 text-[12px] font-medium text-indigo-100 transition hover:bg-indigo-500/30"
                         >
                           <Terminal className="h-3.5 w-3.5 shrink-0" />
                           Configure Endpoint / API Key
                         </button>
                       )}
-                      {c.connected && (
+                      {c.connected ? (
                         <button
                           type="button"
                           disabled={pendingKey === key}
                           onClick={() => void handleLogout(c.provider)}
-                          className="inline-flex h-8 min-w-[92px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-rose-500/35 bg-rose-500/15 px-3 text-[12px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                          className="inline-flex h-8 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-rose-500/35 bg-rose-500/15 px-3 text-[12px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
                         >
                           <LogOut className="h-3.5 w-3.5 shrink-0" />
                           {pendingKey === key ? "Signing out…" : "Sign Out"}
                         </button>
+                      ) : (
+                        <span className="h-8 w-full" aria-hidden="true" />
                       )}
                     </div>
                   </div>
@@ -666,6 +688,17 @@ export function ConnectorsView({
                           <ExternalLink className="h-3 w-3" /> Reopen
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOauthPendingKey(null);
+                          setOauthBaseline(null);
+                          setOauthWaitingUrl(null);
+                        }}
+                        className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-[#2D313A] bg-[#191B1F] px-2 py-1 text-[11px] text-[#9AA2B1] hover:text-[#ECEEF2]"
+                      >
+                        Cancel
+                      </button>
                     </div>
                   )}
                   {oauthError && oauthErrorKey === key && (

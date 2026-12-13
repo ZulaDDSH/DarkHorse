@@ -1,7 +1,44 @@
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::time::Duration;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn cli_command_sync(bin: &str, args: &[&str]) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.arg("/C").arg(bin).args(args);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(args);
+        cmd
+    }
+}
+
+fn cli_command_async(bin: &str, args: &[&str]) -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.arg("/C").arg(bin).args(args);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args(args);
+        cmd
+    }
+}
 
 use agent_core::{CredentialStore, OAuthConfig, OAuthFlow, StoredToken};
 use agent_protocol::{
@@ -480,7 +517,8 @@ impl HarnessRuntime {
         provider: &ProviderKind,
     ) -> Result<ConnectorOAuthStartResult, HarnessError> {
         let store = self.credential_store()?;
-        if let Ok(label) = probe_claude_cli_account() {
+        let already_connected = store.get(provider)?.is_some_and(|t| !t.is_expired());
+        if !already_connected && let Ok(label) = probe_claude_cli_account() {
             store.add_or_update_account(
                 provider,
                 None,
@@ -502,8 +540,7 @@ impl HarnessRuntime {
         }
         let provider_owned = provider.clone();
         tokio::spawn(async move {
-            let status = tokio::process::Command::new("claude")
-                .args(["auth", "login"])
+            let status = cli_command_async("claude", &["auth", "login"])
                 .status()
                 .await;
             if matches!(status, Ok(s) if s.success())
@@ -536,7 +573,8 @@ impl HarnessRuntime {
         provider: &ProviderKind,
     ) -> Result<ConnectorOAuthStartResult, HarnessError> {
         let store = self.credential_store()?;
-        if let Ok(label) = probe_gh_cli_account() {
+        let already_connected = store.get(provider)?.is_some_and(|t| !t.is_expired());
+        if !already_connected && let Ok(label) = probe_gh_cli_account() {
             store.add_or_update_account(
                 provider,
                 None,
@@ -558,29 +596,47 @@ impl HarnessRuntime {
         }
         let provider_owned = provider.clone();
         tokio::spawn(async move {
-            let status = tokio::process::Command::new("gh")
-                .args(["auth", "login", "--web", "-h", "github.com"])
+            #[cfg(windows)]
+            let status = tokio::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "start",
+                    "/WAIT",
+                    "DarkHorse GitHub Login",
+                    "gh",
+                    "auth",
+                    "login",
+                    "--web",
+                    "-h",
+                    "github.com",
+                ])
+                .status()
+                .await;
+            #[cfg(not(windows))]
+            let status = cli_command_async("gh", &["auth", "login", "--web", "-h", "github.com"])
                 .status()
                 .await;
             if matches!(status, Ok(s) if s.success())
                 && let Ok(label) = probe_gh_cli_account()
             {
-                let _ = store.set(
+                let _ = store.add_or_update_account(
                     &provider_owned,
+                    None,
+                    Some(label.as_str()),
                     StoredToken {
                         access_token: "gh".to_owned(),
                         refresh_token: None,
                         expires_at: None,
                         token_type: "Cli".to_owned(),
                         scope: Some("github.com".to_owned()),
-                        account_label: Some(label),
+                        account_label: Some(label.clone()),
                         model: None,
                     },
                 );
             }
         });
         Ok(ConnectorOAuthStartResult {
-            auth_url: "https://github.com/login/device".to_owned(),
+            auth_url: String::new(),
             state: "gh-cli-login".to_owned(),
         })
     }
@@ -604,29 +660,29 @@ fn normalized_provider_name(provider: &ProviderKind) -> String {
 fn run_cli_logout(provider: &ProviderKind) {
     let name = normalized_provider_name(provider);
     if name == "github" || name == "github-mcp" {
-        let _ = std::process::Command::new("gh")
-            .args(["auth", "logout", "--hostname", "github.com"])
+        let _ = cli_command_sync("gh", &["auth", "logout", "--hostname", "github.com"])
             .stdin(std::process::Stdio::piped())
             .output();
         return;
     }
     if name == "anthropic" || name == "claude" {
-        let _ = std::process::Command::new("claude")
-            .args(["auth", "logout"])
-            .output();
+        let _ = cli_command_sync("claude", &["auth", "logout"]).output();
     }
 }
 
 fn verify_cli_connector(bin: &str) -> Result<String, HarnessError> {
     let lower = bin.trim().to_ascii_lowercase();
-    if lower == "claude" || lower.ends_with("\\claude.exe") || lower.ends_with("/claude") {
+    if lower == "claude"
+        || lower.ends_with("\\claude.exe")
+        || lower.ends_with("\\claude.cmd")
+        || lower.ends_with("/claude")
+    {
         return probe_claude_cli_account();
     }
     if lower == "gh" || lower.ends_with("\\gh.exe") || lower.ends_with("/gh") {
         return probe_gh_cli_account();
     }
-    let output = std::process::Command::new(bin)
-        .arg("--version")
+    let output = cli_command_sync(bin, &["--version"])
         .output()
         .map_err(|err| {
             HarnessError::InvalidState(format!("CLI binary `{bin}` could not be executed: {err}"))
@@ -651,8 +707,7 @@ fn verify_cli_connector(bin: &str) -> Result<String, HarnessError> {
 }
 
 fn probe_claude_cli_account() -> Result<String, HarnessError> {
-    let output = std::process::Command::new("claude")
-        .args(["auth", "status"])
+    let output = cli_command_sync("claude", &["auth", "status"])
         .output()
         .map_err(|err| {
             HarnessError::InvalidState(format!(
@@ -693,8 +748,7 @@ fn probe_claude_cli_account() -> Result<String, HarnessError> {
 }
 
 fn probe_gh_cli_account() -> Result<String, HarnessError> {
-    let output = std::process::Command::new("gh")
-        .args(["auth", "status"])
+    let output = cli_command_sync("gh", &["auth", "status", "--hostname", "github.com"])
         .output()
         .map_err(|err| {
             HarnessError::InvalidState(format!(
