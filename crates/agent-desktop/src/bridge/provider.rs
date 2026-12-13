@@ -250,7 +250,13 @@ impl LlmProvider for DynamicEmbeddedProvider {
             let prompt = Self::extract_cli_prompt(&request);
             return Self::stream_cli_command(
                 "opencode",
-                &["run".to_owned(), "-m".to_owned(), model, prompt],
+                &[
+                    "run".to_owned(),
+                    "--pure".to_owned(),
+                    "-m".to_owned(),
+                    model,
+                    prompt,
+                ],
                 &self.workspace_dir,
                 "opencode",
             );
