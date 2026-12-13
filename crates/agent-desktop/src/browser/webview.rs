@@ -1,13 +1,10 @@
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
 use tracing::warn;
 
-use crate::browser::manager::{BrowserError, BrowserTab, BrowserTabManager, BrowserViewportBounds};
+use crate::browser::manager::BrowserTabManager;
 use crate::browser::mute::{MEDIA_HOOK_INIT_SCRIPT, apply_webview_mute};
 use crate::browser::persistence::validate_http_url;
-
-pub(crate) fn webview_label(tab_id: &str) -> String {
-    BrowserTabManager::webview_label(tab_id)
-}
+use crate::browser::types::{BrowserError, BrowserTab, BrowserViewportBounds};
 
 pub fn open_webview(app: &AppHandle, tab: &BrowserTab) -> Result<(), BrowserError> {
     open_webview_at(app, tab, None)

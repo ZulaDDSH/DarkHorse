@@ -1,25 +1,17 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use tauri::Url;
 use tracing::warn;
 
-use crate::browser::manager::{BrowserError, BrowserTab, MAX_BROWSER_TABS, MAX_TITLE_BYTES};
-
-pub const MAX_URL_BYTES: usize = 8 * 1024;
-
-pub const MAX_PERSIST_BYTES: u64 = 256 * 1024;
+use crate::browser::types::{
+    BrowserError, MAX_BROWSER_TABS, MAX_PERSIST_BYTES, MAX_TITLE_BYTES, MAX_URL_BYTES,
+    PersistedBrowserState,
+};
 
 pub(crate) const PERSISTENCE_FILENAME: &str = "browser-tabs.json";
 
 static UNIQUE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PersistedBrowserState {
-    pub tabs: Vec<BrowserTab>,
-    pub active_tab_id: Option<String>,
-}
 
 pub(crate) fn load_persisted_state(path: &Path) -> PersistedBrowserState {
     let raw = match std::fs::File::open(path).and_then(|mut file| {

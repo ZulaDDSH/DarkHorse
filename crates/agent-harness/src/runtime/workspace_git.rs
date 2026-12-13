@@ -59,7 +59,7 @@ impl HarnessRuntime {
     ) -> Result<WorkspaceGitAcceptResult, HarnessError> {
         let root = self.resolve_workspace_root(params.workspace.as_deref())?;
         let relative = validate_relative_path(params.path.trim())?;
-        ensure_git_mutation_allowed(self, &relative, "git add")?;
+        ensure_git_mutation_allowed(self, &root, &relative, "git add")?;
         let message = accept_workspace_file(&root, &relative)?;
         Ok(WorkspaceGitAcceptResult {
             message,
@@ -73,7 +73,7 @@ impl HarnessRuntime {
     ) -> Result<WorkspaceGitRevertResult, HarnessError> {
         let root = self.resolve_workspace_root(params.workspace.as_deref())?;
         let relative = validate_relative_path(params.path.trim())?;
-        ensure_git_mutation_allowed(self, &relative, "git revert")?;
+        ensure_git_mutation_allowed(self, &root, &relative, "git revert")?;
         let message = revert_workspace_file(&root, &relative, params.untracked)?;
         Ok(WorkspaceGitRevertResult {
             message,
@@ -85,10 +85,22 @@ impl HarnessRuntime {
 
 fn ensure_git_mutation_allowed(
     runtime: &HarnessRuntime,
+    workspace_root: &Path,
     relative: &Path,
     action: &str,
 ) -> Result<(), HarnessError> {
-    match runtime.policy().evaluate_file_write(relative) {
+    if runtime.policy().canonical_root() != workspace_root {
+        return Err(HarnessError::PolicyDenied {
+            action: action.to_owned(),
+            reason: format!(
+                "workspace root `{}` does not match policy workspace root `{}`",
+                workspace_root.display(),
+                runtime.policy().canonical_root().display()
+            ),
+        });
+    }
+    let target = workspace_root.join(relative);
+    match runtime.policy().evaluate_file_write(&target) {
         PolicyDecision::Allow | PolicyDecision::RequireApproval { .. } => Ok(()),
         PolicyDecision::Deny { reason } => Err(HarnessError::PolicyDenied {
             action: action.to_owned(),
@@ -141,6 +153,12 @@ pub(crate) fn validate_relative_path(raw: &str) -> Result<PathBuf, HarnessError>
         return Err(HarnessError::InvalidState(
             "file path must not be empty".to_owned(),
         ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(HarnessError::PolicyDenied {
+            action: "workspace/git".to_owned(),
+            reason: format!("file path `{trimmed}` must not start with '-'"),
+        });
     }
     let path = PathBuf::from(trimmed);
     if path.is_absolute() {
@@ -260,9 +278,22 @@ fn status_for(index_status: char, worktree_status: char) -> (WorkspaceFileStatus
     (status, staged, false)
 }
 
+fn resolve_contained_untracked_path(root: &Path, relative_path: &str) -> Option<PathBuf> {
+    let resolved = agent_tools::resolve_workspace_path(root, relative_path).ok()?;
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    if resolved != canonical_root && !resolved.starts_with(&canonical_root) {
+        return None;
+    }
+    if resolved.is_dir() {
+        return None;
+    }
+    Some(resolved)
+}
+
 fn build_untracked_diff(root: &Path, relative_path: &str) -> (String, usize) {
-    let full = agent_tools::resolve_workspace_path(root, relative_path)
-        .unwrap_or_else(|_| root.join(relative_path));
+    let Some(full) = resolve_contained_untracked_path(root, relative_path) else {
+        return (String::new(), 0);
+    };
     match std::fs::read(&full) {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
@@ -306,6 +337,9 @@ pub(crate) fn list_workspace_diffs(root: &Path) -> Result<Vec<WorkspaceDiffFile>
         }
         let (status, staged, untracked) = status_for(index_ch, worktree_ch);
         let (unified_diff, additions, deletions) = if untracked {
+            if resolve_contained_untracked_path(root, &rel_path).is_none() {
+                continue;
+            }
             let (diff, adds) = build_untracked_diff(root, &rel_path);
             (diff, adds, 0)
         } else {

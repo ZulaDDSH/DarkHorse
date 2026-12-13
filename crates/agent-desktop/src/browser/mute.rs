@@ -1,7 +1,7 @@
 use tauri::{AppHandle, Manager};
 
-use crate::browser::manager::BrowserError;
-use crate::browser::webview::webview_label;
+use crate::browser::manager::BrowserTabManager;
+use crate::browser::types::BrowserError;
 
 pub const MEDIA_HOOK_INIT_SCRIPT: &str = r#"(function() {
   if (window.__DARKHORSE_MEDIA_HOOKED__) return;
@@ -132,7 +132,7 @@ pub fn build_mute_script(muted: bool) -> String {
 }
 
 pub fn apply_webview_mute(app: &AppHandle, tab_id: &str, muted: bool) -> Result<(), BrowserError> {
-    let label = webview_label(tab_id);
+    let label = BrowserTabManager::webview_label(tab_id);
     let Some(win) = app.get_webview_window(&label) else {
         return Err(BrowserError::WebviewUnavailable {
             tab_id: tab_id.to_owned(),

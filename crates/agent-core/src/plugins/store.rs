@@ -159,10 +159,26 @@ impl PluginStore {
 
         fs::create_dir_all(&self.plugins_dir)?;
         let install_dir = self.plugins_dir.join(&target.manifest.id);
-        if install_dir.exists() {
-            fs::remove_dir_all(&install_dir)?;
+        let staging_dir = self.plugins_dir.join(format!(
+            ".staging-{}-{}",
+            target.manifest.id,
+            Uuid::new_v4()
+        ));
+        let staging_result = copy_dir_recursive(&target.source_dir, &staging_dir);
+        if let Err(err) = staging_result {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
         }
-        copy_dir_recursive(&target.source_dir, &install_dir)?;
+        if install_dir.exists() {
+            if let Err(err) = fs::remove_dir_all(&install_dir) {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(err.into());
+            }
+        }
+        if let Err(err) = fs::rename(&staging_dir, &install_dir) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err.into());
+        }
 
         let mut state = self.load_state()?;
         let info = InstalledPluginInfo {
