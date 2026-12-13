@@ -9,6 +9,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { useEffect } from "react";
 import type { DagTaskStatus, SessionView, StudioSnapshot } from "../lib/types";
 import { DiffDrawerPanel } from "./DiffDrawerPanel";
 
@@ -54,6 +55,21 @@ export function InspectorDrawer({
   onNotify,
   onClose,
 }: InspectorDrawerProps) {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName ?? "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const session = activeSession?.session ?? null;
@@ -88,14 +104,17 @@ export function InspectorDrawer({
 
   return (
     <aside
-      className={`flex h-full shrink-0 flex-col border-l border-[#2D313A] bg-[#191B1F] transition-[width] duration-150 ${
-        activeTab === "diffs" ? "w-[380px] xl:w-[440px]" : "w-[300px]"
+      aria-label="Inspector"
+      className={`flex h-full w-full shrink-0 flex-col border-l border-[#2D313A] bg-[#191B1F] transition-[width] duration-150 sm:w-[300px] ${
+        activeTab === "diffs" ? "sm:w-[380px] xl:w-[440px]" : ""
       }`}
     >
       <div className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[#2D313A] px-3.5">
-        <div className="flex items-center gap-1 rounded-lg border border-[#2D313A] bg-[#141518] p-0.5 text-[12px] font-medium">
+        <div className="flex items-center gap-1 rounded-lg border border-[#2D313A] bg-[#141518] p-0.5 text-[12px] font-medium" role="tablist" aria-label="Inspector tabs">
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === "session"}
             onClick={() => onChangeTab("session")}
             className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition ${
               activeTab === "session"
@@ -108,6 +127,8 @@ export function InspectorDrawer({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === "diffs"}
             onClick={() => onChangeTab("diffs")}
             className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition ${
               activeTab === "diffs"
@@ -127,8 +148,9 @@ export function InspectorDrawer({
         <button
           type="button"
           onClick={onClose}
-          title="Close right drawer"
-          className="rounded p-1 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+          aria-label="Close inspector drawer"
+          title="Close right drawer (Esc)"
+          className="shrink-0 rounded p-1 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
         >
           <X className="h-4 w-4" />
         </button>
@@ -144,18 +166,18 @@ export function InspectorDrawer({
       ) : (
         <div className="flex-1 space-y-4 overflow-y-auto p-3.5 text-[13px]">
           <section className="studio-card p-3">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-[12px] font-semibold text-[#9AA2B1]">Session Budget</span>
-              <span className="rounded bg-[#262A32] px-1.5 py-0.5 text-[11px] capitalize text-[#ECEEF2]">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="min-w-0 text-[12px] font-semibold text-[#9AA2B1]">Session Budget</span>
+              <span className="max-w-[55%] shrink-0 truncate rounded bg-[#262A32] px-1.5 py-0.5 text-[11px] capitalize text-[#ECEEF2]" title={session ? session.status : "idle"}>
                 {session ? session.status : "idle"}
               </span>
             </div>
             {budget ? (
               <div className="space-y-2.5">
                 <div>
-                  <div className="mb-1 flex justify-between font-mono text-[12px] text-[#9AA2B1]">
-                    <span>Tokens</span>
-                    <span>
+                  <div className="mb-1 flex items-baseline justify-between gap-2 font-mono text-[12px] text-[#9AA2B1]">
+                    <span className="shrink-0">Tokens</span>
+                    <span className="min-w-0 truncate text-right">
                       {budget.tokens_used.toLocaleString()} /{" "}
                       {budget.max_total_tokens.toLocaleString()}
                     </span>
@@ -168,9 +190,9 @@ export function InspectorDrawer({
                   </div>
                 </div>
                 <div>
-                  <div className="mb-1 flex justify-between font-mono text-[12px] text-[#9AA2B1]">
-                    <span>Steps</span>
-                    <span>
+                  <div className="mb-1 flex items-baseline justify-between gap-2 font-mono text-[12px] text-[#9AA2B1]">
+                    <span className="shrink-0">Steps</span>
+                    <span className="min-w-0 truncate text-right">
                       {budget.steps_used} / {budget.max_steps}
                     </span>
                   </div>
@@ -196,11 +218,11 @@ export function InspectorDrawer({
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
               <span>Verification Gates</span>
             </div>
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap gap-1.5" title="Derived from the active session status">
               {["fmt", "clippy", "test"].map((gate) => (
                 <span
                   key={gate}
-                  className={`inline-flex items-center rounded-full border px-2.5 py-0.5 font-mono text-[12px] ${gatePillClass}`}
+                  className={`inline-flex shrink-0 items-center whitespace-nowrap rounded-full border px-2.5 py-0.5 font-mono text-[12px] ${gatePillClass}`}
                 >
                   {gate}: {gateStatus}
                 </span>
@@ -222,13 +244,16 @@ export function InspectorDrawer({
                     className="rounded-lg border border-[#2D313A] bg-[#141518] p-2"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="flex min-w-0 items-center gap-1.5 font-medium text-[#ECEEF2]">
-                        {dagStatusIcon(node.status)}
-                        <span className="truncate">{node.title}</span>
+                      <span className="flex min-w-0 flex-1 items-center gap-1.5 font-medium text-[#ECEEF2]">
+                        <span className="inline-flex shrink-0">{dagStatusIcon(node.status)}</span>
+                        <span className="min-w-0 truncate" title={node.title}>{node.title}</span>
                       </span>
-                      <span className="shrink-0 rounded bg-[#262A32] px-1.5 py-0.5 font-mono text-[11px] text-[#9AA2B1]">
+                      <span className="shrink-0 rounded bg-[#262A32] px-1.5 py-0.5 font-mono text-[11px] whitespace-nowrap text-[#9AA2B1]">
                         {node.role}
                       </span>
+                    </div>
+                    <div className="mt-1 truncate font-mono text-[11px] text-[#687080]" title={`${node.status} · ${node.depends_on.length > 0 ? `depends on ${node.depends_on.join(", ")}` : "no dependencies"}`}>
+                      {node.status}{node.depends_on.length > 0 ? ` · depends on ${node.depends_on.join(", ")}` : ""}
                     </div>
                   </div>
                 ))}
@@ -250,10 +275,10 @@ export function InspectorDrawer({
                 {session.worktrees.map((wt) => (
                   <div
                     key={wt.task_id}
-                    className="rounded-md border border-[#2D313A] bg-[#141518] px-2 py-1.5 font-mono text-[12px]"
+                    className="min-w-0 rounded-md border border-[#2D313A] bg-[#141518] px-2 py-1.5 font-mono text-[12px]"
                   >
-                    <div className="text-[#ECEEF2]">{wt.branch}</div>
-                    <div className="truncate text-[#687080]">{wt.path}</div>
+                    <div className="truncate text-[#ECEEF2]" title={wt.branch}>{wt.branch}</div>
+                    <div className="truncate text-[#687080]" title={wt.path}>{wt.path}</div>
                   </div>
                 ))}
               </div>

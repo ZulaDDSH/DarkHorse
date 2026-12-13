@@ -205,41 +205,52 @@ impl AuthResolver {
         })
     }
 
-    pub fn connector_statuses(&self) -> Vec<ConnectorStatus> {
-        let providers = [
-            ProviderKind::Anthropic,
-            ProviderKind::OpenAi,
-            ProviderKind::OpenAiCompatible,
-        ];
-
-        providers
-            .into_iter()
-            .map(|provider| self.status_for_provider(&provider))
-            .collect()
+    pub fn connector_status(&self, provider: &ProviderKind) -> ConnectorStatus {
+        self.status_for_provider(provider)
     }
 
-    fn status_for_provider(&self, provider: &ProviderKind) -> ConnectorStatus {
-        if self
+    #[allow(clippy::too_many_lines)]
+    pub fn status_for_provider(&self, provider: &ProviderKind) -> ConnectorStatus {
+        let override_applies = self
             .overrides
             .api_key
             .as_deref()
             .is_some_and(|k| !k.trim().is_empty())
-        {
+            && !matches!(provider, ProviderKind::Custom(_))
+            && (self.overrides.auth_mode.is_none()
+                || self.overrides.auth_mode == Some(AuthMode::ApiKey));
+        if override_applies {
             return ConnectorStatus {
                 provider: provider.clone(),
-                auth_mode: self.overrides.auth_mode.unwrap_or(AuthMode::ApiKey),
+                auth_mode: AuthMode::ApiKey,
                 connected: true,
                 account_label: Some("cli-override".to_owned()),
                 model: None,
                 error: None,
             };
         }
-
+        if self.overrides.auth_mode == Some(AuthMode::Cli)
+            && let Some(bin) = self
+                .overrides
+                .cli_binary
+                .clone()
+                .filter(|b| !b.trim().is_empty())
+        {
+            return ConnectorStatus {
+                provider: provider.clone(),
+                auth_mode: AuthMode::Cli,
+                connected: true,
+                account_label: Some(bin),
+                model: None,
+                error: None,
+            };
+        }
         match self.store.get(provider) {
             Ok(Some(token)) if !token.is_expired() => {
+                let auth_mode = stored_auth_mode(&token.token_type);
                 return ConnectorStatus {
                     provider: provider.clone(),
-                    auth_mode: AuthMode::OAuth,
+                    auth_mode,
                     connected: true,
                     account_label: token.account_label,
                     model: token.model,
@@ -247,13 +258,16 @@ impl AuthResolver {
                 };
             }
             Ok(Some(token)) => {
+                let auth_mode = stored_auth_mode(&token.token_type);
                 return ConnectorStatus {
                     provider: provider.clone(),
-                    auth_mode: AuthMode::OAuth,
+                    auth_mode,
                     connected: false,
                     account_label: token.account_label,
                     model: token.model,
-                    error: Some("stored OAuth token expired".to_owned()),
+                    error: Some(format!(
+                        "stored {auth_mode:?} credential expired; sign in again"
+                    )),
                 };
             }
             Ok(None) => {}
@@ -268,7 +282,16 @@ impl AuthResolver {
                 };
             }
         }
-
+        if matches!(provider, ProviderKind::Custom(_)) {
+            return ConnectorStatus {
+                provider: provider.clone(),
+                auth_mode: AuthMode::Cli,
+                connected: false,
+                account_label: None,
+                model: None,
+                error: Some("not authenticated".to_owned()),
+            };
+        }
         if self.env_api_key(provider).is_some() {
             return ConnectorStatus {
                 provider: provider.clone(),
@@ -279,7 +302,6 @@ impl AuthResolver {
                 error: None,
             };
         }
-
         if let Some(bin) = self
             .overrides
             .cli_binary
@@ -296,14 +318,59 @@ impl AuthResolver {
                 error: None,
             };
         }
-
         ConnectorStatus {
             provider: provider.clone(),
-            auth_mode: AuthMode::OAuth,
+            auth_mode: default_auth_mode_for(provider),
             connected: false,
             account_label: None,
             model: None,
             error: Some("not authenticated".to_owned()),
         }
+    }
+
+    pub fn connector_statuses(&self) -> Vec<ConnectorStatus> {
+        let mut providers = vec![
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAi,
+            ProviderKind::OpenAiCompatible,
+            ProviderKind::Custom("github".to_owned()),
+        ];
+        if let Ok(stored) = self.store.list() {
+            for key in stored.keys() {
+                let extra = match key.as_str() {
+                    "anthropic" => Some(ProviderKind::Anthropic),
+                    "openai" => Some(ProviderKind::OpenAi),
+                    "openai_compatible" => Some(ProviderKind::OpenAiCompatible),
+                    _ => key
+                        .strip_prefix("custom:")
+                        .map(|name| ProviderKind::Custom(name.to_owned())),
+                };
+                if let Some(provider) = extra
+                    && !providers.contains(&provider)
+                {
+                    providers.push(provider);
+                }
+            }
+        }
+        providers
+            .into_iter()
+            .map(|provider| self.status_for_provider(&provider))
+            .collect()
+    }
+}
+
+fn stored_auth_mode(token_type: &str) -> AuthMode {
+    match token_type.trim().to_ascii_lowercase().as_str() {
+        "apikey" | "api_key" | "api-key" => AuthMode::ApiKey,
+        "cli" => AuthMode::Cli,
+        _ => AuthMode::OAuth,
+    }
+}
+
+fn default_auth_mode_for(provider: &ProviderKind) -> AuthMode {
+    match provider {
+        ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => AuthMode::ApiKey,
+        ProviderKind::Custom(_) => AuthMode::Cli,
+        _ => AuthMode::OAuth,
     }
 }

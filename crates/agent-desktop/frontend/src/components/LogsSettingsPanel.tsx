@@ -25,7 +25,6 @@ import {
   clearAppLogs,
   getAppLogs,
   openExternalUrl,
-  uploadLogsGithubIssue,
 } from "../lib/tauri";
 
 const GITHUB_REPO_NEW_ISSUE_URL = "https://github.com/ZulaDDSH/DarkHorse/issues/new";
@@ -143,29 +142,24 @@ export function LogsSettingsPanel({
   };
 
   const handleUploadGitHubIssue = async () => {
-    const title = issueTitle.trim() || `DarkHorse Studio logs (${counts.error} errors, ${counts.warn} warnings)`;
+    const title =
+      issueTitle.trim() ||
+      `DarkHorse Studio logs (${counts.error} errors, ${counts.warn} warnings)`;
     const chronological = [...filtered].reverse();
     const body = buildGitHubIssueBody(chronological, issueTitle);
     setUploading(true);
     setIssueUrl(null);
     try {
-      const createdUrl = await uploadLogsGithubIssue(title, body);
-      setIssueUrl(createdUrl);
-      onNotify?.(`Created GitHub issue: ${createdUrl}`);
-    } catch (err) {
       const truncatedBody = body.slice(0, 6000);
-      const fallbackUrl = `${GITHUB_REPO_NEW_ISSUE_URL}?title=${encodeURIComponent(title)}&body=${encodeURIComponent(truncatedBody)}`;
-      try {
-        await openExternalUrl(fallbackUrl);
-        onNotify?.(
-          `Direct gh CLI upload unavailable (${err instanceof Error ? err.message : String(err)}); opened pre-filled GitHub issue in browser.`,
-        );
-      } catch (openErr) {
-        onNotify?.(
-          `Could not upload or open GitHub issue: ${openErr instanceof Error ? openErr.message : String(openErr)}`,
-          true,
-        );
-      }
+      const draftUrl = `${GITHUB_REPO_NEW_ISSUE_URL}?title=${encodeURIComponent(title)}&body=${encodeURIComponent(truncatedBody)}`;
+      await openExternalUrl(draftUrl);
+      setIssueUrl(draftUrl);
+      onNotify?.("Opened pre-filled GitHub issue draft in your browser");
+    } catch (openErr) {
+      onNotify?.(
+        `Could not open GitHub issue draft: ${openErr instanceof Error ? openErr.message : String(openErr)}`,
+        true,
+      );
     } finally {
       setUploading(false);
     }
@@ -222,10 +216,10 @@ export function LogsSettingsPanel({
             type="button"
             onClick={() => void handleUploadGitHubIssue()}
             disabled={uploading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-3 py-1.5 text-[12px] font-medium text-indigo-100 transition hover:bg-indigo-500/30 disabled:opacity-50"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-3 text-[12px] font-medium text-indigo-100 transition hover:bg-indigo-500/30 disabled:opacity-50"
           >
             <Upload className="h-3.5 w-3.5" />
-            {uploading ? "Uploading…" : "Upload to GitHub Issue"}
+            {uploading ? "Opening…" : "Draft GitHub Issue"}
           </button>
           <button
             type="button"
@@ -285,13 +279,13 @@ export function LogsSettingsPanel({
 
       {issueUrl && (
         <div className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[12px] text-emerald-200">
-          <span className="truncate">GitHub issue created: {issueUrl}</span>
+          <span className="truncate">GitHub issue draft opened in browser (review and edit before submitting).</span>
           <button
             type="button"
             onClick={() => void openExternalUrl(issueUrl)}
             className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-400/30 px-2 py-0.5 text-[11px] font-medium hover:bg-emerald-500/20"
           >
-            Open <ExternalLink className="h-3 w-3" />
+            Reopen Draft <ExternalLink className="h-3 w-3" />
           </button>
         </div>
       )}

@@ -185,7 +185,7 @@ async fn credential_store_and_auth_precedence() -> TestResult {
     assert_eq!(override_cred.secret, override_val);
 
     let statuses = env_resolver.connector_statuses();
-    assert_eq!(statuses.len(), 3);
+    assert_eq!(statuses.len(), 4);
     assert!(
         statuses
             .iter()

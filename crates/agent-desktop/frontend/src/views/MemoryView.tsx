@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Brain,
   FolderGit2,
@@ -57,17 +57,29 @@ export function MemoryView({
   const [draftContent, setDraftContent] = useState("");
   const [draftPinned, setDraftPinned] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const searchSeqRef = useRef(0);
+  const listSeqRef = useRef(0);
 
   const loadEntries = useCallback(async () => {
+    const seq = ++listSeqRef.current;
     setLoading(true);
+    setLoadError(null);
     try {
       const list = await onListMemory(scope);
+      if (seq !== listSeqRef.current) return;
       setEntries(list);
       setSearchHits(null);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), true);
+      if (seq !== listSeqRef.current) return;
+      const message = err instanceof Error ? err.message : String(err);
+      setLoadError(message);
+      onNotify(message, true);
     } finally {
-      setLoading(false);
+      if (seq === listSeqRef.current) setLoading(false);
     }
   }, [onListMemory, onNotify, scope]);
 
@@ -81,16 +93,22 @@ export function MemoryView({
       setSearchHits(null);
       return;
     }
+    const seq = ++searchSeqRef.current;
     const handle = window.setTimeout(() => {
       void onSearchMemory(scope, q)
         .then((hits) => {
+          if (seq !== searchSeqRef.current) return;
           setSearchHits(hits);
         })
         .catch((err) => {
+          if (seq !== searchSeqRef.current) return;
           onNotify(err instanceof Error ? err.message : String(err), true);
         });
     }, 180);
-    return () => window.clearTimeout(handle);
+    return () => {
+      window.clearTimeout(handle);
+      if (seq === searchSeqRef.current) searchSeqRef.current += 1;
+    };
   }, [onNotify, onSearchMemory, scope, searchQuery]);
 
   const displayedEntries = useMemo(() => {
@@ -121,6 +139,8 @@ export function MemoryView({
     setDraftTags(entry.tags.join(", "));
     setDraftContent(entry.content);
     setDraftPinned(entry.pinned);
+    setSaveError(null);
+    if (pendingDeleteId !== entry.id) setPendingDeleteId(null);
   };
 
   const startCreate = () => {
@@ -130,13 +150,21 @@ export function MemoryView({
     setDraftTags("");
     setDraftContent("");
     setDraftPinned(false);
+    setSaveError(null);
+    setPendingDeleteId(null);
   };
 
   const handleSave = async () => {
     const title = draftTitle.trim();
     const content = draftContent.trim();
-    if (!title || !content) return;
+    if (!title || !content) {
+      const message = !title ? "Title is required." : "Content is required.";
+      setSaveError(message);
+      onNotify(message, true);
+      return;
+    }
     setSaving(true);
+    setSaveError(null);
     try {
       const tags = draftTags
         .split(",")
@@ -150,33 +178,57 @@ export function MemoryView({
         tags,
         pinned: draftPinned,
       });
+      const savedEntry = saved ?? null;
       await loadEntries();
-      if (saved) {
+      if (savedEntry) {
         setIsCreating(false);
-        setSelectedId(saved.id);
+        setSelectedId(savedEntry.id);
+        setDraftTitle(savedEntry.title);
+        setDraftTags((savedEntry.tags ?? []).join(", "));
+        setDraftContent(savedEntry.content);
+        setDraftPinned(Boolean(savedEntry.pinned));
+      } else if (!isCreating && selectedEntry) {
+        setDraftTitle(title);
+        setDraftContent(content);
+        setDraftPinned(draftPinned);
       }
+      setPendingDeleteId(null);
       onNotify(isCreating ? `Saved memory "${title}"` : `Updated memory "${title}"`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), true);
+      const message = err instanceof Error ? err.message : String(err);
+      setSaveError(message);
+      onNotify(message, true);
     } finally {
       setSaving(false);
     }
   };
 
   const handleDelete = async (entry: MemoryEntry) => {
+    if (pendingDeleteId !== entry.id) {
+      setPendingDeleteId(entry.id);
+      onNotify(`Click Delete again to confirm deleting "${entry.title}"`);
+      return;
+    }
+    setBusyId(entry.id);
     try {
       await onDeleteMemory(entry.scope, entry.id);
+      setPendingDeleteId(null);
       if (selectedId === entry.id) {
         setSelectedId(null);
+        setIsCreating(false);
       }
       await loadEntries();
       onNotify(`Deleted memory "${entry.title}"`);
     } catch (err) {
+      setPendingDeleteId(null);
       onNotify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusyId(null);
     }
   };
 
   const handleTogglePin = async (entry: MemoryEntry) => {
+    setBusyId(entry.id);
     try {
       await onPinMemory(entry.scope, entry.id, !entry.pinned);
       if (selectedId === entry.id) {
@@ -190,6 +242,8 @@ export function MemoryView({
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -209,11 +263,12 @@ export function MemoryView({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
+              disabled={loading}
               onClick={() => void loadEntries()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#141720] px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-[#1b1f2b] hover:text-white"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#141720] px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-[#1b1f2b] hover:text-white disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
               Refresh
@@ -230,13 +285,15 @@ export function MemoryView({
         </div>
 
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex rounded-lg border border-white/[0.08] bg-[#141720] p-0.5">
+          <div className="inline-flex shrink-0 rounded-lg border border-white/[0.08] bg-[#141720] p-0.5">
             <button
               type="button"
               onClick={() => {
                 setScope("project");
                 setSelectedId(null);
                 setIsCreating(false);
+                setSaveError(null);
+                setPendingDeleteId(null);
               }}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
                 scope === "project"
@@ -256,6 +313,8 @@ export function MemoryView({
                 setScope("global");
                 setSelectedId(null);
                 setIsCreating(false);
+                setSaveError(null);
+                setPendingDeleteId(null);
               }}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
                 scope === "global"
@@ -271,8 +330,8 @@ export function MemoryView({
             </button>
           </div>
 
-          <div className="flex min-w-[260px] flex-1 items-center gap-3">
-            <div className="relative flex-1">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            <div className="relative min-w-0 flex-1">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
               <input
                 type="text"
@@ -307,28 +366,36 @@ export function MemoryView({
         </div>
       </div>
 
+      {loadError && (
+        <div role="alert" className="flex w-full items-center justify-between gap-3 border-b border-rose-500/30 bg-rose-500/10 px-6 py-2 text-xs text-rose-200">
+          <span className="min-w-0 truncate">Failed to load {scope} memories: {loadError}</span>
+          <button type="button" onClick={() => void loadEntries()} className="shrink-0 rounded-md border border-rose-400/40 px-2 py-1 font-medium hover:bg-rose-500/20">Retry</button>
+        </div>
+      )}
       <div className="grid min-h-0 w-full flex-1 grid-cols-1 gap-5 overflow-hidden p-6 lg:grid-cols-12">
         <div className="flex min-h-0 flex-col overflow-y-auto lg:col-span-7 xl:col-span-8">
           {displayedEntries.length === 0 ? (
             <div className="studio-card flex w-full flex-col items-center justify-center p-12 text-center">
               <Brain className="h-8 w-8 text-slate-600" />
               <p className="mt-3 text-sm font-medium text-slate-200">
-                {searchQuery
-                  ? `No ${scope} memories match "${searchQuery}"`
-                  : `No ${scope} memories stored yet`}
+                {loading ? `Loading ${scope} memories…` : searchQuery ? `No ${scope} memories match "${searchQuery}"` : `No ${scope} memories stored yet`}
               </p>
               <p className="mt-1 text-xs text-slate-400">
                 Memories are stored as plain Markdown files with YAML frontmatter and indexed via
                 SQLite FTS5. Nothing is hidden.
               </p>
-              <button
-                type="button"
-                onClick={startCreate}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-400"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Create First Memory
-              </button>
+              {searchQuery ? (
+                <button type="button" onClick={() => setSearchQuery("")} className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#141720] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-[#1b1f2b]">Clear Search</button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={startCreate}
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-400"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Create First Memory
+                </button>
+              )}
             </div>
           ) : (
             <div className="w-full divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#141518]">
@@ -344,8 +411,8 @@ export function MemoryView({
                         : "hover:bg-[#202329]"
                     }`}
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
+                    <div className="min-w-0 flex-1 pr-1">
+                      <div className="flex min-w-0 items-center gap-2">
                         <h3 className="truncate text-[13px] font-medium text-[#ECEEF2]">
                           {entry.title}
                         </h3>
@@ -381,6 +448,7 @@ export function MemoryView({
                     <div className="flex shrink-0 items-center gap-1">
                       <button
                         type="button"
+                        disabled={busyId === entry.id}
                         onClick={(e) => {
                           e.stopPropagation();
                           void handleTogglePin(entry);
@@ -404,12 +472,13 @@ export function MemoryView({
                       </button>
                       <button
                         type="button"
+                        disabled={busyId === entry.id}
                         onClick={(e) => {
                           e.stopPropagation();
                           void handleDelete(entry);
                         }}
-                        title="Delete memory"
-                        className="rounded-md p-1.5 text-[#9AA2B1] transition hover:bg-rose-500/15 hover:text-rose-300"
+                        title={pendingDeleteId === entry.id ? "Click again to confirm delete" : "Delete memory"}
+                        className={`rounded-md p-1.5 transition disabled:opacity-50 ${pendingDeleteId === entry.id ? "bg-rose-500/25 text-rose-200" : "text-[#9AA2B1] hover:bg-rose-500/15 hover:text-rose-300"}`}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -448,6 +517,8 @@ export function MemoryView({
                   onClick={() => {
                     setIsCreating(false);
                     setSelectedId(null);
+                    setSaveError(null);
+                    setPendingDeleteId(null);
                   }}
                   className="rounded p-1 text-slate-400 hover:bg-white/[0.08] hover:text-white"
                 >
@@ -455,6 +526,11 @@ export function MemoryView({
                 </button>
               </div>
 
+              {saveError && (
+                <div role="alert" className="border-b border-rose-500/30 bg-rose-500/10 px-4 py-2 text-[11px] text-rose-200">
+                  {saveError}
+                </div>
+              )}
               <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-slate-400">
@@ -518,11 +594,12 @@ export function MemoryView({
                 {selectedEntry && !isCreating ? (
                   <button
                     type="button"
+                    disabled={busyId === selectedEntry.id || saving}
                     onClick={() => void handleDelete(selectedEntry)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    Delete
+                    {pendingDeleteId === selectedEntry.id ? "Confirm Delete" : "Delete"}
                   </button>
                 ) : (
                   <span />
@@ -530,9 +607,10 @@ export function MemoryView({
 
                 <button
                   type="button"
-                  disabled={saving || !draftTitle.trim() || !draftContent.trim()}
+                  disabled={saving}
                   onClick={() => void handleSave()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-400 disabled:opacity-40"
+                  title={!draftTitle.trim() || !draftContent.trim() ? "Title and content are required" : undefined}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-500 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-400 disabled:opacity-40"
                 >
                   <Save className="h-3.5 w-3.5" />
                   {saving ? "Saving..." : isCreating ? "Save Memory" : "Update Memory"}

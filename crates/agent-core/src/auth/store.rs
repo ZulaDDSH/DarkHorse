@@ -14,7 +14,7 @@ pub fn provider_key(provider: &ProviderKind) -> String {
         ProviderKind::Anthropic => "anthropic".to_owned(),
         ProviderKind::OpenAi => "openai".to_owned(),
         ProviderKind::OpenAiCompatible => "openai_compatible".to_owned(),
-        ProviderKind::Custom(name) => format!("custom:{name}"),
+        ProviderKind::Custom(name) => format!("custom:{}", name.trim().to_ascii_lowercase()),
         _ => "unknown".to_owned(),
     }
 }

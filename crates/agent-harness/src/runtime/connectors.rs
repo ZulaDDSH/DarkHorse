@@ -53,24 +53,37 @@ impl HarnessRuntime {
         let store = self.credential_store()?;
         let (secret, token_type, account_label) = match params.auth_mode {
             AuthMode::ApiKey => {
+                let base_url = params
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 let key = params
                     .api_key
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
+                    .map(str::to_owned);
+                let is_compat = matches!(params.provider, ProviderKind::OpenAiCompatible)
+                    || matches!(&params.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("openai-compatible") || n.eq_ignore_ascii_case("open_ai_compatible") || n.eq_ignore_ascii_case("local") || n.eq_ignore_ascii_case("ollama"));
+                if is_compat {
+                    if base_url.is_none() && key.is_none() {
+                        return Err(HarnessError::InvalidState(
+                            "base_url is required for OpenAI-compatible endpoints (api_key is optional for local servers such as Ollama, LM Studio and vLLM)".to_owned(),
+                        ));
+                    }
+                    let secret = key.unwrap_or_else(|| base_url.clone().unwrap_or_default());
+                    (secret, "ApiKey".to_owned(), base_url)
+                } else {
+                    let key = key.ok_or_else(|| {
                         HarnessError::InvalidState(
                             "api_key is required when auth_mode is api_key".to_owned(),
                         )
                     })?;
-                let label = params
-                    .base_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| Some("api-key".to_owned()));
-                (key.to_owned(), "ApiKey".to_owned(), label)
+                    let label = base_url.or_else(|| Some("api-key".to_owned()));
+                    (key, "ApiKey".to_owned(), label)
+                }
             }
             AuthMode::Cli => {
                 let bin = params
@@ -126,20 +139,30 @@ impl HarnessRuntime {
         provider: &ProviderKind,
     ) -> Result<ConnectorStatus, HarnessError> {
         let store = self.credential_store()?;
-        let _ = store.remove(provider)?;
-
-        if let Some(resolver) = &self.auth_resolver
-            && let Some(status) = resolver
-                .connector_statuses()
-                .into_iter()
-                .find(|s| &s.provider == provider)
-        {
-            return Ok(status);
+        store.remove(provider)?;
+        if let ProviderKind::Custom(name) = provider {
+            let lowered = name.trim().to_ascii_lowercase();
+            if lowered == "github" || lowered == "github-mcp" {
+                let alias = ProviderKind::Custom(if lowered == "github" {
+                    "github-mcp".to_owned()
+                } else {
+                    "github".to_owned()
+                });
+                store.remove(&alias)?;
+            }
         }
-
+        if is_cli_browser_provider(provider) {
+            run_cli_logout(provider);
+            let _ = store.remove(provider);
+        }
+        let default_mode = match provider {
+            ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => AuthMode::ApiKey,
+            ProviderKind::Custom(_) => AuthMode::Cli,
+            _ => AuthMode::OAuth,
+        };
         Ok(ConnectorStatus {
             provider: provider.clone(),
-            auth_mode: AuthMode::OAuth,
+            auth_mode: default_mode,
             connected: false,
             account_label: None,
             model: None,
@@ -167,9 +190,15 @@ impl HarnessRuntime {
             {
                 return self.start_claude_browser_auth(&params.provider);
             }
-            if matches!(&params.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("github"))
+            if matches!(&params.provider, ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case("github") || n.trim().eq_ignore_ascii_case("github-mcp"))
             {
-                return self.start_github_browser_auth(&params.provider);
+                let normalized = ProviderKind::Custom("github".to_owned());
+                return self.start_github_browser_auth(&normalized);
+            }
+            if matches!(params.provider, ProviderKind::OpenAiCompatible) {
+                return Err(HarnessError::InvalidState(
+                    "OpenAI-compatible endpoints use connector/configure with base_url instead of browser OAuth".to_owned(),
+                ));
             }
         }
 
@@ -428,6 +457,37 @@ impl HarnessRuntime {
             auth_url: "https://github.com/login/device".to_owned(),
             state: "gh-cli-login".to_owned(),
         })
+    }
+}
+
+fn is_cli_browser_provider(provider: &ProviderKind) -> bool {
+    matches!(provider, ProviderKind::Anthropic)
+        || matches!(&provider, ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case("github") || n.trim().eq_ignore_ascii_case("github-mcp") || n.trim().eq_ignore_ascii_case("claude") || n.trim().eq_ignore_ascii_case("anthropic"))
+}
+
+fn normalized_provider_name(provider: &ProviderKind) -> String {
+    match provider {
+        ProviderKind::Anthropic => "anthropic".to_owned(),
+        ProviderKind::OpenAi => "openai".to_owned(),
+        ProviderKind::OpenAiCompatible => "openai_compatible".to_owned(),
+        ProviderKind::Custom(name) => name.trim().to_ascii_lowercase(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn run_cli_logout(provider: &ProviderKind) {
+    let name = normalized_provider_name(provider);
+    if name == "github" || name == "github-mcp" {
+        let _ = std::process::Command::new("gh")
+            .args(["auth", "logout", "--hostname", "github.com"])
+            .stdin(std::process::Stdio::piped())
+            .output();
+        return;
+    }
+    if name == "anthropic" || name == "claude" {
+        let _ = std::process::Command::new("claude")
+            .args(["auth", "logout"])
+            .output();
     }
 }
 

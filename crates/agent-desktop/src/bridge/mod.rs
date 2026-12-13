@@ -805,6 +805,7 @@ impl DesktopApp {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn apply_rpc_response(&self, method: &str, response: &JsonRpcResponse) {
         let Some(result) = response.result.as_ref() else {
             return;
@@ -854,11 +855,53 @@ impl DesktopApp {
                     }
                 }
                 names::CONNECTOR_STATUS => {
-                    if let Ok(parsed) =
-                        serde_json::from_value::<ConnectorStatusResult>(result.clone())
-                    {
-                        store.set_connectors(parsed.connectors);
+                    match serde_json::from_value::<ConnectorStatusResult>(result.clone()) {
+                        Ok(parsed) => {
+                            store.set_connectors(parsed.connectors);
+                        }
+                        Err(err) => {
+                            warn!(error = %err, method = %method, "failed to parse connector status response");
+                        }
                     }
+                }
+                names::CONNECTOR_CONFIGURE => {
+                    match serde_json::from_value::<agent_protocol::ConnectorConfigureResult>(
+                        result.clone(),
+                    ) {
+                        Ok(parsed) => {
+                            if let Some(existing) = store.connectors.iter_mut().find(|c| {
+                                provider_matches_bridge(&c.provider, &parsed.status.provider)
+                            }) {
+                                *existing = parsed.status;
+                            } else {
+                                store.connectors.push(parsed.status);
+                            }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, method = %method, "failed to parse connector configure response");
+                        }
+                    }
+                }
+                names::CONNECTOR_LOGOUT => {
+                    match serde_json::from_value::<agent_protocol::ConnectorLogoutResult>(
+                        result.clone(),
+                    ) {
+                        Ok(parsed) => {
+                            if let Some(existing) = store.connectors.iter_mut().find(|c| {
+                                provider_matches_bridge(&c.provider, &parsed.status.provider)
+                            }) {
+                                *existing = parsed.status;
+                            } else {
+                                store.connectors.push(parsed.status);
+                            }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, method = %method, "failed to parse connector logout response");
+                        }
+                    }
+                }
+                names::CONNECTOR_OAUTH_START => {
+                    let _ = store;
                 }
                 names::MCP_LIST => {
                     if let Ok(parsed) = serde_json::from_value::<McpListResult>(result.clone()) {
@@ -893,4 +936,24 @@ impl DesktopApp {
 
         self.broadcast_notification("desktop/snapshot", json!(null));
     }
+}
+
+fn provider_matches_bridge(
+    a: &agent_protocol::ProviderKind,
+    b: &agent_protocol::ProviderKind,
+) -> bool {
+    let key = |provider: &agent_protocol::ProviderKind| match provider {
+        agent_protocol::ProviderKind::Custom(name) => {
+            format!("custom:{}", name.trim().to_ascii_lowercase())
+        }
+        agent_protocol::ProviderKind::Anthropic => "anthropic".to_owned(),
+        agent_protocol::ProviderKind::OpenAi => "openai".to_owned(),
+        agent_protocol::ProviderKind::OpenAiCompatible => "openai_compatible".to_owned(),
+        _ => "unknown".to_owned(),
+    };
+    if key(a) == key(b) {
+        return true;
+    }
+    let github = |provider: &agent_protocol::ProviderKind| matches!(provider, agent_protocol::ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case("github") || n.trim().eq_ignore_ascii_case("github-mcp"));
+    github(a) && github(b)
 }

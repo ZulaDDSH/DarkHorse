@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Check, Folder, FolderOpen, Globe, Plus, X } from "lucide-react";
 import { isTauriRuntime, pickFolder } from "../lib/tauri";
+import { deduplicateProjects } from "./NewThreadModal";
 import type { ProjectView } from "../lib/types";
 
 export type NewConversationSelection =
@@ -42,17 +43,21 @@ export function NewConversationModal({
   const [browsing, setBrowsing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [browseError, setBrowseError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const uniqueProjects = deduplicateProjects(projects);
 
   useEffect(() => {
     if (!open) return;
     setBrowseError(null);
+    setSubmitError(null);
     setTitle("");
-    if (defaultProjectId && projects.some((p) => p.project.id === defaultProjectId)) {
+    const deduped = deduplicateProjects(projects);
+    if (defaultProjectId && deduped.some((p) => p.project.id === defaultProjectId)) {
       setMode("project");
       setSelectedProjectId(defaultProjectId);
-    } else if (projects.length > 0) {
+    } else if (deduped.length > 0) {
       setMode("project");
-      setSelectedProjectId(projects[0].project.id);
+      setSelectedProjectId(deduped[0].project.id);
     } else {
       setMode("standalone");
       setSelectedProjectId("");
@@ -96,7 +101,7 @@ export function NewConversationModal({
     const trimmed = title.trim();
     if (trimmed) return trimmed;
     if (mode === "project") {
-      const proj = projects.find((p) => p.project.id === selectedProjectId);
+      const proj = uniqueProjects.find((p) => p.project.id === selectedProjectId);
       return proj ? `${proj.project.name} Chat` : "New Conversation";
     }
     if (mode === "folder" && folderPath.trim()) {
@@ -108,6 +113,7 @@ export function NewConversationModal({
   const handleConfirm = async () => {
     if (!canSubmit) return;
     setSubmitting(true);
+    setSubmitError(null);
     try {
       const finalTitle = resolvedTitle();
       if (mode === "project") {
@@ -118,6 +124,8 @@ export function NewConversationModal({
         await onSubmit({ mode: "standalone", title: finalTitle });
       }
       onClose();
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
@@ -270,6 +278,11 @@ export function NewConversationModal({
               className="w-full rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 text-xs text-white outline-none focus:border-indigo-500"
             />
           </div>
+          {submitError && (
+            <div className="rounded-lg border border-rose-500/35 bg-rose-500/15 px-3 py-2 text-xs text-rose-200">
+              {submitError}
+            </div>
+          )}
         </div>
 
         {/* Footer */}

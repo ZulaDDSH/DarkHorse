@@ -169,9 +169,31 @@ function EntityMetaPopover({
     inputRef.current?.select();
   }, []);
 
+  const applyMeta = (meta: EntityMeta) => {
+    const next = setEntityMeta(target.kind, target.id, meta);
+    onApply(next);
+  };
+
+  const saveDraft = () => {
+    const trimmed = draftName.trim();
+    applyMeta({
+      ...(trimmed ? { customName: trimmed } : {}),
+      ...(draftColor && draftColor !== "default" ? { color: draftColor } : {}),
+      ...(draftIcon ? { icon: draftIcon } : {}),
+    });
+  };
+
+  const saveAndClose = () => {
+    saveDraft();
+    onClose();
+  };
+
   useEffect(() => {
     const onPointerDown = (event: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) onClose();
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+        saveDraft();
+        onClose();
+      }
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
@@ -182,39 +204,14 @@ function EntityMetaPopover({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [onClose]);
-
-  const applyMeta = (meta: EntityMeta) => {
-    const next = setEntityMeta(target.kind, target.id, meta);
-    onApply(next);
-  };
-
-  const commitName = () => {
-    const trimmed = draftName.trim();
-    applyMeta({
-      ...(trimmed ? { customName: trimmed } : {}),
-      ...(draftColor ? { color: draftColor } : {}),
-      ...(draftIcon ? { icon: draftIcon } : {}),
-    });
-  };
+  });
 
   const pickColor = (color: EntityColor) => {
     setDraftColor(color);
-    applyMeta({
-      ...(draftName.trim() ? { customName: draftName.trim() } : {}),
-      color,
-      ...(draftIcon ? { icon: draftIcon } : {}),
-    });
   };
 
   const pickIcon = (icon: EntityIcon) => {
-    const nextIcon = draftIcon === icon ? undefined : icon;
-    setDraftIcon(nextIcon);
-    applyMeta({
-      ...(draftName.trim() ? { customName: draftName.trim() } : {}),
-      ...(draftColor ? { color: draftColor } : {}),
-      ...(nextIcon ? { icon: nextIcon } : {}),
-    });
+    setDraftIcon((current) => (current === icon ? undefined : icon));
   };
 
   const resetAll = () => {
@@ -246,15 +243,14 @@ function EntityMetaPopover({
         type="text"
         value={draftName}
         onChange={(e) => setDraftName(e.target.value)}
-        onBlur={commitName}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             e.preventDefault();
-            commitName();
-            onClose();
+            saveAndClose();
           }
           if (e.key === "Escape") {
             e.preventDefault();
+            e.stopPropagation();
             setDraftName(existing?.customName?.trim() ?? "");
             onClose();
           }
@@ -300,14 +296,24 @@ function EntityMetaPopover({
           ))}
         </div>
       </div>
-      <button
-        type="button"
-        onClick={resetAll}
-        className="mt-2.5 inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#191B1F] px-2.5 py-1.5 text-[12px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
-      >
-        <RotateCcw className="h-3.5 w-3.5" />
-        <span>Reset to default</span>
-      </button>
+      <div className="mt-2.5 flex w-full items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={resetAll}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#191B1F] px-2.5 py-1.5 text-[12px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+          <span>Reset</span>
+        </button>
+        <button
+          type="button"
+          onClick={saveAndClose}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-2.5 py-1.5 text-[12px] font-semibold text-[#141518] transition hover:bg-white"
+        >
+          <Check className="h-3.5 w-3.5" />
+          <span>Save</span>
+        </button>
+      </div>
     </div>
   );
 }
@@ -547,7 +553,8 @@ export function Sidebar({
                       onClick={() => setCustomizeTarget(projCustomizing ? null : { kind: "project", id: pv.project.id, fallbackName })}
                       title={`Customize project ${displayName}`}
                       aria-label={`Customize project ${displayName}`}
-                      className="rounded p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-[#ECEEF2] group-hover:opacity-100"
+                      aria-expanded={projCustomizing}
+                      className={`rounded p-1 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2] ${projCustomizing ? "opacity-100" : "opacity-0 focus:opacity-100 group-hover:opacity-100"}`}
                     >
                       <Pencil className="h-3.5 w-3.5" />
                     </button>
@@ -639,7 +646,8 @@ export function Sidebar({
                               onClick={() => setCustomizeTarget(customizeTarget?.kind === "thread" && customizeTarget.id === thread.id ? null : { kind: "thread", id: thread.id, fallbackName: label })}
                               title={`Customize thread ${label}`}
                               aria-label={`Customize thread ${label}`}
-                              className="shrink-0 rounded p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-[#ECEEF2] group-hover:opacity-100"
+                              aria-expanded={customizeTarget?.kind === "thread" && customizeTarget.id === thread.id}
+                              className={`shrink-0 rounded p-1 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2] ${customizeTarget?.kind === "thread" && customizeTarget.id === thread.id ? "opacity-100" : "opacity-0 focus:opacity-100 group-hover:opacity-100"}`}
                             >
                               <Pencil className="h-3.5 w-3.5" />
                             </button>
@@ -722,7 +730,8 @@ export function Sidebar({
                     onClick={() => setCustomizeTarget(thCustomizing ? null : { kind: "thread", id, fallbackName })}
                     title={`Customize thread ${thDisplayName}`}
                     aria-label={`Customize thread ${thDisplayName}`}
-                    className="shrink-0 rounded p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-[#ECEEF2] group-hover:opacity-100"
+                    aria-expanded={thCustomizing}
+                    className={`shrink-0 rounded p-1 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2] ${thCustomizing ? "opacity-100" : "opacity-0 focus:opacity-100 group-hover:opacity-100"}`}
                   >
                     <Pencil className="h-3.5 w-3.5" />
                   </button>

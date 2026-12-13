@@ -53,7 +53,23 @@ const DEFAULT_PROVIDERS: ConnectorStatus[] = [
 ];
 
 function providerKey(p: ProviderKind): string {
-  return p.kind === "custom" ? `custom:${p.name}` : p.kind;
+  if (p.kind === "custom") {
+    const name = p.name.trim().toLowerCase();
+    return name === "github-mcp" ? "custom:github" : `custom:${name}`;
+  }
+  return p.kind;
+}
+
+function normalizedProvider(p: ProviderKind): ProviderKind {
+  if (p.kind === "custom") {
+    const name = p.name.trim().toLowerCase();
+    return { kind: "custom", name: name === "github-mcp" ? "github" : name };
+  }
+  return p;
+}
+
+function isOpenAiCompatible(p: ProviderKind): boolean {
+  return p.kind === "open_ai_compatible";
 }
 
 function providerName(provider: ProviderKind): string {
@@ -65,7 +81,7 @@ function providerName(provider: ProviderKind): string {
     case "open_ai_compatible":
       return "OpenAI-Compatible";
     case "custom":
-      return provider.name === "github" ? "GitHub" : provider.name || "Custom";
+      return provider.name.trim().toLowerCase() === "github" || provider.name.trim().toLowerCase() === "github-mcp" ? "GitHub" : provider.name || "Custom";
   }
 }
 
@@ -118,10 +134,15 @@ export function ConnectorsView({
 
   const [configTarget, setConfigTarget] = useState<ProviderKind | null>(null);
   const [configTab, setConfigTab] = useState<"api_key" | "cli">("api_key");
+  const [configError, setConfigError] = useState<string | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [baseUrlInput, setBaseUrlInput] = useState("");
   const [cliBinaryInput, setCliBinaryInput] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [pendingKey, setPendingKey] = useState<string | null>(null);
+  const [mcpError, setMcpError] = useState<string | null>(null);
+  const [mcpPendingName, setMcpPendingName] = useState<string | null>(null);
 
   const [oauthPendingKey, setOauthPendingKey] = useState<string | null>(null);
   const [oauthWaitingUrl, setOauthWaitingUrl] = useState<string | null>(null);
@@ -138,17 +159,57 @@ export function ConnectorsView({
   const [mcpHeaders, setMcpHeaders] = useState("");
 
   const openConfigModal = (provider: ProviderKind) => {
-    setConfigTarget(provider);
-    setConfigTab(provider.kind === "custom" ? "cli" : "api_key");
+    const normalized = normalizedProvider(provider);
+    setConfigTarget(normalized);
+    setConfigError(null);
+    setActionError(null);
+    setConfigTab(normalized.kind === "custom" ? "cli" : "api_key");
     setApiKeyInput("");
+    const existing = connectors.find((c) => providerKey(c.provider) === providerKey(normalized));
     setBaseUrlInput(
-      provider.kind === "open_ai_compatible" ? "http://localhost:11434/v1" : "",
+      existing?.account_label && existing.account_label.startsWith("http")
+        ? existing.account_label
+        : normalized.kind === "open_ai_compatible"
+          ? "http://localhost:11434/v1"
+          : "",
     );
-    setCliBinaryInput(defaultCliBinary(provider));
+    setCliBinaryInput(defaultCliBinary(normalized));
+  };
+
+  const configValidationError = (): string | null => {
+    if (!configTarget) return "No connector selected.";
+    if (configTab === "api_key") {
+      if (isOpenAiCompatible(configTarget)) {
+        if (!baseUrlInput.trim() && !apiKeyInput.trim()) {
+          return "Base URL is required for OpenAI-compatible endpoints. API key is optional for local servers.";
+        }
+      } else if (!apiKeyInput.trim()) {
+        return "API key is required.";
+      }
+      if (baseUrlInput.trim()) {
+        try {
+          const parsed = new URL(baseUrlInput.trim());
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            return "Base URL must start with http:// or https://.";
+          }
+        } catch {
+          return "Base URL must be a valid http:// or https:// URL.";
+        }
+      }
+    } else if (!cliBinaryInput.trim()) {
+      return "CLI binary is required.";
+    }
+    return null;
   };
 
   const handleSaveConfig = async () => {
     if (!configTarget) return;
+    const validation = configValidationError();
+    if (validation) {
+      setConfigError(validation);
+      return;
+    }
+    setConfigError(null);
     setSubmitting(true);
     try {
       if (configTab === "api_key") {
@@ -166,12 +227,40 @@ export function ConnectorsView({
         });
       }
       setConfigTarget(null);
+      await onRefreshConnectors();
+    } catch (err) {
+      setConfigError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleDirectOAuth = async (provider: ProviderKind) => {
+  const handleLogout = async (provider: ProviderKind) => {
+    const normalized = normalizedProvider(provider);
+    const key = providerKey(normalized);
+    setPendingKey(key);
+    setActionError(null);
+    try {
+      await onLogoutConnector(normalized);
+      await onRefreshConnectors();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPendingKey(null);
+    }
+  };
+
+  const runRefresh = async (refresh: () => Promise<void>, setter: (msg: string | null) => void) => {
+    setter(null);
+    try {
+      await refresh();
+    } catch (err) {
+      setter(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDirectOAuth = async (rawProvider: ProviderKind) => {
+    const provider = normalizedProvider(rawProvider);
     const key = providerKey(provider);
     setOauthPendingKey(key);
     setOauthError(null);
@@ -179,7 +268,8 @@ export function ConnectorsView({
     setOauthWaitingUrl(null);
     setCopied(false);
     try {
-      const res = await onStartOAuth({ provider, scopes: ["openid", "profile"] });
+      const scopes = provider.kind === "custom" && provider.name === "github" ? ["repo", "read:user", "user:email"] : ["openid", "profile"];
+      const res = await onStartOAuth({ provider, scopes });
       const authorizeUrl = (res as { authorize_url?: string; auth_url?: string } | undefined)?.authorize_url ?? (res as { auth_url?: string } | undefined)?.auth_url ?? null;
       if (authorizeUrl && authorizeUrl.trim().length > 0) {
         setOauthWaitingUrl(authorizeUrl);
@@ -195,9 +285,41 @@ export function ConnectorsView({
     }
   };
 
+  const handleMcpAction = async (name: string, action: () => Promise<void>) => {
+    setMcpPendingName(name);
+    setMcpError(null);
+    try {
+      await action();
+    } catch (err) {
+      setMcpError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMcpPendingName(null);
+    }
+  };
+
   const handleAddMcpSubmit = async () => {
     const name = mcpName.trim();
-    if (!name) return;
+    if (!name) {
+      setMcpError("Server name is required.");
+      return;
+    }
+    if (mcpTransport === "stdio" && !mcpCommand.trim()) {
+      setMcpError("Command is required for stdio servers.");
+      return;
+    }
+    if (mcpTransport === "streamable_http") {
+      if (!mcpUrl.trim()) {
+        setMcpError("Endpoint URL is required for streamable HTTP servers.");
+        return;
+      }
+      try {
+        new URL(mcpUrl.trim());
+      } catch {
+        setMcpError("Endpoint URL must be a valid URL.");
+        return;
+      }
+    }
+    setMcpError(null);
     setSubmitting(true);
     try {
       const config: McpServerConfig =
@@ -240,6 +362,9 @@ export function ConnectorsView({
       setMcpArgs("");
       setMcpUrl("");
       setMcpHeaders("");
+      await onRefreshMcp();
+    } catch (err) {
+      setMcpError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
@@ -256,13 +381,14 @@ export function ConnectorsView({
             </div>
             <button
               type="button"
-              onClick={() => void onRefreshConnectors()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#202329] px-3 py-1.5 text-[13px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
+              disabled={pendingKey !== null}
+              onClick={() => void runRefresh(onRefreshConnectors, setActionError)}
+              className="inline-flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 text-[12px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32] disabled:opacity-50"
             >
-              <RefreshCw className="h-3.5 w-3.5" /> Refresh
+              <RefreshCw className="h-3.5 w-3.5 shrink-0" /> Refresh
             </button>
           </div>
-
+          {actionError && <div className="mb-2 text-[12px] text-rose-300">{actionError}</div>}
           <div className="w-full divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#141518]">
             {mergedConnectors.map((c) => {
               const key = providerKey(c.provider);
@@ -313,15 +439,15 @@ export function ConnectorsView({
                             type="button"
                             disabled={isPending}
                             onClick={() => void handleDirectOAuth(c.provider)}
-                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#ECEEF2] px-3 py-1.5 text-[12px] font-semibold text-[#141518] transition hover:bg-white disabled:opacity-50"
+                            className="inline-flex h-8 min-w-[148px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-3 text-[12px] font-medium text-indigo-100 transition hover:bg-indigo-500/30 disabled:opacity-50"
                           >
                             <ExternalLink className="h-3.5 w-3.5 shrink-0" />
-                            {isPending ? "Opening…" : "Connect with Browser"}
+                            {isPending ? "Opening…" : "Connect Browser"}
                           </button>
                           <button
                             type="button"
                             onClick={() => openConfigModal(c.provider)}
-                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 py-1.5 text-[12px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
+                            className="inline-flex h-8 min-w-[116px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 text-[12px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
                           >
                             <Terminal className="h-3.5 w-3.5 shrink-0" />
                             API Key / CLI
@@ -331,7 +457,7 @@ export function ConnectorsView({
                         <button
                           type="button"
                           onClick={() => openConfigModal(c.provider)}
-                          className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#ECEEF2] px-3 py-1.5 text-[12px] font-semibold text-[#141518] transition hover:bg-white"
+                          className="inline-flex h-8 min-w-[272px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-3 text-[12px] font-medium text-indigo-100 transition hover:bg-indigo-500/30"
                         >
                           <Terminal className="h-3.5 w-3.5 shrink-0" />
                           Configure Endpoint / API Key
@@ -340,11 +466,12 @@ export function ConnectorsView({
                       {c.connected && (
                         <button
                           type="button"
-                          onClick={() => void onLogoutConnector(c.provider)}
-                          className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-[12px] font-medium text-rose-300 transition hover:bg-rose-500/25"
+                          disabled={pendingKey === key}
+                          onClick={() => void handleLogout(c.provider)}
+                          className="inline-flex h-8 min-w-[92px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-rose-500/35 bg-rose-500/15 px-3 text-[12px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
                         >
                           <LogOut className="h-3.5 w-3.5 shrink-0" />
-                          Sign Out
+                          {pendingKey === key ? "Signing out…" : "Sign Out"}
                         </button>
                       )}
                     </div>
@@ -408,13 +535,15 @@ export function ConnectorsView({
               </button>
               <button
                 type="button"
-                onClick={() => void onRefreshMcp()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#202329] px-3 py-1.5 text-[13px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
+                disabled={mcpPendingName !== null}
+                onClick={() => void runRefresh(onRefreshMcp, setMcpError)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#202329] px-3 py-1.5 text-[13px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32] disabled:opacity-50"
               >
                 <RefreshCw className="h-3.5 w-3.5" /> Refresh
               </button>
             </div>
           </div>
+          {mcpError && <div className="mb-2 text-[12px] text-rose-300">{mcpError}</div>}
 
           {mcpServers.length === 0 ? (
             <div className="studio-card p-8 text-center text-[13px] text-[#687080]">
@@ -449,20 +578,22 @@ export function ConnectorsView({
                     <div className="flex shrink-0 items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => void onToggleMcp(srv.name, !srv.enabled)}
-                        className={`rounded-lg border px-3 py-1.5 text-[13px] font-medium transition ${
+                        disabled={mcpPendingName === srv.name}
+                        onClick={() => void handleMcpAction(srv.name, async () => { await onToggleMcp(srv.name, !srv.enabled); await onRefreshMcp(); })}
+                        className={`rounded-lg border px-3 py-1.5 text-[13px] font-medium transition disabled:opacity-50 ${
                           srv.enabled
                             ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
                             : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
                         }`}
                       >
-                        {srv.enabled ? "Enabled" : "Disabled"}
+                        {mcpPendingName === srv.name ? "Saving…" : srv.enabled ? "Enabled" : "Disabled"}
                       </button>
                       <button
                         type="button"
-                        onClick={() => void onRemoveMcp(srv.name)}
+                        disabled={mcpPendingName === srv.name}
+                        onClick={() => void handleMcpAction(srv.name, async () => { await onRemoveMcp(srv.name); await onRefreshMcp(); })}
                         title={`Remove ${srv.name}`}
-                        className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 transition hover:bg-rose-500/25"
+                        className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 transition hover:bg-rose-500/25 disabled:opacity-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -523,10 +654,14 @@ export function ConnectorsView({
                 </button>
               </div>
 
+              {configError && <div className="mb-3 text-[12px] text-rose-300">{configError}</div>}
               {configTab === "api_key" ? (
                 <div className="space-y-3 text-[13px]">
                   <div>
-                    <label className="mb-1 block text-[#9AA2B1]">API Key</label>
+                    <label className="mb-1 block text-[#9AA2B1]">
+                      API Key{" "}
+                      {isOpenAiCompatible(configTarget) && <span className="text-[#687080]">(optional for local endpoints)</span>}
+                    </label>
                     <input
                       type="password"
                       value={apiKeyInput}
@@ -537,7 +672,12 @@ export function ConnectorsView({
                   </div>
                   <div>
                     <label className="mb-1 block text-[#9AA2B1]">
-                      Base URL <span className="text-[#687080]">(optional)</span>
+                      Base URL{" "}
+                      {isOpenAiCompatible(configTarget) ? (
+                        <span className="text-[#687080]">(required — e.g. http://localhost:11434/v1)</span>
+                      ) : (
+                        <span className="text-[#687080]">(optional)</span>
+                      )}
                     </label>
                     <input
                       type="text"
@@ -547,6 +687,11 @@ export function ConnectorsView({
                       className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
                     />
                   </div>
+                  {isOpenAiCompatible(configTarget) && (
+                    <p className="text-[12px] text-[#687080]">
+                      Local servers such as Ollama, LM Studio and vLLM need only the base URL.
+                    </p>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-3 text-[13px]">
@@ -609,6 +754,7 @@ export function ConnectorsView({
             </div>
 
             <div className="space-y-3 p-4 text-[13px]">
+              {mcpError && <div className="text-[12px] text-rose-300">{mcpError}</div>}
               <div>
                 <label className="mb-1 block text-[#9AA2B1]">Server Name</label>
                 <input

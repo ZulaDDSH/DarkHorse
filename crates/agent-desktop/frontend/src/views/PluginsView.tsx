@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Boxes,
@@ -90,23 +90,37 @@ export function PluginsView({
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [busyPluginId, setBusyPluginId] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [rowError, setRowError] = useState<Record<string, string>>({});
+  const [pendingUninstallId, setPendingUninstallId] = useState<string | null>(null);
+  const refreshSeqRef = useRef(0);
 
   const refreshPlugins = useCallback(
     async (kind: KindFilter, query: string) => {
+      const seq = ++refreshSeqRef.current;
       setLoading(true);
+      setLoadError(null);
+      let failed = false;
       try {
         const [availRes, instRes] = await Promise.all([
-          onListAvailable(kind === "all" ? null : kind, query.trim() || null),
-          onListInstalled(),
+          onListAvailable(kind === "all" ? null : kind, query.trim() || null).catch(() => {
+            failed = true;
+            return null;
+          }),
+          onListInstalled().catch(() => {
+            failed = true;
+            return null;
+          }),
         ]);
-        if (availRes !== null) {
-          setAvailable(availRes);
-        }
-        if (instRes !== null) {
-          setInstalled(instRes);
-        }
+        if (seq !== refreshSeqRef.current) return;
+        if (availRes !== null) setAvailable(availRes);
+        if (instRes !== null) setInstalled(instRes);
+        if (failed) setLoadError("Some plugin data could not be loaded. Check the harness connection and retry.");
+      } catch {
+        if (seq !== refreshSeqRef.current) return;
+        setLoadError("Failed to load plugins. Check the harness connection and retry.");
       } finally {
-        setLoading(false);
+        if (seq === refreshSeqRef.current) setLoading(false);
       }
     },
     [onListAvailable, onListInstalled],
@@ -114,6 +128,7 @@ export function PluginsView({
 
   useEffect(() => {
     if (!harnessConnected) {
+      setLoadError("Harness offline — sync, install, and refresh are unavailable until agent-harness connects.");
       return;
     }
     void refreshPlugins(kindFilter, searchQuery);
@@ -121,12 +136,17 @@ export function PluginsView({
 
   const handleSync = async () => {
     setSyncing(true);
+    setLoadError(null);
     try {
       const res = await onSyncRegistry(registryUrl.trim() || null);
       if (res) {
         setLastSync(res);
         await refreshPlugins(kindFilter, searchQuery);
+      } else {
+        setLoadError("Registry sync failed. Check the URL and harness connection, then retry.");
       }
+    } catch {
+      setLoadError("Registry sync failed. Check the URL and harness connection, then retry.");
     } finally {
       setSyncing(false);
     }
@@ -134,23 +154,38 @@ export function PluginsView({
 
   const handleInstall = async (pluginId: string) => {
     setBusyPluginId(pluginId);
+    setRowError((prev) => ({ ...prev, [pluginId]: "" }));
     try {
       const res = await onInstallPlugin(pluginId);
       if (res) {
         await refreshPlugins(kindFilter, searchQuery);
+      } else {
+        setRowError((prev) => ({ ...prev, [pluginId]: "Install failed. The harness returned no plugin." }));
       }
+    } catch {
+      setRowError((prev) => ({ ...prev, [pluginId]: "Install failed. See notifications for details." }));
     } finally {
       setBusyPluginId(null);
     }
   };
 
   const handleUninstall = async (pluginId: string) => {
+    if (pendingUninstallId !== pluginId) {
+      setPendingUninstallId(pluginId);
+      return;
+    }
     setBusyPluginId(pluginId);
+    setPendingUninstallId(null);
+    setRowError((prev) => ({ ...prev, [pluginId]: "" }));
     try {
       const removed = await onUninstallPlugin(pluginId);
       if (removed) {
         await refreshPlugins(kindFilter, searchQuery);
+      } else {
+        setRowError((prev) => ({ ...prev, [pluginId]: "Uninstall did not remove this plugin." }));
       }
+    } catch {
+      setRowError((prev) => ({ ...prev, [pluginId]: "Uninstall failed. See notifications for details." }));
     } finally {
       setBusyPluginId(null);
     }
@@ -158,11 +193,16 @@ export function PluginsView({
 
   const handleToggleEnabled = async (pluginId: string, nextEnabled: boolean) => {
     setBusyPluginId(pluginId);
+    setRowError((prev) => ({ ...prev, [pluginId]: "" }));
     try {
       const res = await onSetPluginEnabled(pluginId, nextEnabled);
       if (res) {
         await refreshPlugins(kindFilter, searchQuery);
+      } else {
+        setRowError((prev) => ({ ...prev, [pluginId]: "Enable/disable failed. The harness returned no plugin." }));
       }
+    } catch {
+      setRowError((prev) => ({ ...prev, [pluginId]: "Enable/disable failed. See notifications for details." }));
     } finally {
       setBusyPluginId(null);
     }
@@ -214,14 +254,21 @@ export function PluginsView({
 
           <button
             type="button"
-            disabled={loading}
+            disabled={loading || !harnessConnected}
             onClick={() => void refreshPlugins(kindFilter, searchQuery)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#141720] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1b1f2b] disabled:opacity-50"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#141720] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1b1f2b] disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             <span>Refresh</span>
           </button>
         </div>
+
+        {loadError && (
+          <div role="alert" className="flex w-full items-center justify-between gap-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
+            <span className="min-w-0">{loadError}</span>
+            <button type="button" disabled={!harnessConnected || loading} onClick={() => void refreshPlugins(kindFilter, searchQuery)} className="shrink-0 rounded-md border border-rose-400/40 px-2.5 py-1 font-medium hover:bg-rose-500/20 disabled:opacity-50">Retry</button>
+          </div>
+        )}
 
         <section className="w-full rounded-xl border border-white/[0.08] bg-[#141720] p-4">
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
@@ -244,7 +291,7 @@ export function PluginsView({
 
             <button
               type="button"
-              disabled={syncing}
+              disabled={syncing || !harnessConnected}
               onClick={() => void handleSync()}
               className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg bg-indigo-500 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-50"
             >
@@ -314,9 +361,11 @@ export function PluginsView({
 
           {filteredInstalled.length === 0 ? (
             <div className="w-full rounded-xl border border-dashed border-white/[0.08] bg-[#11131a] px-5 py-8 text-center text-xs text-slate-400">
-              {installed.length === 0
-                ? "No plugins installed yet. Sync a registry and install a Skill Pack or MCP Bundle below."
-                : "No installed plugins match the current search or kind filter."}
+              {loading
+                ? "Loading installed plugins…"
+                : installed.length === 0
+                  ? "No plugins installed yet. Sync a registry and install a Skill Pack or MCP Bundle below."
+                  : "No installed plugins match the current search or kind filter."}
             </div>
           ) : (
             <div className="w-full divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#141518]">
@@ -347,29 +396,33 @@ export function PluginsView({
                       <p className="mt-0.5 truncate text-[12px] text-[#9AA2B1]">
                         {item.manifest.description}
                       </p>
+                      {rowError[item.manifest.id] && (
+                        <p role="alert" className="mt-1 truncate text-[11px] text-rose-300">{rowError[item.manifest.id]}</p>
+                      )}
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
                       <button
                         type="button"
                         disabled={isBusy}
                         onClick={() => void handleToggleEnabled(item.manifest.id, !item.enabled)}
-                        className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-50 ${
+                        className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-50 ${
                           item.enabled
                             ? "border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
                             : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
                         }`}
                       >
-                        <Power className="h-3 w-3" />
-                        {item.enabled ? "Disable" : "Enable"}
+                        <Power className="h-3 w-3 shrink-0" />
+                        {isBusy ? "Working…" : item.enabled ? "Disable" : "Enable"}
                       </button>
                       <button
                         type="button"
                         disabled={isBusy}
                         onClick={() => void handleUninstall(item.manifest.id)}
-                        title="Uninstall plugin"
-                        className="inline-flex items-center justify-center rounded-md border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+                        title={pendingUninstallId === item.manifest.id ? "Click again to confirm uninstall" : "Uninstall plugin"}
+                        className={`inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md border px-2 py-1.5 text-[11.5px] font-medium transition disabled:opacity-50 ${pendingUninstallId === item.manifest.id ? "border-rose-400 bg-rose-500/30 text-rose-100" : "border-rose-500/30 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20"}`}
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                        {pendingUninstallId === item.manifest.id && <span>Confirm</span>}
                       </button>
                     </div>
                   </div>
@@ -437,6 +490,12 @@ export function PluginsView({
                       <p className="mt-0.5 truncate text-[12px] text-[#9AA2B1]">
                         {entry.manifest.description}
                       </p>
+                      {rowError[id] && (
+                        <p role="alert" className="mt-1 truncate text-[11px] text-rose-300">{rowError[id]}</p>
+                      )}
+                      {isWasm && !isInstalled && (
+                        <p className="mt-1 truncate text-[11px] text-amber-300">WASM tools are not supported in v1 — install will be rejected by the harness.</p>
+                      )}
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5">
@@ -446,23 +505,24 @@ export function PluginsView({
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleToggleEnabled(id, !isEnabled)}
-                            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-50 ${
+                            className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-50 ${
                               isEnabled
                                 ? "border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
                                 : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
                             }`}
                           >
-                            <Power className="h-3 w-3" />
-                            {isEnabled ? "Disable" : "Enable"}
+                            <Power className="h-3 w-3 shrink-0" />
+                            {isBusy ? "Working…" : isEnabled ? "Disable" : "Enable"}
                           </button>
                           <button
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleUninstall(id)}
-                            title="Uninstall plugin"
-                            className="inline-flex items-center justify-center rounded-md border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+                            title={pendingUninstallId === id ? "Click again to confirm uninstall" : "Uninstall plugin"}
+                            className={`inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md border px-2 py-1.5 text-[11.5px] font-medium transition disabled:opacity-50 ${pendingUninstallId === id ? "border-rose-400 bg-rose-500/30 text-rose-100" : "border-rose-500/30 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20"}`}
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
+                            <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                            {pendingUninstallId === id && <span>Confirm</span>}
                           </button>
                         </>
                       ) : (
@@ -470,10 +530,11 @@ export function PluginsView({
                           type="button"
                           disabled={isBusy}
                           onClick={() => void handleInstall(id)}
-                          className="inline-flex items-center gap-1.5 rounded-md bg-indigo-500 px-3 py-1 text-[11.5px] font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-50"
+                          title={isWasm ? "WASM tools are not supported in v1" : undefined}
+                          className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-indigo-500 px-3 py-1 text-[11.5px] font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-50"
                         >
-                          <Download className="h-3 w-3" />
-                          {isBusy ? "Installing…" : "Install"}
+                          <Download className="h-3 w-3 shrink-0" />
+                          {isBusy ? "Installing…" : isWasm ? "Install (unsupported)" : "Install"}
                         </button>
                       )}
                     </div>

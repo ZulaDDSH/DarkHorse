@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Play, Search } from "lucide-react";
+import { ChevronDown, Play, Search } from "lucide-react";
 import { renderWithMentions } from "../components/MarkdownBlock";
 import type { SessionView, StudioSnapshot, TaskStatus } from "../lib/types";
 
@@ -51,6 +51,9 @@ export function SwarmBoardView({
   const [agentFilter, setAgentFilter] = useState("");
   const [boardQuery, setBoardQuery] = useState("");
   const [selectedGraphId, setSelectedGraphId] = useState("coordinator");
+  const [dispatchState, setDispatchState] = useState<"idle" | "running" | "error">("idle");
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
+  const sessionThreads = activeSession?.threads ?? [];
 
   const tasks = snapshot.tasks;
   const runningTasks = tasks.filter((t) => t.status === "running");
@@ -79,9 +82,17 @@ export function SwarmBoardView({
 
   const handleDispatchSwarm = async () => {
     const trimmed = objective.trim();
-    if (!trimmed) return;
-    await onRunSwarm(trimmed);
-    setObjective("");
+    if (!trimmed || dispatchState === "running") return;
+    setDispatchState("running");
+    setDispatchError(null);
+    try {
+      await onRunSwarm(trimmed);
+      setObjective("");
+      setDispatchState("idle");
+    } catch (err) {
+      setDispatchState("error");
+      setDispatchError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
@@ -99,6 +110,8 @@ export function SwarmBoardView({
             <button
               key={id}
               type="button"
+              role="tab"
+              aria-selected={subTab === id}
               onClick={() => setSubTab(id)}
               className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition ${
                 subTab === id
@@ -127,25 +140,43 @@ export function SwarmBoardView({
                   {snapshot.goal.title}
                 </h1>
                 <p className="mt-1 text-[13px] text-[#9AA2B1]">{snapshot.goal.subtitle}</p>
-                <div className="mt-4 flex gap-2">
+                <div className="mt-4 flex flex-wrap gap-2">
                   <input
                     type="text"
                     value={objective}
-                    onChange={(e) => setObjective(e.target.value)}
+                    onChange={(e) => {
+                      setObjective(e.target.value);
+                      setDispatchError(null);
+                      setDispatchState("idle");
+                    }}
+                    disabled={dispatchState === "running"}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") void handleDispatchSwarm();
                     }}
                     placeholder="Dispatch a swarm objective..."
-                    className="flex-1 rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 text-[14px] text-[#ECEEF2] outline-none placeholder:text-[#687080] focus:border-[#687080]"
+                    aria-label="Swarm objective"
+                    className="min-w-0 flex-1 rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 text-[14px] text-[#ECEEF2] outline-none placeholder:text-[#687080] focus:border-[#687080] disabled:opacity-50"
                   />
                   <button
                     type="button"
-                    disabled={!objective.trim()}
+                    disabled={!objective.trim() || dispatchState === "running"}
                     onClick={() => void handleDispatchSwarm()}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3.5 py-2 text-[13px] font-semibold text-[#141518] transition hover:bg-white disabled:opacity-40"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3.5 py-2 text-[13px] font-semibold text-[#141518] transition hover:bg-white disabled:opacity-40"
                   >
-                    <Play className="h-3.5 w-3.5" /> Run Swarm
+                    <Play className="h-3.5 w-3.5" /> {dispatchState === "running" ? "Starting…" : "Run Swarm"}
                   </button>
+                </div>
+                {dispatchState === "error" && dispatchError && (
+                  <div role="alert" className="mt-2 rounded-lg border border-rose-500/35 bg-rose-500/10 p-2.5 text-[13px] text-rose-200">
+                    Swarm dispatch failed: {dispatchError}
+                  </div>
+                )}
+                <div className="mt-2 text-[12px] text-[#687080]">
+                  {activeSession
+                    ? `${activeSession.session.id} · ${sessionThreads.length} threads · ${snapshot.workspace ?? "default workspace"}`
+                    : snapshot.workspace
+                      ? `No session selected · ${snapshot.workspace}`
+                      : "No session or workspace selected — the bridge will use its configured workspace."}
                 </div>
               </section>
 
@@ -168,7 +199,7 @@ export function SwarmBoardView({
                         className="flex items-center justify-between gap-3 rounded-lg border border-[#2D313A] bg-[#191B1F] px-3.5 py-2.5"
                       >
                         <div className="flex min-w-0 items-center gap-3">
-                          <span className="spinner-ring" aria-hidden="true" />
+                          <span className="spinner-ring shrink-0" aria-hidden="true" />
                           <div className="min-w-0">
                             <div className="truncate text-[14px] font-medium text-[#ECEEF2]">
                               {task.title}
@@ -238,16 +269,19 @@ export function SwarmBoardView({
                           open
                           className="overflow-hidden rounded-lg border border-[#2D313A] bg-[#191B1F]"
                         >
-                          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-[#262A32]">
-                            <div>
-                              <div className="text-[14px] font-semibold text-[#ECEEF2]">
-                                {th.summary.title || "Untitled"}
-                              </div>
-                              <div className="text-[12px] text-[#9AA2B1]">
-                                {nested.length} tasks · {th.summary.turn_count} turns
+                          <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 marker:hidden hover:bg-[#262A32]">
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              <ChevronDown className="h-4 w-4 shrink-0 text-[#687080]" />
+                              <div className="min-w-0">
+                                <div className="truncate text-[14px] font-semibold text-[#ECEEF2]" title={th.summary.title || "Untitled"}>
+                                  {th.summary.title || "Untitled"}
+                                </div>
+                                <div className="truncate text-[12px] text-[#9AA2B1]">
+                                  {nested.length} tasks · {th.summary.turn_count} turns
+                                </div>
                               </div>
                             </div>
-                            <div className="flex items-center gap-3">
+                            <div className="flex shrink-0 items-center gap-3">
                               <span className="rounded-full border border-[#2D313A] bg-[#202329] px-2.5 py-0.5 text-[12px] text-[#9AA2B1]">
                                 {th.status_label}
                               </span>
@@ -272,7 +306,7 @@ export function SwarmBoardView({
                                 >
                                   <div className="flex min-w-0 items-center gap-2.5">
                                     {t.status === "running" ? (
-                                      <span className="spinner-ring h-3.5 w-3.5" />
+                                      <span className="spinner-ring h-3.5 w-3.5 shrink-0" />
                                     ) : (
                                       <span
                                         className={`h-2.5 w-2.5 shrink-0 rounded-full ${statusDotClass(t.status)}`}
@@ -320,19 +354,19 @@ export function SwarmBoardView({
                         className="rounded-lg border border-[#2D313A] bg-[#191B1F] p-3.5"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <strong className="text-[13px] font-semibold text-[#ECEEF2]">
+                          <strong className="min-w-0 truncate text-[13px] font-semibold text-[#ECEEF2]" title={m.name}>
                             {m.name}
                           </strong>
                           <span
-                            className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${rolePillClass(m.role)}`}
+                            className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${rolePillClass(m.role)}`}
                           >
                             {m.role}
                           </span>
                         </div>
-                        <div className="mt-1 font-mono text-[12px] text-[#9AA2B1]">
+                        <div className="mt-1 truncate font-mono text-[12px] text-[#9AA2B1]" title={`${m.state} · ${m.model}`}>
                           {m.state} · {m.model}
                         </div>
-                        <div className="mt-1.5 truncate text-[13px] text-[#9AA2B1]">
+                        <div className="mt-1.5 truncate text-[13px] text-[#9AA2B1]" title={m.current_action || undefined}>
                           {m.current_action}
                         </div>
                       </div>
@@ -358,7 +392,7 @@ export function SwarmBoardView({
                     </option>
                   ))}
                 </select>
-                <div className="relative flex-1">
+                <div className="relative min-w-0 flex-1">
                   <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-[#687080]" />
                   <input
                     type="text"
@@ -372,25 +406,28 @@ export function SwarmBoardView({
 
               {filteredBoard.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-[#2D313A] p-8 text-center text-[13px] text-[#687080]">
-                  No board messages yet.
+                  {snapshot.board_messages.length === 0
+                    ? "No board messages yet. Live swarm progress appears here."
+                    : "No board messages match this filter."}
                 </div>
               ) : (
                 <div className="divide-y divide-[#2D313A]">
                   {filteredBoard.map((msg) => (
                     <div
                       key={msg.seq}
-                      className="grid grid-cols-[54px_76px_120px_1fr] items-start gap-2.5 py-2.5 text-[13px]"
+                      className="grid grid-cols-[minmax(0,54px)_minmax(0,76px)_minmax(0,1fr)] items-start gap-x-2.5 gap-y-1.5 py-2.5 text-[13px] sm:grid-cols-[54px_76px_120px_minmax(0,1fr)]"
                     >
-                      <span className="font-mono text-[#687080]">#{msg.seq}</span>
-                      <span className="font-mono text-[#687080]">
+                      <span className="truncate font-mono text-[#687080]">#{msg.seq}</span>
+                      <span className="truncate font-mono text-[#687080]">
                         {new Date(msg.timestamp).toLocaleTimeString([], { hour12: false })}
                       </span>
                       <span
-                        className={`w-fit rounded-full border px-2 py-0.5 text-[11px] font-medium ${rolePillClass(msg.role)}`}
+                        className={`w-fit max-w-full truncate rounded-full border px-2 py-0.5 text-[11px] font-medium ${rolePillClass(msg.role)}`}
+                        title={msg.agent}
                       >
                         {msg.agent}
                       </span>
-                      <div className="text-[#ECEEF2]">{renderWithMentions(msg.text)}</div>
+                      <div className="col-span-3 min-w-0 break-words text-[#ECEEF2] sm:col-span-1">{renderWithMentions(msg.text)}</div>
                     </div>
                   ))}
                 </div>
@@ -417,17 +454,20 @@ export function SwarmBoardView({
                   return (
                     <div key={m.id} className="studio-card p-4">
                       <div className="flex items-center justify-between gap-2">
-                        <strong className="text-[14px] font-semibold text-[#ECEEF2]">
+                        <strong className="min-w-0 truncate text-[14px] font-semibold text-[#ECEEF2]" title={m.name}>
                           {m.name}
                         </strong>
                         <span
-                          className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${rolePillClass(m.role)}`}
+                          className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${rolePillClass(m.role)}`}
                         >
                           {m.role}
                         </span>
                       </div>
-                      <div className="mt-1.5 font-mono text-[12px] text-[#9AA2B1]">
-                        {m.model} · <span className="text-[#ECEEF2]">{m.state}</span>
+                      <div className="mt-1.5 truncate font-mono text-[12px] text-[#9AA2B1]" title={`${m.model} · ${m.state}`}>
+                        {m.model} · <span className="break-all text-[#ECEEF2]">{m.state}</span>
+                      </div>
+                      <div className="mt-1 truncate text-[13px] text-[#9AA2B1]" title={m.current_action || undefined}>
+                        {m.current_action}
                       </div>
                       <div className="mt-3 space-y-2 text-[12px] text-[#9AA2B1]">
                         <div>
@@ -469,10 +509,10 @@ export function SwarmBoardView({
           {subTab === "graph" && (
             <section className="studio-card p-4">
               <div className="mb-3 flex items-center justify-between">
-                <h2 className="text-[14px] font-semibold text-[#ECEEF2]">
+                <h2 className="min-w-0 text-[14px] font-semibold text-[#ECEEF2]">
                   {dagNodes.length > 0 ? "Session Task Graph" : "Swarm Topology"}
                 </h2>
-                <span className="text-[13px] text-[#687080]">Click any node to inspect</span>
+                <span className="shrink-0 text-[13px] text-[#687080]">Click any node to inspect</span>
               </div>
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1fr_260px]">
                 <svg
@@ -520,8 +560,16 @@ export function SwarmBoardView({
                               <g
                                 key={node.id}
                                 transform={`translate(${x},${y})`}
-                                className="cursor-pointer"
+                                className="cursor-pointer outline-none"
+                                role="button"
+                                aria-label={`${node.title}, ${node.role}, ${node.status}`}
                                 onClick={() => setSelectedGraphId(node.id)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    setSelectedGraphId(node.id);
+                                  }
+                                }}
                               >
                                 <rect
                                   width={150}
@@ -583,8 +631,16 @@ export function SwarmBoardView({
                           <g
                             key={n.id}
                             transform={`translate(${n.x},${n.y})`}
-                            className="cursor-pointer"
+                            className="cursor-pointer outline-none"
+                            role="button"
+                            aria-label={`${n.label}, ${stateLabel}`}
                             onClick={() => setSelectedGraphId(n.id)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                setSelectedGraphId(n.id);
+                              }
+                            }}
                           >
                             <rect
                               width={140}
