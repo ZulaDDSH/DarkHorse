@@ -13,7 +13,8 @@ const PTY_READ_BUF_BYTES: usize = 4096;
 const STARTUP_MAX_WAIT: Duration = Duration::from_secs(20);
 const STARTUP_QUIET_SETTLE: Duration = Duration::from_millis(500);
 const RESPONSE_IDLE_SETTLE: Duration = Duration::from_millis(2_500);
-const RESPONSE_DONE_SETTLE: Duration = Duration::from_millis(600);
+const RESPONSE_DONE_SETTLE: Duration = Duration::from_millis(2_200);
+const RESPONSE_FOLLOWUPS_SETTLE: Duration = Duration::from_millis(350);
 const RESPONSE_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 const RESPONSE_BUSY_STALL_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_PTY_PROMPT_CHARS: usize = 6_000;
@@ -1188,11 +1189,14 @@ pub(super) fn stream_freebuff_pty(
         let mut emitted_any = false;
         let mut saw_prompt_anchor = false;
         let mut saw_done_footer = false;
+        let mut saw_followups = false;
         let mut busy = true;
         let mut last_meaningful_change = tokio::time::Instant::now();
 
         loop {
-            let stall_dur = if saw_done_footer {
+            let stall_dur = if saw_done_footer && saw_followups {
+                RESPONSE_FOLLOWUPS_SETTLE
+            } else if saw_done_footer {
                 RESPONSE_DONE_SETTLE
             } else if emitted_any && !busy {
                 RESPONSE_IDLE_SETTLE
@@ -1224,6 +1228,12 @@ pub(super) fn stream_freebuff_pty(
                             if done_footer && !saw_done_footer {
                                 saw_done_footer = true;
                                 last_meaningful_change = tokio::time::Instant::now();
+                            }
+                            if visible_lines
+                                .iter()
+                                .any(|l| l.to_ascii_lowercase().contains("suggested followup"))
+                            {
+                                saw_followups = true;
                             }
                             let extracted = extract_response_from_screen(
                                 &full_lines,

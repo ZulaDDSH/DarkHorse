@@ -93,7 +93,13 @@ function looksLikeRawCodeDump(text: string): boolean {
 function looksLikeInternalThinkingParagraph(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.length < 80) return false;
-  if (FINAL_ANSWER_START_RE.test(trimmed) || FOLLOWUPS_HEADER_RE.test(trimmed)) return false;
+  if (
+    FINAL_ANSWER_START_RE.test(trimmed) ||
+    FOLLOWUPS_HEADER_RE.test(trimmed) ||
+    /^(?:\d+\.|[-*])\s+/.test(trimmed)
+  ) {
+    return false;
+  }
   if (looksLikeRawCodeDump(trimmed)) return true;
   const markers = [
     /\bLet me (?:check|search|read|verify|inspect|batch|run|do both|find|look|apply|write|update|add|fix)\b/i,
@@ -431,7 +437,8 @@ export function parseRichTranscript(
             TOOL_BULLET_RE.test(nextNonBlank.trim()) ||
             COMMAND_PREFIX_RE.test(nextNonBlank.trim()) ||
             isStrictTodoLine(nextNonBlank.trim()) !== null ||
-            /^[-*]\s+/.test(nextNonBlank.trim()) ||
+            FINAL_ANSWER_START_RE.test(nextNonBlank.trim()) ||
+            /^(?:[-*]|\d+\.)\s+/.test(nextNonBlank.trim()) ||
             /^#{1,4}\s+/.test(nextNonBlank.trim())
           ) {
             i += 1;
