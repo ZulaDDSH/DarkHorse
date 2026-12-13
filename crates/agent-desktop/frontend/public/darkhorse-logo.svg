@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="DarkHorse Studio">
+  <rect x="4" y="4" width="248" height="248" rx="52" fill="#141518" stroke="#2D313A" stroke-width="4"/>
+  <path d="M78 214 L88 148 L62 116 L94 74 L116 42 L136 68 L172 92 L202 126 L192 150 L154 140 L142 214 Z" fill="#ECEEF2"/>
+  <path d="M116 42 L136 68 L172 92 L154 96 L120 70 Z" fill="#F5B544"/>
+  <path d="M88 148 L104 214 L78 214 Z" fill="#F5B544"/>
+  <circle cx="150" cy="112" r="8" fill="#141518"/>
+  <path d="M184 138 L202 126 L192 150 L176 148 Z" fill="#141518"/>
+  <path d="M96 92 L116 56 L124 76 L102 112 Z" fill="#141518" opacity="0.85"/>
+</svg>

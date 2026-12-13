@@ -107,6 +107,7 @@ version = "0.1.0"
 dependencies = [
  "agent-core",
  "agent-protocol",
+ "agent-tools",
  "async-trait",
  "axum",
  "chrono",

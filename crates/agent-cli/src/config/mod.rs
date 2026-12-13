@@ -16,10 +16,12 @@ use crate::cli::{ProviderArg, ProviderFlags};
 #[derive(Debug, Clone)]
 pub struct CliPaths {
     config_dir: PathBuf,
+    config_dir_is_default_flag: bool,
 }
 
 impl CliPaths {
     pub fn resolve(override_dir: Option<PathBuf>) -> Result<Self> {
+        let is_default = override_dir.is_none();
         let config_dir = if let Some(dir) = override_dir {
             dir
         } else {
@@ -27,11 +29,18 @@ impl CliPaths {
                 .context("unable to resolve OS config directory")?;
             dirs.config_dir().to_path_buf()
         };
-        Ok(Self { config_dir })
+        Ok(Self {
+            config_dir,
+            config_dir_is_default_flag: is_default,
+        })
     }
 
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    pub fn config_dir_is_default(&self) -> bool {
+        self.config_dir_is_default_flag
     }
 
     pub fn credentials_path(&self) -> PathBuf {
@@ -52,6 +61,25 @@ impl CliPaths {
 
     pub fn hierarchy_store(&self) -> HierarchyStore {
         HierarchyStore::new(self.config_dir.join("projects"))
+    }
+
+    pub fn global_memory_dir(&self) -> PathBuf {
+        self.config_dir.join("memory")
+    }
+
+    pub fn project_memory_dir(&self, workspace: &Path) -> PathBuf {
+        workspace.join(".darkhorse").join("memory")
+    }
+
+    pub fn memory_store(&self, workspace: &Path) -> agent_core::MemoryStore {
+        agent_core::MemoryStore::new(
+            self.global_memory_dir(),
+            Some(self.project_memory_dir(workspace)),
+        )
+    }
+
+    pub fn plugin_store(&self) -> agent_core::PluginStore {
+        agent_core::PluginStore::new(self.config_dir.join("darkhorse-home"))
     }
 
     pub fn load_mcp_servers(&self) -> Result<Vec<McpServerConfig>> {

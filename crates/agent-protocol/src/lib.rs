@@ -12,6 +12,7 @@ pub mod memory;
 pub mod plugins;
 pub mod recovery;
 pub mod rpc;
+pub mod workspace;
 
 pub use approval::{ApprovalDecision, ApprovalKind, ApprovalRequest};
 pub use checkpoint::{CheckpointInfo, CheckpointStorageKind};
@@ -59,4 +60,10 @@ pub use rpc::methods::{
 pub use rpc::{
     JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     RpcMessage, error_codes, methods,
+};
+pub use workspace::{
+    MAX_DIFF_BYTES_PER_FILE, MAX_WORKSPACE_DIFF_FILES, WorkspaceDiffFile, WorkspaceFileStatus,
+    WorkspaceGitAcceptParams, WorkspaceGitAcceptResult, WorkspaceGitDiffFileParams,
+    WorkspaceGitDiffParams, WorkspaceGitDiffResult, WorkspaceGitRevertParams,
+    WorkspaceGitRevertResult, WorkspaceGitStatusParams, WorkspaceGitStatusResult,
 };

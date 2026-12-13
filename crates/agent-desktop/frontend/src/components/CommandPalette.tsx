@@ -16,7 +16,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { deduplicateProjects, folderBasename } from "./NewThreadModal";
-import { deriveThreadTitle } from "./Sidebar";
+import { deriveThreadTitle } from "./sidebar/SidebarShared";
 import type { StudioSnapshot, StudioViewId } from "../lib/types";
 
 interface CommandPaletteProps {

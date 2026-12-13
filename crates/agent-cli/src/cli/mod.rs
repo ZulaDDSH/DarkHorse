@@ -84,6 +84,14 @@ pub enum Commands {
         #[command(subcommand)]
         command: ControlCommands,
     },
+    Plugin {
+        #[command(subcommand)]
+        command: PluginCommands,
+    },
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommands,
+    },
 }
 
 #[derive(Debug, Clone, Args)]
@@ -308,6 +316,208 @@ pub enum ThreadCommands {
         #[arg(long)]
         limit: Option<usize>,
     },
+    Fork(ThreadForkArgs),
+    Rewind(ThreadRewindArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ThreadForkArgs {
+    pub thread_id: String,
+
+    #[arg(long = "from-frame")]
+    pub from_frame: Option<String>,
+
+    #[arg(long)]
+    pub title: Option<String>,
+
+    #[arg(long, default_value = ".")]
+    pub workspace: PathBuf,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ThreadRewindArgs {
+    pub thread_id: String,
+
+    #[arg(long = "to-frame")]
+    pub to_frame: String,
+
+    #[arg(long, default_value_t = false)]
+    pub force: bool,
+
+    #[arg(long, default_value = ".")]
+    pub workspace: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MemoryScopeArg {
+    Global,
+    Project,
+}
+
+impl From<MemoryScopeArg> for agent_protocol::MemoryScope {
+    fn from(value: MemoryScopeArg) -> Self {
+        match value {
+            MemoryScopeArg::Global => Self::Global,
+            MemoryScopeArg::Project => Self::Project,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PluginKindArg {
+    #[value(name = "skill_pack")]
+    SkillPack,
+    #[value(name = "mcp_bundle")]
+    McpBundle,
+    #[value(name = "wasm_tool")]
+    WasmTool,
+}
+
+impl From<PluginKindArg> for agent_protocol::PluginKind {
+    fn from(value: PluginKindArg) -> Self {
+        match value {
+            PluginKindArg::SkillPack => Self::SkillPack,
+            PluginKindArg::McpBundle => Self::McpBundle,
+            PluginKindArg::WasmTool => Self::WasmTool,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PluginCommands {
+    Search(PluginSearchArgs),
+    Install(PluginInstallArgs),
+    Update(PluginInstallArgs),
+    Remove { id: String },
+    Enable { id: String },
+    Disable { id: String },
+    List(PluginListArgs),
+    Validate { path: PathBuf },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct PluginSearchArgs {
+    pub query: Option<String>,
+
+    #[arg(long, value_enum)]
+    pub kind: Option<PluginKindArg>,
+
+    #[arg(long)]
+    pub registry_url: Option<String>,
+
+    #[arg(long, env = "DARKHORSE_OFFLINE_REGISTRY", default_value_t = false)]
+    pub offline: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct PluginInstallArgs {
+    pub id: String,
+
+    #[arg(long)]
+    pub registry_url: Option<String>,
+
+    #[arg(long, env = "DARKHORSE_OFFLINE_REGISTRY", default_value_t = false)]
+    pub offline: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct PluginListArgs {
+    #[arg(long)]
+    pub available: bool,
+
+    #[arg(long, value_enum)]
+    pub kind: Option<PluginKindArg>,
+
+    #[arg(long)]
+    pub query: Option<String>,
+
+    #[arg(long, default_value_t = false)]
+    pub include_disabled: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemoryCommands {
+    List(MemoryListArgs),
+    Search(MemorySearchArgs),
+    Add(MemoryAddArgs),
+    Pin(MemoryPinArgs),
+    Unpin(MemoryPinArgs),
+    Delete(MemoryDeleteArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct MemoryListArgs {
+    #[arg(long, value_enum)]
+    pub scope: Option<MemoryScopeArg>,
+
+    #[arg(long, default_value = ".")]
+    pub workspace: PathBuf,
+
+    #[arg(long)]
+    pub tag: Option<String>,
+
+    #[arg(long)]
+    pub pinned_only: bool,
+
+    #[arg(long)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct MemorySearchArgs {
+    pub query: String,
+
+    #[arg(long, value_enum)]
+    pub scope: Option<MemoryScopeArg>,
+
+    #[arg(long, default_value = ".")]
+    pub workspace: PathBuf,
+
+    #[arg(long)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct MemoryAddArgs {
+    pub title: String,
+    pub content: String,
+
+    #[arg(long, value_enum, default_value_t = MemoryScopeArg::Global)]
+    pub scope: MemoryScopeArg,
+
+    #[arg(long, default_value = ".")]
+    pub workspace: PathBuf,
+
+    #[arg(long)]
+    pub id: Option<String>,
+
+    #[arg(long = "tag", value_delimiter = ',')]
+    pub tags: Vec<String>,
+
+    #[arg(long, default_value_t = false)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct MemoryPinArgs {
+    pub id: String,
+
+    #[arg(long, value_enum)]
+    pub scope: Option<MemoryScopeArg>,
+
+    #[arg(long, default_value = ".")]
+    pub workspace: PathBuf,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct MemoryDeleteArgs {
+    pub id: String,
+
+    #[arg(long, value_enum)]
+    pub scope: Option<MemoryScopeArg>,
+
+    #[arg(long, default_value = ".")]
+    pub workspace: PathBuf,
 }
 
 #[derive(Debug, Subcommand)]

@@ -105,6 +105,9 @@ export function NewThreadModal({
       if (picked) {
         setMode("folder");
         setFolderPath(picked);
+        if (!title.trim()) {
+          setTitle(`${folderBasename(picked)} Thread`);
+        }
       }
     } catch (err) {
       setBrowseError(err instanceof Error ? err.message : String(err));
@@ -113,11 +116,26 @@ export function NewThreadModal({
     }
   };
 
+  const resolvedTitle = (): string => {
+    const trimmed = title.trim();
+    if (trimmed) return trimmed;
+    if (mode === "project") {
+      const proj = uniqueProjects.find((p) => p.project.id === selectedProjectId);
+      return proj
+        ? `${folderBasename(proj.project.workspace_root || proj.project.name)} Thread`
+        : "New Thread";
+    }
+    if (mode === "folder" && folderPath.trim()) {
+      return `${folderBasename(folderPath.trim())} Thread`;
+    }
+    return "New Thread";
+  };
+
   const handleConfirm = async () => {
     if (!canSubmit) return;
     setSubmitting(true);
     try {
-      const finalTitle = title.trim() || "Untitled";
+      const finalTitle = resolvedTitle();
       if (mode === "project") {
         await onSubmit({ mode: "project", projectId: selectedProjectId, title: finalTitle });
       } else if (mode === "folder") {
@@ -269,7 +287,7 @@ export function NewThreadModal({
                 type="text"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="Untitled"
+                placeholder={resolvedTitle()}
                 className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 text-[13px] text-[#ECEEF2] outline-none placeholder:text-[#687080] focus:border-[#687080]"
               />
             </div>

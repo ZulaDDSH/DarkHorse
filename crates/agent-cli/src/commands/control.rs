@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::cli::{
     ControlCommands, ControlPlanArgs, ControlRunArgs, ProjectCommands, ProjectCreateArgs,
-    SessionCommands, SessionCreateArgs, ThreadCommands,
+    SessionCommands, SessionCreateArgs,
 };
 use crate::commands::runtime::build_runtime;
 use crate::config::CliPaths;
@@ -99,36 +99,6 @@ pub fn execute_session<W: Write>(
                     session.id,
                     session.status.as_str(),
                     session.title
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn execute_thread<W: Write>(cmd: &ThreadCommands, paths: &CliPaths, out: &mut W) -> Result<()> {
-    let store = paths.hierarchy_store();
-    match cmd {
-        ThreadCommands::List { session_id, limit } => {
-            let session = find_session(paths, &SessionId::new(session_id.clone()))?;
-            let threads = store.list_threads(&session.project_id, &session.id, *limit)?;
-            if threads.is_empty() {
-                writeln!(out, "No threads in session {}.", session.id)?;
-                return Ok(());
-            }
-            writeln!(
-                out,
-                "{:<38} {:<8} {:<8} TITLE",
-                "THREAD_ID", "ROLE", "TURNS"
-            )?;
-            for thread in threads {
-                writeln!(
-                    out,
-                    "{:<38} {:<8} {:<8} {}",
-                    thread.id,
-                    thread.role.as_str(),
-                    thread.turn_count,
-                    thread.title
                 )?;
             }
         }

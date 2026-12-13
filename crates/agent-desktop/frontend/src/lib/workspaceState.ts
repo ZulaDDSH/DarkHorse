@@ -123,6 +123,5 @@ export function saveWorkspaceState(state: PersistedWorkspaceState): void {
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch {
-    // Ignore storage quota / private mode failures
   }
 }

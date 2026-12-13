@@ -81,6 +81,8 @@ fn main() -> anyhow::Result<()> {
             commands::thread_set_model,
             commands::thread_rewind,
             commands::git_workspace_diffs,
+            commands::git_workspace_status,
+            commands::git_workspace_diff,
             commands::git_accept_file,
             commands::git_revert_file,
             commands::browser_open_tab,

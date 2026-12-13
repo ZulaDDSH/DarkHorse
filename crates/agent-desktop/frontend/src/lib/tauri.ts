@@ -394,10 +394,6 @@ export async function browserSetMuted(
   return invoke<BrowserTab>("browser_set_muted", { id, muted });
 }
 
-// ---------------------------------------------------------------------------
-// Memory Store Commands
-// ---------------------------------------------------------------------------
-
 function unwrapRpcResult<T>(res: JsonRpcResponse): T {
   if (res.error) {
     throw new Error(res.error.message || `RPC error (${res.error.code})`);

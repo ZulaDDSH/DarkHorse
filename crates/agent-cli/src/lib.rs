@@ -10,9 +10,12 @@ use anyhow::Result;
 
 pub use cli::{
     AuthCommands, AuthLoginArgs, AuthModeArg, ChatArgs, Cli, Commands, ControlCommands,
-    ControlPlanArgs, ControlRunArgs, McpAddArgs, McpCommands, ProjectCommands, ProjectCreateArgs,
-    ProviderArg, ProviderFlags, RunArgs, ServeArgs, SessionCommands, SessionCreateArgs,
-    SwarmCommands, SwarmRunArgs, ThreadCommands, ThreadsCommands,
+    ControlPlanArgs, ControlRunArgs, McpAddArgs, McpCommands, MemoryAddArgs, MemoryCommands,
+    MemoryDeleteArgs, MemoryListArgs, MemoryPinArgs, MemoryScopeArg, MemorySearchArgs,
+    PluginCommands, PluginInstallArgs, PluginKindArg, PluginListArgs, PluginSearchArgs,
+    ProjectCommands, ProjectCreateArgs, ProviderArg, ProviderFlags, RunArgs, ServeArgs,
+    SessionCommands, SessionCreateArgs, SwarmCommands, SwarmRunArgs, ThreadCommands,
+    ThreadForkArgs, ThreadRewindArgs, ThreadsCommands,
 };
 pub use config::CliPaths;
 
@@ -37,5 +40,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         Commands::Control { command } => {
             commands::execute_control(&command, &paths, &mut stdout).await
         }
+        Commands::Plugin { command } => commands::execute_plugin(&command, &paths, &mut stdout),
+        Commands::Memory { command } => commands::execute_memory(&command, &paths, &mut stdout),
     }
 }

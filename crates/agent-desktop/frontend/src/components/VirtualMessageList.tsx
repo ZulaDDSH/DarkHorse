@@ -46,7 +46,6 @@ export function VirtualMessageList<T>({
 
   const shouldVirtualize = items.length >= virtualizeThreshold;
 
-  // Reset scroll state when switching threads
   useEffect(() => {
     heightsRef.current.clear();
     isAtBottomRef.current = true;
@@ -58,7 +57,6 @@ export function VirtualMessageList<T>({
     }
   }, [threadKey]);
 
-  // Observe viewport resize
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -87,7 +85,6 @@ export function VirtualMessageList<T>({
     }
     const totalHeight = items.length > 0 ? Math.max(0, y - GAP_PX) : 0;
     return { offsets, heights, totalHeight };
-    // measureVersion forces recomputation when measured heights update
   }, [items, getKey, estimateHeight, measureVersion]);
 
   const handleScroll = useCallback(() => {
@@ -100,8 +97,6 @@ export function VirtualMessageList<T>({
     isAtBottomRef.current = dist <= BOTTOM_STICKY_THRESHOLD_PX;
   }, []);
 
-  // Only auto-scroll on new items / streaming deltas if user is already at the bottom.
-  // Never fight manual user scrolling!
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el || !isAtBottomRef.current) return;
@@ -119,7 +114,6 @@ export function VirtualMessageList<T>({
     }
   }, []);
 
-  // Binary search visible window when virtualized
   const { startIndex, endIndex } = useMemo(() => {
     if (!shouldVirtualize || items.length === 0) {
       return { startIndex: 0, endIndex: Math.max(0, items.length - 1) };

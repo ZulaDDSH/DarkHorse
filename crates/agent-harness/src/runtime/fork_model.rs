@@ -91,8 +91,6 @@ impl HarnessRuntime {
             .unwrap_or_default()
     }
 
-    /// Forks an existing thread into a new `ThreadId` by copying parent JSONL
-    /// frames byte-for-byte up through `fork_from_frame_id` (or all frames if `None`).
     #[allow(clippy::too_many_lines)]
     pub fn fork_thread(&self, params: ThreadForkParams) -> Result<ThreadForkResult, HarnessError> {
         let new_thread_id = ThreadId::new_v4();
@@ -225,9 +223,6 @@ impl HarnessRuntime {
         })
     }
 
-    /// Updates a thread's model. If the thread is idle, updates `active_model`
-    /// immediately; if a turn is currently running, sets `pending_model` without
-    /// cancelling or disrupting the in-flight stream.
     pub fn set_thread_model(
         &self,
         params: ThreadSetModelParams,
@@ -289,9 +284,6 @@ impl HarnessRuntime {
         })
     }
 
-    /// Called at the start of a new turn: promotes `pending_model` -> `active_model`
-    /// (clearing `pending_model` and emitting `ThreadUpdated`), then returns the
-    /// effective model for this turn.
     pub(crate) fn promote_and_resolve_turn_model(
         &self,
         thread_id: &ThreadId,

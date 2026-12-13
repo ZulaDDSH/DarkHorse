@@ -6,6 +6,9 @@ use agent_protocol::{
     PluginListInstalledResult, PluginRegistrySyncParams, PluginRegistrySyncResult,
     PluginSetEnabledParams, PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
     ProjectId, RequestId, ThreadForkParams, ThreadId, ThreadRewindParams, ThreadSetModelParams,
+    WorkspaceDiffFile, WorkspaceGitAcceptParams, WorkspaceGitAcceptResult, WorkspaceGitDiffParams,
+    WorkspaceGitRevertParams, WorkspaceGitRevertResult, WorkspaceGitStatusParams,
+    WorkspaceGitStatusResult,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
@@ -15,10 +18,6 @@ use tracing::warn;
 
 use crate::bridge::DesktopApp;
 use crate::browser::{self, BrowserTab, BrowserTabList, BrowserTabManager, BrowserViewportBounds};
-use crate::git::{
-    WorkspaceDiffFile, accept_workspace_file, list_workspace_diffs, resolve_workspace_root,
-    revert_workspace_file,
-};
 use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
 
 pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
@@ -398,8 +397,19 @@ pub async fn git_workspace_diffs(
     state: State<'_, TauriState>,
 ) -> Result<Vec<WorkspaceDiffFile>, String> {
     let fallback = state.bridge.snapshot().await.workspace;
-    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
-    list_workspace_diffs(&root).await
+    let effective = workspace
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or(fallback);
+    let params = WorkspaceGitStatusParams {
+        workspace: effective,
+    };
+    let result: WorkspaceGitStatusResult = state
+        .bridge
+        .forward_typed(names::WORKSPACE_GIT_STATUS, &params)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(result.files)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -409,8 +419,20 @@ pub async fn git_accept_file(
     state: State<'_, TauriState>,
 ) -> Result<String, String> {
     let fallback = state.bridge.snapshot().await.workspace;
-    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
-    accept_workspace_file(&root, &path).await
+    let effective = workspace
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or(fallback);
+    let params = WorkspaceGitAcceptParams {
+        workspace: effective,
+        path,
+    };
+    let result: WorkspaceGitAcceptResult = state
+        .bridge
+        .forward_typed(names::WORKSPACE_GIT_ACCEPT, &params)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(result.message)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -421,8 +443,52 @@ pub async fn git_revert_file(
     state: State<'_, TauriState>,
 ) -> Result<String, String> {
     let fallback = state.bridge.snapshot().await.workspace;
-    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
-    revert_workspace_file(&root, &path, untracked).await
+    let effective = workspace
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or(fallback);
+    let params = WorkspaceGitRevertParams {
+        workspace: effective,
+        path,
+        untracked,
+    };
+    let result: WorkspaceGitRevertResult = state
+        .bridge
+        .forward_typed(names::WORKSPACE_GIT_REVERT, &params)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(result.message)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_workspace_status(
+    workspace: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<Vec<WorkspaceDiffFile>, String> {
+    git_workspace_diffs(workspace, state).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_workspace_diff(
+    workspace: Option<String>,
+    path: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<Vec<WorkspaceDiffFile>, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let effective = workspace
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or(fallback);
+    let params = WorkspaceGitDiffParams {
+        workspace: effective,
+        path,
+    };
+    let result: agent_protocol::WorkspaceGitDiffResult = state
+        .bridge
+        .forward_typed(names::WORKSPACE_GIT_DIFF, &params)
+        .await
+        .map_err(|err| err.to_string())?;
+    Ok(result.files)
 }
 
 #[tauri::command(rename_all = "snake_case")]

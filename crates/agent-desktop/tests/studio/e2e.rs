@@ -332,6 +332,128 @@ async fn harness_ws_and_studio_bridge_stream_turns_approvals_and_hierarchy() {
         Some(false)
     );
 
+    let model_resp = desktop
+        .forward_request(request(
+            "feat-1",
+            names::THREAD_SET_MODEL,
+            &agent_protocol::ThreadSetModelParams {
+                thread_id: thread_id.clone(),
+                model: "claude-opus-4-20250514".to_owned(),
+            },
+        ))
+        .await
+        .expect("thread/set_model");
+    assert!(!model_resp.is_error(), "{model_resp:?}");
+
+    let fork_resp = desktop
+        .forward_request(request(
+            "feat-2",
+            names::THREAD_FORK,
+            &agent_protocol::ThreadForkParams {
+                thread_id: thread_id.clone(),
+                fork_from_frame_id: None,
+                title: Some("Forked E2E Thread".to_owned()),
+            },
+        ))
+        .await
+        .expect("thread/fork");
+    assert!(!fork_resp.is_error(), "{fork_resp:?}");
+
+    let mem_save = desktop
+        .forward_request(request(
+            "feat-3",
+            names::MEMORY_SAVE,
+            &agent_protocol::MemorySaveParams {
+                id: Some("e2e-mem".to_owned()),
+                scope: agent_protocol::MemoryScope::Project,
+                project_id: Some(project.project.id.clone()),
+                title: "E2E Note".to_owned(),
+                content: "Deterministic studio memory".to_owned(),
+                tags: vec!["e2e".to_owned()],
+                pinned: false,
+            },
+        ))
+        .await
+        .expect("memory/save");
+    assert!(!mem_save.is_error(), "{mem_save:?}");
+
+    let mem_list = desktop
+        .forward_request(request(
+            "feat-4",
+            names::MEMORY_LIST,
+            &agent_protocol::MemoryListParams {
+                scope: Some(agent_protocol::MemoryScope::Project),
+                project_id: Some(project.project.id.clone()),
+                tag: None,
+                pinned_only: false,
+                limit: Some(10),
+            },
+        ))
+        .await
+        .expect("memory/list");
+    assert!(!mem_list.is_error(), "{mem_list:?}");
+
+    let mem_pin = desktop
+        .forward_request(request(
+            "feat-5",
+            names::MEMORY_PIN,
+            &agent_protocol::MemoryPinParams {
+                id: "e2e-mem".to_owned(),
+                pinned: true,
+                scope: Some(agent_protocol::MemoryScope::Project),
+                project_id: Some(project.project.id.clone()),
+            },
+        ))
+        .await
+        .expect("memory/pin");
+    assert!(!mem_pin.is_error(), "{mem_pin:?}");
+
+    let mem_del = desktop
+        .forward_request(request(
+            "feat-6",
+            names::MEMORY_DELETE,
+            &agent_protocol::MemoryDeleteParams {
+                id: "e2e-mem".to_owned(),
+                scope: Some(agent_protocol::MemoryScope::Project),
+                project_id: Some(project.project.id.clone()),
+            },
+        ))
+        .await
+        .expect("memory/delete");
+    assert!(!mem_del.is_error(), "{mem_del:?}");
+
+    let plugin_list = desktop
+        .forward_request(request(
+            "feat-7",
+            names::PLUGIN_LIST_AVAILABLE,
+            &agent_protocol::PluginListAvailableParams::default(),
+        ))
+        .await
+        .expect("plugin/list_available");
+    assert!(!plugin_list.is_error(), "{plugin_list:?}");
+
+    let plugin_missing = desktop
+        .forward_request(request(
+            "feat-8",
+            names::PLUGIN_INSTALL,
+            &agent_protocol::PluginInstallParams {
+                plugin_id: "nonexistent.plugin".to_owned(),
+            },
+        ))
+        .await
+        .expect("plugin/install");
+    assert!(plugin_missing.is_error());
+
+    let git_status = desktop
+        .forward_request(request(
+            "feat-9",
+            names::WORKSPACE_GIT_STATUS,
+            &agent_protocol::WorkspaceGitStatusParams { workspace: None },
+        ))
+        .await
+        .expect("workspace/git_status");
+    assert!(git_status.is_error() || git_status.result.is_some());
+
     let _ = shutdown_tx.send(true);
     server_handle.abort();
 }

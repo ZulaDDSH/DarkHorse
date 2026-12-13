@@ -1,75 +1,22 @@
+mod dispatch;
+mod execute;
+mod types;
+mod worktree;
+
 use std::path::{Path, PathBuf};
 
-use agent_core::{ChatMessage, HierarchyStore, ThreadRecord, truncate_head_tail};
-use agent_protocol::hierarchy::dag::MAX_TASK_NODES;
+use agent_core::{ChatMessage, HierarchyStore, ThreadRecord};
 use agent_protocol::{
-    HarnessEvent, Project, ProjectId, Session, SessionId, SessionStatus, TaskDag, TaskNode,
-    TaskNodeId, TaskScope, TaskStatus, ThreadInfo, ThreadRole, TurnId, WorkerRole,
+    HarnessEvent, Project, ProjectId, Session, SessionId, SessionStatus, TaskDag, TaskStatus,
+    ThreadInfo, ThreadRole, TurnId,
 };
-use agent_swarm::{AgentRole, AgentScope, SubAgentTask, SwarmBudget, SwarmCoordinator, SwarmPlan};
+use agent_swarm::SwarmCoordinator;
 use tokio::sync::broadcast;
-use tokio::task::JoinSet;
-use tracing::warn;
 
 use crate::error::ControlError;
 use crate::plan::{HeuristicPlanner, TaskPlanner};
-use crate::verification::{GateReport, VerificationGate};
-use crate::worktree::WorktreeManager;
 
-const MAX_THREAD_SUMMARY_CHARS: usize = 2_000;
-
-#[derive(Debug, Clone)]
-pub struct ControlConfig {
-    pub default_model: String,
-    pub max_tasks: usize,
-    pub max_steps_per_task: usize,
-    pub task_timeout_ms: u64,
-    pub max_retries: usize,
-    pub gate: VerificationGate,
-    pub use_worktrees: bool,
-    pub worktree_root: PathBuf,
-}
-
-impl ControlConfig {
-    pub fn new(default_model: impl Into<String>, workspace: &Path) -> Self {
-        Self {
-            default_model: default_model.into(),
-            max_tasks: 3,
-            max_steps_per_task: 6,
-            task_timeout_ms: 120_000,
-            max_retries: 1,
-            gate: VerificationGate::workspace_defaults(),
-            use_worktrees: false,
-            worktree_root: workspace.join(".darkhorse").join("worktrees"),
-        }
-    }
-
-    pub fn without_gate(mut self) -> Self {
-        self.gate = VerificationGate::default();
-        self
-    }
-
-    pub fn with_worktrees(mut self) -> Self {
-        self.use_worktrees = true;
-        self
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControlOutcome {
-    pub session_id: SessionId,
-    pub status: SessionStatus,
-    pub task_dag: TaskDag,
-    pub gate: Option<GateReport>,
-    pub tokens_used: u64,
-    pub threads: Vec<ThreadInfo>,
-}
-
-impl ControlOutcome {
-    pub const fn succeeded(&self) -> bool {
-        matches!(self.status, SessionStatus::Completed)
-    }
-}
+pub use types::{ControlConfig, ControlOutcome};
 
 pub struct MasterController {
     store: HierarchyStore,
@@ -123,6 +70,10 @@ impl MasterController {
 
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
+    }
+
+    pub(crate) fn coordinator_clone(&self) -> SwarmCoordinator {
+        self.coordinator.clone()
     }
 
     pub fn ensure_project(
@@ -267,209 +218,6 @@ impl MasterController {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
-    async fn execute_dag(
-        &self,
-        session: &mut Session,
-        master: &ThreadInfo,
-        turn_id: &TurnId,
-        threads: &mut Vec<ThreadInfo>,
-    ) -> Result<(), ControlError> {
-        let mut iterations = 0usize;
-        let max_iterations = MAX_TASK_NODES.saturating_mul(2);
-
-        while !session.task_dag.is_complete() {
-            iterations += 1;
-            if iterations > max_iterations {
-                session.task_dag.skip_pending();
-                break;
-            }
-            if session.budget.is_exhausted() {
-                session.task_dag.skip_pending();
-                break;
-            }
-
-            let ready = session.task_dag.ready_ids();
-            if ready.is_empty() {
-                session.task_dag.skip_pending();
-                break;
-            }
-
-            let concurrency = session.budget.max_concurrency.max(1);
-            let batch: Vec<TaskNodeId> = ready.into_iter().take(concurrency).collect();
-            let mut dispatched = Vec::with_capacity(batch.len());
-
-            for id in batch {
-                let Some(mut node) = session.task_dag.node(&id).cloned() else {
-                    continue;
-                };
-
-                if self.config.use_worktrees
-                    && node.role == WorkerRole::Coder
-                    && matches!(node.scope, TaskScope::Workspace { .. })
-                {
-                    let manager = WorktreeManager::new(
-                        self.workspace_root.clone(),
-                        self.config.worktree_root.clone(),
-                    );
-                    match manager.create(&node.id).await {
-                        Ok(mapping) => {
-                            node.scope = TaskScope::Worktree {
-                                path: mapping.path.clone(),
-                                branch: mapping.branch.clone(),
-                            };
-                            session.add_worker_mapping(mapping);
-                        }
-                        Err(err) => {
-                            warn!(task = %node.id, error = %err, "worktree creation failed; failing the task instead of falling back to the primary workspace");
-                            session.task_dag.set_status(&node.id, TaskStatus::Failed);
-                            continue;
-                        }
-                    }
-                }
-
-                let worker = ThreadInfo::new(
-                    session.project_id.clone(),
-                    session.id.clone(),
-                    ThreadRole::Worker,
-                    format!("{}: {}", node.role.as_str(), node.title),
-                )
-                .for_task(node.id.clone());
-                self.store.create_thread(&worker)?;
-                self.store.append(
-                    &worker,
-                    &ThreadRecord::Message(ChatMessage::user(node.objective.clone())),
-                )?;
-                threads.push(worker);
-
-                session.task_dag.set_status(&node.id, TaskStatus::Running);
-                dispatched.push(node);
-            }
-
-            if dispatched.is_empty() {
-                session.task_dag.skip_pending();
-                break;
-            }
-            self.emit_session(session);
-
-            let mut join: JoinSet<(TaskNodeId, Result<WorkerOutcome, String>)> = JoinSet::new();
-            for node in dispatched {
-                let coordinator = self.coordinator.clone();
-                let master_id = master.id.clone();
-                let turn = turn_id.clone();
-                let model = self.config.default_model.clone();
-                let steps = self.config.max_steps_per_task;
-                let timeout_ms = self.config.task_timeout_ms;
-                let retries = self.config.max_retries;
-
-                join.spawn(async move {
-                    let mut attempt = 0usize;
-                    loop {
-                        let outcome = dispatch_node(
-                            &coordinator,
-                            &node,
-                            &master_id,
-                            &turn,
-                            model.clone(),
-                            steps,
-                            timeout_ms,
-                        )
-                        .await;
-                        match outcome {
-                            Ok(ok) => return (node.id.clone(), Ok(ok)),
-                            Err(err) if attempt < retries => {
-                                attempt += 1;
-                                warn!(task = %node.id, error = %err, "retrying worker task");
-                            }
-                            Err(err) => return (node.id.clone(), Err(err.to_string())),
-                        }
-                    }
-                });
-            }
-
-            while let Some(joined) = join.join_next().await {
-                match joined {
-                    Ok((id, Ok(outcome))) => {
-                        let status = if outcome.succeeded {
-                            TaskStatus::Succeeded
-                        } else {
-                            TaskStatus::Failed
-                        };
-                        session.task_dag.set_status(&id, status);
-                        session.budget.charge(1, outcome.tokens_used);
-                        self.commit_worktree(session, &id).await;
-
-                        if let Some(worker) =
-                            threads.iter().find(|t| t.task_id.as_ref() == Some(&id))
-                        {
-                            let reply =
-                                truncate_head_tail(&outcome.summary, MAX_THREAD_SUMMARY_CHARS, 40);
-                            self.store.append(
-                                worker,
-                                &ThreadRecord::Message(ChatMessage::assistant(reply.content)),
-                            )?;
-                            let mut updated = worker.clone();
-                            updated.turn_count = updated.turn_count.saturating_add(1);
-                            updated.updated_at = chrono::Utc::now();
-                            self.store.touch_thread(&updated)?;
-                        }
-                    }
-                    Ok((id, Err(reason))) => {
-                        session.task_dag.set_status(&id, TaskStatus::Failed);
-                        warn!(task = %id, error = %reason, "worker task failed");
-                    }
-                    Err(join_err) => {
-                        warn!(error = %join_err, "worker task join error");
-                        session.task_dag.skip_pending();
-                    }
-                }
-                self.emit_session(session);
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn commit_worktree(&self, session: &mut Session, task_id: &TaskNodeId) {
-        let Some(mapping) = session
-            .worktrees
-            .iter()
-            .find(|mapping| &mapping.task_id == task_id)
-            .cloned()
-        else {
-            return;
-        };
-        let manager = WorktreeManager::new(
-            self.workspace_root.clone(),
-            self.config.worktree_root.clone(),
-        );
-        let message = format!("darkhorse worker {}", mapping.task_id);
-        if let Err(err) = manager.commit_all(&mapping, &message).await {
-            warn!(task = %task_id, error = %err, "failed to commit worker worktree");
-        }
-    }
-
-    async fn merge_worktrees(&self, session: &mut Session) -> Result<(), ControlError> {
-        let manager = WorktreeManager::new(
-            self.workspace_root.clone(),
-            self.config.worktree_root.clone(),
-        );
-        for mapping in session.worktrees.clone() {
-            manager
-                .merge(&mapping)
-                .await
-                .map_err(|err| ControlError::Git {
-                    operation: "merge".to_owned(),
-                    cwd: mapping.path.clone(),
-                    message: err.to_string(),
-                })?;
-            if let Err(err) = manager.remove(&mapping).await {
-                warn!(worktree = %mapping.path, error = %err, "failed to remove merged worktree");
-            }
-        }
-        Ok(())
-    }
-
     fn ensure_master_thread(&self, session: &Session) -> Result<ThreadInfo, ControlError> {
         let existing = self
             .store
@@ -525,7 +273,7 @@ impl MasterController {
         Ok(())
     }
 
-    fn emit_session(&self, session: &Session) {
+    pub(crate) fn emit_session(&self, session: &Session) {
         let _ = self.event_tx.send(HarnessEvent::SessionUpdated {
             project_id: session.project_id.clone(),
             session_id: session.id.clone(),
@@ -533,99 +281,6 @@ impl MasterController {
             task_dag: session.task_dag.clone(),
         });
     }
-}
-
-#[derive(Debug, Clone)]
-struct WorkerOutcome {
-    succeeded: bool,
-    tokens_used: u64,
-    summary: String,
-}
-
-async fn dispatch_node(
-    coordinator: &SwarmCoordinator,
-    node: &TaskNode,
-    thread_id: &agent_protocol::ThreadId,
-    turn_id: &TurnId,
-    model: String,
-    steps: usize,
-    timeout_ms: u64,
-) -> Result<WorkerOutcome, ControlError> {
-    let role = match node.role {
-        WorkerRole::Scout => AgentRole::Explorer,
-        WorkerRole::Coder => AgentRole::Implementer,
-        WorkerRole::Verifier => AgentRole::Verifier,
-        _ => {
-            return Err(ControlError::InvalidConfig(format!(
-                "unsupported worker role `{}`",
-                node.role.as_str()
-            )));
-        }
-    };
-
-    let scope = match &node.scope {
-        TaskScope::ReadOnly { allowed_paths } => AgentScope::ReadOnlySlice {
-            allowed_paths: allowed_paths.iter().map(PathBuf::from).collect(),
-        },
-        TaskScope::Workspace { root } => AgentScope::WorkspaceScoped {
-            root: PathBuf::from(root),
-        },
-        TaskScope::Worktree { path, .. } => AgentScope::GitWorktree {
-            path: PathBuf::from(path),
-        },
-        _ => return Err(ControlError::InvalidConfig("unknown task scope".to_owned())),
-    };
-
-    let task = SubAgentTask {
-        model: Some(model),
-        ..SubAgentTask::new(role, node.objective.clone(), scope)
-    };
-    let budget = SwarmBudget {
-        max_concurrency: 1,
-        max_steps_per_agent: steps.max(1),
-        max_total_tokens: node.token_budget.max(1),
-        timeout_ms: timeout_ms.max(1),
-    };
-    let objective = node.title.clone();
-
-    let plan = match role {
-        AgentRole::Implementer => SwarmPlan {
-            objective,
-            explorers: Vec::new(),
-            implementer: Some(task),
-            verifier: None,
-            budget,
-        },
-        AgentRole::Verifier => SwarmPlan {
-            objective,
-            explorers: Vec::new(),
-            implementer: None,
-            verifier: Some(task),
-            budget,
-        },
-        _ => SwarmPlan {
-            objective,
-            explorers: vec![task],
-            implementer: None,
-            verifier: None,
-            budget,
-        },
-    };
-
-    let report = coordinator.run_plan(thread_id, turn_id, plan).await?;
-    let summary = report
-        .implementer_result
-        .as_ref()
-        .map(|result| result.summary.clone())
-        .or_else(|| report.verifier_result.as_ref().map(|r| r.summary.clone()))
-        .or_else(|| report.explorer_results.first().map(|r| r.summary.clone()))
-        .unwrap_or_default();
-
-    Ok(WorkerOutcome {
-        succeeded: report.succeeded,
-        tokens_used: report.total_tokens,
-        summary,
-    })
 }
 
 fn detect_rule_files(workspace_root: &Path) -> Vec<String> {

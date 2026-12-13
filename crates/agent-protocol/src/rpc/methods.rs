@@ -48,6 +48,10 @@ pub mod names {
     pub const PLUGIN_INSTALL: &str = "plugin/install";
     pub const PLUGIN_UNINSTALL: &str = "plugin/uninstall";
     pub const PLUGIN_SET_ENABLED: &str = "plugin/set_enabled";
+    pub const WORKSPACE_GIT_STATUS: &str = "workspace/git_status";
+    pub const WORKSPACE_GIT_DIFF: &str = "workspace/git_diff";
+    pub const WORKSPACE_GIT_ACCEPT: &str = "workspace/git_accept";
+    pub const WORKSPACE_GIT_REVERT: &str = "workspace/git_revert";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
