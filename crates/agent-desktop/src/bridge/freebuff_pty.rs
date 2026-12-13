@@ -8,12 +8,14 @@ use tokio::sync::mpsc;
 
 const PTY_COLS: u16 = 120;
 const PTY_ROWS: u16 = 40;
+const MAX_SCROLLBACK_LINES: usize = 400;
 const PTY_READ_BUF_BYTES: usize = 4096;
 const STARTUP_MAX_WAIT: Duration = Duration::from_secs(6);
 const STARTUP_QUIET_SETTLE: Duration = Duration::from_millis(700);
 const RESPONSE_IDLE_SETTLE: Duration = Duration::from_millis(2_500);
 const RESPONSE_DONE_SETTLE: Duration = Duration::from_millis(600);
 const RESPONSE_STALL_TIMEOUT: Duration = Duration::from_secs(45);
+const RESPONSE_BUSY_STALL_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub(super) fn is_freebuff_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
@@ -36,6 +38,7 @@ struct VtScreen {
     rows: usize,
     cols: usize,
     cells: Vec<Vec<char>>,
+    scrollback: Vec<String>,
     row: usize,
     col: usize,
 }
@@ -46,6 +49,7 @@ impl VtScreen {
             rows,
             cols,
             cells: vec![vec![' '; cols]; rows],
+            scrollback: Vec::new(),
             row: 0,
             col: 0,
         }
@@ -75,7 +79,16 @@ impl VtScreen {
 
     fn scroll_up(&mut self) {
         if !self.cells.is_empty() {
-            self.cells.remove(0);
+            let evicted = self.cells.remove(0);
+            let line: String = evicted.into_iter().collect();
+            let trimmed = line.trim_end().to_owned();
+            if !trimmed.is_empty() {
+                self.scrollback.push(trimmed);
+                if self.scrollback.len() > MAX_SCROLLBACK_LINES {
+                    let excess = self.scrollback.len() - MAX_SCROLLBACK_LINES;
+                    self.scrollback.drain(0..excess);
+                }
+            }
             self.cells.push(vec![' '; self.cols]);
         }
     }
@@ -269,6 +282,13 @@ impl VtScreen {
                 s.trim_end().to_owned()
             })
             .collect()
+    }
+
+    fn all_lines(&self) -> Vec<String> {
+        let mut combined = Vec::with_capacity(self.scrollback.len() + self.cells.len());
+        combined.extend(self.scrollback.iter().cloned());
+        combined.extend(self.lines());
+        combined
     }
 }
 
@@ -476,6 +496,81 @@ fn screen_is_busy(lines: &[String]) -> bool {
         || lines
             .iter()
             .any(|l| l.to_ascii_lowercase().contains("working...") || l.contains("■ Esc"))
+}
+
+fn is_transient_tool_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    (lower.starts_with('•') || lower.starts_with('●') || lower.starts_with('○'))
+        && (lower.ends_with(" writing")
+            || lower.ends_with(" running")
+            || lower.ends_with(" reading")
+            || lower.ends_with(" searching")
+            || lower.ends_with("..."))
+}
+
+fn compute_novel_lines(
+    emitted_lines: &mut Vec<String>,
+    current_text: &str,
+    skip_transient: bool,
+) -> Option<String> {
+    let current_lines: Vec<String> = current_text
+        .lines()
+        .map(str::to_owned)
+        .filter(|line| !skip_transient || !is_transient_tool_line(line))
+        .collect();
+    if current_lines.is_empty() {
+        return None;
+    }
+
+    let novel: Vec<String> = if emitted_lines.is_empty() {
+        current_lines
+    } else if current_lines.len() >= emitted_lines.len()
+        && current_lines[..emitted_lines.len()] == emitted_lines[..]
+    {
+        current_lines[emitted_lines.len()..].to_vec()
+    } else {
+        let mut anchor_pos: Option<usize> = None;
+        for prev_line in emitted_lines.iter().rev() {
+            if prev_line.trim().is_empty() {
+                continue;
+            }
+            if let Some(pos) = current_lines.iter().rposition(|cur| cur == prev_line) {
+                anchor_pos = Some(pos + 1);
+                break;
+            }
+        }
+        let start = anchor_pos.unwrap_or(0);
+        let recent_start = emitted_lines.len().saturating_sub(40);
+        let recent_slice = &emitted_lines[recent_start..];
+        current_lines[start..]
+            .iter()
+            .filter(|line| {
+                let t = line.trim();
+                if t.is_empty() {
+                    return true;
+                }
+                !recent_slice.iter().any(|prev| {
+                    let pt = prev.trim();
+                    pt == t || (is_transient_tool_line(pt) && pt.starts_with(t))
+                })
+            })
+            .cloned()
+            .collect()
+    };
+
+    let has_non_blank = novel.iter().any(|l| !l.trim().is_empty());
+    if !has_non_blank {
+        return None;
+    }
+
+    let needs_leading_newline = !emitted_lines.is_empty();
+    emitted_lines.extend(novel.iter().cloned());
+    let joined = novel.join("\n");
+    if needs_leading_newline {
+        Some(format!("\n{joined}"))
+    } else {
+        Some(joined)
+    }
 }
 
 fn detect_blocking_screen_notice(lines: &[String]) -> Option<String> {
@@ -795,7 +890,7 @@ pub(super) fn stream_freebuff_pty(
             return;
         }
 
-        let mut last_emitted = String::new();
+        let mut emitted_lines: Vec<String> = Vec::new();
         let mut last_extracted_snapshot = String::new();
         let mut emitted_any = false;
         let mut saw_prompt_anchor = false;
@@ -808,6 +903,8 @@ pub(super) fn stream_freebuff_pty(
                 RESPONSE_DONE_SETTLE
             } else if emitted_any && !busy {
                 RESPONSE_IDLE_SETTLE
+            } else if busy {
+                RESPONSE_BUSY_STALL_TIMEOUT
             } else {
                 RESPONSE_STALL_TIMEOUT
             };
@@ -824,19 +921,20 @@ pub(super) fn stream_freebuff_pty(
                         Some(bytes) => {
                             let text = String::from_utf8_lossy(&bytes);
                             screen.feed(&text);
-                            let lines = screen.lines();
-                            if prompt_anchor_index(&lines, &single_line_prompt).is_some() {
+                            let visible_lines = screen.lines();
+                            let full_lines = screen.all_lines();
+                            if prompt_anchor_index(&full_lines, &single_line_prompt).is_some() {
                                 saw_prompt_anchor = true;
                             }
-                            let thinking = screen_is_thinking(&lines);
-                            busy = screen_is_busy(&lines);
-                            let done_footer = screen_has_response_footer(&lines) && !busy;
+                            let thinking = screen_is_thinking(&visible_lines);
+                            busy = screen_is_busy(&visible_lines);
+                            let done_footer = screen_has_response_footer(&visible_lines) && !busy;
                             if done_footer && !saw_done_footer {
                                 saw_done_footer = true;
                                 last_meaningful_change = tokio::time::Instant::now();
                             }
                             let extracted = extract_response_from_screen(
-                                &lines,
+                                &full_lines,
                                 &single_line_prompt,
                                 saw_prompt_anchor || saw_done_footer,
                             );
@@ -846,25 +944,16 @@ pub(super) fn stream_freebuff_pty(
                             }
                             if (!thinking || saw_done_footer)
                                 && !extracted.is_empty()
-                                && extracted != last_emitted
+                                && let Some(delta) = compute_novel_lines(
+                                    &mut emitted_lines,
+                                    &extracted,
+                                    !saw_done_footer,
+                                )
                             {
-                                if let Some(delta) = extracted.strip_prefix(&last_emitted)
-                                    && !delta.is_empty()
-                                {
-                                    let delta_owned = delta.to_owned();
-                                    last_emitted = extracted;
-                                    emitted_any = true;
-                                    if tx.send(Ok(StreamEvent::TextDelta(delta_owned))).await.is_err() {
-                                        let _ = child.kill();
-                                        return;
-                                    }
-                                } else if !emitted_any {
-                                    last_emitted = extracted.clone();
-                                    emitted_any = true;
-                                    if tx.send(Ok(StreamEvent::TextDelta(extracted))).await.is_err() {
-                                        let _ = child.kill();
-                                        return;
-                                    }
+                                emitted_any = true;
+                                if tx.send(Ok(StreamEvent::TextDelta(delta))).await.is_err() {
+                                    let _ = child.kill();
+                                    return;
                                 }
                             }
                         }
@@ -877,19 +966,18 @@ pub(super) fn stream_freebuff_pty(
             }
         }
 
-        let final_lines = screen.lines();
+        let final_visible = screen.lines();
+        let final_full = screen.all_lines();
         let final_extracted = extract_response_from_screen(
-            &final_lines,
+            &final_full,
             &single_line_prompt,
             saw_prompt_anchor || saw_done_footer,
         );
-        if !emitted_any && !final_extracted.is_empty() {
-            emitted_any = true;
-            let _ = tx.send(Ok(StreamEvent::TextDelta(final_extracted))).await;
-        } else if let Some(delta) = final_extracted.strip_prefix(&last_emitted)
-            && !delta.is_empty()
+        if !final_extracted.is_empty()
+            && let Some(delta) = compute_novel_lines(&mut emitted_lines, &final_extracted, false)
         {
-            let _ = tx.send(Ok(StreamEvent::TextDelta(delta.to_owned()))).await;
+            emitted_any = true;
+            let _ = tx.send(Ok(StreamEvent::TextDelta(delta))).await;
         }
 
         let _ = child.kill();
@@ -899,14 +987,14 @@ pub(super) fn stream_freebuff_pty(
                     stop_reason: Some("end_turn".to_owned()),
                 }))
                 .await;
-        } else if let Some(notice) = detect_blocking_screen_notice(&final_lines) {
+        } else if let Some(notice) = detect_blocking_screen_notice(&final_visible) {
             let _ = tx
                 .send(Err(CoreError::InvalidConfig(format!(
                     "Freebuff CLI: {notice}"
                 ))))
                 .await;
         } else {
-            let status_hint = final_lines
+            let status_hint = final_visible
                 .into_iter()
                 .map(|l| strip_box_edges(&l).to_owned())
                 .filter(|l| !l.is_empty() && !is_border_only_line(l))
@@ -931,8 +1019,8 @@ pub(super) fn stream_freebuff_pty(
 #[cfg(test)]
 mod tests {
     use super::{
-        VtScreen, detect_blocking_screen_notice, extract_response_from_screen, is_freebuff_model,
-        sanitize_pty_prompt, strip_ansi_and_tui_chrome, strip_ansi_sequences,
+        VtScreen, compute_novel_lines, detect_blocking_screen_notice, extract_response_from_screen,
+        is_freebuff_model, sanitize_pty_prompt, strip_ansi_and_tui_chrome, strip_ansi_sequences,
     };
 
     #[test]
@@ -1035,6 +1123,29 @@ mod tests {
         ];
         let notice = detect_blocking_screen_notice(&lines);
         assert_eq!(notice.as_deref(), Some("You are in queue (waiting room)"));
+    }
+
+    #[test]
+    fn streams_final_answer_after_in_place_tool_mutation_and_scrollback() {
+        let mut emitted: Vec<String> = Vec::new();
+        let step1 = "Reading the repository...\n• List Directories writing\npath: .";
+        let d1 = compute_novel_lines(&mut emitted, step1, true);
+        assert_eq!(d1.as_deref(), Some("Reading the repository...\npath: ."));
+
+        let step2 = "Reading the repository...\n• List Directories\npath: .\nFound 8 crates in workspace.\nAll checks are clean.";
+        let d2 = compute_novel_lines(&mut emitted, step2, true);
+        assert_eq!(
+            d2.as_deref(),
+            Some("\nFound 8 crates in workspace.\nAll checks are clean.")
+        );
+
+        let mut screen = VtScreen::new(4, 40);
+        for i in 1..=7 {
+            screen.feed(&format!("line-{i}\r\n"));
+        }
+        let all = screen.all_lines();
+        assert!(all.iter().any(|l| l == "line-1"));
+        assert!(all.iter().any(|l| l == "line-7"));
     }
 
     #[tokio::test]
