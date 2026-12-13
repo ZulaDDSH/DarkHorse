@@ -376,13 +376,13 @@ export function App() {
       if (!connector.connected) continue;
       for (const model of connector.available_models ?? []) {
         const trimmed = model?.trim();
-        if (trimmed && !seen.has(trimmed)) {
+        if (trimmed && !/^m-[0-9a-f]{6,}$/i.test(trimmed) && !seen.has(trimmed)) {
           seen.add(trimmed);
           out.push(trimmed);
         }
       }
       const current = connector.model?.trim();
-      if (current && !seen.has(current)) {
+      if (current && !/^m-[0-9a-f]{6,}$/i.test(current) && !seen.has(current)) {
         seen.add(current);
         out.push(current);
       }

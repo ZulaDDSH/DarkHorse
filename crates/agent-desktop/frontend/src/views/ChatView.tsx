@@ -5,7 +5,6 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
-  Cpu,
   Database,
   DollarSign,
   Folder,
@@ -23,6 +22,7 @@ import {
 } from "lucide-react";
 import { ComposerCard, type ComposerMode } from "../components/ComposerCard";
 import { MarkdownBlock } from "../components/MarkdownBlock";
+import { ModelPicker } from "../components/ModelPicker";
 import { VirtualMessageList } from "../components/VirtualMessageList";
 import {
   getEntityColorDef,
@@ -345,7 +345,6 @@ export function ChatView({
     "";
   const pendingModel =
     activeThread?.pending_model || activeThread?.summary.pending_model || null;
-  const hasPendingModelSwitch = Boolean(pendingModel && pendingModel !== activeModel);
 
   const modelChoices = useMemo(() => {
     const map = new Map<string, string>();
@@ -357,15 +356,6 @@ export function ChatView({
     if (pendingModel?.trim() && !map.has(pendingModel)) map.set(pendingModel, pendingModel);
     return Array.from(map.entries()).map(([value, label]) => ({ value, label }));
   }, [activeModel, availableModels, pendingModel]);
-
-  const modelLabel = useCallback(
-    (modelId: string) => modelChoices.find((m) => m.value === modelId)?.label ?? modelId,
-    [modelChoices],
-  );
-
-  const pendingTooltip = hasPendingModelSwitch
-    ? `Current turn finishes on ${modelLabel(activeModel)}. Switches to ${modelLabel(pendingModel!)} on your next message.`
-    : undefined;
 
   const freebuffConnector = useMemo(
     () =>
@@ -1029,44 +1019,14 @@ export function ChatView({
             </button>
           )}
           {activeThread && (
-            <div
-              title={pendingTooltip}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs transition ${
-                hasPendingModelSwitch
-                  ? "border-amber-500/45 bg-amber-500/10"
-                  : "border-[#2D313A] bg-[#191B1F]"
-              }`}
-            >
-              <Cpu className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
-              <select
-                aria-label="Thread model"
-                disabled={modelChoices.length === 0 || (!allowMidTurnModelSwitch && isStreaming)}
-                value={modelChoices.length > 0 ? pendingModel || activeModel : ""}
-                onChange={(e) => void handleModelChange(e.target.value)}
-                className="bg-transparent pr-1 text-xs font-medium text-[#ECEEF2] outline-none disabled:opacity-50"
-              >
-                {modelChoices.length > 0 ? (
-                  modelChoices.map((m) => (
-                    <option key={m.value} value={m.value} className="bg-[#191B1F] text-[#ECEEF2]">
-                      {m.label}
-                    </option>
-                  ))
-                ) : (
-                  <option value="" disabled className="bg-[#191B1F] text-[#ECEEF2]">
-                    Connect a provider in Settings
-                  </option>
-                )}
-              </select>
-              {hasPendingModelSwitch && (
-                <span
-                  title={pendingTooltip}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-400/40 bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-200"
-                >
-                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-                  Next turn
-                </span>
-              )}
-            </div>
+            <ModelPicker
+              model={activeModel}
+              availableModels={availableModels}
+              pendingModel={pendingModel}
+              onSelect={(next) => void handleModelChange(next)}
+              placement="bottom"
+              disabled={!allowMidTurnModelSwitch && isStreaming}
+            />
           )}
 
           {activeThread?.active_turn_id && (

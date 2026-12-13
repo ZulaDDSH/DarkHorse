@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp, Clock, Cpu, Paperclip, Square, Terminal } from "lucide-react";
+import { ArrowUp, Clock, Paperclip, Square, Terminal } from "lucide-react";
+import { ModelPicker } from "./ModelPicker";
 import {
   detectActiveSlashProvider,
   filterSlashCommands,
@@ -69,7 +70,6 @@ export function ComposerCard({
     new Set([...availableModels, model, pendingModel ?? ""].filter(Boolean)),
   );
   const hasRealModels = modelList.length > 0;
-  const hasPendingSwitch = Boolean(pendingModel && pendingModel !== model);
   const canSend = !busy && value.trim().length > 0;
   const activeProvider = useMemo(
     () => detectActiveSlashProvider(pendingModel || model),
@@ -231,40 +231,14 @@ export function ComposerCard({
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#2D313A] pt-3">
         <div className="flex flex-wrap items-center gap-2">
-          <div
-            title={
-              hasPendingSwitch
-                ? `Current turn finishes on ${model}. Switches to ${pendingModel} on your next turn.`
-                : "Select model (can be changed mid-turn)"
-            }
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#191B1F] px-2 py-1 text-[13px] text-[#ECEEF2]"
-          >
-            <Cpu className="h-3.5 w-3.5 shrink-0 text-[#9AA2B1]" />
-            <select
-              aria-label="Model"
-              value={hasRealModels ? pendingModel || model : ""}
-              disabled={!hasRealModels}
-              onChange={(e) => onModelChange(e.target.value)}
-              className="bg-transparent pr-1 text-[13px] text-[#ECEEF2] outline-none disabled:opacity-60"
-            >
-              {hasRealModels ? (
-                modelList.map((m) => (
-                  <option key={m} value={m} className="bg-[#191B1F] text-[#ECEEF2]">
-                    {m}
-                  </option>
-                ))
-              ) : (
-                <option value="" disabled className="bg-[#191B1F] text-[#ECEEF2]">
-                  Connect a provider in Settings
-                </option>
-              )}
-            </select>
-            {hasPendingSwitch && (
-              <span className="rounded bg-[#262A32] px-1.5 py-0.5 text-[11px] font-medium text-amber-300">
-                Next turn
-              </span>
-            )}
-          </div>
+          <ModelPicker
+            model={model}
+            availableModels={modelList}
+            pendingModel={pendingModel}
+            onSelect={onModelChange}
+            placement="top"
+            disabled={!hasRealModels}
+          />
 
           <div
             role="group"

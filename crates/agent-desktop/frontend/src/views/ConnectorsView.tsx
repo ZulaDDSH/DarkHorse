@@ -176,6 +176,7 @@ export function ConnectorsView({
   const [baseUrlInput, setBaseUrlInput] = useState("");
   const [cliBinaryInput, setCliBinaryInput] = useState("");
   const [accountLabelInput, setAccountLabelInput] = useState("");
+  const [addingNewAccount, setAddingNewAccount] = useState(false);
   const [switchPendingKey, setSwitchPendingKey] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -209,8 +210,9 @@ export function ConnectorsView({
   const [mcpUrl, setMcpUrl] = useState("");
   const [mcpHeaders, setMcpHeaders] = useState("");
 
-  const openConfigModal = (provider: ProviderKind) => {
+  const openConfigModal = (provider: ProviderKind, opts?: { addingNewAccount?: boolean }) => {
     const normalized = normalizedProvider(provider);
+    setAddingNewAccount(Boolean(opts?.addingNewAccount));
     setConfigTarget(normalized);
     setConfigError(null);
     setActionError(null);
@@ -264,23 +266,31 @@ export function ConnectorsView({
     setConfigError(null);
     setSubmitting(true);
     try {
+      const freshAccountId = addingNewAccount
+        ? `acct-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+        : undefined;
       if (configTab === "api_key") {
         await onConfigureConnector({
           provider: configTarget,
           auth_mode: "api_key",
           api_key: apiKeyInput.trim() || undefined,
           base_url: baseUrlInput.trim() || undefined,
-          account_label: accountLabelInput.trim() || undefined,
+          account_label:
+            accountLabelInput.trim() || (addingNewAccount ? `Account ${freshAccountId}` : undefined),
+          account_id: freshAccountId,
         });
       } else {
         await onConfigureConnector({
           provider: configTarget,
           auth_mode: "cli",
           cli_binary: cliBinaryInput.trim() || undefined,
-          account_label: accountLabelInput.trim() || undefined,
+          account_label:
+            accountLabelInput.trim() || (addingNewAccount ? `Account ${freshAccountId}` : undefined),
+          account_id: freshAccountId,
         });
       }
       setConfigTarget(null);
+      setAddingNewAccount(false);
       await onRefreshConnectors();
     } catch (err) {
       setConfigError(err instanceof Error ? err.message : String(err));
@@ -568,14 +578,14 @@ export function ConnectorsView({
                         <span className="text-[11px] text-[#687080]">
                           {authModeLabel(c.auth_mode)}
                         </span>
-                        {c.connected && c.accounts && c.accounts.length <= 1 && (
+                        {c.connected && (
                           <button
                             type="button"
-                            onClick={() => openConfigModal(c.provider)}
+                            onClick={() => openConfigModal(c.provider, { addingNewAccount: true })}
                             title="Add another account"
-                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-dashed border-[#2D313A] px-1.5 py-0.5 text-[11px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
                           >
-                            <Plus className="h-3 w-3" /> Add account
+                            <Plus className="h-3 w-3 shrink-0" /> Add Account
                           </button>
                         )}
                       </div>
@@ -583,7 +593,7 @@ export function ConnectorsView({
                       <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-4 text-[12px] text-[#9AA2B1]">
                         {c.connected ? (
                           <>
-                            {c.account_label && (
+                            {c.account_label && !(c.accounts && c.accounts.length > 0) && (
                               <span className="truncate" title={c.account_label}>
                                 {c.account_label}
                               </span>
@@ -628,7 +638,7 @@ export function ConnectorsView({
                           </button>
                           <button
                             type="button"
-                            onClick={() => openConfigModal(c.provider)}
+                            onClick={() => openConfigModal(c.provider, { addingNewAccount: false })}
                             className="inline-flex h-8 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 text-[12px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
                           >
                             <Terminal className="h-3.5 w-3.5 shrink-0" />
@@ -638,7 +648,7 @@ export function ConnectorsView({
                       ) : (
                         <button
                           type="button"
-                          onClick={() => openConfigModal(c.provider)}
+                          onClick={() => openConfigModal(c.provider, { addingNewAccount: false })}
                           className="col-span-2 inline-flex h-8 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-3 text-[12px] font-medium text-indigo-100 transition hover:bg-indigo-500/30"
                         >
                           <Terminal className="h-3.5 w-3.5 shrink-0" />
@@ -661,9 +671,11 @@ export function ConnectorsView({
                     </div>
                   </div>
 
-                  {c.accounts && c.accounts.length > 1 && (
+                  {c.accounts && c.accounts.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1.5 pl-4 pt-0.5">
-                      <span className="whitespace-nowrap text-[11px] text-[#687080]">Switch:</span>
+                      {c.accounts.length > 1 && (
+                        <span className="whitespace-nowrap text-[11px] text-[#687080]">Switch:</span>
+                      )}
                       {c.accounts.map((acc) => {
                         const isActive = acc.active || (c.active_account_id ? c.active_account_id === acc.id : false);
                         const switchKey = `${key}:${acc.id}`;
@@ -699,11 +711,11 @@ export function ConnectorsView({
                       })}
                       <button
                         type="button"
-                        onClick={() => openConfigModal(c.provider)}
+                        onClick={() => openConfigModal(c.provider, { addingNewAccount: true })}
                         className="inline-flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-dashed border-[#2D313A] px-2 text-[11.5px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
                       >
                         <Plus className="h-3 w-3 shrink-0" />
-                        Add
+                        Add Account
                       </button>
                     </div>
                   )}
@@ -851,7 +863,7 @@ export function ConnectorsView({
       {configTarget && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
-          onClick={() => setConfigTarget(null)}
+          onClick={() => { setConfigTarget(null); setAddingNewAccount(false); }}
         >
           <div
             className="w-full max-w-md overflow-hidden rounded-xl border border-[#2D313A] bg-[#202329]"
@@ -859,11 +871,13 @@ export function ConnectorsView({
           >
             <div className="flex items-center justify-between border-b border-[#2D313A] px-4 py-3">
               <strong className="text-[14px] text-[#ECEEF2]">
-                Configure {providerName(configTarget)}
+                {addingNewAccount
+                  ? `Add Account · ${providerName(configTarget)}`
+                  : `Configure ${providerName(configTarget)}`}
               </strong>
               <button
                 type="button"
-                onClick={() => setConfigTarget(null)}
+                onClick={() => { setConfigTarget(null); setAddingNewAccount(false); }}
                 className="rounded p-1 text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
               >
                 <X className="h-4 w-4" />
@@ -969,7 +983,7 @@ export function ConnectorsView({
             <div className="flex justify-end gap-2 border-t border-[#2D313A] bg-[#191B1F] px-4 py-3">
               <button
                 type="button"
-                onClick={() => setConfigTarget(null)}
+                onClick={() => { setConfigTarget(null); setAddingNewAccount(false); }}
                 className="rounded-lg border border-[#2D313A] px-3 py-1.5 text-[13px] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
               >
                 Cancel
