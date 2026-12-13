@@ -99,3 +99,50 @@ test("filters shell banners, compiler warnings, git diffs, and line-count bloat 
     .join("\n");
   assert.equal(mdText.trim(), "All workspace checks are now clean.");
 });
+
+test("parses suggested followups, file edits with diffs, and strips leaked prompt header", () => {
+  const sample = [
+    "freebuff-thread-context.md  — read it first so you have every item verbatim.",
+    "Latest user request: you should now be able to see the previous chat ⎘",
+    "",
+    "• Edit crates/agent-core/src/session/mod.rs",
+    "",
+    "+ fn restrict_file_permissions(_path: &Path) -> Result<(), CoreError> {",
+    "+     Ok(())",
+    "+ }",
+    "- fn old_helper() {}",
+    "",
+    "flags: -n -C 20",
+    "maxResults: 10",
+    "",
+    "All 20 fixes are complete.",
+    "",
+    "Suggested followups:",
+    "→ Retire the open bind",
+    "→ Report gate errors",
+    "→ Desktop smoke test",
+  ].join("\n");
+
+  const { blocks, tools } = parseRichTranscript(sample, "item-3");
+
+  const editBlock = blocks.find((b) => b.type === "file_edit");
+  assert.ok(editBlock && editBlock.type === "file_edit");
+  assert.equal(editBlock.edit.filePath, "crates/agent-core/src/session/mod.rs");
+  assert.equal(editBlock.edit.added, 3);
+  assert.equal(editBlock.edit.removed, 1);
+
+  const followups = blocks.find((b) => b.type === "followups");
+  assert.ok(followups && followups.type === "followups");
+  assert.deepEqual(followups.items, [
+    "Retire the open bind",
+    "Report gate errors",
+    "Desktop smoke test",
+  ]);
+
+  const mdText = blocks
+    .filter((b) => b.type === "markdown")
+    .map((b) => (b.type === "markdown" ? b.content : ""))
+    .join("\n");
+  assert.equal(mdText.trim(), "All 20 fixes are complete.");
+  assert.ok(tools.some((t) => t.toolName === "Edit"));
+});

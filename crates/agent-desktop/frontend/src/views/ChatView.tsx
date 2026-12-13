@@ -1630,6 +1630,7 @@ export function ChatView({
               text={item.text}
               sourceId={item.item_id}
               onOpenToolsTab={() => setChatSubtab("tools")}
+              onSendFollowup={(prompt) => void handleStarter(prompt)}
             />
             {onOpenMemoryNote && (() => {
               const citations = parseMemoryCitations(item.text);

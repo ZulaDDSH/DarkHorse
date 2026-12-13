@@ -675,10 +675,13 @@ fn compute_novel_lines(
         .map(str::to_owned)
         .filter(|line| !skip_transient || !is_transient_tool_line(line))
         .collect();
-    if skip_transient && current_lines.len() > 1 {
-        current_lines.pop();
-    } else if skip_transient {
-        return None;
+    if skip_transient {
+        let hold_back = current_lines.len().min(2);
+        let keep = current_lines.len().saturating_sub(hold_back);
+        if keep == 0 {
+            return None;
+        }
+        current_lines.truncate(keep);
     }
     if current_lines.is_empty() {
         return None;
@@ -794,6 +797,13 @@ fn prompt_anchor_index(lines: &[String], prompt_single: &str) -> Option<usize> {
     }
     let short_needle: String = prompt_single.chars().take(32).collect();
     if let Some(idx) = lines.iter().rposition(|l| l.contains(&short_needle)) {
+        let scan_end = (idx + 10).min(lines.len());
+        if let Some(rel) = lines[idx..scan_end]
+            .iter()
+            .position(|l| l.contains('⎘') && !l.contains('△') && !l.contains('▽'))
+        {
+            return Some(idx + rel + 1);
+        }
         let mut next = idx + 1;
         while next < lines.len() {
             let candidate = strip_box_edges(&lines[next]).trim_end_matches('⎘').trim();
@@ -1410,7 +1420,7 @@ mod tests {
     #[test]
     fn streams_final_answer_after_in_place_tool_mutation_and_scrollback() {
         let mut emitted: Vec<String> = Vec::new();
-        let step1 = "Reading the repository...\n• List Directories writing\npath: .";
+        let step1 = "Reading the repository...\n• List Directories writing\npath: .\nstill typing";
         let d1 = compute_novel_lines(&mut emitted, step1, true);
         assert_eq!(d1.as_deref(), Some("Reading the repository..."));
 
@@ -1439,7 +1449,7 @@ mod tests {
         assert_eq!(d0, None);
         let d1 = compute_novel_lines(
             &mut emitted,
-            "Scanning the  repo  structure now.\nFound 3",
+            "Scanning the  repo  structure now.\nFound 3 issues.\nTail line",
             true,
         );
         assert_eq!(d1.as_deref(), Some("Scanning the  repo  structure now."));

@@ -16,31 +16,60 @@ export interface ExtractedCliTool {
   status: "done" | "running" | "failed";
 }
 
+export interface FileEditBlock {
+  id: string;
+  toolName: string;
+  filePath: string;
+  added: number;
+  removed: number;
+  diff: string;
+}
+
 export type RichTranscriptBlock =
   | { type: "markdown"; content: string }
   | { type: "thinking"; content: string }
   | { type: "todo_list"; title: string; items: TodoEntry[] }
-  | { type: "tool_group"; tools: ExtractedCliTool[] };
+  | { type: "tool_group"; tools: ExtractedCliTool[] }
+  | { type: "file_edit"; edit: FileEditBlock }
+  | { type: "followups"; title: string; items: string[] };
 
 const TOOL_BULLET_RE =
   /^[•●○]\s+(Read|Glob|List|List Directories|Edit|Write|Search|Code Search|Find|Find Files|Run|Terminal|Shell|Fetch|Delete|Grep|Str Replace|Replace|Patch|Create|Remove|Move|Inspect|Diff|Git)\b(.*)$/i;
 
+const FILE_EDIT_TOOL_RE = /^(?:Edit|Write|Str Replace|Replace|Patch|Create)$/i;
 const THINKING_HEADER_RE = /^[•●○]\s+Thinking\s*$/i;
 const TODO_HEADER_RE = /^[•●○]\s+TODOs?\s*$/i;
+const FOLLOWUPS_HEADER_RE = /^(?:#{1,4}\s+)?Suggested\s+follow-?ups:?\s*$/i;
+const FOLLOWUP_ITEM_RE = /^(?:→|->|[-*])\s+(.+)$/;
 
-const TODO_LINE_RE =
-  /^(?:[-*]\s+)?(\[[ xX~/-]\]|[☐☑✓✔✅▣■◐◑▶▸▷•])\s+(.+)$/;
-
+const TODO_LINE_RE = /^(?:[-*]\s+)?(\[[ xX~/-]\]|[☐☑✓✔✅▣■◐◑▶▸▷•])\s+(.+)$/;
 const COMMAND_PREFIX_RE = /^(?:\$\s+|command:\s*)(.+)$/i;
 
 const TOOL_META_LINE_RE =
-  /^(?:path|paths|pattern|cwd|dir|directory|file|files|query|processId|backgroundProcessStatus|exitCode|exit_code|stdout|stderr):\s*/i;
+  /^(?:path|paths|pattern|cwd|dir|directory|file|files|query|flags|maxResults|offset|limit|glob|include|exclude|caseSensitive|timeout|processId|backgroundProcessStatus|exitCode|exit_code|stdout|stderr):\s*/i;
 
 const EXIT_CODE_RE = /^[A-Za-z0-9_]*exit(?:_code)?=\d+\s*$/i;
 const SHOW_MORE_RE = /^Show\s+\d+\s+more\s+lines?\b/i;
 const SHELL_BANNER_RE = /^(?:={3,}|-{3,})\s*[A-Za-z0-9 _/-]+\s*(?:={3,}|-{3,})$/;
 const COMPILER_OR_DIFF_RE =
   /^(?:warning:|error(?:\[[A-Z0-9]+\])?:|note:|help:|-->\s+\S+:\d+:\d+|diff --git\s+|index\s+[0-9a-f]+\.\.[0-9a-f]+|@@\s+-\d+|\d+\s+files?\s+changed,\s+)/i;
+const WC_OR_GREP_LINE_RE = /^(?:\s*\d+\s+(?:src\/|crates\/|total\b)|\S+:\d+:\s*.*|\S+\s+\(\d+\s+results?\))$/;
+
+function stripLeakedPromptHeader(text: string): string {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const headWindow = Math.min(lines.length, 10);
+  const headText = lines.slice(0, headWindow).join(" ");
+  if (
+    headText.includes("freebuff-thread-context.md") ||
+    headText.includes("Latest user request:")
+  ) {
+    const copyIdx = lines.slice(0, headWindow).findIndex((l) => l.includes("⎘"));
+    if (copyIdx !== -1) {
+      return lines.slice(copyIdx + 1).join("\n").trimStart();
+    }
+  }
+  return text;
+}
 
 function parseTodoMarker(marker: string): "done" | "in_progress" | "pending" {
   const m = marker.trim();
@@ -84,6 +113,17 @@ function isTodoSectionItem(line: string): TodoEntry | null {
   };
 }
 
+function isDiffPatchLine(rawLine: string): boolean {
+  const t = rawLine.trim();
+  if (t === "+" || t === "-") return true;
+  if (rawLine.startsWith("+ ") || rawLine.startsWith("- ") || rawLine.startsWith("@@ ")) {
+    return true;
+  }
+  if (t.startsWith("+ ") && !t.startsWith("+ -")) return true;
+  if (t.startsWith("@@ ")) return true;
+  return false;
+}
+
 function isToolOutputContinuation(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return false;
@@ -93,6 +133,7 @@ function isToolOutputContinuation(line: string): boolean {
     SHOW_MORE_RE.test(trimmed) ||
     SHELL_BANNER_RE.test(trimmed) ||
     COMPILER_OR_DIFF_RE.test(trimmed) ||
+    WC_OR_GREP_LINE_RE.test(trimmed) ||
     trimmed.startsWith("./") ||
     trimmed.startsWith("/e/") ||
     trimmed.startsWith("E:\\") ||
@@ -103,6 +144,7 @@ function isToolOutputContinuation(line: string): boolean {
     trimmed.startsWith("head ") ||
     trimmed.startsWith("null ") ||
     trimmed.startsWith("git ") ||
+    trimmed.startsWith("echo ") ||
     trimmed.startsWith("remote -v") ||
     trimmed.includes(" | head ") ||
     trimmed.includes("; echo ") ||
@@ -120,6 +162,7 @@ function looksLikeShellContinuation(prevCmd: string, nextLine: string): boolean 
   if (
     THINKING_HEADER_RE.test(trimmed) ||
     TODO_HEADER_RE.test(trimmed) ||
+    FOLLOWUPS_HEADER_RE.test(trimmed) ||
     TOOL_BULLET_RE.test(trimmed) ||
     COMMAND_PREFIX_RE.test(trimmed) ||
     isStrictTodoLine(trimmed) !== null
@@ -153,7 +196,7 @@ function inferToolStatus(output: string): "done" | "running" | "failed" {
   if (lower.includes("backgroundprocessstatus: running")) {
     return "running";
   }
-  const exitMatch = output.match(/EXIT(?:_CODE)?=(\d+)/);
+  const exitMatch = output.match(/exit(?:_code)?=(\d+)/i);
   if (exitMatch && exitMatch[1] !== "0") {
     return "failed";
   }
@@ -167,9 +210,10 @@ function cleanToolSummary(toolName: string, args: string): string {
 }
 
 export function parseRichTranscript(
-  text: string,
+  rawText: string,
   sourceId = "msg",
 ): { blocks: RichTranscriptBlock[]; tools: ExtractedCliTool[] } {
+  const text = stripLeakedPromptHeader(rawText);
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   const blocks: RichTranscriptBlock[] = [];
   const allTools: ExtractedCliTool[] = [];
@@ -193,31 +237,36 @@ export function parseRichTranscript(
     }
   };
 
-  const pushTool = (tool: Omit<ExtractedCliTool, "id">) => {
-    const prev = pendingTools[pendingTools.length - 1];
-    if (
-      prev &&
-      prev.toolName === tool.toolName &&
-      (prev.commandOrArgs === tool.commandOrArgs ||
-        (tool.toolName === "Shell" &&
-          prev.commandOrArgs.slice(0, 48) === tool.commandOrArgs.slice(0, 48)))
-    ) {
-      if (tool.commandOrArgs.length > prev.commandOrArgs.length) {
-        prev.commandOrArgs = tool.commandOrArgs;
-        prev.summary = cleanToolSummary(tool.toolName, tool.commandOrArgs);
+  const pushTool = (tool: Omit<ExtractedCliTool, "id">, addToPendingGroup = true): ExtractedCliTool => {
+    if (addToPendingGroup) {
+      const prev = pendingTools[pendingTools.length - 1];
+      if (
+        prev &&
+        prev.toolName === tool.toolName &&
+        (prev.commandOrArgs === tool.commandOrArgs ||
+          (tool.toolName === "Shell" &&
+            prev.commandOrArgs.slice(0, 48) === tool.commandOrArgs.slice(0, 48)))
+      ) {
+        if (tool.commandOrArgs.length > prev.commandOrArgs.length) {
+          prev.commandOrArgs = tool.commandOrArgs;
+          prev.summary = cleanToolSummary(tool.toolName, tool.commandOrArgs);
+        }
+        if (tool.output) {
+          prev.output = prev.output ? `${prev.output}\n${tool.output}` : tool.output;
+          prev.status = inferToolStatus(prev.output);
+        }
+        return prev;
       }
-      if (tool.output) {
-        prev.output = prev.output ? `${prev.output}\n${tool.output}` : tool.output;
-        prev.status = inferToolStatus(prev.output);
-      }
-      return;
     }
     const full: ExtractedCliTool = {
       ...tool,
       id: `${sourceId}:cli-tool:${allTools.length}`,
     };
     allTools.push(full);
-    pendingTools.push(full);
+    if (addToPendingGroup) {
+      pendingTools.push(full);
+    }
+    return full;
   };
 
   let i = 0;
@@ -239,6 +288,32 @@ export function parseRichTranscript(
       continue;
     }
 
+    if (FOLLOWUPS_HEADER_RE.test(trimmed)) {
+      flushMarkdown();
+      flushTools();
+      i += 1;
+      const items: string[] = [];
+      while (i < lines.length) {
+        const ct = lines[i].trim();
+        if (ct === "") {
+          if (items.length > 0) {
+            i += 1;
+            break;
+          }
+          i += 1;
+          continue;
+        }
+        const m = ct.match(FOLLOWUP_ITEM_RE);
+        if (!m) break;
+        items.push(m[1].trim());
+        i += 1;
+      }
+      if (items.length > 0) {
+        blocks.push({ type: "followups", title: "Suggested followups", items });
+      }
+      continue;
+    }
+
     if (THINKING_HEADER_RE.test(trimmed)) {
       flushMarkdown();
       flushTools();
@@ -250,6 +325,7 @@ export function parseRichTranscript(
         if (
           THINKING_HEADER_RE.test(ct) ||
           TODO_HEADER_RE.test(ct) ||
+          FOLLOWUPS_HEADER_RE.test(ct) ||
           TOOL_BULLET_RE.test(ct) ||
           COMMAND_PREFIX_RE.test(ct) ||
           isStrictTodoLine(ct) !== null ||
@@ -264,6 +340,7 @@ export function parseRichTranscript(
             !nextNonBlank ||
             THINKING_HEADER_RE.test(nextNonBlank.trim()) ||
             TODO_HEADER_RE.test(nextNonBlank.trim()) ||
+            FOLLOWUPS_HEADER_RE.test(nextNonBlank.trim()) ||
             TOOL_BULLET_RE.test(nextNonBlank.trim()) ||
             COMMAND_PREFIX_RE.test(nextNonBlank.trim()) ||
             isStrictTodoLine(nextNonBlank.trim()) !== null ||
@@ -352,6 +429,7 @@ export function parseRichTranscript(
         if (
           THINKING_HEADER_RE.test(ct) ||
           TODO_HEADER_RE.test(ct) ||
+          FOLLOWUPS_HEADER_RE.test(ct) ||
           TOOL_BULLET_RE.test(ct) ||
           COMMAND_PREFIX_RE.test(ct) ||
           isStrictTodoLine(ct) !== null
@@ -381,13 +459,20 @@ export function parseRichTranscript(
       flushMarkdown();
       const toolName = bulletToolMatch[1].trim();
       let args = bulletToolMatch[2].trim();
+      const isFileEdit = FILE_EDIT_TOOL_RE.test(toolName);
       const outputLines: string[] = [];
+      const diffLines: string[] = [];
       i += 1;
       while (i < lines.length) {
-        const ct = lines[i].trim();
+        const curRaw = lines[i];
+        const ct = curRaw.trim();
         if (ct === "") {
           const nextNonBlank = lines.slice(i + 1).find((l) => l.trim() !== "");
-          if (nextNonBlank && isToolOutputContinuation(nextNonBlank)) {
+          if (
+            nextNonBlank &&
+            (isToolOutputContinuation(nextNonBlank) ||
+              (isFileEdit && isDiffPatchLine(nextNonBlank)))
+          ) {
             i += 1;
             continue;
           }
@@ -397,11 +482,17 @@ export function parseRichTranscript(
         if (
           THINKING_HEADER_RE.test(ct) ||
           TODO_HEADER_RE.test(ct) ||
+          FOLLOWUPS_HEADER_RE.test(ct) ||
           TOOL_BULLET_RE.test(ct) ||
           COMMAND_PREFIX_RE.test(ct) ||
           isStrictTodoLine(ct) !== null
         ) {
           break;
+        }
+        if (isFileEdit && isDiffPatchLine(curRaw)) {
+          diffLines.push(curRaw);
+          i += 1;
+          continue;
         }
         if (isToolOutputContinuation(ct)) {
           outputLines.push(ct);
@@ -418,14 +509,67 @@ export function parseRichTranscript(
         }
         break;
       }
-      const output = outputLines.join("\n");
-      pushTool({
-        toolName,
-        summary: cleanToolSummary(toolName, args),
-        commandOrArgs: args,
-        output,
-        status: inferToolStatus(output),
-      });
+
+      if (isFileEdit && diffLines.length > 0) {
+        const diffText = diffLines.join("\n");
+        const added = diffLines.filter((l) => l.trimStart().startsWith("+")).length;
+        const removed = diffLines.filter((l) => l.trimStart().startsWith("-")).length;
+        const toolRecord = pushTool(
+          {
+            toolName,
+            summary: cleanToolSummary(toolName, args),
+            commandOrArgs: args,
+            output: diffText,
+            status: "done",
+          },
+          false,
+        );
+        flushTools();
+        blocks.push({
+          type: "file_edit",
+          edit: {
+            id: toolRecord.id,
+            toolName,
+            filePath: args || "file",
+            added,
+            removed,
+            diff: diffText,
+          },
+        });
+      } else {
+        const output = outputLines.join("\n");
+        pushTool({
+          toolName,
+          summary: cleanToolSummary(toolName, args),
+          commandOrArgs: args,
+          output,
+          status: inferToolStatus(output),
+        });
+      }
+      continue;
+    }
+
+    if (TOOL_META_LINE_RE.test(trimmed)) {
+      flushMarkdown();
+      const metaLines = [trimmed];
+      i += 1;
+      while (i < lines.length && TOOL_META_LINE_RE.test(lines[i].trim())) {
+        metaLines.push(lines[i].trim());
+        i += 1;
+      }
+      if (pendingTools.length > 0) {
+        const last = pendingTools[pendingTools.length - 1];
+        const joined = metaLines.join("\n");
+        last.output = last.output ? `${last.output}\n${joined}` : joined;
+      } else {
+        pushTool({
+          toolName: "Tool",
+          summary: cleanToolSummary("Tool", metaLines[0]),
+          commandOrArgs: metaLines.join(" · "),
+          output: metaLines.join("\n"),
+          status: "done",
+        });
+      }
       continue;
     }
 

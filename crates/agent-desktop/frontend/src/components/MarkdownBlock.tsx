@@ -1,12 +1,15 @@
 import { useMemo, useState, type ReactNode } from "react";
 import {
+  ArrowRight,
   ArrowUpRight,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  FileCode2,
   ListChecks,
   Loader2,
+  PlayCircle,
   Sparkles,
   Terminal,
   Wrench,
@@ -15,6 +18,7 @@ import {
 import {
   parseRichTranscript,
   type ExtractedCliTool,
+  type FileEditBlock,
   type TodoEntry,
 } from "../lib/cliTranscriptParser";
 
@@ -22,6 +26,7 @@ interface MarkdownBlockProps {
   text: string;
   sourceId?: string;
   onOpenToolsTab?: () => void;
+  onSendFollowup?: (prompt: string) => void;
 }
 
 interface Segment {
@@ -95,7 +100,7 @@ function CodeFence({ lang, content }: { lang: string; content: string }) {
 
 function renderInline(line: string): ReactNode[] {
   const tokenRe =
-    /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\*[^*\s][^*]*\*)/g;
+    /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[^\s<>()]+|\*[^*\s][^*]*\*)/g;
   const nodes: ReactNode[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -136,13 +141,32 @@ function renderInline(line: string): ReactNode[] {
             href={linkMatch[2]}
             target="_blank"
             rel="noreferrer"
-            className="text-sky-400 underline decoration-sky-400/40 underline-offset-2 transition hover:text-sky-300 hover:decoration-sky-300"
+            className="inline-flex items-center gap-0.5 text-sky-400 underline decoration-sky-400/40 underline-offset-2 transition hover:text-sky-300 hover:decoration-sky-300"
           >
-            {linkMatch[1]}
+            <span>{linkMatch[1]}</span>
+            <ArrowUpRight className="inline h-3 w-3 shrink-0 opacity-75" />
           </a>,
         );
       } else {
         nodes.push(<span key={key++}>{token}</span>);
+      }
+    } else if (token.startsWith("http://") || token.startsWith("https://")) {
+      const cleaned = token.replace(/[.,;:!?]+$/, "");
+      const trailing = token.slice(cleaned.length);
+      nodes.push(
+        <a
+          key={key++}
+          href={cleaned}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex items-center gap-0.5 break-all text-sky-400 underline decoration-sky-400/40 underline-offset-2 transition hover:text-sky-300 hover:decoration-sky-300"
+        >
+          <span>{cleaned}</span>
+          <ArrowUpRight className="inline h-3 w-3 shrink-0 opacity-75" />
+        </a>,
+      );
+      if (trailing) {
+        nodes.push(<span key={key++}>{trailing}</span>);
       }
     } else if (token.startsWith("*") && token.endsWith("*") && token.length > 2) {
       nodes.push(
@@ -378,6 +402,37 @@ function splitTableRow(line: string): string[] {
     .map((cell) => cell.trim());
 }
 
+function isBlockStartLine(trimmed: string): boolean {
+  return (
+    trimmed === "" ||
+    /^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed) ||
+    /^#{1,4}\s+/.test(trimmed) ||
+    trimmed.startsWith("> ") ||
+    trimmed.startsWith("- ") ||
+    trimmed.startsWith("* ") ||
+    trimmed.startsWith("• ") ||
+    /^\d+\.\s+/.test(trimmed)
+  );
+}
+
+function normalizeSoftWrappedText(lines: string[]): string {
+  return lines
+    .map((l) => l.trim())
+    .join(" ")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .trim();
+}
+
+function isStandaloneSectionTitle(trimmed: string, prevBlank: boolean, nextLine: string | undefined): boolean {
+  if (!prevBlank || trimmed.length < 3 || trimmed.length > 52) return false;
+  if (/[.!?;,]$/.test(trimmed)) return false;
+  if (!/^[A-Z]/.test(trimmed)) return false;
+  if (nextLine === undefined) return false;
+  const nt = nextLine.trim();
+  return nt === "" || nt.startsWith("- ") || nt.startsWith("* ") || nt.startsWith("• ") || /^\d+\.\s+/.test(nt);
+}
+
 function renderMarkdownTextBlock(content: string, keyPrefix: string): ReactNode[] {
   const lines = content.split("\n");
   const out: ReactNode[] = [];
@@ -386,15 +441,15 @@ function renderMarkdownTextBlock(content: string, keyPrefix: string): ReactNode[
   while (i < lines.length) {
     const line = lines[i];
     const trimmed = line.trim();
+    const prevBlank = i === 0 || lines[i - 1].trim() === "";
 
     if (trimmed === "") {
-      out.push(<div key={`${keyPrefix}-sp-${i}`} className="h-1.5" />);
       i += 1;
       continue;
     }
 
     if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      out.push(<hr key={`${keyPrefix}-hr-${i}`} className="my-3 border-white/[0.08]" />);
+      out.push(<hr key={`${keyPrefix}-hr-${i}`} className="my-3.5 border-white/[0.08]" />);
       i += 1;
       continue;
     }
@@ -410,7 +465,7 @@ function renderMarkdownTextBlock(content: string, keyPrefix: string): ReactNode[
       out.push(
         <div
           key={`${keyPrefix}-tbl-${i}`}
-          className="my-2.5 overflow-x-auto rounded-xl border border-[#2D313A] bg-[#13161E]"
+          className="my-3 overflow-x-auto rounded-xl border border-[#2D313A] bg-[#13161E]"
         >
           <table className="w-full border-collapse text-left text-[13px]">
             <thead>
@@ -448,11 +503,9 @@ function renderMarkdownTextBlock(content: string, keyPrefix: string): ReactNode[
       out.push(
         <blockquote
           key={`${keyPrefix}-bq-${i}`}
-          className="my-2 rounded-r-lg border-l-2 border-indigo-400/60 bg-indigo-500/[0.06] px-3.5 py-2 text-[13.5px] text-[#C8D0E0]"
+          className="my-2.5 rounded-r-lg border-l-2 border-indigo-400/60 bg-indigo-500/[0.06] px-3.5 py-2 text-[13.5px] leading-[1.65] text-[#C8D0E0]"
         >
-          {quoteLines.map((ql, qIdx) => (
-            <p key={qIdx}>{renderInline(ql)}</p>
-          ))}
+          <p>{renderInline(normalizeSoftWrappedText(quoteLines))}</p>
         </blockquote>,
       );
       continue;
@@ -462,7 +515,7 @@ function renderMarkdownTextBlock(content: string, keyPrefix: string): ReactNode[
       out.push(
         <h5
           key={`${keyPrefix}-h4-${i}`}
-          className="pt-1.5 text-[13.5px] font-semibold text-[#DDE3F0]"
+          className="pt-2.5 text-[13.5px] font-semibold text-[#DDE3F0]"
         >
           {renderInline(trimmed.slice(5))}
         </h5>,
@@ -474,7 +527,7 @@ function renderMarkdownTextBlock(content: string, keyPrefix: string): ReactNode[
       out.push(
         <h4
           key={`${keyPrefix}-h3-${i}`}
-          className="pt-2 text-[14.5px] font-semibold tracking-tight text-[#F0F3F9]"
+          className="pt-3 text-[15px] font-semibold tracking-tight text-[#F0F3F9]"
         >
           {renderInline(trimmed.slice(4))}
         </h4>,
@@ -486,7 +539,7 @@ function renderMarkdownTextBlock(content: string, keyPrefix: string): ReactNode[
       out.push(
         <h3
           key={`${keyPrefix}-h2-${i}`}
-          className="mt-2.5 border-b border-white/[0.07] pb-1 text-[16px] font-semibold tracking-tight text-[#F5F7FB]"
+          className="mt-3.5 border-b border-white/[0.07] pb-1.5 text-[16.5px] font-semibold tracking-tight text-[#F5F7FB]"
         >
           {renderInline(trimmed.slice(3))}
         </h3>,
@@ -498,7 +551,7 @@ function renderMarkdownTextBlock(content: string, keyPrefix: string): ReactNode[
       out.push(
         <h2
           key={`${keyPrefix}-h1-${i}`}
-          className="mt-3 border-b border-white/[0.09] pb-1.5 text-[18px] font-bold tracking-tight text-white"
+          className="mt-4 border-b border-white/[0.09] pb-1.5 text-[18.5px] font-bold tracking-tight text-white"
         >
           {renderInline(trimmed.slice(2))}
         </h2>,
@@ -509,45 +562,249 @@ function renderMarkdownTextBlock(content: string, keyPrefix: string): ReactNode[
 
     const orderedMatch = trimmed.match(/^(\d+)\.\s+(.+)$/);
     if (orderedMatch) {
+      const startIdx = i;
+      const num = orderedMatch[1];
+      const itemLines = [orderedMatch[2]];
+      i += 1;
+      while (i < lines.length && !isBlockStartLine(lines[i].trim())) {
+        itemLines.push(lines[i].trim());
+        i += 1;
+      }
       out.push(
-        <div key={`${keyPrefix}-ol-${i}`} className="flex items-start gap-2.5 pl-1">
-          <span className="mt-[2px] min-w-[20px] rounded bg-[#232836] px-1 py-[1px] text-center font-mono text-[11px] font-semibold text-indigo-300">
-            {orderedMatch[1]}
+        <div key={`${keyPrefix}-ol-${startIdx}`} className="flex items-start gap-2.5 py-0.5 pl-1">
+          <span className="mt-[3px] min-w-[20px] rounded bg-[#232836] px-1 py-[1px] text-center font-mono text-[11px] font-semibold text-indigo-300">
+            {num}
           </span>
-          <span className="min-w-0 flex-1 leading-[1.55] text-[#E6EAF2]">
-            {renderInline(orderedMatch[2])}
+          <span className="min-w-0 flex-1 leading-[1.65] text-[#E6EAF2]">
+            {renderInline(normalizeSoftWrappedText(itemLines))}
           </span>
         </div>,
+      );
+      continue;
+    }
+
+    if (trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("• ")) {
+      const startIdx = i;
+      const itemLines = [trimmed.slice(2)];
+      i += 1;
+      while (i < lines.length && !isBlockStartLine(lines[i].trim())) {
+        itemLines.push(lines[i].trim());
+        i += 1;
+      }
+      out.push(
+        <div key={`${keyPrefix}-ul-${startIdx}`} className="flex items-start gap-2.5 py-0.5 pl-2">
+          <span className="mt-[9px] h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-400/80" />
+          <span className="min-w-0 flex-1 leading-[1.65] text-[#E6EAF2]">
+            {renderInline(normalizeSoftWrappedText(itemLines))}
+          </span>
+        </div>,
+      );
+      continue;
+    }
+
+    if (isStandaloneSectionTitle(trimmed, prevBlank, lines[i + 1])) {
+      out.push(
+        <h4
+          key={`${keyPrefix}-sec-${i}`}
+          className="mt-3.5 border-b border-white/[0.06] pb-1 text-[14.5px] font-semibold tracking-tight text-[#F2F5FC]"
+        >
+          {renderInline(trimmed.replace(/:$/, ""))}
+        </h4>,
       );
       i += 1;
       continue;
     }
 
-    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
-      out.push(
-        <div key={`${keyPrefix}-ul-${i}`} className="flex items-start gap-2.5 pl-2">
-          <span className="mt-[8px] h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-400/80" />
-          <span className="min-w-0 flex-1 leading-[1.55] text-[#E6EAF2]">
-            {renderInline(trimmed.slice(2))}
-          </span>
-        </div>,
-      );
+    const startIdx = i;
+    const paraLines = [trimmed];
+    i += 1;
+    while (i < lines.length) {
+      const nextTrimmed = lines[i].trim();
+      if (
+        isBlockStartLine(nextTrimmed) ||
+        (nextTrimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+      ) {
+        break;
+      }
+      paraLines.push(nextTrimmed);
       i += 1;
-      continue;
     }
-
     out.push(
-      <p key={`${keyPrefix}-p-${i}`} className="leading-[1.6] text-[#E4E8F0]">
-        {renderInline(line)}
+      <p key={`${keyPrefix}-p-${startIdx}`} className="my-1.5 leading-[1.68] text-[#E4E8F0]">
+        {renderInline(normalizeSoftWrappedText(paraLines))}
       </p>,
     );
-    i += 1;
   }
 
   return out;
 }
 
-export function MarkdownBlock({ text, sourceId, onOpenToolsTab }: MarkdownBlockProps) {
+function FileEditCard({
+  edit,
+  onOpenToolsTab,
+}: {
+  edit: FileEditBlock;
+  onOpenToolsTab?: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div className="my-2 overflow-hidden rounded-xl border border-emerald-500/20 bg-[#141820]">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left text-[12px] text-[#D8E0EE] transition hover:text-white"
+        >
+          {expanded ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#7E879A]" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#7E879A]" />
+          )}
+          <FileCode2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+          <span className="font-mono text-[11px] font-semibold uppercase tracking-wide text-emerald-300">
+            {edit.toolName}
+          </span>
+          <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-[#E6EAF2]">
+            {edit.filePath}
+          </span>
+          <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px]">
+            {edit.added > 0 && (
+              <span className="rounded bg-emerald-500/15 px-1.5 py-[1px] text-emerald-300">
+                +{edit.added}
+              </span>
+            )}
+            {edit.removed > 0 && (
+              <span className="rounded bg-rose-500/15 px-1.5 py-[1px] text-rose-300">
+                -{edit.removed}
+              </span>
+            )}
+          </span>
+        </button>
+        {onOpenToolsTab && (
+          <button
+            type="button"
+            onClick={onOpenToolsTab}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/20 hover:text-emerald-200"
+          >
+            <span>Tools</span>
+            <ArrowUpRight className="h-3 w-3" />
+          </button>
+        )}
+      </div>
+
+      {expanded && (
+        <div className="max-h-72 overflow-auto border-t border-white/[0.06] bg-[#0C0F14] font-mono text-[11.5px] leading-[1.55]">
+          {edit.diff.split("\n").map((line, idx) => {
+            const trimmed = line.trimStart();
+            const isAdd = trimmed.startsWith("+");
+            const isDel = trimmed.startsWith("-");
+            const isHunk = trimmed.startsWith("@@");
+            return (
+              <div
+                key={idx}
+                className={`whitespace-pre-wrap px-3 py-[1px] ${
+                  isAdd
+                    ? "bg-emerald-500/12 text-emerald-200"
+                    : isDel
+                      ? "bg-rose-500/12 text-rose-200"
+                      : isHunk
+                        ? "bg-sky-500/10 text-sky-300"
+                        : "text-[#B4BCCB]"
+                }`}
+              >
+                {line}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FollowupsCard({
+  title,
+  items,
+  onSendFollowup,
+}: {
+  title: string;
+  items: string[];
+  onSendFollowup?: (prompt: string) => void;
+}) {
+  const [sentIndex, setSentIndex] = useState<number | "all" | null>(null);
+
+  const handleClickOne = (item: string, idx: number) => {
+    if (!onSendFollowup) return;
+    setSentIndex(idx);
+    onSendFollowup(item);
+  };
+
+  const handleDoAll = () => {
+    if (!onSendFollowup || items.length === 0) return;
+    setSentIndex("all");
+    const combined = `Please complete all of these suggested follow-ups:\n${items
+      .map((item, idx) => `${idx + 1}. ${item}`)
+      .join("\n")}`;
+    onSendFollowup(combined);
+  };
+
+  return (
+    <div className="my-3 overflow-hidden rounded-xl border border-indigo-400/25 bg-gradient-to-b from-[#1A1E2B] to-[#141722] shadow-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] px-3.5 py-2">
+        <div className="flex items-center gap-2">
+          <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
+          <span className="text-[12.5px] font-semibold tracking-wide text-[#EEF1F8]">{title}</span>
+          <span className="rounded-full border border-white/[0.08] bg-[#10131C] px-1.5 py-[1px] font-mono text-[10.5px] text-[#9AA4B8]">
+            {items.length}
+          </span>
+        </div>
+        {onSendFollowup && items.length > 1 && (
+          <button
+            type="button"
+            onClick={handleDoAll}
+            disabled={sentIndex !== null}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-2.5 py-1 text-[11.5px] font-semibold text-indigo-100 transition hover:bg-indigo-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <PlayCircle className="h-3.5 w-3.5 text-indigo-300" />
+            <span>{sentIndex === "all" ? "Running all…" : `Do all (${items.length})`}</span>
+          </button>
+        )}
+      </div>
+      <div className="flex flex-col gap-1.5 p-2.5">
+        {items.map((item, idx) => {
+          const isSent = sentIndex === idx || sentIndex === "all";
+          return (
+            <button
+              key={idx}
+              type="button"
+              disabled={!onSendFollowup || sentIndex !== null}
+              onClick={() => handleClickOne(item, idx)}
+              className="group flex w-full items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#11141E] px-3 py-2 text-left text-[13px] text-[#E3E8F2] transition hover:border-indigo-400/40 hover:bg-indigo-500/10 hover:text-white disabled:cursor-default disabled:opacity-65"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <ArrowRight className="h-3.5 w-3.5 shrink-0 text-indigo-400 transition group-hover:translate-x-0.5" />
+                <span className="min-w-0 truncate">{renderInline(item)}</span>
+              </span>
+              {onSendFollowup && (
+                <span className="shrink-0 rounded-md border border-white/[0.08] bg-[#1A1F2E] px-2 py-0.5 text-[10.5px] font-medium text-[#9DA7BC] transition group-hover:border-indigo-400/40 group-hover:text-indigo-200">
+                  {isSent ? "Sent" : "Run"}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+export function MarkdownBlock({
+  text,
+  sourceId,
+  onOpenToolsTab,
+  onSendFollowup,
+}: MarkdownBlockProps) {
   const { blocks } = useMemo(() => parseRichTranscript(text, sourceId), [sourceId, text]);
 
   return (
@@ -558,6 +815,25 @@ export function MarkdownBlock({ text, sourceId, onOpenToolsTab }: MarkdownBlockP
         }
         if (block.type === "todo_list") {
           return <TodoListCard key={`todo-${bIdx}`} title={block.title} items={block.items} />;
+        }
+        if (block.type === "file_edit") {
+          return (
+            <FileEditCard
+              key={`edit-${bIdx}`}
+              edit={block.edit}
+              onOpenToolsTab={onOpenToolsTab}
+            />
+          );
+        }
+        if (block.type === "followups") {
+          return (
+            <FollowupsCard
+              key={`followups-${bIdx}`}
+              title={block.title}
+              items={block.items}
+              onSendFollowup={onSendFollowup}
+            />
+          );
         }
         if (block.type === "tool_group") {
           return (
