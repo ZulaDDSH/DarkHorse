@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 
@@ -138,8 +139,12 @@ fn main() -> anyhow::Result<()> {
                 .build()?,
             };
             main_win.set_title("DarkHorse Studio")?;
+            let _ = main_win.unminimize();
+            let _ = main_win.center();
             main_win.show()?;
+            let _ = main_win.set_always_on_top(true);
             main_win.set_focus()?;
+            let _ = main_win.set_always_on_top(false);
             info!(
                 title = ?main_win.title(),
                 visible = ?main_win.is_visible(),
