@@ -22,19 +22,30 @@ impl HarnessRuntime {
         &self,
         params: BoardCardCreateParams,
     ) -> Result<BoardCard, HarnessError> {
-        let project_id = params
-            .project_id
-            .unwrap_or_else(|| self.default_board_project_id());
-        let mut card = match params.parent_card_id {
-            Some(parent_id) => {
-                BoardCard::new_subtask(project_id, parent_id, params.title, params.description)
+        let mut created = if let Some(parent_id) = params.parent_card_id {
+            self.board.create_subtask(
+                params.project_id.as_ref(),
+                &parent_id,
+                params.title,
+                params.description,
+            )?
+        } else {
+            let project_id = params
+                .project_id
+                .unwrap_or_else(|| self.default_board_project_id());
+            let mut card = BoardCard::new(project_id, params.title, params.description);
+            if let Some(column) = params.column {
+                card.column = column;
             }
-            None => BoardCard::new(project_id, params.title, params.description),
+            self.board.create_card(card)?
         };
-        if let Some(column) = params.column {
-            card.column = column;
+        if let Some(column) = params.column
+            && created.column != column
+        {
+            created = self
+                .board
+                .move_card(Some(&created.project_id), &created.id, column)?;
         }
-        let created = self.board.create_card(card)?;
         self.emit_board_updated(&created);
         Ok(created)
     }
@@ -69,6 +80,11 @@ impl HarnessRuntime {
             if trimmed.is_empty() {
                 (false, None)
             } else {
+                let merge_was_in_progress = Command::new("git")
+                    .current_dir(&self.config.workspace_dir)
+                    .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+                    .output()
+                    .is_ok_and(|out| out.status.success());
                 let output = Command::new("git")
                     .current_dir(&self.config.workspace_dir)
                     .args(["merge", "--no-ff", "--no-edit", trimmed])
@@ -86,6 +102,12 @@ impl HarnessRuntime {
                 .trim()
                 .to_owned();
                 if !output.status.success() {
+                    if !merge_was_in_progress {
+                        let _ = Command::new("git")
+                            .current_dir(&self.config.workspace_dir)
+                            .args(["merge", "--abort"])
+                            .output();
+                    }
                     return Err(HarnessError::InvalidState(format!(
                         "git merge failed for `{trimmed}`: {combined}"
                     )));

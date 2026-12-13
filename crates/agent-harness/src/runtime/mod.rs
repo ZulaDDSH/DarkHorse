@@ -1092,7 +1092,7 @@ impl HarnessRuntime {
                     .append(thread_id, &SessionRecord::Event(event))?;
             }
 
-            self.check_provider_quota()?;
+            let mut budget_reservation = Some(self.begin_provider_quota_call(&model)?);
 
             let req = CompletionRequest {
                 model: model.clone(),
@@ -1106,11 +1106,22 @@ impl HarnessRuntime {
             let mut stream = tokio::select! {
                 biased;
                 () = wait_for_cancel(&mut cancel_rx) => {
+                    if let Some(res) = budget_reservation.take() {
+                        self.release_provider_quota_call(res);
+                    }
                     return Err(HarnessError::TurnCancelled {
                         turn_id: turn_id.clone(),
                     });
                 }
-                res = self.provider.stream_completion(req) => res?,
+                res = self.provider.stream_completion(req) => match res {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        if let Some(res) = budget_reservation.take() {
+                            self.release_provider_quota_call(res);
+                        }
+                        return Err(err.into());
+                    }
+                },
             };
             let text_item_id = ItemId::new_v4();
             let mut assistant_text = String::new();
@@ -1129,6 +1140,9 @@ impl HarnessRuntime {
                                 delta: pending,
                             });
                         }
+                        if let Some(res) = budget_reservation.take() {
+                            self.release_provider_quota_call(res);
+                        }
                         return Err(HarnessError::TurnCancelled {
                             turn_id: turn_id.clone(),
                         });
@@ -1138,7 +1152,16 @@ impl HarnessRuntime {
                 let Some(item) = next_item else {
                     break;
                 };
-                match item? {
+                let item = match item {
+                    Ok(ev) => ev,
+                    Err(err) => {
+                        if let Some(res) = budget_reservation.take() {
+                            self.release_provider_quota_call(res);
+                        }
+                        return Err(err.into());
+                    }
+                };
+                match item {
                     StreamEvent::TextDelta(delta) => {
                         assistant_text.push_str(&delta);
                         if let Some(batch) = coalescer.push(&delta) {
@@ -1163,6 +1186,8 @@ impl HarnessRuntime {
                     }
                     StreamEvent::Usage(usage) => {
                         self.record_provider_usage(
+                            &model,
+                            budget_reservation.take(),
                             usage.input_tokens,
                             usage.output_tokens,
                             usage.cost_micro_usd,
@@ -1180,6 +1205,9 @@ impl HarnessRuntime {
                     }
                     StreamEvent::Finished { .. } | _ => {}
                 }
+            }
+            if let Some(res) = budget_reservation.take() {
+                self.release_provider_quota_call(res);
             }
             if let Some(pending) = coalescer.flush() {
                 let _ = self.event_tx.send(HarnessEvent::TextDelta {

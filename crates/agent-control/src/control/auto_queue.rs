@@ -102,8 +102,11 @@ impl AutoQueueWorker {
         for card in batch {
             let controller = Arc::clone(&self.controller);
             let board = Arc::clone(&self.board);
+            let budgets = self.budgets.clone();
             let event_tx = self.event_tx.clone();
-            set.spawn(async move { execute_auto_card(controller, board, event_tx, card).await });
+            set.spawn(async move {
+                execute_auto_card(controller, board, budgets, event_tx, card).await
+            });
         }
 
         let mut finished = Vec::new();
@@ -141,6 +144,7 @@ impl AutoQueueWorker {
 async fn execute_auto_card(
     controller: Arc<MasterController>,
     board: Arc<BoardStore>,
+    budgets: Option<Arc<ProviderBudgetStore>>,
     event_tx: broadcast::Sender<HarnessEvent>,
     card: BoardCard,
 ) -> Result<BoardCard, ControlError> {
@@ -156,33 +160,28 @@ async fn execute_auto_card(
             controller.config().worktree_root.clone(),
         );
         let task_node = TaskNodeId::new(format!("card-{}", card.id.as_str()));
-        match manager.create(&task_node).await {
-            Ok(mapping) => (PathBuf::from(&mapping.path), Some(mapping.branch)),
-            Err(err) => {
-                warn!(error = %err, card_id = %card.id, "failed to create card worktree; falling back to workspace");
-                (workspace_root.clone(), None)
-            }
-        }
+        let mapping = manager.create(&task_node).await?;
+        (PathBuf::from(&mapping.path), Some(mapping.branch))
     } else {
         (workspace_root.clone(), None)
     };
 
+    let card_controller = controller.scoped_for_worktree(exec_dir.clone(), budgets);
     let prompt = build_card_prompt(&claimed);
-    let session = match controller.create_session(&claimed.project_id, &claimed.title) {
+    let session = match card_controller.create_session(&claimed.project_id, &claimed.title) {
         Ok(session) => session,
         Err(ControlError::ProjectNotFound(_)) => {
-            let project =
-                controller.ensure_project(claimed.project_id.as_str(), &workspace_root)?;
-            controller.create_session(&project.id, &claimed.title)?
+            let project = card_controller.ensure_project(claimed.project_id.as_str(), &exec_dir)?;
+            card_controller.create_session(&project.id, &claimed.title)?
         }
         Err(err) => return Err(err),
     };
 
-    let outcome = controller.run(session, Some(&prompt), None).await?;
+    let outcome = card_controller.run(session, Some(&prompt), None).await?;
     let gate_report = if let Some(report) = outcome.gate {
         report
-    } else if !controller.config().gate.is_empty() {
-        controller.config().gate.run(&exec_dir).await
+    } else if !card_controller.config().gate.is_empty() {
+        card_controller.config().gate.run(&exec_dir).await
     } else {
         GateReport {
             checks: Vec::new(),
@@ -238,6 +237,12 @@ fn build_card_prompt(card: &BoardCard) -> String {
         if !plan.trim().is_empty() {
             prompt.push_str("\n\nPlan:\n");
             prompt.push_str(plan.trim());
+        }
+    }
+    if let Some(reason) = &card.rejection_reason {
+        if !reason.trim().is_empty() {
+            prompt.push_str("\n\nRequested Changes (from previous review):\n");
+            prompt.push_str(reason.trim());
         }
     }
     prompt

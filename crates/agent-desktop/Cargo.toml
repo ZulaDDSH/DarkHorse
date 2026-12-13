@@ -21,6 +21,7 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+agent-control.workspace = true
 agent-core.workspace = true
 agent-harness.workspace = true
 agent-protocol.workspace = true

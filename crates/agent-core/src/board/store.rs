@@ -130,7 +130,6 @@ impl BoardStore {
 
         card.column = BoardColumn::InProgress;
         card.assigned_thread_id = Some(thread_id);
-        card.rejection_reason = None;
         card.updated_at = Utc::now();
         let updated = card.clone();
         self.write_project_cards(&pid, &cards)?;
@@ -194,6 +193,7 @@ impl BoardStore {
             .ok_or_else(|| CoreError::CardNotFound(card_id.clone()))?;
         card.column = BoardColumn::InTesting;
         card.implementation_summary = Some(summary);
+        card.rejection_reason = None;
         card.updated_at = Utc::now();
         let updated = card.clone();
         self.write_project_cards(&pid, &cards)?;

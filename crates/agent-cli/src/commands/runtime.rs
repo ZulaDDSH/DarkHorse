@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use agent_core::{ContextCompactor, ToolRegistry};
+use agent_core::{BoardStore, ContextCompactor, ToolRegistry};
 use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy, StdioServer,
     WsServer,
@@ -9,7 +9,7 @@ use agent_harness::{
 use agent_protocol::{
     ApprovalDecision, HarnessEvent, ThreadCreateParams, ThreadId, ThreadListParams, TurnId,
 };
-use agent_tools::{McpManager, register_builtin_tools};
+use agent_tools::{McpManager, register_board_tools, register_builtin_tools};
 use anyhow::Result;
 use tokio::io::BufReader;
 use tokio::sync::broadcast;
@@ -31,6 +31,8 @@ pub(crate) async fn build_runtime(
     let provider = build_provider(flags, paths, mock_turns).await?;
     let mut registry = ToolRegistry::new();
     register_builtin_tools(&mut registry);
+    let board_store = Arc::new(BoardStore::for_workspace(&workspace_dir));
+    register_board_tools(&mut registry, Arc::clone(&board_store));
 
     let mcp_servers = paths.load_mcp_servers()?;
     if !mcp_servers.is_empty() {
@@ -66,6 +68,7 @@ pub(crate) async fn build_runtime(
         compactor,
         config,
     )
+    .with_board_store(board_store)
     .with_auth_resolver(auth_resolver)
     .with_mcp_servers(mcp_servers)
     .with_hierarchy_store(paths.hierarchy_store());

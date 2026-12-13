@@ -43,22 +43,47 @@ impl HarnessRuntime {
         Ok(self.budgets.reset_today(params.provider.as_deref())?)
     }
 
-    pub(crate) fn check_provider_quota(&self) -> Result<(), HarnessError> {
-        let key = provider_budget_key(&self.provider.provider_kind());
-        self.budgets.check_call_allowed(&key)?;
-        Ok(())
+    pub(crate) fn begin_provider_quota_call(
+        &self,
+        model: &str,
+    ) -> Result<agent_core::BudgetCallReservation, HarnessError> {
+        let fallback = provider_budget_key(&self.provider.provider_kind());
+        let key = agent_core::infer_provider_budget_key(model, &fallback);
+        let reservation = self.budgets.begin_call(&key, 1)?;
+        Ok(reservation)
+    }
+
+    pub(crate) fn release_provider_quota_call(
+        &self,
+        reservation: agent_core::BudgetCallReservation,
+    ) {
+        self.budgets.release_reservation(reservation);
     }
 
     pub(crate) fn record_provider_usage(
         &self,
+        model: &str,
+        reservation: Option<agent_core::BudgetCallReservation>,
         input_tokens: u64,
         output_tokens: u64,
         cost_micro_usd: Option<u64>,
     ) {
-        let key = provider_budget_key(&self.provider.provider_kind());
+        let fallback = provider_budget_key(&self.provider.provider_kind());
+        let key = agent_core::infer_provider_budget_key(model, &fallback);
         let total_tokens = input_tokens.saturating_add(output_tokens);
-        let micro_usd = cost_micro_usd.unwrap_or(0);
-        if let Ok(outcome) = self.budgets.record_usage(&key, total_tokens, micro_usd) {
+        let resolved_micro_usd = cost_micro_usd
+            .or_else(|| {
+                agent_core::estimate_model_cost_micro_usd(model, input_tokens, output_tokens)
+            })
+            .unwrap_or(0);
+        let outcome = if let Some(res) = reservation {
+            self.budgets
+                .commit_reservation(res, total_tokens, resolved_micro_usd)
+        } else {
+            self.budgets
+                .record_usage(&key, total_tokens, resolved_micro_usd)
+        };
+        if let Ok(outcome) = outcome {
             if outcome.emit_warning {
                 let snap = outcome.snapshot;
                 let max_micro_usd = snap.max_usd.and_then(|usd| {

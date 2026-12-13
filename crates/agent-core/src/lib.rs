@@ -20,7 +20,10 @@ pub use auth::{
     OAuthFlow, PkceChallenge, ResolvedCredential, StoredAccount, StoredToken,
 };
 pub use board::{BoardStore, DEFAULT_BOARD_PROJECT_ID};
-pub use budget::{BudgetRecordOutcome, ProviderBudgetStore, normalize_provider_key};
+pub use budget::{
+    BudgetCallReservation, BudgetRecordOutcome, ProviderBudgetStore, estimate_model_cost_micro_usd,
+    infer_provider_budget_key, normalize_provider_key,
+};
 pub use codec::{read_message_async, write_message_async};
 pub use compaction::{
     CompactionResult, ContextCompactor, clamp_compact_tokens, default_compact_tokens,

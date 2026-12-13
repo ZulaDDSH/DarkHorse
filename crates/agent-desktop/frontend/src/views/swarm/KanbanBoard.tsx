@@ -236,6 +236,8 @@ export function KanbanBoard({ projectId }: KanbanBoardProps) {
                   return (
                     <div
                       key={card.id}
+                      role="button"
+                      tabIndex={0}
                       draggable
                       onDragStart={(e) => {
                         setDraggedCardId(card.id);
@@ -246,7 +248,13 @@ export function KanbanBoard({ projectId }: KanbanBoardProps) {
                         setDragOverLane(null);
                       }}
                       onClick={() => setSelectedId(card.id)}
-                      className="cursor-pointer rounded-lg border border-white/[0.08] bg-[#1a1d26] p-2.5 transition hover:border-indigo-400/45 hover:bg-[#1f232e]"
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedId(card.id);
+                        }
+                      }}
+                      className="cursor-pointer rounded-lg border border-white/[0.08] bg-[#1a1d26] p-2.5 transition hover:border-indigo-400/45 hover:bg-[#1f232e] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
                     >
                       <div className="text-[12.5px] font-medium text-white">{card.title}</div>
                       {card.description && (

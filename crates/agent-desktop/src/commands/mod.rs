@@ -1037,22 +1037,20 @@ pub fn spawn_tauri_event_bridge(bridge: DesktopApp, app_handle: AppHandle) -> Jo
             let _ = patch_handle.emit(HARNESS_PATCH_CHANNEL, &patch);
         }
     });
-    let mut notif_rx = bridge.subscribe();
+    let mut notif_rx = bridge.subscribe_harness_events();
     let notif_handle = app_handle.clone();
     tokio::spawn(async move {
-        while let Ok(raw) = notif_rx.recv().await {
-            if let Ok(event) = serde_json::from_str::<agent_protocol::HarnessEvent>(&raw) {
-                let prefs = crate::notifications::load_notification_prefs();
-                if let Some((title, body)) =
-                    crate::notifications::evaluate_harness_event_notification(&prefs, &event)
-                {
-                    if let Err(err) = crate::notifications::send_native_notification_via_handle(
-                        &notif_handle,
-                        &title,
-                        &body,
-                    ) {
-                        warn!(error = %err, "native notification dispatch failed");
-                    }
+        while let Ok(event) = notif_rx.recv().await {
+            let prefs = crate::notifications::load_notification_prefs();
+            if let Some((title, body)) =
+                crate::notifications::evaluate_harness_event_notification(&prefs, &event)
+            {
+                if let Err(err) = crate::notifications::send_native_notification_via_handle(
+                    &notif_handle,
+                    &title,
+                    &body,
+                ) {
+                    warn!(error = %err, "native notification dispatch failed");
                 }
             }
         }

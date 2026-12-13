@@ -38,7 +38,23 @@ pub struct BudgetRecordOutcome {
 #[derive(Debug)]
 pub struct ProviderBudgetStore {
     path: PathBuf,
+    load_error: Option<String>,
     state: Mutex<PersistedBudgetState>,
+    reservations: Mutex<BTreeMap<String, (u64, u64)>>,
+}
+
+#[derive(Debug)]
+pub struct BudgetCallReservation {
+    provider: String,
+    reserved_tokens: u64,
+    reserved_micro_usd: u64,
+    active: bool,
+}
+
+impl BudgetCallReservation {
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
 }
 
 impl ProviderBudgetStore {
@@ -51,16 +67,23 @@ impl ProviderBudgetStore {
         };
         Ok(Self {
             path,
+            load_error: None,
             state: Mutex::new(state),
+            reservations: Mutex::new(BTreeMap::new()),
         })
     }
 
     pub fn default_home() -> Self {
         let path = default_darkhorse_dir().join("budget.json");
-        Self::open(path.clone()).unwrap_or_else(|_| Self {
-            path,
-            state: Mutex::new(PersistedBudgetState::default()),
-        })
+        match Self::open(path.clone()) {
+            Ok(store) => store,
+            Err(err) => Self {
+                path,
+                load_error: Some(err.to_string()),
+                state: Mutex::new(PersistedBudgetState::default()),
+                reservations: Mutex::new(BTreeMap::new()),
+            },
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -83,13 +106,33 @@ impl ProviderBudgetStore {
     }
 
     pub fn check_call_allowed(&self, provider: &str) -> Result<(), CoreError> {
+        let reservation = self.begin_call(provider, 1)?;
+        self.release_reservation(reservation);
+        Ok(())
+    }
+
+    pub fn begin_call(
+        &self,
+        provider: &str,
+        estimated_tokens: u64,
+    ) -> Result<BudgetCallReservation, CoreError> {
         let key = normalize_provider_key(provider);
         let guard = self.lock_state()?;
         let Some(limit) = guard.limits.get(&key) else {
-            return Ok(());
+            return Ok(BudgetCallReservation {
+                provider: key,
+                reserved_tokens: 0,
+                reserved_micro_usd: 0,
+                active: false,
+            });
         };
         if limit.mode != BudgetEnforcementMode::Stop {
-            return Ok(());
+            return Ok(BudgetCallReservation {
+                provider: key,
+                reserved_tokens: 0,
+                reserved_micro_usd: 0,
+                active: false,
+            });
         }
         let date = today_utc();
         let usage = guard
@@ -99,35 +142,87 @@ impl ProviderBudgetStore {
             .cloned()
             .unwrap_or_default();
 
+        let mut res_guard = self
+            .reservations
+            .lock()
+            .map_err(|_| CoreError::InvalidConfig("budget reservation lock poisoned".to_owned()))?;
+        let (in_flight_tokens, in_flight_micro) = res_guard.get(&key).copied().unwrap_or((0, 0));
+
         if let Some(max_tokens) = limit.max_tokens {
-            if max_tokens > 0 && usage.used_tokens >= max_tokens {
+            let effective = usage.used_tokens.saturating_add(in_flight_tokens);
+            if max_tokens > 0 && effective >= max_tokens {
                 return Err(CoreError::ProviderQuotaExceeded {
                     provider: key,
                     reason: format!(
-                        "daily token limit exceeded ({} / {max_tokens} tokens)",
-                        usage.used_tokens
+                        "daily token limit exceeded ({effective} / {max_tokens} tokens)"
                     ),
                 });
             }
         }
         if let Some(max_micro) = limit.max_micro_usd() {
-            if max_micro > 0 && usage.used_micro_usd >= max_micro {
+            let effective = usage.used_micro_usd.saturating_add(in_flight_micro);
+            if max_micro > 0 && effective >= max_micro {
                 return Err(CoreError::ProviderQuotaExceeded {
                     provider: key,
                     reason: format!(
                         "daily spend limit exceeded (${:.4} / ${:.4})",
-                        micro_to_usd(usage.used_micro_usd),
+                        micro_to_usd(effective),
                         micro_to_usd(max_micro)
                     ),
                 });
             }
         }
-        Ok(())
+
+        let reserve_tokens = limit
+            .max_tokens
+            .filter(|&m| m > 0)
+            .map_or(0, |m| estimated_tokens.max(1).min(m));
+        let reserve_micro = limit.max_micro_usd().filter(|&m| m > 0).map_or(0, |_| 1);
+        let entry = res_guard.entry(key.clone()).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(reserve_tokens);
+        entry.1 = entry.1.saturating_add(reserve_micro);
+
+        Ok(BudgetCallReservation {
+            provider: key,
+            reserved_tokens: reserve_tokens,
+            reserved_micro_usd: reserve_micro,
+            active: true,
+        })
+    }
+
+    pub fn release_reservation(&self, mut reservation: BudgetCallReservation) {
+        if !reservation.active {
+            return;
+        }
+        reservation.active = false;
+        if let Ok(mut res_guard) = self.reservations.lock() {
+            if let Some(entry) = res_guard.get_mut(&reservation.provider) {
+                entry.0 = entry.0.saturating_sub(reservation.reserved_tokens);
+                entry.1 = entry.1.saturating_sub(reservation.reserved_micro_usd);
+                if entry.0 == 0 && entry.1 == 0 {
+                    res_guard.remove(&reservation.provider);
+                }
+            }
+        }
+    }
+
+    pub fn commit_reservation(
+        &self,
+        reservation: BudgetCallReservation,
+        tokens: u64,
+        micro_usd: u64,
+    ) -> Result<BudgetRecordOutcome, CoreError> {
+        let provider = reservation.provider.clone();
+        self.release_reservation(reservation);
+        self.record_usage(&provider, tokens, micro_usd)
     }
 
     pub fn is_dispatch_paused(&self, provider: Option<&str>) -> bool {
+        if self.load_error.is_some() {
+            return true;
+        }
         let Ok(guard) = self.state.lock() else {
-            return false;
+            return true;
         };
         let date = today_utc();
         let Some(day) = guard.daily.get(&date) else {
@@ -224,6 +319,12 @@ impl ProviderBudgetStore {
     }
 
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, PersistedBudgetState>, CoreError> {
+        if let Some(err) = self.load_error.as_deref() {
+            return Err(CoreError::InvalidConfig(format!(
+                "budget store failed to load `{}`: {err}",
+                self.path.display()
+            )));
+        }
         self.state
             .lock()
             .map_err(|_| CoreError::InvalidConfig("budget store lock poisoned".to_owned()))
@@ -248,6 +349,75 @@ pub fn normalize_provider_key(provider: &str) -> String {
     } else {
         lowered
     }
+}
+
+pub fn infer_provider_budget_key(model: &str, fallback_provider: &str) -> String {
+    let lowered = model.trim().to_ascii_lowercase();
+    if lowered.is_empty() {
+        return normalize_provider_key(fallback_provider);
+    }
+    if lowered.starts_with("freebuff/") || lowered == "freebuff" || lowered.contains("fbc/") {
+        return "freebuff".to_owned();
+    }
+    if lowered.starts_with("opencode/")
+        || lowered.starts_with("opencode-go/")
+        || lowered.starts_with("opencode_go/")
+        || lowered.starts_with("zen/")
+    {
+        return "opencode".to_owned();
+    }
+    if lowered.starts_with("openrouter/") {
+        return "openrouter".to_owned();
+    }
+    if lowered.starts_with("claude") || lowered.starts_with("anthropic/") {
+        return "anthropic".to_owned();
+    }
+    if lowered.starts_with("gpt-")
+        || lowered.starts_with("o1")
+        || lowered.starts_with("o3")
+        || lowered.starts_with("o4")
+        || lowered.starts_with("chatgpt-")
+        || lowered.starts_with("codex")
+        || lowered.starts_with("openai/")
+    {
+        return "openai".to_owned();
+    }
+    if lowered.starts_with("gemini") || lowered.starts_with("google/") {
+        return "gemini".to_owned();
+    }
+    normalize_provider_key(fallback_provider)
+}
+
+pub fn estimate_model_cost_micro_usd(
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> Option<u64> {
+    let lowered = model.trim().to_ascii_lowercase();
+    let (in_per_m, out_per_m): (u64, u64) = if lowered.contains("opus") {
+        (15_000_000, 75_000_000)
+    } else if lowered.contains("sonnet") || lowered.contains("fable") {
+        (3_000_000, 15_000_000)
+    } else if lowered.contains("haiku") {
+        (800_000, 4_000_000)
+    } else if lowered.starts_with("gpt-5") || lowered.contains("codex") {
+        (2_500_000, 10_000_000)
+    } else if lowered.starts_with("gpt-4o-mini") || lowered.starts_with("o4-mini") {
+        (150_000, 600_000)
+    } else if lowered.starts_with("gpt-4") || lowered.starts_with("o3") || lowered.starts_with("o1")
+    {
+        (2_500_000, 10_000_000)
+    } else if lowered.contains("deepseek") {
+        (270_000, 1_100_000)
+    } else if lowered.contains("gemini") {
+        (1_250_000, 5_000_000)
+    } else {
+        return None;
+    };
+    let in_cost = u128::from(input_tokens).saturating_mul(u128::from(in_per_m)) / 1_000_000;
+    let out_cost = u128::from(output_tokens).saturating_mul(u128::from(out_per_m)) / 1_000_000;
+    let total = in_cost.saturating_add(out_cost);
+    u64::try_from(total).ok()
 }
 
 fn today_utc() -> String {
