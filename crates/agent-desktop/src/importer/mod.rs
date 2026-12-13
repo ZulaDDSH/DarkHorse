@@ -267,6 +267,17 @@ fn parse_codex_file(path: &Path) -> (Option<String>, Option<String>, Vec<Externa
     (first_user, cwd, messages)
 }
 
+fn extract_user_request_tag(raw: &str) -> String {
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after = &raw[start + "<USER_REQUEST>".len()..];
+        let body = after
+            .find("</USER_REQUEST>")
+            .map_or(after, |end| &after[..end]);
+        return body.trim().to_owned();
+    }
+    raw.trim().to_owned()
+}
+
 fn parse_antigravity_file(
     path: &Path,
 ) -> (Option<String>, Option<String>, Vec<ExternalChatMessage>) {
@@ -281,35 +292,63 @@ fn parse_antigravity_file(
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if cwd.is_none()
-            && let Some(w) = val
+        let kind = val
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if cwd.is_none() {
+            if let Some(w) = val
                 .get("workspace")
                 .or_else(|| val.get("cwd"))
                 .and_then(Value::as_str)
-            && !w.trim().is_empty()
-        {
-            cwd = Some(w.trim().to_owned());
+                && !w.trim().is_empty()
+            {
+                cwd = Some(w.trim().to_owned());
+            } else if kind == "SYSTEM_MESSAGE"
+                && let Some(content) = val.get("content").and_then(Value::as_str)
+            {
+                for l in content.lines() {
+                    if let Some(idx) = l.find("Workspace:") {
+                        let w = l[idx + "Workspace:".len()..].trim();
+                        if !w.is_empty() {
+                            cwd = Some(w.to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        let role_raw = val
-            .get("role")
-            .or_else(|| val.get("type"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let role = if role_raw == "user" || role_raw == "human" {
+        let role = if kind == "USER_INPUT" {
             Some("user")
-        } else if role_raw == "assistant" || role_raw == "model" {
+        } else if kind == "PLANNER_RESPONSE" {
             Some("assistant")
         } else {
-            None
+            let role_raw = val
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if role_raw == "user" || role_raw == "human" {
+                Some("user")
+            } else if role_raw == "assistant" || role_raw == "model" {
+                Some("assistant")
+            } else {
+                None
+            }
         };
         if let Some(r) = role {
-            let text = val
+            let raw_text = val
                 .get("content")
                 .or_else(|| val.get("text"))
                 .or_else(|| val.get("parts"))
                 .map(extract_text_from_value)
                 .unwrap_or_default();
+            let text = if r == "user" {
+                extract_user_request_tag(&raw_text)
+            } else {
+                raw_text
+            };
             if !text.is_empty() {
                 if r == "user" && first_user.is_none() {
                     first_user = Some(truncate_title(&text));
@@ -654,5 +693,33 @@ pub fn read_external_chat_messages(
         "codex" => Ok(parse_codex_file(Path::new(trimmed)).2),
         "antigravity" => Ok(parse_antigravity_file(Path::new(trimmed)).2),
         _ => Ok(parse_generic_chat_file(Path::new(trimmed)).2),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_antigravity_transcript_format() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("dh-agy-import-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("transcript.jsonl");
+        let sample = concat!(
+            "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nBuild archive feature\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>\"}\n",
+            "{\"type\":\"SYSTEM_MESSAGE\",\"content\":\"[agy-fast] Workspace: e:\\\\AI APP\\nGit: main\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Starting implementation now.\"}\n"
+        );
+        std::fs::write(&path, sample)?;
+        let (title, cwd, msgs) = parse_antigravity_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(title.as_deref(), Some("Build archive feature"));
+        assert_eq!(cwd.as_deref(), Some("e:\\AI APP"));
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].content, "Build archive feature");
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].content, "Starting implementation now.");
+        Ok(())
     }
 }
