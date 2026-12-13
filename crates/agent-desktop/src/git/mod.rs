@@ -57,10 +57,11 @@ pub fn validate_relative_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 async fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .output()
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(root);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd.output()
         .await
         .map_err(|err| format!("failed to execute git: {err}"))
 }

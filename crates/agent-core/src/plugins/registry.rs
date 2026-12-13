@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -146,11 +148,12 @@ fn clone_repo(url: &str, target_dir: &Path) -> Result<(), PluginError> {
 }
 
 fn read_git_origin(repo_dir: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .current_dir(repo_dir)
-        .args(["remote", "get-url", "origin"])
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_dir)
+        .args(["remote", "get-url", "origin"]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -164,6 +167,8 @@ fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<(), PluginError> {
         cmd.current_dir(dir);
     }
     cmd.args(args);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
     let output = cmd.output()?;
     if output.status.success() {
         return Ok(());
@@ -181,6 +186,7 @@ pub fn default_curated_plugins() -> Vec<DiscoveredPlugin> {
     plugins
 }
 
+#[allow(clippy::too_many_lines)]
 fn curated_mcp_plugins() -> Vec<DiscoveredPlugin> {
     vec![
         curated_mcp(CuratedMcp {
@@ -254,6 +260,138 @@ fn curated_mcp_plugins() -> Vec<DiscoveredPlugin> {
             fs_read: &[],
             command: "npx",
             args: &["-y", "mcp-remote", "https://mcp.linear.app/sse"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "supabase-mcp",
+            name: "Supabase MCP Server",
+            version: "1.0.0",
+            description: "Manage Supabase projects, Postgres schemas, migrations, auth, edge functions, and logs.",
+            homepage: "https://supabase.com/docs/guides/getting-started/mcp",
+            tags: &["mcp", "supabase", "postgres", "database", "curated"],
+            env_vars: &["SUPABASE_ACCESS_TOKEN"],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "@supabase/mcp-server-supabase@latest"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "cloudflare-mcp",
+            name: "Cloudflare MCP Server",
+            version: "1.0.0",
+            description: "Inspect and manage Cloudflare Workers, D1, KV, R2, and observability logs.",
+            homepage: "https://github.com/cloudflare/mcp-server-cloudflare",
+            tags: &["mcp", "cloudflare", "workers", "cloud", "curated"],
+            env_vars: &["CLOUDFLARE_API_TOKEN"],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "mcp-remote", "https://docs.mcp.cloudflare.com/sse"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "stripe-mcp",
+            name: "Stripe MCP Server",
+            version: "1.0.0",
+            description: "Inspect Stripe customers, payments, subscriptions, invoices, and API docs.",
+            homepage: "https://docs.stripe.com/mcp",
+            tags: &["mcp", "stripe", "payments", "billing", "curated"],
+            env_vars: &["STRIPE_SECRET_KEY"],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "@stripe/mcp@latest", "--tools=all"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "notion-mcp",
+            name: "Notion MCP Server",
+            version: "1.0.0",
+            description: "Search, read, create, and update Notion pages, databases, and specs.",
+            homepage: "https://developers.notion.com/docs/mcp",
+            tags: &["mcp", "notion", "docs", "workspace", "curated"],
+            env_vars: &["NOTION_API_KEY"],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "@notionhq/notion-mcp-server@latest"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "figma-mcp",
+            name: "Figma MCP Server",
+            version: "1.0.0",
+            description: "Inspect Figma frames, design tokens, variables, and component layouts.",
+            homepage: "https://www.figma.com/developers",
+            tags: &["mcp", "figma", "design", "ui", "curated"],
+            env_vars: &["FIGMA_API_KEY"],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "figma-developer-mcp", "--stdio"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "sentry-mcp",
+            name: "Sentry MCP Server",
+            version: "1.0.0",
+            description: "Query Sentry issues, stack traces, releases, and production error telemetry.",
+            homepage: "https://docs.sentry.io/product/sentry-mcp/",
+            tags: &["mcp", "sentry", "errors", "observability", "curated"],
+            env_vars: &["SENTRY_AUTH_TOKEN"],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "@sentry/mcp-server@latest"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "brave-search-mcp",
+            name: "Brave Search MCP",
+            version: "1.0.0",
+            description: "Web and local search powered by the Brave Search API.",
+            homepage: "https://github.com/modelcontextprotocol/servers",
+            tags: &["mcp", "search", "web", "brave", "curated"],
+            env_vars: &["BRAVE_API_KEY"],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-brave-search"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "sequential-thinking-mcp",
+            name: "Sequential Thinking MCP",
+            version: "1.0.0",
+            description: "Structured step-by-step reasoning and problem decomposition tool server.",
+            homepage: "https://github.com/modelcontextprotocol/servers",
+            tags: &["mcp", "reasoning", "planning", "official", "curated"],
+            env_vars: &[],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-sequential-thinking"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "memory-graph-mcp",
+            name: "Knowledge Graph Memory MCP",
+            version: "1.0.0",
+            description: "Persistent entity-relation knowledge graph memory server from Anthropic MCP.",
+            homepage: "https://github.com/modelcontextprotocol/servers",
+            tags: &["mcp", "memory", "graph", "official", "curated"],
+            env_vars: &[],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-memory"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "slack-mcp",
+            name: "Slack MCP Server",
+            version: "1.0.0",
+            description: "Read channels, search messages, and post updates to Slack workspaces.",
+            homepage: "https://github.com/modelcontextprotocol/servers",
+            tags: &["mcp", "slack", "chat", "team", "curated"],
+            env_vars: &["SLACK_BOT_TOKEN", "SLACK_TEAM_ID"],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-slack"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "firecrawl-mcp",
+            name: "Firecrawl Web Scraper MCP",
+            version: "1.0.0",
+            description: "Crawl, scrape, and extract structured markdown from web pages for AI workflows.",
+            homepage: "https://github.com/mendableai/firecrawl-mcp-server",
+            tags: &["mcp", "web", "scraping", "firecrawl", "curated"],
+            env_vars: &["FIRECRAWL_API_KEY"],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "firecrawl-mcp"],
         }),
     ]
 }
@@ -803,6 +941,25 @@ pub async fn fetch_live_mcp_plugins() -> Result<Vec<DiscoveredPlugin>, PluginErr
     fetch_live_mcp_plugins_from(MCP_REGISTRY_URL).await
 }
 
+pub async fn search_live_mcp_plugins(query: &str) -> Result<Vec<DiscoveredPlugin>, PluginError> {
+    if is_offline_registry() {
+        return Ok(Vec::new());
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut url = url::Url::parse("https://registry.modelcontextprotocol.io/v0/servers")
+        .map_err(|e| PluginError::InvalidManifest(format!("live registry url: {e}")))?;
+    url.query_pairs_mut()
+        .append_pair("search", trimmed)
+        .append_pair("limit", "20");
+    let body = fetch_live_registry_body(url.as_str()).await?;
+    let plugins = parse_live_registry_json(&body)?;
+    store_live_cache(Instant::now(), &plugins);
+    Ok(plugins)
+}
+
 pub fn merge_curated_and_live(
     curated: Vec<DiscoveredPlugin>,
     live: Vec<DiscoveredPlugin>,
@@ -865,7 +1022,7 @@ mod tests {
     #[test]
     fn curated_catalog_has_expected_shape() {
         let plugins = default_curated_plugins();
-        assert!((8..=10).contains(&plugins.len()));
+        assert!(plugins.len() >= 15);
         let mut ids = BTreeSet::new();
         for plugin in &plugins {
             assert_eq!(plugin.registry_name, CURATED_REGISTRY_NAME);
@@ -932,12 +1089,14 @@ mod tests {
 
     #[test]
     fn merge_prefers_live_and_dedupes_by_id() {
-        let mut live = default_curated_plugins();
+        let curated = default_curated_plugins();
+        let expected_len = curated.len();
+        let mut live = curated.clone();
         for plugin in &mut live {
             plugin.registry_name = LIVE_REGISTRY_NAME.to_string();
         }
-        let merged = merge_curated_and_live(default_curated_plugins(), live);
-        assert_eq!(merged.len(), 9);
+        let merged = merge_curated_and_live(curated, live);
+        assert_eq!(merged.len(), expected_len);
         assert!(merged.iter().all(|p| p.registry_name == LIVE_REGISTRY_NAME));
     }
 

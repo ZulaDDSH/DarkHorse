@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 use crate::plugins::manifest::{validate_plugin_id, validate_supported_kind};
 use crate::plugins::registry::{
-    DiscoveredPlugin, GitRegistry, fetch_live_mcp_registry, fetch_live_mcp_registry_blocking,
+    DiscoveredPlugin, GitRegistry, default_curated_plugins, fetch_live_mcp_registry,
+    fetch_live_mcp_registry_blocking, merge_curated_and_live, search_live_mcp_plugins,
 };
 use crate::plugins::{DEFAULT_REGISTRY_URL, PluginError, default_darkhorse_dir};
 
@@ -109,7 +110,13 @@ impl PluginStore {
         kind: Option<PluginKind>,
         query: Option<&str>,
     ) -> Result<Vec<RegistryPluginEntry>, PluginError> {
-        let discovered = self.available_discovered_async().await?;
+        let base = if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
+            let live = search_live_mcp_plugins(q).await.unwrap_or_default();
+            merge_curated_and_live(default_curated_plugins(), live)
+        } else {
+            default_curated_plugins()
+        };
+        let discovered = self.available_discovered_with_base(base)?;
         self.filter_available(discovered, kind, query)
     }
 

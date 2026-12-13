@@ -36,6 +36,8 @@ async fn run_git(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
 
     let child = cmd.spawn()?;
     let output = timeout(max_duration, child.wait_with_output())
