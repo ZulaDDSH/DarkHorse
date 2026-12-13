@@ -3,7 +3,8 @@ use std::fs;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -42,9 +43,10 @@ fn cli_command_async(bin: &str, args: &[&str]) -> tokio::process::Command {
 
 use agent_core::{CredentialStore, OAuthConfig, OAuthFlow, StoredToken};
 use agent_protocol::{
-    AuthMode, ConnectorAccountSummary, ConnectorConfigureParams, ConnectorOAuthStartParams,
-    ConnectorOAuthStartResult, ConnectorStatus, ConnectorSwitchAccountParams,
-    ConnectorUsageSummary, McpServerConfig, ProviderKind,
+    AuthMode, ConnectorAccountSummary, ConnectorCliPackageStatus, ConnectorConfigureParams,
+    ConnectorOAuthStartParams, ConnectorOAuthStartResult, ConnectorStatus,
+    ConnectorSwitchAccountParams, ConnectorUpdateCliResult, ConnectorUsageSummary, McpServerConfig,
+    ProviderKind,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -129,6 +131,7 @@ impl HarnessRuntime {
             active_account_id: active_id,
             usage: None,
             available_models: Vec::new(),
+            cli_package: None,
         })
     }
 
@@ -152,8 +155,8 @@ impl HarnessRuntime {
                     && status.auth_mode != AuthMode::ApiKey
                 {
                     let mut models = vec![
-                        "claude-sonnet-4-5".to_owned(),
-                        "claude-opus-4-1".to_owned(),
+                        "claude-opus-4-6".to_owned(),
+                        "claude-sonnet-4-6".to_owned(),
                         "claude-haiku-4-5".to_owned(),
                     ];
                     if let Some(model) = status.model.as_deref().filter(|m| !m.trim().is_empty())
@@ -181,6 +184,7 @@ impl HarnessRuntime {
             })
             .collect();
         for status in &mut statuses {
+            status.cli_package = probe_cli_package_status_async(&status.provider).await;
             if !status.connected {
                 continue;
             }
@@ -203,6 +207,69 @@ impl HarnessRuntime {
             }
         }
         statuses
+    }
+
+    pub async fn update_connector_cli_async(
+        &self,
+        provider: &ProviderKind,
+    ) -> Result<ConnectorUpdateCliResult, HarnessError> {
+        let Some((package_name, _binary)) = cli_package_spec(provider) else {
+            return Err(HarnessError::InvalidState(
+                "this provider does not have a managed npm CLI package".to_owned(),
+            ));
+        };
+        let target_spec = format!("{package_name}@latest");
+        let mut cmd = cli_command_async("npm", &["install", "-g", target_spec.as_str()]);
+        cmd.kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+            .await
+            .map_err(|_| {
+                HarnessError::InvalidState(format!("timed out installing `{target_spec}` via npm"))
+            })?
+            .map_err(|err| {
+                HarnessError::InvalidState(format!(
+                    "failed to run npm to install `{target_spec}`: {err}"
+                ))
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let detail = if stderr.is_empty() {
+                format!("exit status {}", output.status)
+            } else {
+                stderr.lines().last().unwrap_or(&stderr).to_owned()
+            };
+            return Err(HarnessError::InvalidState(format!(
+                "npm install `{target_spec}` failed: {detail}"
+            )));
+        }
+        invalidate_npm_version_cache(package_name);
+        let cli_pkg = probe_cli_package_status_async(provider).await;
+        let installed_version = cli_pkg.as_ref().and_then(|c| c.installed_version.clone());
+        let mut status = self
+            .connector_statuses_async()
+            .await
+            .into_iter()
+            .find(|s| &s.provider == provider)
+            .unwrap_or(ConnectorStatus {
+                provider: provider.clone(),
+                auth_mode: AuthMode::Cli,
+                connected: false,
+                account_label: None,
+                model: None,
+                error: Some("not authenticated".to_owned()),
+                accounts: Vec::new(),
+                active_account_id: None,
+                usage: None,
+                available_models: Vec::new(),
+                cli_package: cli_pkg,
+            });
+        if status.cli_package.is_none() {
+            status.cli_package = probe_cli_package_status_async(provider).await;
+        }
+        Ok(ConnectorUpdateCliResult {
+            status,
+            installed_version,
+        })
     }
 
     pub fn configure_connector(
@@ -1489,6 +1556,119 @@ async fn fetch_opencode_models_async() -> Vec<String> {
         .map(str::to_owned)
         .collect();
     dedup_models(raw)
+}
+
+fn cli_package_spec(provider: &ProviderKind) -> Option<(&'static str, &'static str)> {
+    match provider {
+        ProviderKind::Anthropic => Some(("@anthropic-ai/claude-code", "claude")),
+        ProviderKind::OpenAi => Some(("@openai/codex", "codex")),
+        ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("freebuff") => {
+            Some(("freebuff", "freebuff"))
+        }
+        ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("opencode") => {
+            Some(("opencode-ai", "opencode"))
+        }
+        _ => None,
+    }
+}
+
+fn npm_version_cache() -> &'static Mutex<BTreeMap<String, (Instant, String)>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, (Instant, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn invalidate_npm_version_cache(package_name: &str) {
+    if let Ok(mut guard) = npm_version_cache().lock() {
+        guard.remove(package_name);
+    }
+}
+
+fn extract_semver(raw: &str) -> Option<String> {
+    for token in raw.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',') {
+        let candidate = token.trim().trim_start_matches('v');
+        let mut parts = candidate.split('.');
+        let (Some(a), Some(b), Some(c)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let c_num = c.split(['-', '+']).next().unwrap_or("");
+        if !a.is_empty()
+            && !b.is_empty()
+            && !c_num.is_empty()
+            && a.chars().all(|ch| ch.is_ascii_digit())
+            && b.chars().all(|ch| ch.is_ascii_digit())
+            && c_num.chars().all(|ch| ch.is_ascii_digit())
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+async fn probe_installed_cli_version(binary: &str) -> Option<String> {
+    let mut cmd = cli_command_async(binary, &["--version"]);
+    cmd.kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
+        return None;
+    };
+    if !output.status.success() {
+        return None;
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    extract_semver(&combined)
+}
+
+async fn fetch_npm_latest_version(package_name: &str) -> Option<String> {
+    if offline_registry_enabled() {
+        return None;
+    }
+    let now = Instant::now();
+    if let Ok(guard) = npm_version_cache().lock()
+        && let Some((ts, version)) = guard.get(package_name)
+        && now.saturating_duration_since(*ts) < Duration::from_secs(600)
+    {
+        return Some(version.clone());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .ok()?;
+    let url = format!("https://registry.npmjs.org/{package_name}/latest");
+    let body = fetch_json_with_timeout(client.get(url)).await?;
+    let version = body
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)?;
+    if let Ok(mut guard) = npm_version_cache().lock() {
+        guard.insert(package_name.to_owned(), (now, version.clone()));
+    }
+    Some(version)
+}
+
+async fn probe_cli_package_status_async(
+    provider: &ProviderKind,
+) -> Option<ConnectorCliPackageStatus> {
+    let (package_name, binary) = cli_package_spec(provider)?;
+    let (installed_version, latest_version) = tokio::join!(
+        probe_installed_cli_version(binary),
+        fetch_npm_latest_version(package_name)
+    );
+    let update_available = match (&installed_version, &latest_version) {
+        (Some(inst), Some(latest)) => inst != latest,
+        _ => false,
+    };
+    Some(ConnectorCliPackageStatus {
+        package_name: package_name.to_owned(),
+        binary: binary.to_owned(),
+        installed_version,
+        latest_version,
+        update_available,
+    })
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

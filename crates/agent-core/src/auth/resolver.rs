@@ -256,6 +256,7 @@ impl AuthResolver {
                 active_account_id,
                 usage: None,
                 available_models: Vec::new(),
+                cli_package: None,
             };
         }
         if self.overrides.auth_mode == Some(AuthMode::Cli)
@@ -276,6 +277,7 @@ impl AuthResolver {
                 active_account_id,
                 usage: None,
                 available_models: Vec::new(),
+                cli_package: None,
             };
         }
         match self.store.get(provider) {
@@ -293,6 +295,7 @@ impl AuthResolver {
                     active_account_id,
                     usage: None,
                     available_models: Vec::new(),
+                    cli_package: None,
                 };
             }
             Ok(Some(token)) => {
@@ -311,6 +314,7 @@ impl AuthResolver {
                     active_account_id,
                     usage: None,
                     available_models: Vec::new(),
+                    cli_package: None,
                 };
             }
             Ok(None) => {}
@@ -326,6 +330,7 @@ impl AuthResolver {
                     active_account_id,
                     usage: None,
                     available_models: Vec::new(),
+                    cli_package: None,
                 };
             }
         }
@@ -341,6 +346,7 @@ impl AuthResolver {
                 active_account_id,
                 usage: None,
                 available_models: Vec::new(),
+                cli_package: None,
             };
         }
         if self.env_api_key(provider).is_some() {
@@ -355,6 +361,7 @@ impl AuthResolver {
                 active_account_id,
                 usage: None,
                 available_models: Vec::new(),
+                cli_package: None,
             };
         }
         if let Some(bin) = self
@@ -375,6 +382,7 @@ impl AuthResolver {
                 active_account_id,
                 usage: None,
                 available_models: Vec::new(),
+                cli_package: None,
             };
         }
         ConnectorStatus {
@@ -388,6 +396,7 @@ impl AuthResolver {
             active_account_id,
             usage: None,
             available_models: Vec::new(),
+            cli_package: None,
         }
     }
 

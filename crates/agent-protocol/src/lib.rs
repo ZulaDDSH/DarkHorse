@@ -17,8 +17,8 @@ pub use approval::{ApprovalDecision, ApprovalKind, ApprovalRequest};
 pub use checkpoint::{CheckpointInfo, CheckpointStorageKind};
 pub use codec::{DEFAULT_MAX_LINE_BYTES, StdioCodec};
 pub use connectors::{
-    AuthMode, ConnectorAccountSummary, ConnectorStatus, ConnectorUsageSummary, McpServerConfig,
-    McpTransport, ProviderKind,
+    AuthMode, ConnectorAccountSummary, ConnectorCliPackageStatus, ConnectorStatus,
+    ConnectorUsageSummary, McpServerConfig, McpTransport, ProviderKind,
 };
 pub use error::ProtocolError;
 pub use events::{HarnessEvent, ToolOutputEnvelope};
@@ -43,22 +43,22 @@ pub use rpc::methods::{
     ConnectorConfigureResult, ConnectorLogoutParams, ConnectorLogoutResult,
     ConnectorOAuthStartParams, ConnectorOAuthStartResult, ConnectorStatusParams,
     ConnectorStatusResult, ConnectorSwitchAccountParams, ConnectorSwitchAccountResult,
-    ControlPlanParams, ControlPlanResult, ControlRunParams, ControlRunResult, ControlStatusParams,
-    ControlStatusResult, HierarchySnapshotParams, HierarchySnapshotResult, McpAddParams,
-    McpAddResult, McpListParams, McpListResult, McpRemoveParams, McpRemoveResult, McpToggleParams,
-    McpToggleResult, MemoryDeleteParams, MemoryDeleteResult, MemoryListParams, MemoryListResult,
-    MemoryPinParams, MemoryPinResult, MemorySaveParams, MemorySaveResult, MemorySearchParams,
-    MemorySearchResult, PluginInstallParams, PluginInstallResult, PluginListAvailableParams,
-    PluginListAvailableResult, PluginListInstalledParams, PluginListInstalledResult,
-    PluginRegistrySyncParams, PluginRegistrySyncResult, PluginSetEnabledParams,
-    PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult, ProjectCreateParams,
-    ProjectCreateResult, ProjectListParams, ProjectListResult, ProjectView, SessionCreateParams,
-    SessionCreateResult, SessionListParams, SessionListResult, SessionView, SwarmRunParams,
-    SwarmRunResult, ThreadCreateParams, ThreadCreateResult, ThreadForkParams, ThreadForkResult,
-    ThreadInfoParams, ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams,
-    ThreadResumeResult, ThreadRewindParams, ThreadRewindResult, ThreadSetModelParams,
-    ThreadSetModelResult, ThreadSummary, TurnCancelParams, TurnCancelResult, TurnStartParams,
-    TurnStartResult,
+    ConnectorUpdateCliParams, ConnectorUpdateCliResult, ControlPlanParams, ControlPlanResult,
+    ControlRunParams, ControlRunResult, ControlStatusParams, ControlStatusResult,
+    HierarchySnapshotParams, HierarchySnapshotResult, McpAddParams, McpAddResult, McpListParams,
+    McpListResult, McpRemoveParams, McpRemoveResult, McpToggleParams, McpToggleResult,
+    MemoryDeleteParams, MemoryDeleteResult, MemoryListParams, MemoryListResult, MemoryPinParams,
+    MemoryPinResult, MemorySaveParams, MemorySaveResult, MemorySearchParams, MemorySearchResult,
+    PluginInstallParams, PluginInstallResult, PluginListAvailableParams, PluginListAvailableResult,
+    PluginListInstalledParams, PluginListInstalledResult, PluginRegistrySyncParams,
+    PluginRegistrySyncResult, PluginSetEnabledParams, PluginSetEnabledResult,
+    PluginUninstallParams, PluginUninstallResult, ProjectCreateParams, ProjectCreateResult,
+    ProjectListParams, ProjectListResult, ProjectView, SessionCreateParams, SessionCreateResult,
+    SessionListParams, SessionListResult, SessionView, SwarmRunParams, SwarmRunResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadForkParams, ThreadForkResult, ThreadInfoParams,
+    ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult,
+    ThreadRewindParams, ThreadRewindResult, ThreadSetModelParams, ThreadSetModelResult,
+    ThreadSummary, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
 };
 pub use rpc::{
     JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,

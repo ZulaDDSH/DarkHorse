@@ -54,6 +54,17 @@ pub struct ConnectorUsageSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorCliPackageStatus {
+    pub package_name: String,
+    pub binary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorStatus {
     pub provider: ProviderKind,
     pub auth_mode: AuthMode,
@@ -72,6 +83,8 @@ pub struct ConnectorStatus {
     pub usage: Option<ConnectorUsageSummary>,
     #[serde(default)]
     pub available_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_package: Option<ConnectorCliPackageStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

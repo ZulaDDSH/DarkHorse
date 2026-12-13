@@ -5,18 +5,18 @@ use agent_protocol::{
     ApprovalRespondParams, ApprovalRespondResult, ConnectorConfigureParams,
     ConnectorConfigureResult, ConnectorLogoutParams, ConnectorLogoutResult,
     ConnectorOAuthStartParams, ConnectorStatusParams, ConnectorStatusResult,
-    ConnectorSwitchAccountParams, ConnectorSwitchAccountResult, ControlStatusParams,
-    HierarchySnapshotParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    McpAddParams, McpAddResult, McpListParams, McpListResult, McpRemoveParams, McpRemoveResult,
-    McpToggleParams, McpToggleResult, MemoryDeleteParams, MemoryListParams, MemoryPinParams,
-    MemorySaveParams, MemorySearchParams, PluginInstallParams, PluginInstallResult,
-    PluginListAvailableParams, PluginListAvailableResult, PluginListInstalledParams,
-    PluginListInstalledResult, PluginRegistrySyncParams, PluginSetEnabledParams,
-    PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult, ProjectCreateParams,
-    ProjectCreateResult, ProjectListParams, ProjectListResult, RpcMessage, SessionCreateParams,
-    SessionCreateResult, SessionListParams, SessionListResult, StdioCodec, ThreadCreateParams,
-    ThreadCreateResult, ThreadForkParams, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
-    ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
+    ConnectorSwitchAccountParams, ConnectorSwitchAccountResult, ConnectorUpdateCliParams,
+    ControlStatusParams, HierarchySnapshotParams, JsonRpcError, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, McpAddParams, McpAddResult, McpListParams, McpListResult,
+    McpRemoveParams, McpRemoveResult, McpToggleParams, McpToggleResult, MemoryDeleteParams,
+    MemoryListParams, MemoryPinParams, MemorySaveParams, MemorySearchParams, PluginInstallParams,
+    PluginInstallResult, PluginListAvailableParams, PluginListAvailableResult,
+    PluginListInstalledParams, PluginListInstalledResult, PluginRegistrySyncParams,
+    PluginSetEnabledParams, PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
+    ProjectCreateParams, ProjectCreateResult, ProjectListParams, ProjectListResult, RpcMessage,
+    SessionCreateParams, SessionCreateResult, SessionListParams, SessionListResult, StdioCodec,
+    ThreadCreateParams, ThreadCreateResult, ThreadForkParams, ThreadInfoParams, ThreadInfoResult,
+    ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
     ThreadSetModelParams, TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams,
     TurnStartResult,
 };
@@ -468,6 +468,15 @@ pub async fn dispatch_request_async(
                 }
                 ok_response(id, &ConnectorStatusResult { connectors })
             }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::CONNECTOR_UPDATE_CLI => match parse_params::<ConnectorUpdateCliParams>(params_val) {
+            Ok(params) => match runtime.update_connector_cli_async(&params.provider).await {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::PLUGIN_LIST_AVAILABLE => {

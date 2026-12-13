@@ -43,6 +43,7 @@ interface ConnectorsViewProps {
     token_url?: string;
     scopes: string[];
   }) => Promise<{ authorize_url?: string; auth_url?: string } | void>;
+  onUpdateCli?: (provider: ProviderKind) => Promise<void>;
   onAddMcp: (config: McpServerConfig) => Promise<void>;
   onRemoveMcp: (name: string) => Promise<void>;
   onToggleMcp: (name: string, enabled: boolean) => Promise<void>;
@@ -161,6 +162,7 @@ export function ConnectorsView({
   onLogoutConnector,
   onSwitchAccount,
   onStartOAuth,
+  onUpdateCli,
   onAddMcp,
   onRemoveMcp,
   onToggleMcp,
@@ -185,6 +187,7 @@ export function ConnectorsView({
   const [accountLabelInput, setAccountLabelInput] = useState("");
   const [addingNewAccount, setAddingNewAccount] = useState(false);
   const [switchPendingKey, setSwitchPendingKey] = useState<string | null>(null);
+  const [updatingCliKey, setUpdatingCliKey] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pendingKey, setPendingKey] = useState<string | null>(null);
@@ -333,6 +336,22 @@ export function ConnectorsView({
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setSwitchPendingKey(null);
+    }
+  };
+
+  const handleUpdateCli = async (provider: ProviderKind) => {
+    if (!onUpdateCli) return;
+    const normalized = normalizedProvider(provider);
+    const key = providerKey(normalized);
+    setUpdatingCliKey(key);
+    setActionError(null);
+    try {
+      await onUpdateCli(normalized);
+      await onRefreshConnectors();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdatingCliKey(null);
     }
   };
 
@@ -586,6 +605,40 @@ export function ConnectorsView({
                         <span className="text-[11px] text-[#687080]">
                           {authModeLabel(c.auth_mode)}
                         </span>
+                        {c.cli_package && (
+                          c.cli_package.update_available && onUpdateCli ? (
+                            <button
+                              type="button"
+                              disabled={updatingCliKey !== null}
+                              onClick={() => void handleUpdateCli(c.provider)}
+                              title={`Run npm install -g ${c.cli_package.package_name}@latest`}
+                              className="inline-flex items-center gap-1 rounded-full border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10.5px] font-medium text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+                            >
+                              {updatingCliKey === key
+                                ? "Updating…"
+                                : `Update v${c.cli_package.installed_version} → v${c.cli_package.latest_version}`}
+                            </button>
+                          ) : !c.cli_package.installed_version && onUpdateCli ? (
+                            <button
+                              type="button"
+                              disabled={updatingCliKey !== null}
+                              onClick={() => void handleUpdateCli(c.provider)}
+                              title={`Install ${c.cli_package.package_name}@latest via npm`}
+                              className="inline-flex items-center gap-1 rounded-full border border-indigo-400/35 bg-indigo-500/15 px-2 py-0.5 text-[10.5px] font-medium text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-50"
+                            >
+                              {updatingCliKey === key
+                                ? "Installing…"
+                                : `Install ${c.cli_package.binary} CLI`}
+                            </button>
+                          ) : c.cli_package.installed_version ? (
+                            <span
+                              title={`${c.cli_package.package_name} is up to date`}
+                              className="font-mono text-[10.5px] text-[#687080]"
+                            >
+                              v{c.cli_package.installed_version}
+                            </span>
+                          ) : null
+                        )}
                         {c.connected && (
                           <button
                             type="button"

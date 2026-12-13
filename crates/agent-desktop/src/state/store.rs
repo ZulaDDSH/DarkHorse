@@ -124,6 +124,7 @@ fn default_connectors() -> Vec<ConnectorStatus> {
             active_account_id: None,
             usage: None,
             available_models: Vec::new(),
+            cli_package: None,
         },
         ConnectorStatus {
             provider: ProviderKind::OpenAi,
@@ -136,6 +137,7 @@ fn default_connectors() -> Vec<ConnectorStatus> {
             active_account_id: None,
             usage: None,
             available_models: Vec::new(),
+            cli_package: None,
         },
         ConnectorStatus {
             provider: ProviderKind::OpenAiCompatible,
@@ -148,6 +150,7 @@ fn default_connectors() -> Vec<ConnectorStatus> {
             active_account_id: None,
             usage: None,
             available_models: Vec::new(),
+            cli_package: None,
         },
         ConnectorStatus {
             provider: ProviderKind::Custom("freebuff".to_owned()),
@@ -160,6 +163,7 @@ fn default_connectors() -> Vec<ConnectorStatus> {
             active_account_id: None,
             usage: None,
             available_models: Vec::new(),
+            cli_package: None,
         },
         ConnectorStatus {
             provider: ProviderKind::Custom("opencode".to_owned()),
@@ -172,6 +176,7 @@ fn default_connectors() -> Vec<ConnectorStatus> {
             active_account_id: None,
             usage: None,
             available_models: Vec::new(),
+            cli_package: None,
         },
         ConnectorStatus {
             provider: ProviderKind::Custom("github-mcp".to_owned()),
@@ -184,6 +189,7 @@ fn default_connectors() -> Vec<ConnectorStatus> {
             active_account_id: None,
             usage: None,
             available_models: Vec::new(),
+            cli_package: None,
         },
     ]
 }

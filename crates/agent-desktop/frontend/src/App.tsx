@@ -1510,6 +1510,11 @@ export function App() {
               onLogoutConnector={handleLogoutConnector}
               onSwitchAccount={handleSwitchAccount}
               onStartOAuth={handleStartOAuth}
+              onUpdateCli={(provider) =>
+                runRpcAction("connector/update_cli", { provider }, "CLI package updated").then(
+                  () => {},
+                )
+              }
               onAddMcp={handleAddMcp}
               onRemoveMcp={handleRemoveMcp}
               onToggleMcp={handleToggleMcp}
@@ -1535,6 +1540,11 @@ export function App() {
                     onLogoutConnector={handleLogoutConnector}
                     onSwitchAccount={handleSwitchAccount}
                     onStartOAuth={handleStartOAuth}
+                    onUpdateCli={(provider) =>
+                      runRpcAction("connector/update_cli", { provider }, "CLI package updated").then(
+                        () => {},
+                      )
+                    }
                     onAddMcp={handleAddMcp}
                     onRemoveMcp={handleRemoveMcp}
                     onToggleMcp={handleToggleMcp}

@@ -286,6 +286,14 @@ export interface ConnectorUsageSummary {
   summary_text?: string | null;
 }
 
+export interface ConnectorCliPackageStatus {
+  package_name: string;
+  binary: string;
+  installed_version?: string | null;
+  latest_version?: string | null;
+  update_available: boolean;
+}
+
 export interface ConnectorStatus {
   provider: ProviderKind;
   auth_mode: AuthMode;
@@ -297,6 +305,7 @@ export interface ConnectorStatus {
   active_account_id?: string | null;
   usage?: ConnectorUsageSummary | null;
   available_models?: string[];
+  cli_package?: ConnectorCliPackageStatus | null;
 }
 
 export type McpTransport =

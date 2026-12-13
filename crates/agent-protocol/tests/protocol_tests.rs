@@ -241,6 +241,7 @@ fn harness_events_all_variants_round_trip() -> TestResult {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn approval_and_connector_types_round_trip() -> TestResult {
     for kind in [
         ApprovalKind::FileWrite,
@@ -274,6 +275,7 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             active_account_id: None,
             usage: None,
             available_models: vec!["claude-sonnet-4-6".to_owned()],
+            cli_package: None,
         },
         ConnectorStatus {
             provider: ProviderKind::OpenAi,
@@ -286,6 +288,7 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             active_account_id: None,
             usage: None,
             available_models: vec!["claude-sonnet-4-6".to_owned()],
+            cli_package: None,
         },
         ConnectorStatus {
             provider: ProviderKind::OpenAiCompatible,
@@ -298,6 +301,7 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             active_account_id: None,
             usage: None,
             available_models: vec!["claude-sonnet-4-6".to_owned()],
+            cli_package: None,
         },
         ConnectorStatus {
             provider: ProviderKind::Custom("local-ollama".to_owned()),
@@ -310,6 +314,7 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             active_account_id: None,
             usage: None,
             available_models: vec!["claude-sonnet-4-6".to_owned()],
+            cli_package: None,
         },
     ];
     for status in &connectors {

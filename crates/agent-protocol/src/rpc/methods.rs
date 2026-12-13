@@ -20,6 +20,7 @@ pub mod names {
     pub const CONNECTOR_LOGOUT: &str = "connector/logout";
     pub const CONNECTOR_SWITCH_ACCOUNT: &str = "connector/switch_account";
     pub const CONNECTOR_OAUTH_START: &str = "connector/oauth_start";
+    pub const CONNECTOR_UPDATE_CLI: &str = "connector/update_cli";
     pub const MCP_LIST: &str = "mcp/list";
     pub const MCP_ADD: &str = "mcp/add";
     pub const MCP_REMOVE: &str = "mcp/remove";
@@ -211,6 +212,18 @@ pub struct ConnectorOAuthStartParams {
 pub struct ConnectorOAuthStartResult {
     pub auth_url: String,
     pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorUpdateCliParams {
+    pub provider: ProviderKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorUpdateCliResult {
+    pub status: ConnectorStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
