@@ -196,12 +196,15 @@ export function ConnectorsView({
     setAccountLabelInput("");
     setApiKeyInput("");
     const existing = connectors.find((c) => providerKey(c.provider) === providerKey(normalized));
+    const storedBaseUrl =
+      (existing as (ConnectorStatus & { base_url?: string | null }) | undefined)?.base_url ??
+      ([existing?.account_label, ...(existing?.accounts ?? []).map((a) => a.label)].find(
+        (label) => label && /^(https?:\/\/)/i.test(label.trim()),
+      )?.trim() ??
+        "");
     setBaseUrlInput(
-      existing?.account_label && existing.account_label.startsWith("http")
-        ? existing.account_label
-        : normalized.kind === "open_ai_compatible"
-          ? "http://localhost:11434/v1"
-          : "",
+      storedBaseUrl ||
+        (normalized.kind === "open_ai_compatible" ? "http://localhost:11434/v1" : ""),
     );
     setCliBinaryInput(defaultCliBinary(normalized));
   };
@@ -221,6 +224,12 @@ export function ConnectorsView({
           const parsed = new URL(baseUrlInput.trim());
           if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
             return "Base URL must start with http:// or https://.";
+          }
+          if (parsed.username || parsed.password) {
+            return "Base URL must not contain credentials; use the API key field for secrets.";
+          }
+          if ((parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "::1") && parsed.protocol !== "http:") {
+            return "Local endpoints must use http:// (HTTPS is only required for non-local hosts).";
           }
         } catch {
           return "Base URL must be a valid http:// or https:// URL.";
@@ -445,7 +454,15 @@ export function ConnectorsView({
         return;
       }
       try {
-        new URL(mcpUrl.trim());
+        const parsed = new URL(mcpUrl.trim());
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          setMcpError("Endpoint URL must start with http:// or https://.");
+          return;
+        }
+        if (parsed.username || parsed.password) {
+          setMcpError("Endpoint URL must not contain credentials; use Headers for secrets.");
+          return;
+        }
       } catch {
         setMcpError("Endpoint URL must be a valid URL.");
         return;
@@ -548,11 +565,21 @@ export function ConnectorsView({
                         <span className="whitespace-nowrap rounded bg-[#262A32] px-2 py-0.5 text-[11px] font-medium text-[#ECEEF2]">
                           {authModeLabel(c.auth_mode)}
                         </span>
-                        {c.account_label && (
-                          <span className="truncate text-[12px] text-[#9AA2B1]" title={c.account_label}>
-                            {c.account_label}
-                          </span>
-                        )}
+                        {c.account_label &&
+                          !/^(https?:\/\/)/i.test(c.account_label.trim()) && (
+                            <span className="truncate text-[12px] text-[#9AA2B1]" title={c.account_label}>
+                              {c.account_label}
+                            </span>
+                          )}
+                        {(c as ConnectorStatus & { base_url?: string | null }).base_url?.trim() &&
+                          c.provider.kind === "open_ai_compatible" && (
+                            <span
+                              className="truncate font-mono text-[11.5px] text-[#9AA2B1]"
+                              title={(c as ConnectorStatus & { base_url?: string | null }).base_url ?? undefined}
+                            >
+                              {(c as ConnectorStatus & { base_url?: string | null }).base_url}
+                            </span>
+                          )}
                         {c.model && (
                           <span className="truncate font-mono text-[11.5px] text-[#ECEEF2]">
                             {c.model}

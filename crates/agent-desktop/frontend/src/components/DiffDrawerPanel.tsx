@@ -60,8 +60,19 @@ export function DiffDrawerPanel({
     setFiles([]);
     setConfirmRevertPath(null);
     setExpandedPath(null);
+    setError(null);
+    setHasLoaded(false);
     loadedForRef.current = null;
   }
+
+  const onCountChangeRef = useRef(onCountChange);
+  onCountChangeRef.current = onCountChange;
+  useEffect(() => {
+    return () => {
+      loadSeqRef.current++;
+      onCountChangeRef.current?.(0);
+    };
+  }, []);
 
   const loadDiffs = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -104,6 +115,14 @@ export function DiffDrawerPanel({
     const timer = setTimeout(() => void loadDiffs(), 250);
     return () => clearTimeout(timer);
   }, [loadDiffs, refreshSignal]);
+
+  useEffect(() => {
+    if (!hasLoaded) return;
+    loadSeqRef.current++;
+    setBusyPath(null);
+    setConfirmRevertPath(null);
+    setError(null);
+  }, [workspacePath, hasLoaded]);
 
   const handleAccept = async (file: WorkspaceDiffFile) => {
     if (busyPath) return;

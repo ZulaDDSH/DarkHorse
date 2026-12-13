@@ -117,15 +117,23 @@ impl CredentialStore {
 
     fn write_file(&self, file: &CredentialFile) -> Result<(), CoreError> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
         }
         let serialized = serde_json::to_string_pretty(file)?;
         let tmp_path = self.path.with_extension("json.tmp");
-        fs::write(&tmp_path, serialized)?;
-        restrict_file_permissions(&tmp_path)?;
-        fs::rename(&tmp_path, &self.path)?;
-        restrict_file_permissions(&self.path)?;
-        Ok(())
+        let write_result = (|| -> Result<(), CoreError> {
+            fs::write(&tmp_path, serialized)?;
+            restrict_file_permissions(&tmp_path);
+            fs::rename(&tmp_path, &self.path)?;
+            restrict_file_permissions(&self.path);
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_result
     }
 
     pub fn list(&self) -> Result<BTreeMap<String, StoredToken>, CoreError> {
@@ -316,12 +324,10 @@ impl CredentialStore {
         for candidate in Self::account_keys(&file, &key) {
             if let Some(entries) = file.accounts.remove(&candidate) {
                 for entry in entries {
-                    if merged.iter().any(|existing| existing.id == entry.id) {
-                        if let Some(existing) =
-                            merged.iter_mut().find(|existing| existing.id == entry.id)
-                        {
-                            *existing = entry;
-                        }
+                    if let Some(existing) =
+                        merged.iter_mut().find(|existing| existing.id == entry.id)
+                    {
+                        *existing = entry;
                     } else {
                         merged.push(entry);
                     }
@@ -362,7 +368,11 @@ impl CredentialStore {
             for candidate in Self::account_keys(&file, &key) {
                 if let Some(entries) = file.accounts.remove(&candidate) {
                     for entry in entries {
-                        if !merged.iter().any(|existing| existing.id == entry.id) {
+                        if merged
+                            .iter()
+                            .find(|existing| existing.id == entry.id)
+                            .is_none()
+                        {
                             merged.push(entry);
                         }
                     }
@@ -430,12 +440,10 @@ impl CredentialStore {
         for candidate in Self::account_keys(&file, &key) {
             if let Some(entries) = file.accounts.get(&candidate) {
                 for entry in entries {
-                    if accounts.iter().any(|existing| existing.id == entry.id) {
-                        if let Some(existing) =
-                            accounts.iter_mut().find(|existing| existing.id == entry.id)
-                        {
-                            existing.clone_from(entry);
-                        }
+                    if let Some(existing) =
+                        accounts.iter_mut().find(|existing| existing.id == entry.id)
+                    {
+                        existing.clone_from(entry);
                     } else {
                         accounts.push(entry.clone());
                     }
@@ -466,27 +474,24 @@ impl CredentialStore {
                 return Ok((accounts, Some("default".to_owned())));
             }
         }
-        if active.is_none() && accounts.len() == 1 {
-            if let Some(token) = Self::find_token(&file, &key) {
-                if accounts[0].token.access_token == token.access_token {
-                    active = Some(accounts[0].id.clone());
-                }
-            }
+        if active.is_none()
+            && accounts.len() == 1
+            && let Some(token) = Self::find_token(&file, &key)
+            && let [only] = accounts.as_slice()
+            && only.token.access_token == token.access_token
+        {
+            active = Some(only.id.clone());
         }
         Ok((accounts, active))
     }
 }
 
 #[cfg(unix)]
-fn restrict_file_permissions(path: &Path) -> Result<(), CoreError> {
+fn restrict_file_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
     let perms = fs::Permissions::from_mode(0o600);
-    fs::set_permissions(path, perms)?;
-    Ok(())
+    let _ = fs::set_permissions(path, perms);
 }
 
 #[cfg(not(unix))]
-#[allow(clippy::unnecessary_wraps)]
-fn restrict_file_permissions(_path: &Path) -> Result<(), CoreError> {
-    Ok(())
-}
+fn restrict_file_permissions(_path: &Path) {}

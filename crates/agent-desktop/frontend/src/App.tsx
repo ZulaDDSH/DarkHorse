@@ -1,22 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  Boxes,
-  Brain,
   Copy,
   FileDiff,
   Folder,
   FolderOpen,
-  Globe,
-  KeyRound,
-  MessageSquare,
   Minus,
-  Network,
   PanelLeftOpen,
   PanelRightOpen,
   RotateCcw,
-  Settings,
-  ShieldAlert,
   Square,
   WifiOff,
   X,
@@ -1119,67 +1111,6 @@ export function App() {
     },
     [refreshSnapshot, showToast],
   );
-
-  const navTabs: {
-    id: StudioViewId;
-    label: string;
-    icon: JSX.Element;
-    badge?: number;
-    alert?: boolean;
-  }[] = [
-    {
-      id: "chat",
-      label: "Chat",
-      icon: <MessageSquare className="h-3.5 w-3.5" />,
-      badge: snapshot.threads.length,
-    },
-    {
-      id: "swarm",
-      label: "Swarm Board",
-      icon: <Network className="h-3.5 w-3.5" />,
-      badge: snapshot.tasks.filter((t) => t.status === "running").length,
-    },
-    {
-      id: "diffs",
-      label: "Diffs",
-      icon: <FileDiff className="h-3.5 w-3.5" />,
-      badge: snapshot.diffs.length,
-    },
-    {
-      id: "approvals",
-      label: "Approvals",
-      icon: <ShieldAlert className="h-3.5 w-3.5" />,
-      badge: snapshot.pending_approvals.length,
-      alert: snapshot.pending_approvals.length > 0,
-    },
-    {
-      id: "connectors",
-      label: "Connectors & MCP",
-      icon: <KeyRound className="h-3.5 w-3.5" />,
-    },
-    {
-      id: "settings",
-      label: "Settings",
-      icon: <Settings className="h-3.5 w-3.5" />,
-    },
-    {
-      id: "memory",
-      label: "Memory",
-      icon: <Brain className="h-3.5 w-3.5" />,
-    },
-    {
-      id: "browser",
-      label: "Browser",
-      icon: <Globe className="h-3.5 w-3.5" />,
-      badge: browserTabs.length,
-    },
-    {
-      id: "plugins",
-      label: "Marketplace",
-      icon: <Boxes className="h-3.5 w-3.5" />,
-    },
-  ];
-  void navTabs;
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[var(--dh-bg)] text-[var(--dh-text)]">

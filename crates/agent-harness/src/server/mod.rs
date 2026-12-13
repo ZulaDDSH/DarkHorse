@@ -458,7 +458,7 @@ pub async fn dispatch_request_async(
     req: JsonRpcRequest,
 ) -> JsonRpcResponse {
     let id = req.id.clone();
-    let params_val = req.params.clone().unwrap_or(Value::Null);
+    let params_val = req.params.clone().unwrap_or_else(|| json!({}));
     match req.method.as_str() {
         names::PLUGIN_LIST_AVAILABLE => {
             match parse_params::<PluginListAvailableParams>(params_val) {
@@ -476,6 +476,27 @@ pub async fn dispatch_request_async(
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::CONNECTOR_CONFIGURE => match parse_params::<ConnectorConfigureParams>(params_val) {
+            Ok(params) => match runtime.configure_connector_async(&params).await {
+                Ok(status) => ok_response(id, &ConnectorConfigureResult { status }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::CONNECTOR_OAUTH_START => {
+            match parse_params::<ConnectorOAuthStartParams>(params_val) {
+                Ok(params) => match runtime.start_connector_oauth_async(params).await {
+                    Ok(result) => ok_response(id, &result),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
         _ => dispatch_request(runtime, req),
     }
 }

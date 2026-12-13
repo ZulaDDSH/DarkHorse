@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_control::{ControlConfig, MasterController};
 use agent_core::{
     AnthropicProvider, ContextCompactor, CredentialStore, HierarchyStore, JsonlSessionStore,
     LlmProvider, MockProvider, OpenAiProvider, StreamEvent, TokenUsage, ToolRegistry,
@@ -16,8 +17,9 @@ use agent_protocol::{
     ConnectorStatusParams, ConnectorStatusResult, HarnessEvent, HierarchySnapshotParams,
     HierarchySnapshotResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     McpAddResult, McpListParams, McpListResult, McpRemoveResult, McpToggleResult, RequestId,
-    RpcMessage, ThreadCreateResult, ThreadForkResult, ThreadId, ThreadListParams, ThreadListResult,
-    ThreadRewindResult, ThreadSetModelResult, TurnId,
+    RpcMessage, SessionId, TaskDag, TaskNode, TaskScope, ThreadCreateResult, ThreadForkResult,
+    ThreadId, ThreadListParams, ThreadListResult, ThreadRewindResult, ThreadSetModelResult, TurnId,
+    WorkerRole,
 };
 use agent_swarm::{AgentRole, AgentScope, SubAgentTask, SwarmBudget, SwarmCoordinator, SwarmPlan};
 use agent_tools::register_builtin_tools;
@@ -290,29 +292,85 @@ impl DesktopApp {
             .map_or_else(ThreadId::new_v4, |value| ThreadId::new(value.to_owned()));
         let turn_id = TurnId::new_v4();
 
-        let workspace_dir = parsed
+        let requested_session_id = parsed
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let resolved_session = match requested_session_id.as_deref() {
+            Some(raw) if !raw.is_empty() => {
+                let sid = SessionId::new(raw.to_owned());
+                let resolved = (|| -> Result<(PathBuf, agent_protocol::Session), String> {
+                    let hierarchy = runtime.hierarchy().ok_or_else(|| {
+                        "swarm/run with a session_id requires a configured hierarchy store"
+                            .to_owned()
+                    })?;
+                    let session = hierarchy
+                        .find_session(&sid)
+                        .map_err(|err| err.to_string())?;
+                    let project = hierarchy
+                        .project_of(&session)
+                        .map_err(|err| err.to_string())?;
+                    let workspace = PathBuf::from(&project.workspace_root);
+                    if workspace.as_os_str().is_empty() {
+                        return Err(format!(
+                            "session `{sid}` resolved to an empty project workspace"
+                        ));
+                    }
+                    Ok((workspace, session))
+                })();
+                match resolved {
+                    Ok(pair) => Some(pair),
+                    Err(message) => {
+                        return JsonRpcResponse::err(
+                            Some(request_id),
+                            JsonRpcError::invalid_params(message),
+                        );
+                    }
+                }
+            }
+            _ => None,
+        };
+        let explicit_workspace = parsed
             .workspace
             .as_deref()
             .filter(|value| !value.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| self.config.workspace.clone())
-            .unwrap_or_else(|| runtime.config().workspace_dir.clone());
+            .map(PathBuf::from);
+        let workspace_dir = match &resolved_session {
+            Some((workspace, _)) => workspace.clone(),
+            None => explicit_workspace
+                .clone()
+                .or_else(|| self.config.workspace.clone())
+                .unwrap_or_else(|| runtime.config().workspace_dir.clone()),
+        };
+        let conflict = match (&resolved_session, &explicit_workspace) {
+            (Some((resolved, _)), Some(explicit)) => resolved != explicit,
+            _ => false,
+        };
+        if conflict {
+            return JsonRpcResponse::err(
+                Some(request_id),
+                JsonRpcError::invalid_params(
+                    "swarm/run workspace does not match the workspace of the requested session_id"
+                        .to_owned(),
+                ),
+            );
+        }
 
         let explorers = parsed
             .max_explorers
             .or(parsed.max_agents)
             .unwrap_or(1)
             .clamp(1, 8);
-        let mut explorer_tasks = Vec::new();
-        for _ in 0..explorers {
-            explorer_tasks.push(SubAgentTask::new(
-                AgentRole::Explorer,
-                format!("Explore codebase for goal: {goal}"),
-                AgentScope::ReadOnlySlice {
-                    allowed_paths: vec![workspace_dir.clone()],
-                },
-            ));
-        }
+        let session_id = match &resolved_session {
+            Some((_, session)) => session.id.as_str().to_owned(),
+            None => parsed
+                .session_id
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| thread_id.as_str().to_owned()),
+        };
 
         let coordinator = SwarmCoordinator::new(
             Arc::clone(runtime.provider()),
@@ -323,25 +381,71 @@ impl DesktopApp {
             runtime.config().default_model.clone(),
         );
 
-        let session_id = parsed
-            .session_id
-            .clone()
-            .unwrap_or_else(|| thread_id.as_str().to_owned());
+        let (ctrl_session, ctrl_dag) = match &resolved_session {
+            Some((_, session)) => {
+                let workspace_str = workspace_dir.to_string_lossy().into_owned();
+                let scout_id = agent_protocol::TaskNodeId::new("scout");
+                let coder_id = agent_protocol::TaskNodeId::new("implement");
+                let verifier_id = agent_protocol::TaskNodeId::new("verify");
+                let mut scout = TaskNode::new(
+                    "scout",
+                    format!("Survey the workspace for: {goal}"),
+                    WorkerRole::Scout,
+                )
+                .with_scope(TaskScope::ReadOnly {
+                    allowed_paths: vec![workspace_str.clone()],
+                })
+                .with_token_budget(16_000);
+                scout.id = scout_id.clone();
+                let mut coder = TaskNode::new(
+                    "implement",
+                    format!("Implement the requested change: {goal}"),
+                    WorkerRole::Coder,
+                )
+                .with_scope(TaskScope::Workspace {
+                    root: workspace_str.clone(),
+                })
+                .with_token_budget(48_000)
+                .depends_on([scout_id]);
+                coder.id = coder_id.clone();
+                let mut verifier = TaskNode::new(
+                    "verify",
+                    format!("Verify the implemented change: {goal}"),
+                    WorkerRole::Verifier,
+                )
+                .with_scope(TaskScope::ReadOnly {
+                    allowed_paths: vec![workspace_str],
+                })
+                .with_token_budget(16_000)
+                .depends_on([coder_id]);
+                verifier.id = verifier_id;
+                (
+                    Some(session.clone()),
+                    Some(TaskDag::new(vec![scout, coder, verifier])),
+                )
+            }
+            None => (None, None),
+        };
+
         let plan = SwarmPlan {
             objective: goal.clone(),
-            explorers: explorer_tasks,
-            implementer: Some(SubAgentTask::new(
-                AgentRole::Implementer,
-                format!("Implement goal: {goal}"),
-                AgentScope::WorkspaceScoped {
-                    root: workspace_dir.clone(),
-                },
-            )),
+            explorers: (0..explorers)
+                .map(|_| {
+                    SubAgentTask::new(
+                        AgentRole::Explorer,
+                        format!("Explore codebase for goal: {goal}"),
+                        AgentScope::ReadOnlySlice {
+                            allowed_paths: vec![workspace_dir.clone()],
+                        },
+                    )
+                })
+                .collect(),
+            implementer: None,
             verifier: Some(SubAgentTask::new(
                 AgentRole::Verifier,
                 format!("Verify goal: {goal}"),
-                AgentScope::WorkspaceScoped {
-                    root: workspace_dir,
+                AgentScope::ReadOnlySlice {
+                    allowed_paths: vec![workspace_dir.clone()],
                 },
             )),
             budget: SwarmBudget {
@@ -358,9 +462,57 @@ impl DesktopApp {
         let progress_thread = thread_id.clone();
         let progress_turn = turn_id.clone();
         let progress_session = session_id.clone();
+        let hierarchy_store = runtime_for_task
+            .hierarchy()
+            .map(|service| service.store().clone());
+        let ctrl_workspace = workspace_dir.clone();
         tokio::spawn(async move {
             let mut events = runtime_for_task.subscribe();
             let mut spawned = tokio::spawn(async move {
+                if let Some((session, dag)) = ctrl_session.zip(ctrl_dag)
+                    && let Some(store) = hierarchy_store.clone()
+                {
+                    let model = runtime_for_task.config().default_model.clone();
+                    let ctrl = MasterController::new(
+                        store,
+                        coordinator.clone(),
+                        runtime_for_task.event_sender().clone(),
+                        ctrl_workspace.clone(),
+                        ControlConfig::new(model, &ctrl_workspace)
+                            .with_worktrees()
+                            .without_gate(),
+                    );
+                    match ctrl.run(session, None, Some(dag)).await {
+                        Ok(outcome) => {
+                            app_for_run.broadcast_notification(
+                                SWARM_PROGRESS_METHOD,
+                                json!({
+                                    "thread_id": progress_thread,
+                                    "session_id": progress_session,
+                                    "turn_id": progress_turn,
+                                    "status": if outcome.succeeded() { "completed" } else { "failed" },
+                                    "message": format!("swarm finished: total_tokens={}", outcome.tokens_used),
+                                    "succeeded": outcome.succeeded(),
+                                    "total_tokens": outcome.tokens_used,
+                                }),
+                            );
+                        }
+                        Err(err) => {
+                            app_for_run.broadcast_notification(
+                                SWARM_PROGRESS_METHOD,
+                                json!({
+                                    "thread_id": progress_thread,
+                                    "session_id": progress_session,
+                                    "turn_id": progress_turn,
+                                    "status": "failed",
+                                    "message": err.to_string(),
+                                }),
+                            );
+                            warn!(error = %err, "in-process swarm run failed");
+                        }
+                    }
+                    return;
+                }
                 match coordinator.run_plan(&run_thread, &run_turn, plan).await {
                     Ok(report) => {
                         app_for_run.broadcast_notification(

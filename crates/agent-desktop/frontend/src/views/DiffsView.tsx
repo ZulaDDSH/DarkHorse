@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, FileCode2, GitBranch, RefreshCw, ShieldCheck, Undo2 } from "lucide-react";
 import { gitAcceptFile, gitRevertFile, gitWorkspaceDiffs } from "../lib/tauri";
 import type { DiffEntry, SessionView, WorkspaceDiffFile } from "../lib/types";
@@ -112,20 +112,37 @@ export function DiffsView({ diffs, planMarkdown, activeSession, workspacePath, o
     [onNotify],
   );
 
+  const loadSeqRef = useRef(0);
+  const loadedWorkspaceRef = useRef<string | null>(null);
+  const workspaceRef = useRef(effectiveWorkspace);
+  workspaceRef.current = effectiveWorkspace;
+  useEffect(() => {
+    if (effectiveWorkspace === loadedWorkspaceRef.current) return;
+    loadSeqRef.current++;
+    setBusyPath(null);
+    setConfirmRevertPath(null);
+    setLiveError(null);
+  }, [effectiveWorkspace]);
   const loadLiveDiffs = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const requestedWorkspace = effectiveWorkspace;
     setLoadingLive(true);
     try {
-      const next = await gitWorkspaceDiffs(effectiveWorkspace);
+      const next = await gitWorkspaceDiffs(requestedWorkspace);
+      if (seq !== loadSeqRef.current || workspaceRef.current !== requestedWorkspace) return;
+      loadedWorkspaceRef.current = requestedWorkspace;
       setLiveFiles(next);
       setLiveError(null);
       setSelectedLivePath((prev) =>
         prev && next.some((f) => f.path === prev) ? prev : null,
       );
     } catch (err) {
+      if (seq !== loadSeqRef.current || workspaceRef.current !== requestedWorkspace) return;
+      if (loadedWorkspaceRef.current !== requestedWorkspace) setLiveFiles([]);
       setLiveError(err instanceof Error ? err.message : String(err));
       setConfirmRevertPath(null);
     } finally {
-      setLoadingLive(false);
+      if (seq === loadSeqRef.current) setLoadingLive(false);
     }
   }, [effectiveWorkspace]);
 

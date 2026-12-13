@@ -51,6 +51,16 @@ export function SwarmBoardView({
   const [agentFilter, setAgentFilter] = useState("");
   const [boardQuery, setBoardQuery] = useState("");
   const [selectedGraphId, setSelectedGraphId] = useState("coordinator");
+  const tabIds: SwarmSubTab[] = ["overview", "board", "members", "graph"];
+  const selectTab = (next: SwarmSubTab, focusEvent?: React.KeyboardEvent) => {
+    const index = tabIds.indexOf(next);
+    const target = focusEvent
+      ? tabIds[(index + (focusEvent.key === "ArrowRight" ? 1 : tabIds.length - 1)) % tabIds.length]
+      : next;
+    setSubTab(target);
+    if (focusEvent) document.getElementById(`swarm-tab-${target}`)?.focus();
+  };
+
   const [dispatchState, setDispatchState] = useState<"idle" | "running" | "error">("idle");
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const sessionThreads = activeSession?.threads ?? [];
@@ -109,10 +119,18 @@ export function SwarmBoardView({
           ).map(([id, label]) => (
             <button
               key={id}
+              id={`swarm-tab-${id}`}
               type="button"
               role="tab"
               aria-selected={subTab === id}
-              onClick={() => setSubTab(id)}
+              tabIndex={subTab === id ? 0 : -1}
+              onClick={() => selectTab(id)}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  selectTab(id, e);
+                }
+              }}
               className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition ${
                 subTab === id
                   ? "border border-[#2D313A] bg-[#262A32] text-[#ECEEF2]"
@@ -128,7 +146,7 @@ export function SwarmBoardView({
         </span>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-6 py-5">
+      <div role="tabpanel" aria-labelledby={`swarm-tab-${subTab}`} className="flex-1 overflow-y-auto px-6 py-5">
         <div className="w-full space-y-4">
           {subTab === "overview" && (
             <>

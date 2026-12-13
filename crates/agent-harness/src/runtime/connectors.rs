@@ -24,20 +24,72 @@ fn cli_command_sync(bin: &str, args: &[&str]) -> std::process::Command {
     }
 }
 
+const CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn cli_command_async(bin: &str, args: &[&str]) -> tokio::process::Command {
     #[cfg(windows)]
     {
         let mut cmd = tokio::process::Command::new("cmd");
         cmd.arg("/C").arg(bin).args(args);
         cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.kill_on_drop(true);
         cmd
     }
     #[cfg(not(windows))]
     {
         let mut cmd = tokio::process::Command::new(bin);
         cmd.args(args);
+        cmd.kill_on_drop(true);
         cmd
     }
+}
+
+fn run_blocking<Fut, T>(fut: Fut) -> Result<T, HarnessError>
+where
+    Fut: std::future::Future<Output = Result<T, HarnessError>> + Send,
+    T: Send,
+{
+    let current_handle = tokio::runtime::Handle::try_current().ok();
+    if let Some(handle) = current_handle.as_ref()
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        return tokio::task::block_in_place(|| handle.block_on(fut));
+    }
+    std::thread::scope(|scope| {
+        let joined = scope.spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    HarnessError::InvalidState(format!("failed to start async runtime: {err}"))
+                })?;
+            runtime.block_on(fut)
+        });
+        match joined.join() {
+            Ok(result) => result,
+            Err(_) => Err(HarnessError::InvalidState(
+                "async connector operation failed".to_owned(),
+            )),
+        }
+    })
+}
+
+async fn cli_command_timed_output(
+    bin: &str,
+    args: &[&str],
+    missing_message: &str,
+) -> Result<std::process::Output, HarnessError> {
+    let mut cmd = cli_command_async(bin, args);
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = tokio::time::timeout(CLI_PROBE_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| {
+            HarnessError::InvalidState(format!("CLI binary `{bin}` timed out after 5 seconds"))
+        })?
+        .map_err(|err| HarnessError::InvalidState(format!("{missing_message}: {err}")))?;
+    Ok(output)
 }
 
 use agent_core::{CredentialStore, OAuthConfig, OAuthFlow, StoredToken};
@@ -82,14 +134,22 @@ impl HarnessRuntime {
         let Some(path) = self.mcp_config_path() else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent)?;
         }
         let serialized = serde_json::to_string_pretty(servers)?;
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serialized)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        let persist_result = (|| -> Result<(), HarnessError> {
+            fs::write(&tmp, serialized)?;
+            fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if persist_result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        persist_result
     }
 
     fn status_from_store(
@@ -131,6 +191,14 @@ impl HarnessRuntime {
     }
 
     pub fn configure_connector(
+        &self,
+        params: &ConnectorConfigureParams,
+    ) -> Result<ConnectorStatus, HarnessError> {
+        run_blocking(self.configure_connector_async(params))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub async fn configure_connector_async(
         &self,
         params: &ConnectorConfigureParams,
     ) -> Result<ConnectorStatus, HarnessError> {
@@ -200,7 +268,7 @@ impl HarnessRuntime {
                             "cli_binary is required when auth_mode is cli".to_owned(),
                         )
                     })?;
-                let verified = verify_cli_connector(bin)?;
+                let verified = verify_cli_connector_async(bin).await?;
                 (
                     bin.to_owned(),
                     "Cli".to_owned(),
@@ -313,8 +381,15 @@ impl HarnessRuntime {
         Ok(status)
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn start_connector_oauth(
+        &self,
+        params: ConnectorOAuthStartParams,
+    ) -> Result<ConnectorOAuthStartResult, HarnessError> {
+        run_blocking(self.start_connector_oauth_async(params))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub async fn start_connector_oauth_async(
         &self,
         params: ConnectorOAuthStartParams,
     ) -> Result<ConnectorOAuthStartResult, HarnessError> {
@@ -331,12 +406,12 @@ impl HarnessRuntime {
             if matches!(params.provider, ProviderKind::Anthropic)
                 || matches!(&params.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("claude") || n.eq_ignore_ascii_case("anthropic"))
             {
-                return self.start_claude_browser_auth(&params.provider);
+                return self.start_claude_browser_auth_async(&params.provider).await;
             }
             if matches!(&params.provider, ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case("github") || n.trim().eq_ignore_ascii_case("github-mcp"))
             {
                 let normalized = ProviderKind::Custom("github".to_owned());
-                return self.start_github_browser_auth(&normalized);
+                return self.start_github_browser_auth_async(&normalized).await;
             }
             if matches!(params.provider, ProviderKind::OpenAiCompatible) {
                 return Err(HarnessError::InvalidState(
@@ -420,30 +495,40 @@ impl HarnessRuntime {
         let provider = params.provider;
         let expected_state = state.clone();
 
-        if let Ok(listener) = TcpListener::from_std(std_listener) {
-            tokio::spawn(async move {
-                match await_loopback_code(listener, port, &expected_state, Duration::from_secs(300))
+        match TcpListener::from_std(std_listener) {
+            Ok(listener) => {
+                tokio::spawn(async move {
+                    match await_loopback_code(
+                        listener,
+                        port,
+                        &expected_state,
+                        Duration::from_secs(300),
+                    )
                     .await
-                {
-                    Ok(code) => match flow.exchange_code(&code, &pkce.verifier).await {
-                        Ok(token) => {
-                            let label = token.account_label.clone();
-                            if let Err(err) = store.add_or_update_account(
-                                &provider,
-                                None,
-                                label.as_deref(),
-                                token,
-                            ) {
-                                warn!(error = %err, "failed to persist OAuth token");
-                            } else {
-                                info!(?provider, "OAuth token stored via loopback callback");
+                    {
+                        Ok(code) => match flow.exchange_code(&code, &pkce.verifier).await {
+                            Ok(token) => {
+                                let label = token.account_label.clone();
+                                if let Err(err) = store.add_or_update_account(
+                                    &provider,
+                                    None,
+                                    label.as_deref(),
+                                    token,
+                                ) {
+                                    warn!(error = %err, "failed to persist OAuth token");
+                                } else {
+                                    info!(?provider, "OAuth token stored via loopback callback");
+                                }
                             }
-                        }
-                        Err(err) => warn!(error = %err, "OAuth token exchange failed"),
-                    },
-                    Err(err) => warn!(error = %err, "OAuth loopback callback failed"),
-                }
-            });
+                            Err(err) => warn!(error = %err, "OAuth token exchange failed"),
+                        },
+                        Err(err) => warn!(error = %err, "OAuth loopback callback failed"),
+                    }
+                });
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to convert loopback listener for OAuth callback");
+            }
         }
 
         Ok(ConnectorOAuthStartResult {
@@ -512,13 +597,13 @@ struct OAuthDefaults {
 }
 
 impl HarnessRuntime {
-    fn start_claude_browser_auth(
+    async fn start_claude_browser_auth_async(
         &self,
         provider: &ProviderKind,
     ) -> Result<ConnectorOAuthStartResult, HarnessError> {
         let store = self.credential_store()?;
         let already_connected = store.get(provider)?.is_some_and(|t| !t.is_expired());
-        if !already_connected && let Ok(label) = probe_claude_cli_account() {
+        if !already_connected && let Ok(label) = probe_claude_cli_account_async().await {
             store.add_or_update_account(
                 provider,
                 None,
@@ -544,7 +629,7 @@ impl HarnessRuntime {
                 .status()
                 .await;
             if matches!(status, Ok(s) if s.success())
-                && let Ok(label) = probe_claude_cli_account()
+                && let Ok(label) = probe_claude_cli_account_async().await
             {
                 let _ = store.add_or_update_account(
                     &provider_owned,
@@ -568,13 +653,13 @@ impl HarnessRuntime {
         })
     }
 
-    fn start_github_browser_auth(
+    async fn start_github_browser_auth_async(
         &self,
         provider: &ProviderKind,
     ) -> Result<ConnectorOAuthStartResult, HarnessError> {
         let store = self.credential_store()?;
         let already_connected = store.get(provider)?.is_some_and(|t| !t.is_expired());
-        if !already_connected && let Ok(label) = probe_gh_cli_account() {
+        if !already_connected && let Ok(label) = probe_gh_cli_account_async().await {
             store.add_or_update_account(
                 provider,
                 None,
@@ -617,7 +702,7 @@ impl HarnessRuntime {
                 .status()
                 .await;
             if matches!(status, Ok(s) if s.success())
-                && let Ok(label) = probe_gh_cli_account()
+                && let Ok(label) = probe_gh_cli_account_async().await
             {
                 let _ = store.add_or_update_account(
                     &provider_owned,
@@ -670,23 +755,24 @@ fn run_cli_logout(provider: &ProviderKind) {
     }
 }
 
-fn verify_cli_connector(bin: &str) -> Result<String, HarnessError> {
+async fn verify_cli_connector_async(bin: &str) -> Result<String, HarnessError> {
     let lower = bin.trim().to_ascii_lowercase();
     if lower == "claude"
         || lower.ends_with("\\claude.exe")
         || lower.ends_with("\\claude.cmd")
         || lower.ends_with("/claude")
     {
-        return probe_claude_cli_account();
+        return probe_claude_cli_account_async().await;
     }
     if lower == "gh" || lower.ends_with("\\gh.exe") || lower.ends_with("/gh") {
-        return probe_gh_cli_account();
+        return probe_gh_cli_account_async().await;
     }
-    let output = cli_command_sync(bin, &["--version"])
-        .output()
-        .map_err(|err| {
-            HarnessError::InvalidState(format!("CLI binary `{bin}` could not be executed: {err}"))
-        })?;
+    let output = cli_command_timed_output(
+        bin,
+        &["--version"],
+        &format!("CLI binary `{bin}` could not be executed"),
+    )
+    .await?;
     if !output.status.success() {
         return Err(HarnessError::InvalidState(format!(
             "CLI binary `{bin}` exited with status {}",
@@ -706,14 +792,13 @@ fn verify_cli_connector(bin: &str) -> Result<String, HarnessError> {
     })
 }
 
-fn probe_claude_cli_account() -> Result<String, HarnessError> {
-    let output = cli_command_sync("claude", &["auth", "status"])
-        .output()
-        .map_err(|err| {
-            HarnessError::InvalidState(format!(
-                "Claude CLI (`claude`) not found or failed to run: {err}"
-            ))
-        })?;
+async fn probe_claude_cli_account_async() -> Result<String, HarnessError> {
+    let output = cli_command_timed_output(
+        "claude",
+        &["auth", "status"],
+        "Claude CLI (`claude`) not found or failed to run",
+    )
+    .await?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let parsed: serde_json::Value = serde_json::from_str(&stdout).map_err(|_| {
         HarnessError::InvalidState(
@@ -747,14 +832,13 @@ fn probe_claude_cli_account() -> Result<String, HarnessError> {
     })
 }
 
-fn probe_gh_cli_account() -> Result<String, HarnessError> {
-    let output = cli_command_sync("gh", &["auth", "status", "--hostname", "github.com"])
-        .output()
-        .map_err(|err| {
-            HarnessError::InvalidState(format!(
-                "GitHub CLI (`gh`) not found or failed to run: {err}"
-            ))
-        })?;
+async fn probe_gh_cli_account_async() -> Result<String, HarnessError> {
+    let output = cli_command_timed_output(
+        "gh",
+        &["auth", "status", "--hostname", "github.com"],
+        "GitHub CLI (`gh`) not found or failed to run",
+    )
+    .await?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
