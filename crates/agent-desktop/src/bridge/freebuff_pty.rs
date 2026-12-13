@@ -10,12 +10,13 @@ const PTY_COLS: u16 = 120;
 const PTY_ROWS: u16 = 40;
 const MAX_SCROLLBACK_LINES: usize = 400;
 const PTY_READ_BUF_BYTES: usize = 4096;
-const STARTUP_MAX_WAIT: Duration = Duration::from_secs(6);
-const STARTUP_QUIET_SETTLE: Duration = Duration::from_millis(700);
+const STARTUP_MAX_WAIT: Duration = Duration::from_secs(20);
+const STARTUP_QUIET_SETTLE: Duration = Duration::from_millis(500);
 const RESPONSE_IDLE_SETTLE: Duration = Duration::from_millis(2_500);
 const RESPONSE_DONE_SETTLE: Duration = Duration::from_millis(600);
 const RESPONSE_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 const RESPONSE_BUSY_STALL_TIMEOUT: Duration = Duration::from_secs(90);
+const MAX_PTY_PROMPT_CHARS: usize = 6_000;
 
 pub(super) fn is_freebuff_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
@@ -23,14 +24,33 @@ pub(super) fn is_freebuff_model(model: &str) -> bool {
         || lower.contains("flint")
         || lower.contains("codebuff")
         || lower.starts_with("fbc/")
+        || lower.contains("deepseek-v4")
+        || lower.contains("deepseek v4")
 }
 
 fn sanitize_pty_prompt(prompt: &str) -> String {
-    prompt
+    let collapsed = prompt
         .replace(['\r', '\n', '\t'], " ")
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    if collapsed.chars().count() <= MAX_PTY_PROMPT_CHARS {
+        collapsed
+    } else {
+        collapsed.chars().take(MAX_PTY_PROMPT_CHARS).collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AnsiParseState {
+    Ground,
+    Esc,
+    Csi(String),
+    Osc,
+    OscEsc,
+    Str,
+    StrEsc,
+    Charset,
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +61,10 @@ struct VtScreen {
     scrollback: Vec<String>,
     row: usize,
     col: usize,
+    saved_row: usize,
+    saved_col: usize,
+    parse_state: AnsiParseState,
+    utf8_pending: Vec<u8>,
 }
 
 impl VtScreen {
@@ -52,6 +76,46 @@ impl VtScreen {
             scrollback: Vec::new(),
             row: 0,
             col: 0,
+            saved_row: 0,
+            saved_col: 0,
+            parse_state: AnsiParseState::Ground,
+            utf8_pending: Vec::new(),
+        }
+    }
+
+    fn feed_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut combined = Vec::with_capacity(self.utf8_pending.len() + bytes.len());
+        combined.extend_from_slice(&self.utf8_pending);
+        combined.extend_from_slice(bytes);
+        self.utf8_pending.clear();
+
+        let mut offset = 0usize;
+        while offset < combined.len() {
+            match std::str::from_utf8(&combined[offset..]) {
+                Ok(valid) => {
+                    self.feed(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0
+                        && let Ok(valid) =
+                            std::str::from_utf8(&combined[offset..offset + valid_up_to])
+                    {
+                        self.feed(valid);
+                    }
+                    offset += valid_up_to;
+                    if let Some(error_len) = err.error_len() {
+                        offset += error_len;
+                    } else {
+                        self.utf8_pending.extend_from_slice(&combined[offset..]);
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -134,6 +198,7 @@ impl VtScreen {
         self.col += 1;
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_csi(&mut self, params: &str, final_byte: char) {
         let clean = params.trim_start_matches(['?', '>', '!']);
         let nums: Vec<usize> = if clean.is_empty() {
@@ -166,11 +231,81 @@ impl VtScreen {
             'D' => {
                 self.col = self.col.saturating_sub(p0.max(1));
             }
+            'E' => {
+                self.row = (self.row + p0.max(1)).min(self.rows.saturating_sub(1));
+                self.col = 0;
+            }
+            'F' => {
+                self.row = self.row.saturating_sub(p0.max(1));
+                self.col = 0;
+            }
             'G' => {
                 self.col = p0.saturating_sub(1).min(self.cols.saturating_sub(1));
             }
             'd' => {
                 self.row = p0.saturating_sub(1).min(self.rows.saturating_sub(1));
+            }
+            'S' => {
+                for _ in 0..p0.max(1) {
+                    self.scroll_up();
+                }
+            }
+            'T' => {
+                let count = p0.max(1).min(self.rows);
+                for _ in 0..count {
+                    if !self.cells.is_empty() {
+                        self.cells.pop();
+                        self.cells.insert(0, vec![' '; self.cols]);
+                    }
+                }
+            }
+            'L' => {
+                let count = p0.max(1).min(self.rows.saturating_sub(self.row));
+                for _ in 0..count {
+                    if self.row < self.cells.len() {
+                        self.cells.pop();
+                        self.cells.insert(self.row, vec![' '; self.cols]);
+                    }
+                }
+            }
+            'M' => {
+                let count = p0.max(1).min(self.rows.saturating_sub(self.row));
+                for _ in 0..count {
+                    if self.row < self.cells.len() {
+                        self.cells.remove(self.row);
+                        self.cells.push(vec![' '; self.cols]);
+                    }
+                }
+            }
+            '@' => {
+                let count = p0.max(1).min(self.cols.saturating_sub(self.col));
+                if let Some(line) = self.cells.get_mut(self.row) {
+                    for _ in 0..count {
+                        if self.col < line.len() {
+                            line.pop();
+                            line.insert(self.col, ' ');
+                        }
+                    }
+                }
+            }
+            'P' => {
+                let count = p0.max(1).min(self.cols.saturating_sub(self.col));
+                if let Some(line) = self.cells.get_mut(self.row) {
+                    for _ in 0..count {
+                        if self.col < line.len() {
+                            line.remove(self.col);
+                            line.push(' ');
+                        }
+                    }
+                }
+            }
+            's' => {
+                self.saved_row = self.row;
+                self.saved_col = self.col;
+            }
+            'u' => {
+                self.row = self.saved_row.min(self.rows.saturating_sub(1));
+                self.col = self.saved_col.min(self.cols.saturating_sub(1));
             }
             'J' => match p0 {
                 2 | 3 => self.clear_all(),
@@ -212,65 +347,87 @@ impl VtScreen {
 
     #[allow(clippy::too_many_lines)]
     fn feed(&mut self, text: &str) {
-        let chars: Vec<char> = text.chars().collect();
-        let len = chars.len();
-        let mut i = 0usize;
-
-        while i < len {
-            if chars[i] == '\x1b' {
-                i += 1;
-                if i >= len {
-                    break;
+        for ch in text.chars() {
+            let state = std::mem::replace(&mut self.parse_state, AnsiParseState::Ground);
+            match state {
+                AnsiParseState::Ground => {
+                    if ch == '\x1b' {
+                        self.parse_state = AnsiParseState::Esc;
+                    } else {
+                        self.put_char(ch);
+                    }
                 }
-                match chars[i] {
+                AnsiParseState::Esc => match ch {
                     '[' => {
-                        i += 1;
-                        let mut params = String::new();
-                        while i < len {
-                            let c = chars[i];
-                            i += 1;
-                            if ('@'..='~').contains(&c) {
-                                self.apply_csi(&params, c);
-                                break;
-                            }
-                            params.push(c);
-                        }
+                        self.parse_state = AnsiParseState::Csi(String::new());
                     }
                     ']' => {
-                        i += 1;
-                        while i < len {
-                            if chars[i] == '\x07' {
-                                i += 1;
-                                break;
-                            }
-                            if chars[i] == '\x1b' && i + 1 < len && chars[i + 1] == '\\' {
-                                i += 2;
-                                break;
-                            }
-                            i += 1;
-                        }
+                        self.parse_state = AnsiParseState::Osc;
                     }
                     'P' | 'X' | '^' | '_' => {
-                        i += 1;
-                        while i < len {
-                            if chars[i] == '\x1b' && i + 1 < len && chars[i + 1] == '\\' {
-                                i += 2;
-                                break;
-                            }
-                            i += 1;
-                        }
+                        self.parse_state = AnsiParseState::Str;
                     }
                     '(' | ')' | '*' | '+' => {
-                        i = (i + 2).min(len);
+                        self.parse_state = AnsiParseState::Charset;
                     }
-                    _ => {
-                        i += 1;
+                    '7' => {
+                        self.saved_row = self.row;
+                        self.saved_col = self.col;
+                    }
+                    '8' => {
+                        self.row = self.saved_row.min(self.rows.saturating_sub(1));
+                        self.col = self.saved_col.min(self.cols.saturating_sub(1));
+                    }
+                    'M' => {
+                        if self.row > 0 {
+                            self.row -= 1;
+                        } else if !self.cells.is_empty() {
+                            self.cells.pop();
+                            self.cells.insert(0, vec![' '; self.cols]);
+                        }
+                    }
+                    _ => {}
+                },
+                AnsiParseState::Csi(mut params) => {
+                    if ('@'..='~').contains(&ch) {
+                        self.apply_csi(&params, ch);
+                    } else if params.len() < 64 {
+                        params.push(ch);
+                        self.parse_state = AnsiParseState::Csi(params);
                     }
                 }
-                continue;
+                AnsiParseState::Osc => {
+                    if ch == '\x07' {
+                        self.parse_state = AnsiParseState::Ground;
+                    } else if ch == '\x1b' {
+                        self.parse_state = AnsiParseState::OscEsc;
+                    } else {
+                        self.parse_state = AnsiParseState::Osc;
+                    }
+                }
+                AnsiParseState::OscEsc => {
+                    if ch == '\\' {
+                        self.parse_state = AnsiParseState::Ground;
+                    } else {
+                        self.parse_state = AnsiParseState::Osc;
+                    }
+                }
+                AnsiParseState::Str => {
+                    if ch == '\x1b' {
+                        self.parse_state = AnsiParseState::StrEsc;
+                    } else {
+                        self.parse_state = AnsiParseState::Str;
+                    }
+                }
+                AnsiParseState::StrEsc => {
+                    if ch == '\\' {
+                        self.parse_state = AnsiParseState::Ground;
+                    } else {
+                        self.parse_state = AnsiParseState::Str;
+                    }
+                }
+                AnsiParseState::Charset => {}
             }
-            self.put_char(chars[i]);
-            i += 1;
         }
     }
 
@@ -522,55 +679,85 @@ fn compute_novel_lines(
         return None;
     }
 
-    let novel: Vec<String> = if emitted_lines.is_empty() {
-        current_lines
-    } else if current_lines.len() >= emitted_lines.len()
+    if emitted_lines.is_empty() {
+        let has_non_blank = current_lines.iter().any(|l| !l.trim().is_empty());
+        if !has_non_blank {
+            return None;
+        }
+        emitted_lines.extend(current_lines.iter().cloned());
+        return Some(current_lines.join("\n"));
+    }
+
+    if current_lines.len() >= emitted_lines.len()
         && current_lines[..emitted_lines.len()] == emitted_lines[..]
     {
-        current_lines[emitted_lines.len()..].to_vec()
-    } else {
-        let mut anchor_pos: Option<usize> = None;
-        for prev_line in emitted_lines.iter().rev() {
-            if prev_line.trim().is_empty() {
-                continue;
-            }
-            if let Some(pos) = current_lines.iter().rposition(|cur| cur == prev_line) {
-                anchor_pos = Some(pos + 1);
-                break;
-            }
+        let novel = &current_lines[emitted_lines.len()..];
+        if !novel.iter().any(|l| !l.trim().is_empty()) {
+            return None;
         }
-        let start = anchor_pos.unwrap_or(0);
-        let recent_start = emitted_lines.len().saturating_sub(40);
-        let recent_slice = &emitted_lines[recent_start..];
-        current_lines[start..]
+        emitted_lines.extend(novel.iter().cloned());
+        return Some(format!("\n{}", novel.join("\n")));
+    }
+
+    if let Some(prev_last) = emitted_lines.last().cloned()
+        && !prev_last.trim().is_empty()
+        && let Some(pos) = current_lines
             .iter()
-            .filter(|line| {
-                let t = line.trim();
-                if t.is_empty() {
-                    return true;
-                }
-                !recent_slice.iter().any(|prev| {
-                    let pt = prev.trim();
-                    pt == t || (is_transient_tool_line(pt) && pt.starts_with(t))
-                })
+            .rposition(|cur| cur.len() > prev_last.len() && cur.starts_with(&prev_last))
+    {
+        let suffix = current_lines[pos][prev_last.len()..].to_owned();
+        if let Some(last_slot) = emitted_lines.last_mut() {
+            last_slot.clone_from(&current_lines[pos]);
+        }
+        let trailing = &current_lines[pos + 1..];
+        let mut out = suffix;
+        if trailing.iter().any(|l| !l.trim().is_empty()) {
+            emitted_lines.extend(trailing.iter().cloned());
+            out.push('\n');
+            out.push_str(&trailing.join("\n"));
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+
+    let mut anchor_pos: Option<usize> = None;
+    for prev_line in emitted_lines.iter().rev() {
+        if prev_line.trim().is_empty() {
+            continue;
+        }
+        if let Some(pos) = current_lines.iter().rposition(|cur| cur == prev_line) {
+            anchor_pos = Some(pos + 1);
+            break;
+        }
+    }
+    let start = anchor_pos.unwrap_or(0);
+    let recent_start = emitted_lines.len().saturating_sub(40);
+    let recent_slice = &emitted_lines[recent_start..];
+    let novel: Vec<String> = current_lines[start..]
+        .iter()
+        .filter(|line| {
+            let t = line.trim();
+            if t.is_empty() {
+                return true;
+            }
+            !recent_slice.iter().any(|prev| {
+                let pt = prev.trim();
+                pt == t
+                    || (is_transient_tool_line(pt) && pt.starts_with(t))
+                    || (pt.len() > t.len() && pt.starts_with(t))
             })
-            .cloned()
-            .collect()
-    };
+        })
+        .cloned()
+        .collect();
 
     let has_non_blank = novel.iter().any(|l| !l.trim().is_empty());
     if !has_non_blank {
         return None;
     }
 
-    let needs_leading_newline = !emitted_lines.is_empty();
     emitted_lines.extend(novel.iter().cloned());
-    let joined = novel.join("\n");
-    if needs_leading_newline {
-        Some(format!("\n{joined}"))
-    } else {
-        Some(joined)
-    }
+    Some(format!("\n{}", novel.join("\n")))
 }
 
 fn detect_blocking_screen_notice(lines: &[String]) -> Option<String> {
@@ -616,6 +803,39 @@ fn prompt_anchor_index(lines: &[String], prompt_single: &str) -> Option<usize> {
     None
 }
 
+fn is_chrome_or_ad_box(box_lines: &[String], before_any_prose: bool) -> bool {
+    if before_any_prose {
+        return true;
+    }
+    let joined = box_lines
+        .iter()
+        .map(|l| strip_box_edges(l))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let ad_markers = [
+        "sponsored",
+        "advertisement",
+        "upgrade to pro",
+        "welcome to freebuff",
+        "freebuff cli",
+        "powered by codebuff",
+        "enter a coding task",
+        "press enter to send",
+        "ctrl+c",
+        "end session",
+        "may use data for ai training",
+        "your message is saved",
+        "starting your model session",
+        "http://",
+        "https://",
+        "learn more",
+        "try now",
+        "get started",
+    ];
+    ad_markers.iter().any(|m| joined.contains(m))
+}
+
 fn extract_response_from_screen(
     lines: &[String],
     submitted_prompt: &str,
@@ -629,7 +849,7 @@ fn extract_response_from_screen(
     };
 
     let mut out_lines: Vec<String> = Vec::new();
-    let mut in_box = false;
+    let mut box_buf: Option<Vec<String>> = None;
     let mut last_blank = true;
 
     for raw_line in lines.iter().skip(start_idx) {
@@ -644,12 +864,19 @@ fn extract_response_from_screen(
             break;
         }
         if is_box_start_line(trimmed) {
-            in_box = true;
+            box_buf = Some(vec![trimmed.to_owned()]);
             continue;
         }
-        if in_box {
+        if let Some(buf) = box_buf.as_mut() {
+            buf.push(trimmed.to_owned());
             if is_box_end_line(trimmed) {
-                in_box = false;
+                let finished = box_buf.take().unwrap_or_default();
+                if !is_chrome_or_ad_box(&finished, out_lines.is_empty()) {
+                    for b in finished {
+                        out_lines.push(b);
+                    }
+                    last_blank = false;
+                }
             }
             continue;
         }
@@ -805,14 +1032,21 @@ pub(super) fn stream_freebuff_pty(
     let dsr_write_tx = write_tx.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; PTY_READ_BUF_BYTES];
+        let mut dsr_tail = Vec::<u8>::with_capacity(3);
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let slice = &buf[..n];
-                    if slice.windows(4).any(|w| w == b"\x1b[6n") {
+                    let mut scan = Vec::with_capacity(dsr_tail.len() + slice.len());
+                    scan.extend_from_slice(&dsr_tail);
+                    scan.extend_from_slice(slice);
+                    if scan.windows(4).any(|w| w == b"\x1b[6n") {
                         let _ = dsr_write_tx.blocking_send(b"\x1b[1;1R".to_vec());
                     }
+                    dsr_tail.clear();
+                    let keep = slice.len().min(3);
+                    dsr_tail.extend_from_slice(&slice[slice.len() - keep..]);
                     if raw_tx.blocking_send(slice.to_vec()).is_err() {
                         break;
                     }
@@ -829,13 +1063,14 @@ pub(super) fn stream_freebuff_pty(
         let mut screen = VtScreen::new(usize::from(PTY_ROWS), usize::from(PTY_COLS));
         let startup_deadline = tokio::time::Instant::now() + STARTUP_MAX_WAIT;
         let mut saw_startup_ui = false;
+        let mut saw_startup_notice = false;
 
         loop {
             let now = tokio::time::Instant::now();
             if now >= startup_deadline {
                 break;
             }
-            let wait_dur = if saw_startup_ui {
+            let wait_dur = if saw_startup_ui || saw_startup_notice {
                 STARTUP_QUIET_SETTLE.min(startup_deadline.saturating_duration_since(now))
             } else {
                 startup_deadline.saturating_duration_since(now)
@@ -849,11 +1084,13 @@ pub(super) fn stream_freebuff_pty(
                 chunk = raw_rx.recv() => {
                     match chunk {
                         Some(bytes) if !bytes.is_empty() => {
-                            let text = String::from_utf8_lossy(&bytes);
-                            screen.feed(&text);
+                            screen.feed_bytes(&bytes);
                             let lines = screen.lines();
                             if screen_has_idle_composer(&lines) {
                                 saw_startup_ui = true;
+                                saw_startup_notice = false;
+                            } else if detect_blocking_screen_notice(&lines).is_some() {
+                                saw_startup_notice = true;
                             }
                         }
                         Some(_) => {}
@@ -879,12 +1116,29 @@ pub(super) fn stream_freebuff_pty(
             return;
         }
 
-        let payload = format!("{single_line_prompt}\r");
-        if write_tx.send(payload.into_bytes()).await.is_err() {
+        let prompt_bytes = single_line_prompt.as_bytes();
+        for chunk in prompt_bytes.chunks(256) {
+            if write_tx.send(chunk.to_vec()).await.is_err() {
+                let _ = child.kill();
+                let _ = tx
+                    .send(Err(CoreError::InvalidConfig(
+                        "failed to write prompt to Freebuff PTY".to_owned(),
+                    )))
+                    .await;
+                return;
+            }
+            if prompt_bytes.len() > 256 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        if prompt_bytes.len() > 256 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        if write_tx.send(b"\r".to_vec()).await.is_err() {
             let _ = child.kill();
             let _ = tx
                 .send(Err(CoreError::InvalidConfig(
-                    "failed to write prompt to Freebuff PTY".to_owned(),
+                    "failed to submit prompt to Freebuff PTY".to_owned(),
                 )))
                 .await;
             return;
@@ -919,8 +1173,7 @@ pub(super) fn stream_freebuff_pty(
                 chunk = raw_rx.recv() => {
                     match chunk {
                         Some(bytes) => {
-                            let text = String::from_utf8_lossy(&bytes);
-                            screen.feed(&text);
+                            screen.feed_bytes(&bytes);
                             let visible_lines = screen.lines();
                             let full_lines = screen.all_lines();
                             if prompt_anchor_index(&full_lines, &single_line_prompt).is_some() {
@@ -1146,6 +1399,59 @@ mod tests {
         let all = screen.all_lines();
         assert!(all.iter().any(|l| l == "line-1"));
         assert!(all.iter().any(|l| l == "line-7"));
+    }
+
+    #[test]
+    fn streams_incremental_word_suffix_without_duplicating_lines() {
+        let mut emitted: Vec<String> = Vec::new();
+        let d1 = compute_novel_lines(&mut emitted, "Scanning the repo", true);
+        assert_eq!(d1.as_deref(), Some("Scanning the repo"));
+        let d2 = compute_novel_lines(&mut emitted, "Scanning the repo structure now.", true);
+        assert_eq!(d2.as_deref(), Some(" structure now."));
+        let d3 = compute_novel_lines(
+            &mut emitted,
+            "Scanning the repo structure now.\nFound 3 issues.",
+            true,
+        );
+        assert_eq!(d3.as_deref(), Some("\nFound 3 issues."));
+        assert_eq!(
+            emitted,
+            vec![
+                "Scanning the repo structure now.".to_owned(),
+                "Found 3 issues.".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn vt_screen_handles_split_utf8_and_split_ansi_across_chunks() {
+        let mut screen = VtScreen::new(6, 60);
+        let full = "\x1b[1;1H• Hello \x1b[2;1H⎘ • 2s • △ ▽";
+        let bytes = full.as_bytes();
+        for b in bytes {
+            screen.feed_bytes(&[*b]);
+        }
+        let lines = screen.lines();
+        assert_eq!(lines[0], "• Hello");
+        assert_eq!(lines[1], "⎘ • 2s • △ ▽");
+    }
+
+    #[test]
+    fn preserves_assistant_ascii_box_while_stripping_ad_box() {
+        let mut screen = VtScreen::new(14, 80);
+        screen.feed("\x1b[1;1H[03:40 AM] Show architecture ⎘");
+        screen.feed("\x1b[2;1H╭──────────────────────╮");
+        screen.feed("\x1b[3;1H│ Sponsored Ad Banner  │");
+        screen.feed("\x1b[4;1H╰──────────────────────╯");
+        screen.feed("\x1b[5;1HHere is the layout:");
+        screen.feed("\x1b[6;1H┌──────────────┐");
+        screen.feed("\x1b[7;1H│ Desktop App  │");
+        screen.feed("\x1b[8;1H└──────────────┘");
+        screen.feed("\x1b[9;1H⎘ • 2s • △ ▽");
+        let extracted = extract_response_from_screen(&screen.lines(), "Show architecture", false);
+        assert!(!extracted.contains("Sponsored Ad Banner"));
+        assert!(extracted.contains("Here is the layout:"));
+        assert!(extracted.contains("Desktop App"));
     }
 
     #[tokio::test]

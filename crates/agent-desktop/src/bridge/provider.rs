@@ -47,6 +47,9 @@ fn classify_model_route(model: &str, has_openrouter: bool) -> ModelRoute {
     if lower.starts_with("opencode/") || lower.starts_with("opencode-go/") {
         return ModelRoute::OpenCode;
     }
+    if super::freebuff_pty::is_freebuff_model(&lower) {
+        return ModelRoute::Freebuff;
+    }
     if lower.starts_with("claude") {
         return ModelRoute::Anthropic;
     }
@@ -59,9 +62,7 @@ fn classify_model_route(model: &str, has_openrouter: bool) -> ModelRoute {
     {
         return ModelRoute::OpenAi;
     }
-    if lower.starts_with("openrouter/")
-        || (lower.contains('/') && !lower.starts_with("freebuff/") && has_openrouter)
-    {
+    if lower.starts_with("openrouter/") || (lower.contains('/') && has_openrouter) {
         return ModelRoute::OpenRouter;
     }
     if lower.starts_with("deepseek") {
@@ -75,9 +76,6 @@ fn classify_model_route(model: &str, has_openrouter: bool) -> ModelRoute {
     }
     if lower.starts_with("grok") || lower.starts_with("xai") {
         return ModelRoute::Xai;
-    }
-    if super::freebuff_pty::is_freebuff_model(&lower) {
-        return ModelRoute::Freebuff;
     }
     ModelRoute::GenericCompat
 }
@@ -892,15 +890,34 @@ impl LlmProvider for DynamicEmbeddedProvider {
             }
             ModelRoute::Freebuff => {
                 let cwd = self.resolve_request_cwd(&request);
-                let prompt = request
+                let non_system: Vec<_> = request
                     .messages
                     .iter()
-                    .rev()
-                    .find(|m| m.role == MessageRole::User && !m.content.trim().is_empty())
-                    .map_or_else(
-                        || Self::extract_cli_prompt(&request),
-                        |m| m.content.trim().to_owned(),
-                    );
+                    .filter(|m| m.role != MessageRole::System && !m.content.trim().is_empty())
+                    .collect();
+                let prompt = if non_system.len() <= 1 {
+                    non_system
+                        .last()
+                        .map_or_else(String::new, |m| m.content.trim().to_owned())
+                } else {
+                    let recent_start = non_system.len().saturating_sub(6);
+                    let mut parts = Vec::new();
+                    for msg in &non_system[recent_start..non_system.len() - 1] {
+                        let role = match msg.role {
+                            MessageRole::User => "User",
+                            MessageRole::Assistant => "Assistant",
+                            MessageRole::Tool => "Tool",
+                            _ => "Note",
+                        };
+                        let snippet: String = msg.content.trim().chars().take(600).collect();
+                        parts.push(format!("{role}: {snippet}"));
+                    }
+                    let latest = non_system.last().map_or("", |m| m.content.trim());
+                    format!(
+                        "Conversation context: {} | Latest user request: {latest}",
+                        parts.join(" | ")
+                    )
+                };
                 return super::freebuff_pty::stream_freebuff_pty(prompt, &cwd);
             }
             ModelRoute::GenericCompat => {}
@@ -1036,6 +1053,26 @@ mod tests {
         assert_eq!(
             normalize_openai_compat_base_url("https://openrouter.ai/api/v1"),
             "https://openrouter.ai/api"
+        );
+    }
+
+    #[test]
+    fn freebuff_models_route_to_freebuff_even_with_openrouter_configured() {
+        assert_eq!(
+            classify_model_route("freebuff/DeepSeek V4.1 Flash", true),
+            ModelRoute::Freebuff
+        );
+        assert_eq!(
+            classify_model_route("DeepSeek V4.1 Flash", true),
+            ModelRoute::Freebuff
+        );
+        assert_eq!(
+            classify_model_route("fbc/sonnet", true),
+            ModelRoute::Freebuff
+        );
+        assert_eq!(
+            classify_model_route("deepseek-chat", true),
+            ModelRoute::DeepSeek
         );
     }
 }

@@ -1281,12 +1281,16 @@ fn freebuff_configured_model() -> Option<String> {
     let path = freebuff_config_dir()?.join("settings.json");
     let raw = fs::read_to_string(path).ok()?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    parsed
+    let key = parsed
         .get("freebuffModelKey")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .filter(|s| !s.is_empty() && !is_opaque_model_digest(s))?;
+    if key.to_ascii_lowercase().starts_with("freebuff/") {
+        Some(key.to_owned())
+    } else {
+        Some(format!("freebuff/{key}"))
+    }
 }
 
 fn read_freebuff_token() -> Option<String> {
