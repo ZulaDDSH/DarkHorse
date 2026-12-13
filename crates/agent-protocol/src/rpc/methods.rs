@@ -862,6 +862,8 @@ pub struct SkillReadParams {
 pub struct SkillReadResult {
     pub skill: SkillSummary,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_markdown: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -881,6 +883,10 @@ pub struct SkillSaveParams {
     pub name: String,
     pub scope: SkillScope,
     pub markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -902,12 +902,16 @@ pub async fn skill_save(
     name: String,
     scope: SkillScope,
     markdown: String,
+    thread_id: Option<ThreadId>,
+    project_id: Option<ProjectId>,
     state: State<'_, TauriState>,
 ) -> Result<JsonRpcResponse, String> {
     let params = SkillSaveParams {
         name,
         scope,
         markdown,
+        thread_id,
+        project_id,
     };
     forward_typed_rpc(&state, names::SKILL_SAVE, &params).await
 }

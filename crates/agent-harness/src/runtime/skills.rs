@@ -42,40 +42,75 @@ impl HarnessRuntime {
             .ok_or_else(|| {
                 HarnessError::InvalidState(format!("skill `{}` not found", params.name))
             })?;
+        let raw_markdown = std::fs::read_to_string(&skill.path).ok();
         Ok(SkillReadResult {
             skill: skill.to_summary(),
             body: skill.body,
+            raw_markdown,
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn skill_draft_from_thread(
         &self,
         params: &SkillDraftFromThreadParams,
     ) -> Result<SkillDraft, HarnessError> {
-        let records = self.sessions.load(&params.thread_id)?;
         let mut user_prompts: Vec<String> = Vec::new();
         let mut assistant_steps: Vec<String> = Vec::new();
         let mut tools_used: BTreeSet<String> = BTreeSet::new();
 
-        for rec in &records {
-            match rec {
-                SessionRecord::Message(msg) => match msg.role {
-                    MessageRole::User if !msg.content.trim().is_empty() => {
-                        user_prompts.push(msg.content.trim().to_owned());
-                    }
-                    MessageRole::Assistant if !msg.content.trim().is_empty() => {
-                        assistant_steps.push(msg.content.trim().to_owned());
+        let mut loaded_from_hierarchy = false;
+        if let Some(hierarchy) = self.hierarchy()
+            && let Ok(info) = hierarchy.thread_info(&params.thread_id)
+            && let Ok(thread_records) = hierarchy.store().load_thread(&info)
+            && !thread_records.is_empty()
+        {
+            loaded_from_hierarchy = true;
+            for rec in &thread_records {
+                match rec {
+                    agent_core::ThreadRecord::Message(msg) => match msg.role {
+                        MessageRole::User if !msg.content.trim().is_empty() => {
+                            user_prompts.push(msg.content.trim().to_owned());
+                        }
+                        MessageRole::Assistant if !msg.content.trim().is_empty() => {
+                            assistant_steps.push(msg.content.trim().to_owned());
+                        }
+                        _ => {}
+                    },
+                    agent_core::ThreadRecord::Event(HarnessEvent::ToolCallCompleted {
+                        tool_name,
+                        is_error: false,
+                        ..
+                    }) => {
+                        tools_used.insert(tool_name.clone());
                     }
                     _ => {}
-                },
-                SessionRecord::Event(HarnessEvent::ToolCallCompleted {
-                    tool_name,
-                    is_error: false,
-                    ..
-                }) => {
-                    tools_used.insert(tool_name.clone());
                 }
-                _ => {}
+            }
+        }
+
+        if !loaded_from_hierarchy {
+            let records = self.sessions.load(&params.thread_id)?;
+            for rec in &records {
+                match rec {
+                    SessionRecord::Message(msg) => match msg.role {
+                        MessageRole::User if !msg.content.trim().is_empty() => {
+                            user_prompts.push(msg.content.trim().to_owned());
+                        }
+                        MessageRole::Assistant if !msg.content.trim().is_empty() => {
+                            assistant_steps.push(msg.content.trim().to_owned());
+                        }
+                        _ => {}
+                    },
+                    SessionRecord::Event(HarnessEvent::ToolCallCompleted {
+                        tool_name,
+                        is_error: false,
+                        ..
+                    }) => {
+                        tools_used.insert(tool_name.clone());
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -157,9 +192,20 @@ impl HarnessRuntime {
     }
 
     pub fn skill_save(&self, params: &SkillSaveParams) -> Result<SkillSummary, HarnessError> {
+        let workspace = if let Some(tid) = params.thread_id.as_ref() {
+            self.resolve_thread_workspace(tid)
+        } else if let Some(pid) = params.project_id.as_ref()
+            && let Some(hierarchy) = self.hierarchy()
+            && let Ok(project) = hierarchy.store().load_project(pid)
+            && !project.workspace_root.trim().is_empty()
+        {
+            PathBuf::from(project.workspace_root.trim())
+        } else {
+            self.config.workspace_dir.clone()
+        };
         let saved = SkillLoader::save_skill(
             &self.skills_global_dir(),
-            &self.config.workspace_dir,
+            &workspace,
             &params.name,
             params.scope,
             &params.markdown,

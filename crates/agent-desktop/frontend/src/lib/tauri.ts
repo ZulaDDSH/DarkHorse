@@ -935,7 +935,7 @@ export async function skillList(
 
 export async function skillRead(
   name: string,
-): Promise<{ skill: import("./types").SkillSummary; body: string }> {
+): Promise<{ skill: import("./types").SkillSummary; body: string; raw_markdown?: string }> {
   const res = await invoke<JsonRpcResponse>("skill_read", { name });
   return unwrapRpcResult(res);
 }
@@ -955,6 +955,8 @@ export async function skillSave(params: {
   name: string;
   scope: import("./types").SkillScope;
   markdown: string;
+  thread_id?: string | null;
+  project_id?: string | null;
 }): Promise<import("./types").SkillSummary> {
   const res = await invoke<JsonRpcResponse>("skill_save", params);
   return unwrapRpcResult<{ skill: import("./types").SkillSummary }>(res).skill;

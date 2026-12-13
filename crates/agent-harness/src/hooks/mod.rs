@@ -8,7 +8,7 @@ use agent_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -88,6 +88,34 @@ pub async fn run_lifecycle_hooks(
     Ok(outcome)
 }
 
+async fn read_bounded_stream<R: AsyncRead + Unpin>(
+    mut reader: Option<R>,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let Some(mut r) = reader.take() else {
+        return Ok((Vec::new(), false));
+    };
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = r.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if kept.len() < limit {
+            let take = (limit - kept.len()).min(n);
+            kept.extend_from_slice(&buf[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    Ok((kept, truncated))
+}
+
 #[allow(clippy::too_many_lines)]
 async fn execute_single_hook(
     hook: &HookDefinition,
@@ -122,73 +150,125 @@ async fn execute_single_hook(
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(stdin_bytes).await;
-        let _ = stdin.shutdown().await;
-    }
+    let mut stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
-    let waited = timeout(Duration::from_millis(timeout_ms), child.wait_with_output()).await;
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-    let output = match waited {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => {
-            return handle_hook_failure(
-                hook,
-                event,
-                tool_name,
-                started,
-                None,
-                false,
-                format!("hook execution error: {err}"),
-            );
-        }
-        Err(_) => {
-            return match hook.on_failure {
-                HookFailurePolicy::Fail => Err(HarnessError::HookTimeout {
-                    hook: hook.name.clone(),
-                    timeout_ms,
-                }),
-                HookFailurePolicy::Deny => Ok(HookExecutionRecord {
-                    hook_name: hook.name.clone(),
-                    event,
-                    tool_name: tool_name.to_owned(),
-                    verdict: HookVerdictKind::Deny,
-                    message: Some(format!(
-                        "hook `{}` timed out after {timeout_ms}ms",
-                        hook.name
-                    )),
-                    duration_ms,
-                    exit_code: None,
-                    timed_out: true,
-                }),
-                HookFailurePolicy::Warn | _ => Ok(HookExecutionRecord {
-                    hook_name: hook.name.clone(),
-                    event,
-                    tool_name: tool_name.to_owned(),
-                    verdict: HookVerdictKind::Message,
-                    message: Some(format!(
-                        "hook `{}` timed out after {timeout_ms}ms",
-                        hook.name
-                    )),
-                    duration_ms,
-                    exit_code: None,
-                    timed_out: true,
-                }),
-            };
-        }
+    let run_io = async {
+        let write_fut = async move {
+            if let Some(mut stdin) = stdin_pipe.take() {
+                stdin.write_all(stdin_bytes).await?;
+                stdin.shutdown().await?;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        let stdout_fut = read_bounded_stream(stdout_pipe, MAX_HOOK_OUTPUT_BYTES);
+        let stderr_fut = read_bounded_stream(stderr_pipe, MAX_HOOK_OUTPUT_BYTES);
+        let (write_res, stdout_res, stderr_res) = tokio::join!(write_fut, stdout_fut, stderr_fut);
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((write_res, stdout_res?, stderr_res?, status))
     };
 
-    let stdout_str = bounded_utf8(&output.stdout);
-    let stderr_str = bounded_utf8(&output.stderr);
-    let exit_code = output.status.code();
+    let waited = timeout(Duration::from_millis(timeout_ms), run_io).await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let (write_res, (stdout_bytes, stdout_truncated), (stderr_bytes, _stderr_truncated), status) =
+        match waited {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(err)) => {
+                return handle_hook_failure(
+                    hook,
+                    event,
+                    tool_name,
+                    started,
+                    None,
+                    false,
+                    format!("hook execution error: {err}"),
+                );
+            }
+            Err(_) => {
+                return match hook.on_failure {
+                    HookFailurePolicy::Fail => Err(HarnessError::HookTimeout {
+                        hook: hook.name.clone(),
+                        timeout_ms,
+                    }),
+                    HookFailurePolicy::Deny => Ok(HookExecutionRecord {
+                        hook_name: hook.name.clone(),
+                        event,
+                        tool_name: tool_name.to_owned(),
+                        verdict: HookVerdictKind::Deny,
+                        message: Some(format!(
+                            "hook `{}` timed out after {timeout_ms}ms",
+                            hook.name
+                        )),
+                        duration_ms,
+                        exit_code: None,
+                        timed_out: true,
+                    }),
+                    HookFailurePolicy::Warn | _ => Ok(HookExecutionRecord {
+                        hook_name: hook.name.clone(),
+                        event,
+                        tool_name: tool_name.to_owned(),
+                        verdict: HookVerdictKind::Message,
+                        message: Some(format!(
+                            "hook `{}` timed out after {timeout_ms}ms",
+                            hook.name
+                        )),
+                        duration_ms,
+                        exit_code: None,
+                        timed_out: true,
+                    }),
+                };
+            }
+        };
+
+    let stdout_str = bounded_utf8(&stdout_bytes);
+    let stderr_str = bounded_utf8(&stderr_bytes);
+    let exit_code = status.code();
+
+    if let Err(err) = write_res
+        && err.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return handle_hook_failure(
+            hook,
+            event,
+            tool_name,
+            started,
+            exit_code,
+            false,
+            format!("hook stdin write failed: {err}"),
+        );
+    }
+
+    if stdout_truncated {
+        return handle_hook_failure(
+            hook,
+            event,
+            tool_name,
+            started,
+            exit_code,
+            false,
+            format!("hook stdout exceeded {MAX_HOOK_OUTPUT_BYTES} bytes and was truncated"),
+        );
+    }
 
     if let Ok(parsed) = serde_json::from_str::<HookVerdictPayload>(stdout_str.trim()) {
         if let Some(verdict_str) = parsed.verdict.as_deref() {
             let verdict = match verdict_str.trim().to_ascii_lowercase().as_str() {
+                "allow" => HookVerdictKind::Allow,
                 "deny" | "block" => HookVerdictKind::Deny,
                 "message" | "warn" => HookVerdictKind::Message,
-                _ => HookVerdictKind::Allow,
+                other => {
+                    return handle_hook_failure(
+                        hook,
+                        event,
+                        tool_name,
+                        started,
+                        exit_code,
+                        false,
+                        format!("hook returned unknown verdict `{other}`"),
+                    );
+                }
             };
             return Ok(HookExecutionRecord {
                 hook_name: hook.name.clone(),
@@ -203,7 +283,7 @@ async fn execute_single_hook(
         }
     }
 
-    if output.status.success() {
+    if status.success() {
         let msg = if stdout_str.trim().is_empty() {
             None
         } else {

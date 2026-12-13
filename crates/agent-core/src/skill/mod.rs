@@ -176,13 +176,19 @@ impl SkillLoader {
         if !dir.exists() {
             return Ok(Vec::new());
         }
+        let Ok(canon_dir) = fs::canonicalize(dir) else {
+            return Ok(Vec::new());
+        };
 
         let mut skills = Vec::new();
         let root_skill = dir.join("SKILL.md");
-        if root_skill.is_file() {
-            let content = fs::read_to_string(&root_skill)?;
+        if root_skill.is_file()
+            && let Ok(canon_file) = fs::canonicalize(&root_skill)
+            && canon_file.starts_with(&canon_dir)
+        {
+            let content = fs::read_to_string(&canon_file)?;
             skills.push(Self::parse_skill_markdown_with_scope(
-                root_skill, &content, scope,
+                canon_file, &content, scope,
             )?);
         }
 
@@ -196,10 +202,13 @@ impl SkillLoader {
         for path in entries {
             if path.is_dir() {
                 let candidate = path.join("SKILL.md");
-                if candidate.is_file() {
-                    let content = fs::read_to_string(&candidate)?;
+                if candidate.is_file()
+                    && let Ok(canon_file) = fs::canonicalize(&candidate)
+                    && canon_file.starts_with(&canon_dir)
+                {
+                    let content = fs::read_to_string(&canon_file)?;
                     skills.push(Self::parse_skill_markdown_with_scope(
-                        candidate, &content, scope,
+                        canon_file, &content, scope,
                     )?);
                 }
             }
@@ -223,6 +232,26 @@ impl SkillLoader {
                         continue;
                     }
                     let root = PathBuf::from(&info.install_dir);
+                    if let Ok(canon_root) = fs::canonicalize(&root) {
+                        if let Some(spec) = info.manifest.skill_pack.as_ref() {
+                            for rel in &spec.instructions {
+                                let candidate = root.join(rel);
+                                if candidate.is_file()
+                                    && let Ok(canon_file) = fs::canonicalize(&candidate)
+                                    && canon_file.starts_with(&canon_root)
+                                    && let Ok(content) = fs::read_to_string(&canon_file)
+                                    && let Ok(mut skill) = Self::parse_skill_markdown_with_scope(
+                                        canon_file,
+                                        &content,
+                                        SkillScope::Plugin,
+                                    )
+                                {
+                                    skill.enabled = !disabled.contains(&skill.name);
+                                    by_name.insert(skill.name.clone(), skill);
+                                }
+                            }
+                        }
+                    }
                     if let Ok(found) =
                         Self::load_skills_from_dir_with_scope(&root, SkillScope::Plugin)
                     {
@@ -280,6 +309,8 @@ impl SkillLoader {
         scope: SkillScope,
         markdown: &str,
     ) -> Result<Skill, CoreError> {
+        use std::io::Write as _;
+
         let slug = sanitize_skill_name(name)?;
         let base_dir = match scope {
             SkillScope::Global => global_dir.join("skills"),
@@ -291,12 +322,50 @@ impl SkillLoader {
             }
         };
         let skill_dir = base_dir.join(&slug);
-        fs::create_dir_all(&skill_dir)?;
         let path = skill_dir.join("SKILL.md");
-        let tmp = path.with_extension("md.tmp");
-        fs::write(&tmp, markdown)?;
-        fs::rename(&tmp, &path)?;
-        Self::parse_skill_markdown_with_scope(path, markdown, scope)
+        let parsed = Self::parse_skill_markdown_with_scope(path.clone(), markdown, scope)?;
+        if parsed.name != slug {
+            return Err(CoreError::InvalidConfig(format!(
+                "skill frontmatter name `{}` does not match target slug `{slug}`",
+                parsed.name
+            )));
+        }
+        fs::create_dir_all(&skill_dir)?;
+        if let Ok(meta) = fs::symlink_metadata(&skill_dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "refusing to write skill into symlink directory `{}`",
+                skill_dir.display()
+            )));
+        }
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "refusing to overwrite symlink `{}`",
+                path.display()
+            )));
+        }
+        let tmp = skill_dir.join(format!(".SKILL.{}.tmp", uuid::Uuid::new_v4()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            file.write_all(markdown.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(parsed)
     }
 
     pub fn set_skill_enabled(

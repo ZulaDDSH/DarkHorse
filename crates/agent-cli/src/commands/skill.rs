@@ -19,7 +19,7 @@ pub fn execute_skill<W: Write>(
             workspace,
             include_disabled,
         } => {
-            let plugin_store = PluginStore::new(paths.config_dir().join("plugins"));
+            let plugin_store = PluginStore::new(paths.config_dir().to_path_buf());
             let mut skills =
                 SkillLoader::discover_catalog(paths.config_dir(), workspace, Some(&plugin_store))?;
             if !include_disabled {

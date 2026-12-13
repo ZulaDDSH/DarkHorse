@@ -44,20 +44,25 @@ export function SkillsTabPanel() {
     setError(null);
     try {
       const full = await skillRead(skill.name);
-      const fm = [
-        "---",
-        `name: ${full.skill.name}`,
-        `description: "${full.skill.description.replace(/"/g, "'")}"`,
-        ...(full.skill.triggers.length > 0
-          ? [`triggers: [${full.skill.triggers.map((t) => `"${t}"`).join(", ")}]`]
-          : []),
-        ...(full.skill.tags.length > 0
-          ? [`tags: [${full.skill.tags.map((t) => `"${t}"`).join(", ")}]`]
-          : []),
-        "---",
-        "",
-        full.body,
-      ].join("\n");
+      const fm =
+        full.raw_markdown ??
+        [
+          "---",
+          `name: ${full.skill.name}`,
+          `description: "${full.skill.description.replace(/"/g, "'")}"`,
+          ...(full.skill.triggers.length > 0
+            ? [`triggers: [${full.skill.triggers.map((t) => `"${t}"`).join(", ")}]`]
+            : []),
+          ...(full.skill.tags.length > 0
+            ? [`tags: [${full.skill.tags.map((t) => `"${t}"`).join(", ")}]`]
+            : []),
+          ...(full.skill.allowed_tools && full.skill.allowed_tools.length > 0
+            ? [`allowed_tools: [${full.skill.allowed_tools.map((t) => `"${t}"`).join(", ")}]`]
+            : []),
+          "---",
+          "",
+          full.body,
+        ].join("\n");
       setEditing({
         name: full.skill.name,
         scope: full.skill.scope === "plugin" ? "project" : full.skill.scope,

@@ -558,7 +558,9 @@ export function PluginsView({
           </div>
         </section>
 
-        {pageTab === "skills" && <SkillsTabPanel />}
+        <div className={pageTab === "skills" ? "" : "hidden"}>
+          <SkillsTabPanel />
+        </div>
 
         {pageTab === "installed" && (
         <section className="w-full space-y-3">

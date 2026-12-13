@@ -92,6 +92,7 @@ pub struct HarnessRuntime {
     thread_models: Mutex<HashMap<ThreadId, ThreadModelState>>,
     completed_items: Mutex<HashMap<ThreadId, HashSet<String>>>,
     thread_workspaces: Mutex<HashMap<ThreadId, PathBuf>>,
+    approved_project_hooks: Mutex<HashMap<PathBuf, String>>,
     hierarchy: Option<Arc<HierarchyService>>,
     plugins: PluginStore,
     global_dir: Option<PathBuf>,
@@ -144,6 +145,7 @@ impl HarnessRuntime {
             thread_models: Mutex::new(HashMap::new()),
             completed_items: Mutex::new(HashMap::new()),
             thread_workspaces: Mutex::new(HashMap::new()),
+            approved_project_hooks: Mutex::new(HashMap::new()),
             hierarchy: None,
             plugins: PluginStore::default_home(),
             global_dir: None,
@@ -158,7 +160,7 @@ impl HarnessRuntime {
     }
 
     pub fn with_global_dir(mut self, global_dir: PathBuf) -> Self {
-        self.plugins = PluginStore::new(global_dir.join("plugins"));
+        self.plugins = PluginStore::new(global_dir.clone());
         self.global_dir = Some(global_dir);
         self
     }
@@ -688,9 +690,76 @@ impl HarnessRuntime {
             }
         }
 
-        let effective_hooks =
-            load_effective_hooks(&self.skills_global_dir(), &thread_workspace).unwrap_or_default();
+        let effective_hooks = load_effective_hooks(&self.skills_global_dir(), &thread_workspace)?;
         if !effective_hooks.is_empty() {
+            let project_hooks_path = thread_workspace.join(".darkhorse").join("hooks.json");
+            if project_hooks_path.is_file() {
+                let raw_bytes = std::fs::read(&project_hooks_path).map_err(|err| {
+                    HarnessError::InvalidState(format!(
+                        "failed to read project hooks config `{}`: {err}",
+                        project_hooks_path.display()
+                    ))
+                })?;
+                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in &raw_bytes {
+                    hash ^= u64::from(b);
+                    hash = hash.wrapping_mul(0x0100_0000_01b3);
+                }
+                let digest = format!("{hash:016x}");
+                let already_approved = self
+                    .approved_project_hooks
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&project_hooks_path).cloned())
+                    .is_some_and(|prev| prev == digest);
+                if !already_approved {
+                    let summary = format!(
+                        "Approve project lifecycle hooks in {} (hash {digest})",
+                        project_hooks_path.display()
+                    );
+                    let details = serde_json::json!({
+                        "hooks_file": project_hooks_path.display().to_string(),
+                        "digest": digest,
+                    });
+                    if let Some((request, rx)) = self.approvals.create_pending(
+                        agent_protocol::ApprovalKind::ShellCommand,
+                        summary,
+                        details,
+                    )? {
+                        let approval_event = HarnessEvent::ApprovalRequested {
+                            thread_id: thread_id.clone(),
+                            turn_id: turn_id.clone(),
+                            request: request.clone(),
+                        };
+                        let _ = self.event_tx.send(approval_event.clone());
+                        let _ = self
+                            .sessions
+                            .append(thread_id, &SessionRecord::Event(approval_event));
+                        let approval_decision = self
+                            .approvals
+                            .await_pending(thread_id, turn_id, request.clone(), rx, &self.event_tx)
+                            .await?;
+                        let resolved_event = HarnessEvent::ApprovalResolved {
+                            thread_id: thread_id.clone(),
+                            turn_id: turn_id.clone(),
+                            approval_id: request.id.clone(),
+                            decision: approval_decision.clone(),
+                        };
+                        let _ = self
+                            .sessions
+                            .append(thread_id, &SessionRecord::Event(resolved_event));
+                        if let ApprovalDecision::Deny { reason } = approval_decision {
+                            return Err(HarnessError::ApprovalDenied {
+                                approval_id: request.id,
+                                reason,
+                            });
+                        }
+                    }
+                    if let Ok(mut g) = self.approved_project_hooks.lock() {
+                        g.insert(project_hooks_path, digest);
+                    }
+                }
+            }
             let pre_outcome = crate::hooks::run_lifecycle_hooks(
                 &effective_hooks,
                 HookEvent::PreToolUse,
@@ -744,6 +813,20 @@ impl HarnessRuntime {
             }
         };
 
+        let completed_event = HarnessEvent::ToolCallCompleted {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: item_id.clone(),
+            tool_name: tool_name.to_owned(),
+            output: envelope.clone(),
+            is_error,
+        };
+        let _ = self.event_tx.send(completed_event.clone());
+        let _ = self
+            .sessions
+            .append(thread_id, &SessionRecord::Event(completed_event));
+        self.mark_tool_item_completed(thread_id, item_id);
+
         if !is_error && !effective_hooks.is_empty() {
             let result_summary = Some(envelope.stdout.chars().take(500).collect::<String>());
             let post_outcome = crate::hooks::run_lifecycle_hooks(
@@ -769,20 +852,6 @@ impl HarnessRuntime {
                     .append(thread_id, &SessionRecord::Event(hook_evt));
             }
         }
-
-        let completed_event = HarnessEvent::ToolCallCompleted {
-            thread_id: thread_id.clone(),
-            turn_id: turn_id.clone(),
-            item_id: item_id.clone(),
-            tool_name: tool_name.to_owned(),
-            output: envelope.clone(),
-            is_error,
-        };
-        let _ = self.event_tx.send(completed_event.clone());
-        let _ = self
-            .sessions
-            .append(thread_id, &SessionRecord::Event(completed_event));
-        self.mark_tool_item_completed(thread_id, item_id);
 
         Ok(envelope)
     }

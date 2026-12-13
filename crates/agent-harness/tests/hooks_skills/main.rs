@@ -304,6 +304,8 @@ async fn skill_catalog_distillation_and_prompt_cache_safety()
         name: draft.name.clone(),
         scope: SkillScope::Project,
         markdown: draft.markdown,
+        thread_id: None,
+        project_id: None,
     })?;
     assert_eq!(saved.name, "fix-rust-build");
 

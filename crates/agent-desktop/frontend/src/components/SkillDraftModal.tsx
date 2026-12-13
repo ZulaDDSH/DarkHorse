@@ -5,11 +5,19 @@ import type { SkillDraft, SkillScope } from "../lib/types";
 
 interface SkillDraftModalProps {
   draft: SkillDraft;
+  threadId?: string | null;
+  projectId?: string | null;
   onClose: () => void;
   onSaved?: (name: string, scope: SkillScope) => void;
 }
 
-export function SkillDraftModal({ draft, onClose, onSaved }: SkillDraftModalProps) {
+export function SkillDraftModal({
+  draft,
+  threadId,
+  projectId,
+  onClose,
+  onSaved,
+}: SkillDraftModalProps) {
   const [name, setName] = useState(draft.name);
   const [markdown, setMarkdown] = useState(draft.markdown);
   const [saving, setSaving] = useState<SkillScope | null>(null);
@@ -23,6 +31,7 @@ export function SkillDraftModal({ draft, onClose, onSaved }: SkillDraftModalProp
         name: name.trim() || draft.name,
         scope,
         markdown,
+        ...(scope === "project" ? { thread_id: threadId ?? null, project_id: projectId ?? null } : {}),
       });
       onSaved?.(saved.name, scope);
       onClose();

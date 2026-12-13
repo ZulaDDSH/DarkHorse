@@ -69,7 +69,7 @@ impl Tool for SkillReadTool {
             .global_dir
             .clone()
             .unwrap_or_else(default_darkhorse_dir);
-        let plugin_store = PluginStore::new(global_dir.join("plugins"));
+        let plugin_store = PluginStore::new(global_dir.clone());
         let catalog =
             SkillLoader::discover_catalog(&global_dir, &ctx.workspace_dir, Some(&plugin_store))?;
         let skill = catalog
