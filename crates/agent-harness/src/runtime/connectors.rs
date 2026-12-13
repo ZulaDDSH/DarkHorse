@@ -92,6 +92,7 @@ const FIRST_CLASS_API_KEY_PROVIDERS: &[(&str, &str, &[&str])] = &[
 ];
 
 const OPENCODE_DEFAULT_API_BASE_URL: &str = "https://opencode.ai/zen/v1";
+const OPENCODE_GO_API_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
 
 const OPENCODE_DEFAULT_MODELS: &[&str] = &[
     "opencode/big-pickle",
@@ -114,6 +115,17 @@ fn normalize_opencode_model_id(id: &str) -> String {
     }
 }
 
+const ANTHROPIC_DEFAULT_MODELS: &[&str] = &[
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-haiku-4-5",
+    "claude-opus-4-5",
+    "claude-sonnet-4-5",
+    "claude-sonnet-4-20250514",
+];
+
+const FREEBUFF_DEFAULT_MODELS: &[&str] = &["freebuff/default"];
+
 const OPENAI_DEFAULT_MODELS: &[&str] = &[
     "gpt-5.3-codex",
     "gpt-5.2-codex",
@@ -127,10 +139,22 @@ const OPENAI_DEFAULT_MODELS: &[&str] = &[
 
 fn default_models_for_provider(provider: &ProviderKind) -> Vec<String> {
     match provider {
+        ProviderKind::Anthropic => ANTHROPIC_DEFAULT_MODELS
+            .iter()
+            .map(|m| (*m).to_owned())
+            .collect(),
         ProviderKind::OpenAi => OPENAI_DEFAULT_MODELS
             .iter()
             .map(|m| (*m).to_owned())
             .collect(),
+        ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("freebuff") => {
+            let mut models = Vec::new();
+            if let Some(configured) = freebuff_configured_model() {
+                models.push(configured);
+            }
+            models.extend(FREEBUFF_DEFAULT_MODELS.iter().map(|m| (*m).to_owned()));
+            dedup_models(models)
+        }
         ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("opencode") => {
             OPENCODE_DEFAULT_MODELS
                 .iter()
@@ -255,6 +279,7 @@ impl HarnessRuntime {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn connector_statuses_async(&self) -> Vec<ConnectorStatus> {
         let mut statuses = self.connector_statuses();
         for &(name, _, _) in FIRST_CLASS_API_KEY_PROVIDERS {
@@ -344,6 +369,11 @@ impl HarnessRuntime {
                 status.cli_package = cli_pkg;
                 if !models.is_empty() {
                     status.available_models = models;
+                } else if status.connected && status.available_models.is_empty() {
+                    let defaults = default_models_for_provider(&status.provider);
+                    if !defaults.is_empty() {
+                        status.available_models = defaults;
+                    }
                 }
                 if let Some(u) = usage {
                     status.usage = Some(u);
@@ -1455,15 +1485,75 @@ fn is_openai_chat_model(id: &str) -> bool {
         || lowered.starts_with("codex")
 }
 
+fn live_models_cache() -> &'static Mutex<BTreeMap<String, Vec<String>>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, Vec<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn live_models_cache_key(
+    provider: &ProviderKind,
+    token: Option<&StoredToken>,
+    endpoint: Option<&str>,
+) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        mix(ep.to_ascii_lowercase().as_bytes());
+    }
+    if let Some(tok) = token {
+        mix(tok.token_type.trim().as_bytes());
+        if let Some(label) = tok.account_label.as_deref() {
+            mix(label.trim().as_bytes());
+        }
+        mix(tok.access_token.trim().as_bytes());
+    }
+    format!("{}:{hash:016x}", normalized_provider_name(provider))
+}
+
+fn cache_live_models(
+    provider: &ProviderKind,
+    token: Option<&StoredToken>,
+    endpoint: Option<&str>,
+    models: &[String],
+) {
+    if models.is_empty() {
+        return;
+    }
+    let key = live_models_cache_key(provider, token, endpoint);
+    if let Ok(mut guard) = live_models_cache().lock() {
+        guard.insert(key, models.to_vec());
+    }
+}
+
+fn cached_live_models(
+    provider: &ProviderKind,
+    token: Option<&StoredToken>,
+    endpoint: Option<&str>,
+) -> Vec<String> {
+    let key = live_models_cache_key(provider, token, endpoint);
+    live_models_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&key).cloned())
+        .unwrap_or_default()
+}
+
 async fn fetch_json_with_timeout(request: reqwest::RequestBuilder) -> Option<serde_json::Value> {
-    let resp = tokio::time::timeout(Duration::from_secs(3), request.send())
+    let resp = tokio::time::timeout(Duration::from_secs(6), request.send())
         .await
         .ok()?
         .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    tokio::time::timeout(Duration::from_secs(3), resp.json())
+    tokio::time::timeout(Duration::from_secs(6), resp.json())
         .await
         .ok()?
         .ok()
@@ -1529,44 +1619,54 @@ async fn fetch_provider_models_async(
     }
     match provider {
         ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("freebuff") => {
-            let Some(freebuff_token) = read_freebuff_token() else {
-                return Vec::new();
-            };
-            let Ok(client) = reqwest::Client::builder()
-                .timeout(Duration::from_secs(3))
-                .build()
-            else {
-                return Vec::new();
-            };
-            let body = fetch_json_with_timeout(
-                client
-                    .get("https://www.codebuff.com/api/v1/freebuff/models")
-                    .bearer_auth(freebuff_token),
-            )
-            .await;
-            let Some(body) = body else {
-                return Vec::new();
-            };
-            let raw = extract_model_ids(
-                &body,
-                &["rows", "models", "data"],
-                &["displayName", "name", "id", "key"],
-            );
-            dedup_models(
-                raw.into_iter()
-                    .filter(|id| !is_opaque_model_digest(id))
-                    .map(|id| {
-                        if id.trim().to_ascii_lowercase().starts_with("freebuff/") {
-                            id
-                        } else {
-                            format!("freebuff/{id}")
-                        }
-                    })
-                    .collect(),
-            )
+            let mut combined = Vec::new();
+            if let Some(freebuff_token) = read_freebuff_token()
+                && let Ok(client) = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(6))
+                    .build()
+                && let Some(body) = fetch_json_with_timeout(
+                    client
+                        .get("https://www.codebuff.com/api/v1/freebuff/models")
+                        .bearer_auth(freebuff_token),
+                )
+                .await
+            {
+                let raw = extract_model_ids(
+                    &body,
+                    &["rows", "models", "data"],
+                    &["displayName", "name", "id", "key"],
+                );
+                combined.extend(
+                    raw.into_iter()
+                        .filter(|id| !is_opaque_model_digest(id))
+                        .map(|id| {
+                            if id.trim().to_ascii_lowercase().starts_with("freebuff/") {
+                                id
+                            } else {
+                                format!("freebuff/{id}")
+                            }
+                        }),
+                );
+            }
+            if combined.is_empty() {
+                combined.extend(cached_live_models(provider, token, None));
+            } else {
+                cache_live_models(provider, token, None, &combined);
+            }
+            if let Some(existing) = status_model.filter(|m| !m.trim().is_empty()) {
+                combined.push(existing.to_owned());
+            }
+            if let Some(configured) = freebuff_configured_model() {
+                combined.push(configured);
+            }
+            if combined.is_empty() {
+                combined.extend(FREEBUFF_DEFAULT_MODELS.iter().map(|m| (*m).to_owned()));
+            }
+            dedup_models(combined)
         }
         ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("opencode") => {
             let mut combined = Vec::new();
+            let mut opencode_endpoint: Option<String> = None;
             if let Some(tok) = token
                 && stored_account_auth_mode(&tok.token_type) == AuthMode::ApiKey
             {
@@ -1574,15 +1674,53 @@ async fn fetch_provider_models_async(
                     .0
                     .unwrap_or_else(|| OPENCODE_DEFAULT_API_BASE_URL.to_owned());
                 let key = tok.access_token.trim().to_owned();
-                let live = fetch_openai_compat_models_async(&base_url, Some(&key)).await;
+                let is_official_opencode = base_url
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("https://opencode.ai/");
+                opencode_endpoint = Some(base_url.clone());
+                let (go_live, zen_live) = if is_official_opencode {
+                    tokio::join!(
+                        fetch_openai_compat_models_async(OPENCODE_GO_API_BASE_URL, Some(&key)),
+                        fetch_openai_compat_models_async(&base_url, Some(&key)),
+                    )
+                } else {
+                    (
+                        Vec::new(),
+                        fetch_openai_compat_models_async(&base_url, Some(&key)).await,
+                    )
+                };
                 combined.extend(
-                    live.into_iter()
+                    go_live
+                        .into_iter()
+                        .filter(|id| !is_opaque_model_digest(id))
+                        .map(|id| {
+                            let trimmed = id.trim();
+                            if trimmed.to_ascii_lowercase().starts_with("opencode-go/") {
+                                trimmed.to_owned()
+                            } else {
+                                format!("opencode-go/{trimmed}")
+                            }
+                        }),
+                );
+                combined.extend(
+                    zen_live
+                        .into_iter()
                         .filter(|id| !is_opaque_model_digest(id))
                         .map(|id| normalize_opencode_model_id(&id)),
                 );
             }
             let cli_models = fetch_opencode_models_async().await;
             combined.extend(cli_models);
+            if combined.is_empty() {
+                combined.extend(cached_live_models(
+                    provider,
+                    token,
+                    opencode_endpoint.as_deref(),
+                ));
+            } else {
+                cache_live_models(provider, token, opencode_endpoint.as_deref(), &combined);
+            }
             if combined.is_empty() {
                 combined.extend(OPENCODE_DEFAULT_MODELS.iter().map(|m| (*m).to_owned()));
             }
@@ -1627,50 +1765,76 @@ async fn fetch_provider_models_async(
                 .map(|t| t.access_token.trim().to_owned())
                 .or_else(read_claude_cli_oauth_token);
             if let Ok(client) = reqwest::Client::builder()
-                .timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(6))
                 .build()
             {
-                let req = if let Some(api_key) = api_key {
-                    Some(
+                let body = if let Some(api_key) = api_key {
+                    fetch_json_with_timeout(
                         client
                             .get("https://api.anthropic.com/v1/models")
                             .header("x-api-key", api_key)
                             .header("anthropic-version", "2023-06-01"),
                     )
-                } else {
-                    oauth_bearer.map(|bearer| {
+                    .await
+                } else if let Some(bearer) = oauth_bearer {
+                    let first = fetch_json_with_timeout(
                         client
                             .get("https://api.anthropic.com/v1/models")
-                            .bearer_auth(bearer)
+                            .bearer_auth(&bearer)
                             .header("anthropic-version", "2023-06-01")
-                            .header("anthropic-beta", "oauth-2025-04-20")
-                    })
+                            .header("anthropic-beta", "oauth-2025-04-20"),
+                    )
+                    .await;
+                    if first.is_some() {
+                        first
+                    } else if let Some(refreshed) = refresh_claude_cli_oauth_token(&client).await {
+                        fetch_json_with_timeout(
+                            client
+                                .get("https://api.anthropic.com/v1/models")
+                                .bearer_auth(refreshed)
+                                .header("anthropic-version", "2023-06-01")
+                                .header("anthropic-beta", "oauth-2025-04-20"),
+                        )
+                        .await
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 };
-                if let Some(req) = req
-                    && let Some(body) = fetch_json_with_timeout(req).await
-                {
+                if let Some(body) = body {
                     let models = dedup_models(extract_model_ids(
                         &body,
                         &["data", "models"],
                         &["id", "name"],
                     ));
                     if !models.is_empty() {
+                        cache_live_models(
+                            provider,
+                            token,
+                            Some("https://api.anthropic.com"),
+                            &models,
+                        );
                         return models;
                     }
                 }
             }
-            let mut models = Vec::new();
+            let cached = cached_live_models(provider, token, Some("https://api.anthropic.com"));
+            let mut models = if cached.is_empty() {
+                default_models_for_provider(&ProviderKind::Anthropic)
+            } else {
+                cached
+            };
             if let Some(existing) = status_model.filter(|m| !m.trim().is_empty()) {
-                models.push(existing.to_owned());
+                models.insert(0, existing.to_owned());
             }
             if let Some(existing) = token
                 .and_then(|t| t.model.as_deref())
                 .filter(|m| !m.trim().is_empty())
-                && !models.iter().any(|m| m == existing)
             {
-                models.push(existing.to_owned());
+                models.insert(0, existing.to_owned());
             }
-            models
+            dedup_models(models)
         }
         ProviderKind::OpenAi => {
             let bearer = token
@@ -1794,10 +1958,30 @@ fn probe_opencode_cli_account() -> Result<String, HarnessError> {
     })
 }
 
+fn cli_probe_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(2))
+}
+
+type OpenCodeModelsCache = Mutex<Option<(Instant, Vec<String>)>>;
+
+fn opencode_models_cache() -> &'static OpenCodeModelsCache {
+    static CACHE: OnceLock<OpenCodeModelsCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
 async fn fetch_opencode_models_async() -> Vec<String> {
+    let now = Instant::now();
+    if let Ok(guard) = opencode_models_cache().lock()
+        && let Some((ts, cached)) = guard.as_ref()
+        && now.saturating_duration_since(*ts) < Duration::from_secs(300)
+    {
+        return cached.clone();
+    }
+    let _permit = cli_probe_semaphore().acquire().await.ok();
     let mut cmd = cli_command_async("opencode", &["models"]);
     cmd.kill_on_drop(true);
-    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await else {
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await else {
         return Vec::new();
     };
     if !output.status.success() {
@@ -1814,7 +1998,13 @@ async fn fetch_opencode_models_async() -> Vec<String> {
         })
         .map(str::to_owned)
         .collect();
-    dedup_models(raw)
+    let models = dedup_models(raw);
+    if !models.is_empty()
+        && let Ok(mut guard) = opencode_models_cache().lock()
+    {
+        *guard = Some((Instant::now(), models.clone()));
+    }
+    models
 }
 
 fn cli_package_spec(provider: &ProviderKind) -> Option<(&'static str, &'static str)> {
@@ -1831,6 +2021,13 @@ fn cli_package_spec(provider: &ProviderKind) -> Option<(&'static str, &'static s
     }
 }
 
+type InstalledCliVersionCache = Mutex<BTreeMap<String, (Instant, Option<String>)>>;
+
+fn installed_cli_version_cache() -> &'static InstalledCliVersionCache {
+    static CACHE: OnceLock<InstalledCliVersionCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 fn npm_version_cache() -> &'static Mutex<BTreeMap<String, (Instant, String)>> {
     static CACHE: OnceLock<Mutex<BTreeMap<String, (Instant, String)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -1839,6 +2036,9 @@ fn npm_version_cache() -> &'static Mutex<BTreeMap<String, (Instant, String)>> {
 fn invalidate_npm_version_cache(package_name: &str) {
     if let Ok(mut guard) = npm_version_cache().lock() {
         guard.remove(package_name);
+    }
+    if let Ok(mut guard) = installed_cli_version_cache().lock() {
+        guard.clear();
     }
 }
 
@@ -1864,20 +2064,31 @@ fn extract_semver(raw: &str) -> Option<String> {
 }
 
 async fn probe_installed_cli_version(binary: &str) -> Option<String> {
+    let now = Instant::now();
+    if let Ok(guard) = installed_cli_version_cache().lock()
+        && let Some((ts, cached)) = guard.get(binary)
+        && now.saturating_duration_since(*ts) < Duration::from_secs(600)
+    {
+        return cached.clone();
+    }
+    let _permit = cli_probe_semaphore().acquire().await.ok();
     let mut cmd = cli_command_async(binary, &["--version"]);
     cmd.kill_on_drop(true);
-    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
-        return None;
+    let version = match tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            extract_semver(&combined)
+        }
+        _ => None,
     };
-    if !output.status.success() {
-        return None;
+    if let Ok(mut guard) = installed_cli_version_cache().lock() {
+        guard.insert(binary.to_owned(), (Instant::now(), version.clone()));
     }
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    extract_semver(&combined)
+    version
 }
 
 async fn fetch_npm_latest_version(package_name: &str) -> Option<String> {
@@ -2767,5 +2978,14 @@ mod tests {
         let openai_defaults = default_models_for_provider(&ProviderKind::OpenAi);
         assert_ne!(openai_defaults, Vec::<String>::new());
         assert!(openai_defaults.iter().any(|m| m.starts_with("gpt-")));
+
+        let anthropic_defaults = default_models_for_provider(&ProviderKind::Anthropic);
+        assert_ne!(anthropic_defaults, Vec::<String>::new());
+        assert!(anthropic_defaults.iter().all(|m| m.starts_with("claude-")));
+
+        let freebuff_defaults =
+            default_models_for_provider(&ProviderKind::Custom("freebuff".to_owned()));
+        assert_ne!(freebuff_defaults, Vec::<String>::new());
+        assert!(freebuff_defaults.iter().any(|m| m.starts_with("freebuff/")));
     }
 }

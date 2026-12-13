@@ -41,6 +41,13 @@ interface ComposerCardProps {
   onAccessModeChange: (mode: AccessMode) => void;
   model: string;
   availableModels: string[];
+  hasConnectedModels?: boolean;
+  hideModelPicker?: boolean;
+  favoriteModels?: string[];
+  hiddenModels?: string[];
+  onToggleFavorite?: (model: string) => void;
+  onToggleHidden?: (model: string) => void;
+  onShowAllModels?: () => void;
   connectorsLoading?: boolean;
   pendingModel: string | null;
   onModelChange: (model: string) => void;
@@ -93,6 +100,13 @@ export function ComposerCard({
   onAccessModeChange,
   model,
   availableModels,
+  hasConnectedModels,
+  hideModelPicker = false,
+  favoriteModels = [],
+  hiddenModels = [],
+  onToggleFavorite,
+  onToggleHidden,
+  onShowAllModels,
   connectorsLoading = false,
   pendingModel,
   onModelChange,
@@ -129,12 +143,10 @@ export function ComposerCard({
   const modelList = Array.from(
     new Set(availableModels.map((m) => m.trim()).filter(Boolean)),
   );
-  const hasRealModels = modelList.length > 0;
-  const effectiveModel = hasRealModels
-    ? modelList.includes(model)
-      ? model
-      : modelList[0]
-    : "";
+  const trimmedModel = model.trim();
+  const hasRealModels =
+    hasConnectedModels ?? (modelList.length > 0 || Boolean(trimmedModel));
+  const effectiveModel = trimmedModel || modelList[0] || "";
   const canSend =
     !busy &&
     (hasRealModels || value.trim().startsWith("/")) &&
@@ -565,7 +577,7 @@ export function ComposerCard({
                 onChange={(e) => onToggleAutoResponder(e.target.checked)}
                 className="h-3 w-3 accent-emerald-400"
               />
-              <span>Auto</span>
+              <span>Auto-reply</span>
             </label>
           )}
         </div>
@@ -598,14 +610,21 @@ export function ComposerCard({
             ))}
           </div>
 
-          <ModelPicker
-            model={effectiveModel}
-            availableModels={modelList}
-            pendingModel={hasRealModels ? pendingModel : null}
-            onSelect={onModelChange}
-            placement="top"
-            disabled={!hasRealModels}
-          />
+          {!hideModelPicker && (
+            <ModelPicker
+              model={effectiveModel}
+              availableModels={modelList}
+              pendingModel={hasRealModels ? pendingModel : null}
+              onSelect={onModelChange}
+              placement="top"
+              disabled={!hasRealModels}
+              favoriteModels={favoriteModels}
+              hiddenModels={hiddenModels}
+              onToggleFavorite={onToggleFavorite}
+              onToggleHidden={onToggleHidden}
+              onShowAllModels={onShowAllModels}
+            />
+          )}
 
           {isStreaming && onStop ? (
             <button

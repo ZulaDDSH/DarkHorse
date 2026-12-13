@@ -325,6 +325,7 @@ impl HarnessRuntime {
             tools: Vec::new(),
             max_tokens: Some(1024),
             temperature: Some(0.1),
+            session_id: None,
         };
 
         let mut stream = self.provider.stream_completion(req).await?;
@@ -468,6 +469,7 @@ impl HarnessRuntime {
             tools: Vec::new(),
             max_tokens: Some(1024),
             temperature: Some(0.0),
+            session_id: None,
         };
 
         let mut stream = self.provider.stream_completion(req).await?;

@@ -96,6 +96,11 @@ interface ChatViewProps {
   workspaceLabel?: string | null;
   defaultModel: string;
   availableModels: string[];
+  favoriteModels?: string[];
+  hiddenModels?: string[];
+  onToggleFavoriteModel?: (model: string) => void;
+  onToggleHiddenModel?: (model: string) => void;
+  onShowAllModels?: () => void;
   connectorsLoading?: boolean;
   allowMidTurnModelSwitch: boolean;
   autoContextLevel?: AutoContextLevel;
@@ -859,8 +864,13 @@ export function ChatView({
   connectors = [],
   defaultWorkspace,
   workspaceLabel,
-  defaultModel: _defaultModel,
+  defaultModel,
   availableModels,
+  favoriteModels = [],
+  hiddenModels = [],
+  onToggleFavoriteModel,
+  onToggleHiddenModel,
+  onShowAllModels,
   connectorsLoading = false,
   allowMidTurnModelSwitch,
   entityMetaStore,
@@ -984,17 +994,26 @@ export function ChatView({
   const draftKey = activeThread?.summary.thread_id ?? selectedThreadId ?? "__default__";
   const isStreaming = Boolean(activeThread?.active_turn_id);
 
-  const rawActiveModel =
+  const threadModel = (
     activeThread?.active_model ||
     activeThread?.summary.active_model ||
+    ""
+  ).trim();
+  const fallbackModel = (
+    (defaultModel && availableModels.includes(defaultModel) ? defaultModel : "") ||
     availableModels[0] ||
-    "";
-  const hasRealModels = availableModels.length > 0;
-  const activeModel = hasRealModels
-    ? availableModels.includes(rawActiveModel)
-      ? rawActiveModel
-      : availableModels[0]
-    : "";
+    defaultModel ||
+    ""
+  ).trim();
+  const threadModelAvailable =
+    !threadModel ||
+    connectorsLoading ||
+    availableModels.length === 0 ||
+    availableModels.includes(threadModel);
+  const usableThreadModel = threadModelAvailable ? threadModel : "";
+  const hasRealModels = availableModels.length > 0 || Boolean(usableThreadModel);
+  const activeModel = usableThreadModel || fallbackModel;
+  const displayModel = isStreaming && threadModel ? threadModel : activeModel;
   const pendingModel = hasRealModels
     ? activeThread?.pending_model || activeThread?.summary.pending_model || null
     : null;
@@ -1095,11 +1114,14 @@ export function ChatView({
     return () => window.clearInterval(id);
   }, [freebuffEndsAtMs]);
 
+  const lastFreebuffRefreshTurnRef = useRef<string | null>(null);
   useEffect(() => {
-    if (isFreebuffActive && isStreaming) {
-      void onRefreshConnectors?.();
-    }
-  }, [isFreebuffActive, isStreaming, onRefreshConnectors]);
+    if (!isFreebuffActive || !isStreaming) return;
+    const turnKey = activeTurnId ?? "__active__";
+    if (lastFreebuffRefreshTurnRef.current === turnKey) return;
+    lastFreebuffRefreshTurnRef.current = turnKey;
+    void onRefreshConnectors?.();
+  }, [activeTurnId, isFreebuffActive, isStreaming, onRefreshConnectors]);
 
   const { mention: activeAtMention, matches: activeAtMatches } = useAtFileMention(
     draftText,
@@ -1834,11 +1856,23 @@ export function ChatView({
   const activeThreadIconDef = getEntityIconDef(activeThreadMeta?.icon);
   const ActiveThreadIcon = activeThreadIconDef?.Icon;
   const activeThreadColorDef = getEntityColorDef(activeThreadMeta?.color);
-  const activeThreadDisplayName = activeThreadMeta?.customName?.trim()
-    ? activeThreadMeta.customName.trim()
-    : activeThread
-      ? activeThread.summary.title || activeThread.summary.thread_id
-      : "No Thread Selected";
+  const activeThreadDisplayName = (() => {
+    if (activeThreadMeta?.customName?.trim()) return activeThreadMeta.customName.trim();
+    if (!activeThread) return "No Thread Selected";
+    const explicit = activeThread.summary.title?.trim() ?? "";
+    const isGeneric =
+      !explicit ||
+      explicit === "New Conversation" ||
+      explicit === "Untitled" ||
+      explicit === activeThread.summary.thread_id;
+    if (!isGeneric) return explicit;
+    const firstUser = activeThread.items.find((it) => it.kind === "user_message");
+    if (firstUser && firstUser.kind === "user_message" && firstUser.text.trim()) {
+      const firstLine = firstUser.text.trim().split("\n")[0].trim();
+      return firstLine.length > 60 ? `${firstLine.slice(0, 60)}…` : firstLine;
+    }
+    return explicit || "New Conversation";
+  })();
   const hasTelemetryActivity = turnCount > 0 || contextTokens > 0;
   const contextPct =
     hasTelemetryActivity && maxContextTokens > 0
@@ -1862,7 +1896,8 @@ export function ChatView({
         : contextPct >= 60
           ? "bg-amber-400"
           : "bg-emerald-400";
-  const workspacePath = workspaceLabel || activeThread?.summary.workspace_dir || defaultWorkspace;
+  const rawWorkspacePath = workspaceLabel || activeThread?.summary.workspace_dir || defaultWorkspace;
+  const workspacePath = rawWorkspacePath ? rawWorkspacePath.replace(/^\\\\\?\\/, "") : rawWorkspacePath;
 
   const isEmpty = items.length === 0 && !activeThread;
 
@@ -1923,6 +1958,11 @@ export function ChatView({
             onAccessModeChange={onAccessModeChange}
             model={activeModel}
             availableModels={availableModels}
+            favoriteModels={favoriteModels}
+            hiddenModels={hiddenModels}
+            onToggleFavorite={onToggleFavoriteModel}
+            onToggleHidden={onToggleHiddenModel}
+            onShowAllModels={onShowAllModels}
             connectorsLoading={connectorsLoading}
             pendingModel={pendingModel}
             onModelChange={(model) => void handleModelChange(model)}
@@ -2074,11 +2114,14 @@ export function ChatView({
               aria-pressed={followChat}
               className={`relative flex h-8 w-8 items-center justify-center rounded-lg transition ${
                 followChat
-                  ? "bg-indigo-500/20 text-indigo-300"
-                  : "text-[#848D9E] hover:bg-[#1C1F28] hover:text-[#ECEEF2]"
+                  ? "text-[#ECEEF2] hover:bg-[#1C1F28]"
+                  : "text-[#687080] hover:bg-[#1C1F28] hover:text-[#ECEEF2]"
               }`}
             >
               <ArrowDownToLine className="h-4 w-4" />
+              {followChat && (
+                <span className="absolute bottom-1 right-1 h-1.5 w-1.5 rounded-full bg-emerald-400/80" />
+              )}
             </button>
             <div className="my-0.5 h-px w-5 bg-white/[0.08]" />
           </>
@@ -2210,29 +2253,25 @@ export function ChatView({
             )}
           {activeThread && (
             <ModelPicker
-              model={activeModel}
+              model={displayModel}
               availableModels={availableModels}
               pendingModel={pendingModel}
               onSelect={(next) => void handleModelChange(next)}
               placement="bottom"
               disabled={!hasRealModels || (!allowMidTurnModelSwitch && isStreaming)}
+              favoriteModels={favoriteModels}
+              hiddenModels={hiddenModels}
+              onToggleFavorite={onToggleFavoriteModel}
+              onToggleHidden={onToggleHiddenModel}
+              onShowAllModels={onShowAllModels}
             />
           )}
 
-          {(activeThread?.active_turn_id || isGoalActive) && (
+          {isGoalActive ? (
             <button
               type="button"
               disabled={stoppingGoal}
-              onClick={() => {
-                if (isGoalActive) {
-                  void handleStopActiveGoal();
-                  return;
-                }
-                userCancelledRef.current = true;
-                if (activeThread?.active_turn_id) {
-                  void onCancelTurn(activeThread.summary.thread_id, activeThread.active_turn_id);
-                }
-              }}
+              onClick={() => void handleStopActiveGoal()}
               className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/25 disabled:opacity-50"
             >
               {stoppingGoal ? (
@@ -2240,8 +2279,26 @@ export function ChatView({
               ) : (
                 <Square className="h-3 w-3" />
               )}
-              <span>{stoppingGoal ? "Stopping…" : isGoalActive ? "Stop Goal" : "Cancel Turn"}</span>
+              <span>{stoppingGoal ? "Stopping…" : "Stop Goal"}</span>
             </button>
+          ) : (
+            chatSubtab === "tools" &&
+            activeThread?.active_turn_id && (
+              <button
+                type="button"
+                onClick={() => {
+                  userCancelledRef.current = true;
+                  void onCancelTurn(
+                    activeThread.summary.thread_id,
+                    activeThread.active_turn_id!,
+                  );
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/25"
+              >
+                <Square className="h-3 w-3" />
+                <span>Cancel Turn</span>
+              </button>
+            )
           )}
           <button
             type="button"
@@ -2353,10 +2410,8 @@ export function ChatView({
       ) : activeThread.items.length === 0 ? (
         <div className="flex min-h-0 w-full flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-10">
           <div className="flex w-full max-w-[780px] flex-col items-center">
-            <div className="mb-6 w-full rounded-xl border border-dashed border-[#2D313A] p-8 text-center text-xs text-[#9AA2B1]">
-              Thread is ready. Enter a prompt below to send{" "}
-              <span className="font-mono">turn/start</span> or{" "}
-              <span className="font-mono">control/plan</span>.
+            <div className="mb-6 w-full rounded-xl border border-dashed border-[#2D313A] px-6 py-5 text-center text-[13px] text-[#9AA2B1]">
+              Ready when you are — type a message below to get started.
             </div>
             {slashNotice && (
               <div className="mb-4 w-full rounded-xl border border-indigo-400/30 bg-[#191B1F] px-3.5 py-2.5 text-[12px] text-[#ECEEF2]">
@@ -2400,6 +2455,13 @@ export function ChatView({
               onAccessModeChange={onAccessModeChange}
               model={activeModel}
               availableModels={availableModels}
+              hasConnectedModels={hasRealModels}
+              hideModelPicker
+              favoriteModels={favoriteModels}
+              hiddenModels={hiddenModels}
+              onToggleFavorite={onToggleFavoriteModel}
+              onToggleHidden={onToggleHiddenModel}
+              onShowAllModels={onShowAllModels}
               connectorsLoading={connectorsLoading}
               pendingModel={pendingModel}
               onModelChange={(model) => void handleModelChange(model)}
@@ -2952,7 +3014,7 @@ export function ChatView({
                   onChange={(e) => handleToggleAutoResponder(e.target.checked)}
                   className="h-3 w-3 accent-emerald-400"
                 />
-                <span>Auto</span>
+                <span>Auto-reply</span>
               </label>
               <button
                 type="button"

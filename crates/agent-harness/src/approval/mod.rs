@@ -18,7 +18,7 @@ pub struct ApprovalBroker {
     default_timeout: Duration,
 }
 
-/// that the user saw, never for a whole approval kind. One approved write must
+/// A session approval must cover only the exact action the user saw, never a whole approval kind.
 pub fn approval_scope_key(kind: ApprovalKind, details: &Value) -> String {
     let text = |key: &str| {
         details
