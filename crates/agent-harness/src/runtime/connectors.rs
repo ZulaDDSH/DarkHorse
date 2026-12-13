@@ -1577,7 +1577,11 @@ async fn fetch_opencode_models_async() -> Vec<String> {
     let raw: Vec<String> = stdout
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && line.contains('/') && !line.contains(' '))
+        .filter(|line| {
+            !line.is_empty()
+                && !line.contains(' ')
+                && (line.starts_with("opencode/") || line.starts_with("opencode-go/"))
+        })
         .map(str::to_owned)
         .collect();
     dedup_models(raw)
