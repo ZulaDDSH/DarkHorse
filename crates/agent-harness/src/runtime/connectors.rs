@@ -1295,9 +1295,9 @@ fn freebuff_configured_model() -> Option<String> {
 
 fn read_freebuff_token() -> Option<String> {
     let cred_path = freebuff_config_dir()?.join("credentials.json");
-    let cred_path_str = cred_path.to_string_lossy().into_owned();
     #[cfg(any(windows, target_os = "macos"))]
     {
+        let cred_path_str = cred_path.to_string_lossy().into_owned();
         let target = format!("freebuff-cli/{cred_path_str}");
         if let Ok(entry) = keyring::Entry::new_with_target(&target, "freebuff-cli", &cred_path_str)
         {
