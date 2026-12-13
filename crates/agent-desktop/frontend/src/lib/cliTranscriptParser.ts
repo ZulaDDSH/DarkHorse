@@ -1,0 +1,471 @@
+import type { ThreadItem } from "./types";
+
+type ToolCallItem = Extract<ThreadItem, { kind: "tool_call" }>;
+
+export interface TodoEntry {
+  text: string;
+  status: "done" | "in_progress" | "pending";
+}
+
+export interface ExtractedCliTool {
+  id: string;
+  toolName: string;
+  summary: string;
+  commandOrArgs: string;
+  output: string;
+  status: "done" | "running" | "failed";
+}
+
+export type RichTranscriptBlock =
+  | { type: "markdown"; content: string }
+  | { type: "thinking"; content: string }
+  | { type: "todo_list"; title: string; items: TodoEntry[] }
+  | { type: "tool_group"; tools: ExtractedCliTool[] };
+
+const TOOL_BULLET_RE =
+  /^[•●○]\s+(Read|Glob|List|List Directories|Edit|Write|Search|Code Search|Find|Find Files|Run|Terminal|Shell|Fetch|Delete|Grep|Str Replace|Replace|Patch|Create|Remove|Move|Inspect|Diff|Git)\b(.*)$/i;
+
+const THINKING_HEADER_RE = /^[•●○]\s+Thinking\s*$/i;
+const TODO_HEADER_RE = /^[•●○]\s+TODOs?\s*$/i;
+
+const TODO_LINE_RE =
+  /^(?:[-*]\s+)?(\[[ xX~/-]\]|[☐☑✓✔✅▣■◐◑▶▸▷•])\s+(.+)$/;
+
+const COMMAND_PREFIX_RE = /^(?:\$\s+|command:\s*)(.+)$/i;
+
+const TOOL_META_LINE_RE =
+  /^(?:path|paths|pattern|cwd|dir|directory|file|files|query|processId|backgroundProcessStatus|exitCode|exit_code|stdout|stderr):\s*/i;
+
+const EXIT_CODE_RE = /^[A-Z0-9_]*EXIT(?:_CODE)?=(\d+)\s*$/;
+const SHOW_MORE_RE = /^Show\s+\d+\s+more\s+lines?\s*$/i;
+
+function parseTodoMarker(marker: string): "done" | "in_progress" | "pending" {
+  const m = marker.trim();
+  if (
+    m === "[x]" ||
+    m === "[X]" ||
+    m === "☑" ||
+    m === "✓" ||
+    m === "✔" ||
+    m === "✅" ||
+    m === "▣" ||
+    m === "■"
+  ) {
+    return "done";
+  }
+  if (m === "[~]" || m === "[/]" || m === "[-]" || m === "◐" || m === "◑" || m === "▶" || m === "▸") {
+    return "in_progress";
+  }
+  return "pending";
+}
+
+function isStrictTodoLine(line: string): TodoEntry | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  const checkbox = trimmed.match(/^(?:[-*]\s+)?(\[[ xX~/-]\]|[☐☑✓✔✅▣◐◑])\s+(.+)$/);
+  if (!checkbox) return null;
+  return {
+    status: parseTodoMarker(checkbox[1]),
+    text: checkbox[2].trim(),
+  };
+}
+
+function isTodoSectionItem(line: string): TodoEntry | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  const m = trimmed.match(TODO_LINE_RE);
+  if (!m) return null;
+  return {
+    status: parseTodoMarker(m[1]),
+    text: m[2].trim(),
+  };
+}
+
+function isToolOutputContinuation(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  if (
+    TOOL_META_LINE_RE.test(trimmed) ||
+    EXIT_CODE_RE.test(trimmed) ||
+    SHOW_MORE_RE.test(trimmed) ||
+    trimmed.startsWith("./") ||
+    trimmed.startsWith("/e/") ||
+    trimmed.startsWith("E:\\") ||
+    trimmed.startsWith("C:\\") ||
+    trimmed.startsWith("crates/") ||
+    trimmed.startsWith("src/") ||
+    trimmed.startsWith("timeout)") ||
+    trimmed.startsWith("head ") ||
+    trimmed.startsWith("null ") ||
+    /^\d+\s*>&\s*\d+/.test(trimmed) ||
+    /^>\s*\//.test(trimmed)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function looksLikeShellContinuation(prevCmd: string, nextLine: string): boolean {
+  const trimmed = nextLine.trim();
+  if (!trimmed) return false;
+  if (
+    THINKING_HEADER_RE.test(trimmed) ||
+    TODO_HEADER_RE.test(trimmed) ||
+    TOOL_BULLET_RE.test(trimmed) ||
+    COMMAND_PREFIX_RE.test(trimmed) ||
+    isStrictTodoLine(trimmed) !== null
+  ) {
+    return false;
+  }
+  if (
+    prevCmd.endsWith("\\") ||
+    prevCmd.endsWith("&&") ||
+    prevCmd.endsWith("||") ||
+    prevCmd.endsWith("|") ||
+    prevCmd.endsWith("(") ||
+    prevCmd.endsWith("-") ||
+    prevCmd.endsWith("/")
+  ) {
+    return true;
+  }
+  return (
+    trimmed.startsWith("timeout)") ||
+    trimmed.startsWith("warnings ") ||
+    trimmed.startsWith("echo ") ||
+    trimmed.startsWith("head ") ||
+    trimmed.startsWith("null ") ||
+    trimmed.startsWith("2>&1") ||
+    trimmed.startsWith("OpenCommonwealth ")
+  );
+}
+
+function inferToolStatus(output: string): "done" | "running" | "failed" {
+  const lower = output.toLowerCase();
+  if (lower.includes("backgroundprocessstatus: running")) {
+    return "running";
+  }
+  const exitMatch = output.match(/EXIT(?:_CODE)?=(\d+)/);
+  if (exitMatch && exitMatch[1] !== "0") {
+    return "failed";
+  }
+  return "done";
+}
+
+function cleanToolSummary(toolName: string, args: string): string {
+  const compact = args.replace(/\s+/g, " ").trim();
+  if (!compact) return toolName;
+  return compact.length > 96 ? `${compact.slice(0, 93)}…` : compact;
+}
+
+export function parseRichTranscript(
+  text: string,
+  sourceId = "msg",
+): { blocks: RichTranscriptBlock[]; tools: ExtractedCliTool[] } {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const blocks: RichTranscriptBlock[] = [];
+  const allTools: ExtractedCliTool[] = [];
+  let mdBuffer: string[] = [];
+  let pendingTools: ExtractedCliTool[] = [];
+  let inCodeFence = false;
+
+  const flushMarkdown = () => {
+    while (mdBuffer.length > 0 && mdBuffer[0].trim() === "") mdBuffer.shift();
+    while (mdBuffer.length > 0 && mdBuffer[mdBuffer.length - 1].trim() === "") mdBuffer.pop();
+    if (mdBuffer.length > 0) {
+      blocks.push({ type: "markdown", content: mdBuffer.join("\n") });
+      mdBuffer = [];
+    }
+  };
+
+  const flushTools = () => {
+    if (pendingTools.length > 0) {
+      blocks.push({ type: "tool_group", tools: pendingTools });
+      pendingTools = [];
+    }
+  };
+
+  const pushTool = (tool: Omit<ExtractedCliTool, "id">) => {
+    const prev = pendingTools[pendingTools.length - 1];
+    if (
+      prev &&
+      prev.toolName === tool.toolName &&
+      (prev.commandOrArgs === tool.commandOrArgs ||
+        (tool.toolName === "Shell" &&
+          prev.commandOrArgs.slice(0, 48) === tool.commandOrArgs.slice(0, 48)))
+    ) {
+      if (tool.commandOrArgs.length > prev.commandOrArgs.length) {
+        prev.commandOrArgs = tool.commandOrArgs;
+        prev.summary = cleanToolSummary(tool.toolName, tool.commandOrArgs);
+      }
+      if (tool.output) {
+        prev.output = prev.output ? `${prev.output}\n${tool.output}` : tool.output;
+        prev.status = inferToolStatus(prev.output);
+      }
+      return;
+    }
+    const full: ExtractedCliTool = {
+      ...tool,
+      id: `${sourceId}:cli-tool:${allTools.length}`,
+    };
+    allTools.push(full);
+    pendingTools.push(full);
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    if (trimmed.startsWith("```")) {
+      flushTools();
+      inCodeFence = !inCodeFence;
+      mdBuffer.push(raw);
+      i += 1;
+      continue;
+    }
+
+    if (inCodeFence) {
+      mdBuffer.push(raw);
+      i += 1;
+      continue;
+    }
+
+    if (THINKING_HEADER_RE.test(trimmed)) {
+      flushMarkdown();
+      flushTools();
+      i += 1;
+      const thoughtLines: string[] = [];
+      while (i < lines.length) {
+        const cur = lines[i];
+        const ct = cur.trim();
+        if (
+          THINKING_HEADER_RE.test(ct) ||
+          TODO_HEADER_RE.test(ct) ||
+          TOOL_BULLET_RE.test(ct) ||
+          COMMAND_PREFIX_RE.test(ct) ||
+          isStrictTodoLine(ct) !== null ||
+          /^#{1,4}\s+/.test(ct) ||
+          ct.startsWith("```")
+        ) {
+          break;
+        }
+        if (ct === "" && thoughtLines.length > 0) {
+          const nextNonBlank = lines.slice(i + 1).find((l) => l.trim() !== "");
+          if (
+            !nextNonBlank ||
+            THINKING_HEADER_RE.test(nextNonBlank.trim()) ||
+            TODO_HEADER_RE.test(nextNonBlank.trim()) ||
+            TOOL_BULLET_RE.test(nextNonBlank.trim()) ||
+            COMMAND_PREFIX_RE.test(nextNonBlank.trim()) ||
+            isStrictTodoLine(nextNonBlank.trim()) !== null ||
+            /^[-*]\s+/.test(nextNonBlank.trim()) ||
+            /^#{1,4}\s+/.test(nextNonBlank.trim())
+          ) {
+            i += 1;
+            break;
+          }
+        }
+        thoughtLines.push(cur);
+        i += 1;
+      }
+      const cleanedThought = thoughtLines.join("\n").trim();
+      if (cleanedThought) {
+        blocks.push({ type: "thinking", content: cleanedThought });
+      }
+      continue;
+    }
+
+    if (TODO_HEADER_RE.test(trimmed)) {
+      flushMarkdown();
+      flushTools();
+      i += 1;
+      const todos: TodoEntry[] = [];
+      while (i < lines.length) {
+        const ct = lines[i].trim();
+        if (ct === "") {
+          if (todos.length > 0) {
+            i += 1;
+            break;
+          }
+          i += 1;
+          continue;
+        }
+        const entry = isTodoSectionItem(ct);
+        if (!entry) break;
+        todos.push(entry);
+        i += 1;
+      }
+      if (todos.length > 0) {
+        blocks.push({ type: "todo_list", title: "TODOs", items: todos });
+      }
+      continue;
+    }
+
+    const standaloneTodo = isStrictTodoLine(trimmed);
+    if (standaloneTodo) {
+      flushMarkdown();
+      flushTools();
+      const todos: TodoEntry[] = [standaloneTodo];
+      i += 1;
+      while (i < lines.length) {
+        const ct = lines[i].trim();
+        if (ct === "") break;
+        const nextTodo = isStrictTodoLine(ct);
+        if (!nextTodo) break;
+        todos.push(nextTodo);
+        i += 1;
+      }
+      blocks.push({ type: "todo_list", title: "Tasks", items: todos });
+      continue;
+    }
+
+    const cmdMatch = trimmed.match(COMMAND_PREFIX_RE);
+    if (cmdMatch) {
+      flushMarkdown();
+      let cmdText = cmdMatch[1].trim();
+      const outputLines: string[] = [];
+      i += 1;
+      while (i < lines.length && looksLikeShellContinuation(cmdText, lines[i])) {
+        cmdText = `${cmdText} ${lines[i].trim()}`;
+        i += 1;
+      }
+      while (i < lines.length) {
+        const ct = lines[i].trim();
+        if (ct === "") {
+          i += 1;
+          break;
+        }
+        if (
+          THINKING_HEADER_RE.test(ct) ||
+          TODO_HEADER_RE.test(ct) ||
+          TOOL_BULLET_RE.test(ct) ||
+          COMMAND_PREFIX_RE.test(ct) ||
+          isStrictTodoLine(ct) !== null
+        ) {
+          break;
+        }
+        if (isToolOutputContinuation(ct)) {
+          outputLines.push(ct);
+          i += 1;
+          continue;
+        }
+        break;
+      }
+      const output = outputLines.join("\n");
+      pushTool({
+        toolName: "Shell",
+        summary: cleanToolSummary("Shell", cmdText),
+        commandOrArgs: cmdText,
+        output,
+        status: inferToolStatus(output),
+      });
+      continue;
+    }
+
+    const bulletToolMatch = trimmed.match(TOOL_BULLET_RE);
+    if (bulletToolMatch) {
+      flushMarkdown();
+      const toolName = bulletToolMatch[1].trim();
+      let args = bulletToolMatch[2].trim();
+      const outputLines: string[] = [];
+      i += 1;
+      while (i < lines.length) {
+        const ct = lines[i].trim();
+        if (ct === "") {
+          i += 1;
+          break;
+        }
+        if (
+          THINKING_HEADER_RE.test(ct) ||
+          TODO_HEADER_RE.test(ct) ||
+          TOOL_BULLET_RE.test(ct) ||
+          COMMAND_PREFIX_RE.test(ct) ||
+          isStrictTodoLine(ct) !== null
+        ) {
+          break;
+        }
+        if (isToolOutputContinuation(ct)) {
+          outputLines.push(ct);
+          i += 1;
+          continue;
+        }
+        if (
+          (toolName.toLowerCase() === "read" || toolName.toLowerCase() === "glob") &&
+          args.endsWith(",")
+        ) {
+          args = `${args} ${ct}`;
+          i += 1;
+          continue;
+        }
+        break;
+      }
+      const output = outputLines.join("\n");
+      pushTool({
+        toolName,
+        summary: cleanToolSummary(toolName, args),
+        commandOrArgs: args,
+        output,
+        status: inferToolStatus(output),
+      });
+      continue;
+    }
+
+    if (pendingTools.length > 0 && trimmed === "") {
+      i += 1;
+      continue;
+    }
+
+    if (pendingTools.length > 0 && isToolOutputContinuation(trimmed)) {
+      const last = pendingTools[pendingTools.length - 1];
+      last.output = last.output ? `${last.output}\n${trimmed}` : trimmed;
+      last.status = inferToolStatus(last.output);
+      i += 1;
+      continue;
+    }
+
+    flushTools();
+    mdBuffer.push(raw);
+    i += 1;
+  }
+
+  flushTools();
+  flushMarkdown();
+  return { blocks, tools: allTools };
+}
+
+export function extractedToolsToToolCallItems(
+  tools: ExtractedCliTool[],
+  timestamp: string,
+  turnId?: string,
+): ToolCallItem[] {
+  return tools.map((t) => {
+    const stdout = t.output || t.commandOrArgs;
+    const isError = t.status === "failed";
+    const completed = t.status !== "running";
+    return {
+      kind: "tool_call",
+      item_id: t.id,
+      turn_id: turnId ?? "cli-turn",
+      timestamp,
+      tool_name: t.toolName,
+      arguments: t.commandOrArgs
+        ? t.toolName === "Shell"
+          ? { command: t.commandOrArgs }
+          : { target: t.commandOrArgs }
+        : {},
+      is_error: isError,
+      completed,
+      output: completed
+        ? {
+            stdout,
+            stderr: isError ? t.output : "",
+            exit_code: isError ? 1 : 0,
+            duration_ms: 0,
+            truncated: false,
+            total_bytes: stdout.length,
+            total_lines: stdout ? stdout.split("\n").length : 0,
+          }
+        : null,
+    };
+  });
+}

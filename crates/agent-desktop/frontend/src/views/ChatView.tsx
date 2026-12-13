@@ -43,6 +43,10 @@ import {
 import { ComposerCard, type ComposerMode } from "../components/ComposerCard";
 import { FileEditsBubble } from "../components/FileEditsBubble";
 import { MarkdownBlock } from "../components/MarkdownBlock";
+import {
+  extractedToolsToToolCallItems,
+  parseRichTranscript,
+} from "../lib/cliTranscriptParser";
 import { ModelPicker } from "../components/ModelPicker";
 import { ThreadHooksButton, ThreadMcpButton } from "../components/ThreadToolsPopover";
 import { VirtualMessageList } from "../components/VirtualMessageList";
@@ -929,10 +933,22 @@ export function ChatView({
   const autoResponderStepsRef = useRef(0);
   const activeThread = thread;
   const items = activeThread?.items ?? [];
-  const threadToolCalls = useMemo(
-    () => items.filter((item): item is ToolCallItem => item.kind === "tool_call"),
-    [items],
-  );
+  const threadToolCalls = useMemo(() => {
+    const combined: ToolCallItem[] = [];
+    for (const item of items) {
+      if (item.kind === "tool_call") {
+        combined.push(item);
+      } else if (item.kind === "assistant_text" && item.text) {
+        const { tools } = parseRichTranscript(item.text, item.item_id);
+        if (tools.length > 0) {
+          combined.push(
+            ...extractedToolsToToolCallItems(tools, item.timestamp, item.turn_id),
+          );
+        }
+      }
+    }
+    return combined;
+  }, [items]);
   const runningToolCount = useMemo(
     () => threadToolCalls.filter((tc) => getToolStatus(tc) === "running").length,
     [threadToolCalls],
@@ -1610,7 +1626,11 @@ export function ChatView({
                 </button>
               </div>
             </div>
-            <MarkdownBlock text={item.text} />
+            <MarkdownBlock
+              text={item.text}
+              sourceId={item.item_id}
+              onOpenToolsTab={() => setChatSubtab("tools")}
+            />
             {onOpenMemoryNote && (() => {
               const citations = parseMemoryCitations(item.text);
               if (citations.length === 0) return null;
