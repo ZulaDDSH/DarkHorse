@@ -53,6 +53,7 @@ const DEFAULT_PROVIDERS: ConnectorStatus[] = [
   { provider: { kind: "open_ai" }, auth_mode: "api_key", connected: false },
   { provider: { kind: "open_ai_compatible" }, auth_mode: "api_key", connected: false },
   { provider: { kind: "custom", name: "freebuff" }, auth_mode: "cli", connected: false },
+  { provider: { kind: "custom", name: "opencode" }, auth_mode: "cli", connected: false },
   { provider: { kind: "custom", name: "github" }, auth_mode: "cli", connected: false },
 ];
 
@@ -88,6 +89,7 @@ function providerName(provider: ProviderKind): string {
       const lowered = provider.name.trim().toLowerCase();
       if (lowered === "github" || lowered === "github-mcp") return "GitHub";
       if (lowered === "freebuff") return "Freebuff CLI";
+      if (lowered === "opencode") return "OpenCode CLI";
       return provider.name || "Custom";
     }
   }
@@ -99,8 +101,12 @@ function defaultCliBinary(provider: ProviderKind): string {
       return "claude";
     case "open_ai":
       return "codex";
-    case "custom":
-      return provider.name.trim().toLowerCase() === "freebuff" ? "freebuff" : "gh";
+    case "custom": {
+      const lowered = provider.name.trim().toLowerCase();
+      if (lowered === "freebuff") return "freebuff";
+      if (lowered === "opencode") return "opencode";
+      return "gh";
+    }
     default:
       return "ollama";
   }
@@ -127,6 +133,7 @@ function hasKnownOAuthDefaults(provider: ProviderKind): boolean {
       name === "github" ||
       name === "github-mcp" ||
       name === "freebuff" ||
+      name === "opencode" ||
       name === "google" ||
       name === "gemini"
     );
@@ -386,7 +393,8 @@ export function ConnectorsView({
       const cliLoginPending =
         parsed?.state === "claude-cli-login" ||
         parsed?.state === "gh-cli-login" ||
-        parsed?.state === "freebuff-cli-login";
+        parsed?.state === "freebuff-cli-login" ||
+        parsed?.state === "opencode-cli-login";
       if (authorizeUrl && authorizeUrl.trim().length > 0) {
         setOauthWaitingUrl(authorizeUrl);
       } else if (cliLoginPending) {

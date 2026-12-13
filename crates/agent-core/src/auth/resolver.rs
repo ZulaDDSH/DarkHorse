@@ -397,6 +397,7 @@ impl AuthResolver {
             ProviderKind::OpenAi,
             ProviderKind::OpenAiCompatible,
             ProviderKind::Custom("freebuff".to_owned()),
+            ProviderKind::Custom("opencode".to_owned()),
             ProviderKind::Custom("github".to_owned()),
         ];
         if let Ok(stored) = self.store.list() {

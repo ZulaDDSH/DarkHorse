@@ -418,6 +418,11 @@ impl HarnessRuntime {
                 let normalized = ProviderKind::Custom("freebuff".to_owned());
                 return self.start_freebuff_browser_auth(&normalized);
             }
+            if matches!(&params.provider, ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case("opencode"))
+            {
+                let normalized = ProviderKind::Custom("opencode".to_owned());
+                return self.start_opencode_browser_auth(&normalized);
+            }
             if matches!(params.provider, ProviderKind::OpenAiCompatible) {
                 return Err(HarnessError::InvalidState(
                     "OpenAI-compatible endpoints use connector/configure with base_url instead of browser OAuth".to_owned(),
@@ -787,11 +792,81 @@ impl HarnessRuntime {
             state: "freebuff-cli-login".to_owned(),
         })
     }
+
+    fn start_opencode_browser_auth(
+        &self,
+        provider: &ProviderKind,
+    ) -> Result<ConnectorOAuthStartResult, HarnessError> {
+        let store = self.credential_store()?;
+        let already_connected = store.get(provider)?.is_some_and(|t| !t.is_expired());
+        if !already_connected && let Ok(label) = probe_opencode_cli_account() {
+            store.add_or_update_account(
+                provider,
+                None,
+                Some(label.as_str()),
+                StoredToken {
+                    access_token: "opencode".to_owned(),
+                    refresh_token: None,
+                    expires_at: None,
+                    token_type: "Cli".to_owned(),
+                    scope: Some("opencode".to_owned()),
+                    account_label: Some(label.clone()),
+                    model: None,
+                },
+            )?;
+            return Ok(ConnectorOAuthStartResult {
+                auth_url: String::new(),
+                state: "connected".to_owned(),
+            });
+        }
+        let provider_owned = provider.clone();
+        tokio::spawn(async move {
+            #[cfg(windows)]
+            let status = tokio::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "start",
+                    "/WAIT",
+                    "DarkHorse OpenCode Login",
+                    "opencode",
+                    "auth",
+                    "login",
+                ])
+                .status()
+                .await;
+            #[cfg(not(windows))]
+            let status = cli_command_async("opencode", &["auth", "login"])
+                .status()
+                .await;
+            if matches!(status, Ok(s) if s.success())
+                && let Ok(label) = probe_opencode_cli_account()
+            {
+                let _ = store.add_or_update_account(
+                    &provider_owned,
+                    None,
+                    Some(label.as_str()),
+                    StoredToken {
+                        access_token: "opencode".to_owned(),
+                        refresh_token: None,
+                        expires_at: None,
+                        token_type: "Cli".to_owned(),
+                        scope: Some("opencode".to_owned()),
+                        account_label: Some(label.clone()),
+                        model: None,
+                    },
+                );
+            }
+        });
+        Ok(ConnectorOAuthStartResult {
+            auth_url: String::new(),
+            state: "opencode-cli-login".to_owned(),
+        })
+    }
 }
 
 fn is_cli_browser_provider(provider: &ProviderKind) -> bool {
     matches!(provider, ProviderKind::Anthropic)
-        || matches!(&provider, ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case("github") || n.trim().eq_ignore_ascii_case("github-mcp") || n.trim().eq_ignore_ascii_case("claude") || n.trim().eq_ignore_ascii_case("anthropic") || n.trim().eq_ignore_ascii_case("freebuff"))
+        || matches!(&provider, ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case("github") || n.trim().eq_ignore_ascii_case("github-mcp") || n.trim().eq_ignore_ascii_case("claude") || n.trim().eq_ignore_ascii_case("anthropic") || n.trim().eq_ignore_ascii_case("freebuff") || n.trim().eq_ignore_ascii_case("opencode"))
 }
 
 fn normalized_provider_name(provider: &ProviderKind) -> String {
@@ -835,6 +910,13 @@ fn verify_cli_connector(bin: &str) -> Result<String, HarnessError> {
         || lower.ends_with("/freebuff")
     {
         return probe_freebuff_cli_account();
+    }
+    if lower == "opencode"
+        || lower.ends_with("\\opencode.exe")
+        || lower.ends_with("\\opencode.cmd")
+        || lower.ends_with("/opencode")
+    {
+        return probe_opencode_cli_account();
     }
     let output = cli_command_sync(bin, &["--version"])
         .output()
@@ -1213,9 +1295,14 @@ async fn fetch_provider_models_async(
             let Some(body) = body else {
                 return Vec::new();
             };
-            let raw = extract_model_ids(&body, &["rows", "models", "data"], &["key", "id", "name"]);
+            let raw = extract_model_ids(
+                &body,
+                &["rows", "models", "data"],
+                &["displayName", "name", "id", "key"],
+            );
             dedup_models(
                 raw.into_iter()
+                    .filter(|id| !is_opaque_model_digest(id))
                     .map(|id| {
                         if id.trim().to_ascii_lowercase().starts_with("freebuff/") {
                             id
@@ -1225,6 +1312,9 @@ async fn fetch_provider_models_async(
                     })
                     .collect(),
             )
+        }
+        ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("opencode") => {
+            fetch_opencode_models_async().await
         }
         ProviderKind::Anthropic => {
             let api_key = token
@@ -1262,8 +1352,8 @@ async fn fetch_provider_models_async(
                 }
             }
             let mut models = vec![
-                "claude-sonnet-4-5".to_owned(),
-                "claude-opus-4-1".to_owned(),
+                "claude-opus-4-6".to_owned(),
+                "claude-sonnet-4-6".to_owned(),
                 "claude-haiku-4-5".to_owned(),
             ];
             if let Some(existing) = status_model.filter(|m| !m.trim().is_empty())
@@ -1337,6 +1427,68 @@ async fn fetch_provider_models_async(
         }
         _ => Vec::new(),
     }
+}
+
+fn is_opaque_model_digest(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("m-")
+        .or_else(|| trimmed.strip_prefix("M-"))
+    {
+        return rest.len() >= 6 && rest.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn probe_opencode_cli_account() -> Result<String, HarnessError> {
+    let output = cli_command_sync("opencode", &["--version"])
+        .output()
+        .map_err(|err| {
+            HarnessError::InvalidState(format!(
+                "OpenCode CLI (`opencode`) not found or failed to run: {err}"
+            ))
+        })?;
+    if !output.status.success() {
+        return Err(HarnessError::InvalidState(
+            "OpenCode CLI (`opencode`) is not available on PATH".to_owned(),
+        ));
+    }
+    let version = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    Ok(if version.is_empty() {
+        "opencode CLI".to_owned()
+    } else {
+        format!("opencode v{version}")
+    })
+}
+
+async fn fetch_opencode_models_async() -> Vec<String> {
+    let mut cmd = cli_command_async("opencode", &["models"]);
+    cmd.kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let raw: Vec<String> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && line.contains('/') && !line.contains(' '))
+        .map(str::to_owned)
+        .collect();
+    dedup_models(raw)
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

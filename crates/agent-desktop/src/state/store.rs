@@ -162,6 +162,18 @@ fn default_connectors() -> Vec<ConnectorStatus> {
             available_models: Vec::new(),
         },
         ConnectorStatus {
+            provider: ProviderKind::Custom("opencode".to_owned()),
+            auth_mode: AuthMode::Cli,
+            connected: false,
+            account_label: None,
+            model: None,
+            error: pending(),
+            accounts: Vec::new(),
+            active_account_id: None,
+            usage: None,
+            available_models: Vec::new(),
+        },
+        ConnectorStatus {
             provider: ProviderKind::Custom("github-mcp".to_owned()),
             auth_mode: AuthMode::Cli,
             connected: false,

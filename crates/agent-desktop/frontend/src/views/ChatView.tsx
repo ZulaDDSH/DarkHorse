@@ -1244,7 +1244,8 @@ export function ChatView({
             <div
               role="listbox"
               aria-label="Slash commands"
-              className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-xl border border-[#2D313A] bg-[#191B1F] shadow-2xl"
+              style={{ backgroundColor: "#14161c", backdropFilter: "none" }}
+              className="absolute bottom-full left-0 right-0 z-50 mb-2 overflow-hidden rounded-xl border border-[#3a404d] shadow-2xl"
             >
               <div className="flex items-center justify-between border-b border-[#2D313A] px-3 py-1.5 text-[11px] text-[#9AA2B1]">
                 <span className="inline-flex items-center gap-1.5 font-medium text-[#ECEEF2]">

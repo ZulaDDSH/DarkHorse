@@ -10,10 +10,13 @@ export interface ModelPickerProps {
   disabled?: boolean;
 }
 
-const PROVIDER_ORDER = ["Claude", "OpenAI", "Freebuff", "Endpoint"] as const;
+const PROVIDER_ORDER = ["Claude", "OpenAI", "Freebuff", "OpenCode", "Endpoint"] as const;
 
 function providerForModel(model: string): string {
   const m = model.trim().toLowerCase();
+  if (m.startsWith("opencode/") || m.startsWith("opencode-go/")) {
+    return "OpenCode";
+  }
   if (m.startsWith("freebuff") || m.includes("freebuff") || m.includes("fbc/") || m.includes("deepseek-v4")) {
     return "Freebuff";
   }
@@ -242,7 +245,8 @@ export function ModelPicker({
       {open && !isDisabled && (
         <div
           onKeyDown={handleListKeyDown}
-          className={`absolute z-40 w-[320px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-[#2D313A] bg-[#191B1F] shadow-2xl ${
+          style={{ backgroundColor: "#14161c", backdropFilter: "none" }}
+          className={`absolute z-50 w-[340px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-[#3a404d] shadow-2xl ${
             placement === "top" ? "bottom-full left-0 mb-2" : "top-full right-0 mt-2"
           }`}
         >
