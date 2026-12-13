@@ -4,7 +4,6 @@ import {
   ArchiveRestore,
   Check,
   Download,
-  ExternalLink,
   Folder,
   FolderOpen,
   MessageSquare,
@@ -33,8 +32,8 @@ interface ArchiveSettingsPanelProps {
   snapshot: StudioSnapshot;
   entityMetaStore: EntityMetaStore;
   onEntityMetaChange: (store: EntityMetaStore) => void;
-  onOpenThread: (threadId: string) => void;
-  onOpenProject: (projectId: string) => void;
+  onOpenThread?: (threadId: string) => void;
+  onOpenProject?: (projectId: string) => void;
   onImportChat: (params: {
     title: string;
     workspaceDir: string | null;
@@ -63,8 +62,6 @@ export function ArchiveSettingsPanel({
   snapshot,
   entityMetaStore,
   onEntityMetaChange,
-  onOpenThread,
-  onOpenProject,
   onImportChat,
   onNotify,
 }: ArchiveSettingsPanelProps) {
@@ -124,6 +121,7 @@ export function ArchiveSettingsPanel({
       ...existing,
       archived: false,
       archivedAt: undefined,
+      restoredHighlight: true,
     });
     onEntityMetaChange(next);
     onNotify?.(`Restored ${kind}: ${label}`);
@@ -136,6 +134,7 @@ export function ArchiveSettingsPanel({
         ...next.projects[pv.project.id],
         archived: false,
         archivedAt: undefined,
+        restoredHighlight: true,
       });
     }
     for (const th of archivedThreads) {
@@ -143,6 +142,7 @@ export function ArchiveSettingsPanel({
         ...next.threads[th.summary.thread_id],
         archived: false,
         archivedAt: undefined,
+        restoredHighlight: true,
       });
     }
     onEntityMetaChange(next);
@@ -384,17 +384,6 @@ export function ArchiveSettingsPanel({
                             <div className="flex shrink-0 items-center gap-2">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  restoreEntity("project", pv.project.id, name);
-                                  onOpenProject(pv.project.id);
-                                }}
-                                className="inline-flex items-center gap-1 rounded-lg border border-[#2D313A] bg-[#202329] px-2.5 py-1 text-[12px] text-[#ECEEF2] transition hover:bg-[#262A32]"
-                              >
-                                <ExternalLink className="h-3 w-3" />
-                                <span>Open</span>
-                              </button>
-                              <button
-                                type="button"
                                 onClick={() => restoreEntity("project", pv.project.id, name)}
                                 className="inline-flex items-center gap-1 rounded-lg border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-1 text-[12px] text-indigo-200 transition hover:bg-indigo-500/25"
                               >
@@ -434,17 +423,6 @@ export function ArchiveSettingsPanel({
                               </div>
                             </div>
                             <div className="flex shrink-0 items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  restoreEntity("thread", id, title);
-                                  onOpenThread(id);
-                                }}
-                                className="inline-flex items-center gap-1 rounded-lg border border-[#2D313A] bg-[#202329] px-2.5 py-1 text-[12px] text-[#ECEEF2] transition hover:bg-[#262A32]"
-                              >
-                                <ExternalLink className="h-3 w-3" />
-                                <span>Open</span>
-                              </button>
                               <button
                                 type="button"
                                 onClick={() => restoreEntity("thread", id, title)}

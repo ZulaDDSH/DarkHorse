@@ -44,6 +44,7 @@ export interface EntityMeta {
   icon?: EntityIcon;
   archived?: boolean;
   archivedAt?: string;
+  restoredHighlight?: boolean;
 }
 
 export type EntityMetaKind = "project" | "thread";
@@ -104,6 +105,9 @@ export function sanitizeEntityMeta(raw: unknown): EntityMeta | undefined {
     if (typeof source.archivedAt === "string" && source.archivedAt.trim()) {
       meta.archivedAt = source.archivedAt.trim();
     }
+  }
+  if (source.restoredHighlight === true) {
+    meta.restoredHighlight = true;
   }
   return Object.keys(meta).length > 0 ? meta : undefined;
 }
@@ -173,6 +177,9 @@ export function setEntityMeta(kind: EntityMetaKind, id: string, meta: EntityMeta
   if (meta.archived === true) {
     clean.archived = true;
     if (meta.archivedAt?.trim()) clean.archivedAt = meta.archivedAt.trim();
+  }
+  if (meta.restoredHighlight === true) {
+    clean.restoredHighlight = true;
   }
   const bucket = kind === "project" ? "projects" : "threads";
   const prev = getCachedStore();

@@ -380,6 +380,17 @@ export function Sidebar({
       ...existing,
       archived: true,
       archivedAt: new Date().toISOString(),
+      restoredHighlight: false,
+    });
+    applyMetaStore(next);
+  };
+  const clearRestoredHighlight = (kind: EntityMetaKind, id: string) => {
+    const existing =
+      kind === "project" ? metaStore.projects[id] : metaStore.threads[id];
+    if (!existing?.restoredHighlight) return;
+    const next = setEntityMeta(kind, id, {
+      ...existing,
+      restoredHighlight: false,
     });
     applyMetaStore(next);
   };
@@ -552,14 +563,17 @@ export function Sidebar({
                 <div key={pv.project.id}>
                   <div
                     className={`relative group flex w-full items-center justify-between gap-1 rounded-lg px-2 py-1.5 text-[13px] transition ${
-                      projSelected
-                        ? "text-[#ECEEF2] hover:bg-[#202329]"
-                        : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
+                      projMeta?.restoredHighlight
+                        ? "bg-amber-400/15 text-amber-100 ring-1 ring-amber-400/35 hover:bg-amber-400/20"
+                        : projSelected
+                          ? "text-[#ECEEF2] hover:bg-[#202329]"
+                          : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
                     }`}
                   >
                     <button
                       type="button"
                       onClick={() => {
+                        clearRestoredHighlight("project", pv.project.id);
                         setExpandedProjects((prev) => ({
                           ...prev,
                           [pv.project.id]: !open,
@@ -652,14 +666,17 @@ export function Sidebar({
                               type="button"
                               style={{ paddingLeft: `${10 + depth * 14}px` }}
                               onClick={() => {
+                                clearRestoredHighlight("thread", thread.id);
                                 onSelectSession(pv.project.id, sessionId);
                                 onSelectThread(thread.id);
                                 onNavigateView("chat");
                               }}
                               className={`flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg py-1.5 pr-2.5 text-left text-[13px] transition ${
-                                active
-                                  ? "bg-[#262A32] font-medium text-[#ECEEF2]"
-                                  : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
+                                metaStore.threads[thread.id]?.restoredHighlight
+                                  ? "bg-amber-400/15 font-medium text-amber-100 ring-1 ring-amber-400/35 hover:bg-amber-400/20"
+                                  : active
+                                    ? "bg-[#262A32] font-medium text-[#ECEEF2]"
+                                    : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
                               }`}
                             >
                               <span className="flex min-w-0 items-center gap-1.5">
@@ -756,13 +773,16 @@ export function Sidebar({
                     type="button"
                     style={{ paddingLeft: `${10 + depth * 14}px` }}
                     onClick={() => {
+                      clearRestoredHighlight("thread", id);
                       onSelectThread(id);
                       onNavigateView("chat");
                     }}
                     className={`flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg py-1.5 pr-2.5 text-left text-[13px] transition ${
-                      active
-                        ? "bg-[#262A32] font-medium text-[#ECEEF2]"
-                        : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
+                      thMeta?.restoredHighlight
+                        ? "bg-amber-400/15 font-medium text-amber-100 ring-1 ring-amber-400/35 hover:bg-amber-400/20"
+                        : active
+                          ? "bg-[#262A32] font-medium text-[#ECEEF2]"
+                          : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
                     }`}
                   >
                     <span className="flex min-w-0 items-center gap-1.5">
