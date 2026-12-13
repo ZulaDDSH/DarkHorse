@@ -1,11 +1,12 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use agent_protocol::{
     JsonRpcError, JsonRpcNotification, JsonRpcResponse, RpcMessage, StdioCodec, methods::names,
 };
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Extension, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -19,7 +20,7 @@ use tracing::warn;
 
 use crate::error::HarnessError;
 use crate::runtime::HarnessRuntime;
-use crate::server::routing::dispatch_request;
+use crate::server::routing::{DispatchOrigin, dispatch_request_as};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StdioServer {
@@ -51,13 +52,15 @@ impl StdioServer {
                 incoming = agent_core::codec::read_message_async::<_, RpcMessage>(&self.codec, &mut reader) => {
                     match incoming {
                         Ok(Some(RpcMessage::Request(req))) => {
-                            let resp = dispatch_request(&runtime, req);
+                            let resp =
+                                dispatch_request_as(&runtime, req, DispatchOrigin::Trusted);
                             agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
                         }
                         Ok(Some(_)) => {}
                         Ok(None) => break,
                         Err(err) => {
-                            let resp = JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string()));
+                            warn!(error = %err, "stdio parse error");
+                            let resp = JsonRpcResponse::err(None, JsonRpcError::parse_error("parse error"));
                             agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
                         }
                     }
@@ -95,12 +98,21 @@ impl WsServer {
         addr: &str,
         runtime: Arc<HarnessRuntime>,
     ) -> Result<(SocketAddr, JoinHandle<Result<(), HarnessError>>), HarnessError> {
-        let listener = TcpListener::bind(addr).await?;
+        let requested: SocketAddr = addr.parse().map_err(|_| {
+            HarnessError::InvalidState("invalid bind address; expected host:port".to_owned())
+        })?;
+        if !requested.ip().is_loopback() {
+            return Err(HarnessError::PolicyDenied {
+                action: "server/bind".to_owned(),
+                reason: "refusing to bind WS server to a non-loopback address".to_owned(),
+            });
+        }
+        let listener = TcpListener::bind(requested).await?;
         let bound_addr = listener.local_addr()?;
         if let Err(err) = runtime.recover_incomplete_turns() {
             warn!(error = %err, "startup session recovery failed");
         }
-        let app = Self::router(runtime);
+        let app = Self::router(runtime).into_make_service_with_connect_info::<SocketAddr>();
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await?;
             Ok(())
@@ -113,11 +125,54 @@ async fn health_handler() -> impl IntoResponse {
     Json(json!({ "status": "ok" }))
 }
 
+fn is_loopback_peer(peer: &SocketAddr) -> bool {
+    peer.ip().is_loopback()
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if !matches!(
+        scheme,
+        "http" | "https" | "tauri" | "app" | "asset" | "ws" | "wss"
+    ) {
+        return false;
+    }
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((host, _)) => host,
+            None => return false,
+        }
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     State(runtime): State<Arc<HarnessRuntime>>,
 ) -> impl IntoResponse {
+    if let Some(Extension(info)) = &peer
+        && !is_loopback_peer(&info.0)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(value) = headers.get(axum::http::header::ORIGIN)
+        && let Ok(origin) = value.to_str()
+        && !is_allowed_origin(origin)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     ws.on_upgrade(move |socket| handle_ws_connection(socket, runtime))
+        .into_response()
 }
 
 async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
@@ -130,9 +185,14 @@ async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
                 match ws_msg {
                     Some(Ok(Message::Text(text))) => {
                         let resp = match serde_json::from_str::<RpcMessage>(text.as_str()) {
-                            Ok(RpcMessage::Request(req)) => dispatch_request(&runtime, req),
+                            Ok(RpcMessage::Request(req)) => {
+                                dispatch_request_as(&runtime, req, DispatchOrigin::Remote)
+                            }
                             Ok(_) => continue,
-                            Err(err) => JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string())),
+                            Err(err) => {
+                                warn!(error = %err, "websocket parse error");
+                                JsonRpcResponse::err(None, JsonRpcError::parse_error("parse error"))
+                            }
                         };
                         if let Ok(serialized) = serde_json::to_string(&RpcMessage::Response(resp))
                             && sink.send(Message::Text(serialized.into())).await.is_err()

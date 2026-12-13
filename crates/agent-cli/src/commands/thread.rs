@@ -1,7 +1,9 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use agent_core::{CheckpointStore, JsonlSessionStore};
+use agent_core::{
+    CheckpointStore, JsonlSessionStore, SessionRecord, scan_records_for_incomplete_turn,
+};
 use agent_harness::HierarchyService;
 use agent_protocol::{SessionId, ThreadId, ThreadInfo};
 use anyhow::{Result, bail};
@@ -126,6 +128,7 @@ fn rewind_with<W: Write>(
     force: bool,
     out: &mut W,
 ) -> Result<()> {
+    ensure_no_active_turn_before_rewind(sessions, thread_id, force)?;
     if checkpoints.get(thread_id, frame_id)?.is_some() {
         let outcome = checkpoints.rewind(sessions, thread_id, frame_id, force)?;
         writeln!(
@@ -141,6 +144,83 @@ fn rewind_with<W: Write>(
         )?;
     }
     Ok(())
+}
+
+fn ensure_no_active_turn_before_rewind(
+    sessions: &JsonlSessionStore,
+    thread_id: &ThreadId,
+    force: bool,
+) -> Result<()> {
+    if force {
+        return Ok(());
+    }
+    let records = load_records_for_rewind(sessions, thread_id)?;
+    if let Some(scan) = scan_records_for_incomplete_turn(thread_id, &records) {
+        bail!(
+            "refusing to rewind thread `{thread_id}`: thread has an active/incomplete turn `{}`; stop the live harness or pass `--force` to rewind anyway",
+            scan.turn_id
+        );
+    }
+    Ok(())
+}
+
+fn load_records_for_rewind(
+    sessions: &JsonlSessionStore,
+    thread_id: &ThreadId,
+) -> Result<Vec<SessionRecord>> {
+    if let Ok(records) = sessions.load(thread_id) {
+        return Ok(records);
+    }
+    let path = sessions.thread_path(thread_id);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(&path)?;
+    let mut records = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<SessionRecord>(trimmed) {
+            Ok(record) => records.push(record),
+            Err(_) => {
+                if let Ok(thread_records) =
+                    agent_core::HierarchyStore::new(path.parent().map_or_else(
+                        || std::path::PathBuf::from("."),
+                        std::path::Path::to_path_buf,
+                    ))
+                    .load_thread_from_path_pub(&path)
+                {
+                    for rec in thread_records {
+                        match rec {
+                            agent_core::ThreadRecord::Header(info) => {
+                                records.push(SessionRecord::Header(
+                                    agent_protocol::ThreadSummary {
+                                        thread_id: info.id.clone(),
+                                        title: Some(info.title.clone()),
+                                        workspace_dir: None,
+                                        created_at: info.created_at,
+                                        updated_at: info.updated_at,
+                                        turn_count: info.turn_count,
+                                    },
+                                ));
+                            }
+                            agent_core::ThreadRecord::Message(msg) => {
+                                records.push(SessionRecord::Message(msg));
+                            }
+                            agent_core::ThreadRecord::Event(ev) => {
+                                records.push(SessionRecord::Event(ev));
+                            }
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(records)
 }
 
 fn parse_frame(raw: &str) -> Result<u64> {

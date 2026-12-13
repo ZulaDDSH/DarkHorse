@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use agent_cli::commands::execute_thread;
 use agent_cli::{Cli, CliPaths, Commands, ThreadCommands, ThreadForkArgs, ThreadRewindArgs};
 use agent_core::{ChatMessage, CheckpointStore, JsonlSessionStore, SessionRecord};
-use agent_protocol::{Project, Session, ThreadId, ThreadInfo, ThreadRole, ThreadSummary};
+use agent_protocol::{
+    HarnessEvent, Project, Session, ThreadId, ThreadInfo, ThreadRole, ThreadSummary, TurnId,
+};
 use chrono::Utc;
 use clap::Parser;
 use tempfile::TempDir;
@@ -271,6 +273,49 @@ fn thread_rewind_flat_store_with_checkpoint_restores_files() {
     );
     assert!(!workspace.join("draft.txt").exists());
     assert_eq!(sessions.load(&parent_id).unwrap().len(), 1);
+}
+
+#[test]
+fn thread_rewind_rejects_active_turn_without_force_and_succeeds_with_force() {
+    let tmp = TempDir::new().unwrap();
+    let workspace = tmp.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let paths = CliPaths::resolve(Some(tmp.path().join("cfg"))).unwrap();
+    let (parent_id, sessions) = seed_flat_thread(&paths, &workspace);
+    sessions
+        .append(
+            &parent_id,
+            &SessionRecord::Event(HarnessEvent::TurnStarted {
+                thread_id: parent_id.clone(),
+                turn_id: TurnId::new_v4(),
+                started_at: Utc::now(),
+            }),
+        )
+        .unwrap();
+    let before = sessions.load(&parent_id).unwrap().len();
+    let err = run_thread_err(
+        &ThreadCommands::Rewind(ThreadRewindArgs {
+            thread_id: parent_id.to_string(),
+            to_frame: "frame-1".to_owned(),
+            force: false,
+            workspace: workspace.clone(),
+        }),
+        &paths,
+    );
+    assert!(err.contains("active/incomplete turn"), "{err}");
+    assert!(err.contains("--force"), "{err}");
+    assert_eq!(sessions.load(&parent_id).unwrap().len(), before);
+    let output = run_thread(
+        &ThreadCommands::Rewind(ThreadRewindArgs {
+            thread_id: parent_id.to_string(),
+            to_frame: "frame-1".to_owned(),
+            force: true,
+            workspace: workspace.clone(),
+        }),
+        &paths,
+    );
+    assert!(output.contains("Rewound thread"), "{output}");
+    assert_eq!(sessions.load(&parent_id).unwrap().len(), 2);
 }
 
 #[test]

@@ -119,9 +119,22 @@ impl DesktopApp {
             tokio::spawn(async move {
                 while let Some(req) = rx.recv().await {
                     let method = req.method.clone();
-                    let resp = dispatch_request(&dispatch_runtime, req);
-                    dispatch_app.apply_rpc_response(&method, &resp).await;
-                    let _ = dispatch_app.handle_rpc_message(resp).await;
+                    let rt = Arc::clone(&dispatch_runtime);
+                    let app_clone = dispatch_app.clone();
+                    tokio::spawn(async move {
+                        let resp =
+                            match tokio::task::spawn_blocking(move || dispatch_request(&rt, req))
+                                .await
+                            {
+                                Ok(resp) => resp,
+                                Err(err) => agent_protocol::JsonRpcResponse::err(
+                                    None,
+                                    agent_protocol::JsonRpcError::internal_error(err.to_string()),
+                                ),
+                            };
+                        app_clone.apply_rpc_response(&method, &resp).await;
+                        let _ = app_clone.handle_rpc_message(resp).await;
+                    });
                 }
             });
             app.broadcast_status().await;
@@ -133,6 +146,7 @@ impl DesktopApp {
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         debug!(skipped = n, "embedded harness events lagged");
+                        let _ = app.refresh_from_harness().await;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }

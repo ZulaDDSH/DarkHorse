@@ -42,6 +42,14 @@ export function BrowserView({
   const syncedRef = useRef(false);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const lastDockedBoundsRef = useRef<string>("");
+  const tabsRef = useRef(tabs);
+  const activeTabIdRef = useRef(activeTabId);
+  const dockSeqRef = useRef(0);
+
+  useEffect(() => {
+    tabsRef.current = tabs;
+    activeTabIdRef.current = activeTabId;
+  }, [tabs, activeTabId]);
 
   useEffect(() => {
     if (activeTab) {
@@ -71,30 +79,45 @@ export function BrowserView({
     if (!el) return;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
+    const currentTabs = tabsRef.current;
+    const currentActiveId = activeTabIdRef.current;
+    const effectiveActiveId =
+      currentTabs.find((t) => t.id === currentActiveId)?.id ?? currentTabs[0]?.id ?? "";
+    if (!effectiveActiveId) return;
     const bounds: BrowserViewportBounds = {
       x: rect.left,
       y: rect.top,
       width: rect.width,
       height: rect.height,
     };
-    const effectiveActiveId = tabs.find((t) => t.id === activeTabId)?.id ?? tabs[0]?.id ?? "";
     const key = `${effectiveActiveId}|${bounds.x}|${bounds.y}|${bounds.width}|${bounds.height}`;
     if (lastDockedBoundsRef.current === key) return;
     lastDockedBoundsRef.current = key;
+    const seq = ++dockSeqRef.current;
     try {
       const docked = await browserDockActiveTab(bounds);
+      if (seq !== dockSeqRef.current) return;
+      if (docked.id !== effectiveActiveId) return;
+      const latestTabs = tabsRef.current;
+      if (!latestTabs.some((t) => t.id === docked.id)) return;
+      const latestActiveId = activeTabIdRef.current;
+      const stillActive =
+        latestTabs.find((t) => t.id === latestActiveId)?.id ?? latestTabs[0]?.id ?? "";
+      if (stillActive !== docked.id) return;
       onChangeTabs(
-        tabs.map((t) => (t.id === docked.id ? docked : t)),
-        docked.id,
+        latestTabs.map((t) => (t.id === docked.id ? docked : t)),
+        latestActiveId,
       );
     } catch (err) {
-      lastDockedBoundsRef.current = "";
+      if (lastDockedBoundsRef.current === key) {
+        lastDockedBoundsRef.current = "";
+      }
       onNotify(
         `Native WebView docking failed: ${err instanceof Error ? err.message : String(err)}`,
         true,
       );
     }
-  }, [activeTabId, onChangeTabs, onNotify, tabs]);
+  }, [onChangeTabs, onNotify]);
 
   useEffect(() => {
     if (!isTauri || !activeTab) return;

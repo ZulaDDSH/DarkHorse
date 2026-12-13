@@ -12,6 +12,24 @@ pub(crate) const UPSTREAM_QUEUE_CAPACITY: usize = 128;
 pub(crate) const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 pub(crate) const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
+fn redacted_harness_target(raw_url: &str) -> String {
+    let Some(separator) = raw_url.find("://") else {
+        return "ws://[redacted]".to_owned();
+    };
+    let scheme = &raw_url[..separator];
+    let rest = &raw_url[separator + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return "ws://[redacted]".to_owned();
+    }
+    format!("{scheme}://{host_port}")
+}
+
 impl DesktopApp {
     pub fn spawn_upstream_bridge(&self, mut shutdown_rx: watch::Receiver<bool>) {
         if self.config.is_embedded() {
@@ -34,21 +52,26 @@ impl DesktopApp {
                     let mut store = app.store.write().await;
                     store.set_harness_status(
                         HarnessConnectionState::Connecting,
-                        Some(format!("Connecting to {}", app.config.harness_url)),
+                        Some(format!(
+                            "Connecting to {}",
+                            redacted_harness_target(&app.config.harness_url)
+                        )),
                     );
                 }
                 app.broadcast_status().await;
-                let _ = app.refresh_from_harness().await;
 
                 match tokio_tungstenite::connect_async(&app.config.harness_url).await {
                     Ok((ws_stream, _)) => {
-                        info!(url = %app.config.harness_url, "connected to agent-harness");
+                        info!(target = %redacted_harness_target(&app.config.harness_url), "connected to agent-harness");
                         delay = INITIAL_RECONNECT_DELAY;
                         app.run_connected_session(ws_stream, &mut shutdown_rx).await;
                     }
                     Err(err) => {
-                        let msg = format!("unable to reach agent-harness: {err}");
-                        debug!(url = %app.config.harness_url, error = %err, "harness connect failed");
+                        let msg = format!(
+                            "unable to reach agent-harness at {}: {err}",
+                            redacted_harness_target(&app.config.harness_url)
+                        );
+                        debug!(target = %redacted_harness_target(&app.config.harness_url), error = %err, "harness connect failed");
                         {
                             let mut store = app.store.write().await;
                             store.set_harness_status(
@@ -57,7 +80,6 @@ impl DesktopApp {
                             );
                         }
                         app.broadcast_status().await;
-                        let _ = app.refresh_from_harness().await;
                     }
                 }
 

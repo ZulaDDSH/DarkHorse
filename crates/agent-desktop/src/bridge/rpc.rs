@@ -41,23 +41,37 @@ impl DesktopApp {
 
         let method = request.method.clone();
         let req_key = request.id.as_str().to_owned();
-        let (resp_tx, resp_rx) = oneshot::channel();
+        let (resp_tx, mut resp_rx) = oneshot::channel();
 
         {
             let mut pending = self.pending.write().await;
+            if pending.contains_key(&req_key) {
+                return Err(DesktopError::Rpc {
+                    method: method.clone(),
+                    message: "duplicate in-flight request id".to_owned(),
+                });
+            }
             pending.insert(req_key.clone(), resp_tx);
         }
 
-        if tx.send(request).await.is_err() {
-            let mut pending = self.pending.write().await;
-            pending.remove(&req_key);
-            return Err(DesktopError::HarnessDisconnected {
-                url: self.config.harness_url.clone(),
-                reason: "upstream send channel closed".to_owned(),
-            });
+        match tokio::time::timeout(REQUEST_TIMEOUT, tx.send(request)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                let mut pending = self.pending.write().await;
+                pending.remove(&req_key);
+                return Err(DesktopError::HarnessDisconnected {
+                    url: self.config.harness_url.clone(),
+                    reason: "upstream send channel closed".to_owned(),
+                });
+            }
+            Err(_) => {
+                let mut pending = self.pending.write().await;
+                pending.remove(&req_key);
+                return Err(DesktopError::UpstreamTimeout { method });
+            }
         }
 
-        match tokio::time::timeout(REQUEST_TIMEOUT, resp_rx).await {
+        match tokio::time::timeout(REQUEST_TIMEOUT, &mut resp_rx).await {
             Ok(Ok(response)) => {
                 self.apply_rpc_response(&method, &response).await;
                 Ok(response)

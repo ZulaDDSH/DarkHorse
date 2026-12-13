@@ -36,7 +36,10 @@ pub use provider::{
     OpenAiCompatibleProvider, OpenAiProvider, ProviderEventStream, StreamEvent, TokenUsage,
     ToolCallRequest, ToolSpec,
 };
-pub use session::{CheckpointStore, JsonlSessionStore, RewindOutcome, SessionRecord};
+pub use session::{
+    CheckpointStore, JsonlSessionStore, RewindOutcome, SessionRecord,
+    scan_records_for_incomplete_turn,
+};
 pub use skill::{Skill, SkillLoader, WorkspaceRules};
 pub use tool::{Tool, ToolContext, ToolRegistry};
 pub use truncation::{TruncatedOutput, truncate_head_tail};

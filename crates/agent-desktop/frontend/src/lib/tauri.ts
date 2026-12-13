@@ -304,6 +304,7 @@ export async function gitRevertFile(
   path: string,
   untracked: boolean,
   workspace?: string | null,
+  confirmed?: boolean,
 ): Promise<string> {
   if (!isTauriRuntime()) {
     throw new Error("Tauri desktop runtime is required to revert workspace diffs.");
@@ -312,6 +313,7 @@ export async function gitRevertFile(
     workspace: workspace ?? null,
     path,
     untracked,
+    confirmed: confirmed ?? false,
   });
 }
 

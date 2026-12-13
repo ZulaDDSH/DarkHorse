@@ -440,6 +440,7 @@ pub async fn git_revert_file(
     workspace: Option<String>,
     path: String,
     untracked: bool,
+    confirmed: Option<bool>,
     state: State<'_, TauriState>,
 ) -> Result<String, String> {
     let fallback = state.bridge.snapshot().await.workspace;
@@ -451,6 +452,7 @@ pub async fn git_revert_file(
         workspace: effective,
         path,
         untracked,
+        confirmed: confirmed.unwrap_or_default(),
     };
     let result: WorkspaceGitRevertResult = state
         .bridge

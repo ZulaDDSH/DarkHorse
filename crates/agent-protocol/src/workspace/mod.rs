@@ -96,6 +96,8 @@ pub struct WorkspaceGitRevertParams {
     pub path: String,
     #[serde(default)]
     pub untracked: bool,
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

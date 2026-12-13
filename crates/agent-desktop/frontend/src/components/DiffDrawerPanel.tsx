@@ -86,9 +86,17 @@ export function DiffDrawerPanel({
   };
 
   const handleRevert = async (file: WorkspaceDiffFile) => {
+    const confirmed = window.confirm(
+      file.untracked
+        ? `Remove untracked file ${file.path}? This cannot be undone.`
+        : `Discard changes to ${file.path} and restore it from HEAD? This cannot be undone.`,
+    );
+    if (!confirmed) {
+      return;
+    }
     setBusyPath(file.path);
     try {
-      const msg = await gitRevertFile(file.path, file.untracked, workspacePath);
+      const msg = await gitRevertFile(file.path, file.untracked, workspacePath, true);
       onNotify(msg, false);
       await loadDiffs();
     } catch (err) {
