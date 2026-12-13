@@ -185,7 +185,12 @@ async fn credential_store_and_auth_precedence() -> TestResult {
     assert_eq!(override_cred.secret, override_val);
 
     let statuses = env_resolver.connector_statuses();
-    assert_eq!(statuses.len(), 3);
+    assert_eq!(statuses.len(), 6);
+    assert!(
+        statuses
+            .iter()
+            .any(|s| s.provider == ProviderKind::Custom("freebuff".to_owned()))
+    );
     assert!(
         statuses
             .iter()
@@ -264,6 +269,7 @@ async fn sse_parsers_and_providers_stream_events() -> TestResult {
         input_tokens: 12,
         output_tokens: 8,
         total_tokens: 20,
+        ..TokenUsage::default()
     })));
     assert!(anth_events.contains(&StreamEvent::Finished {
         stop_reason: Some("tool_use".to_owned()),
@@ -288,6 +294,7 @@ async fn sse_parsers_and_providers_stream_events() -> TestResult {
         input_tokens: 10,
         output_tokens: 5,
         total_tokens: 15,
+        ..TokenUsage::default()
     })));
 
     let (sse_port, _sse_srv) = spawn_one_shot_http_server(

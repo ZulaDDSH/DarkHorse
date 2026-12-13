@@ -76,6 +76,30 @@ impl AnthropicProvider {
             }
         }
 
+        if let Some(last_user) = messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        {
+            if let Some(text) = last_user
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                && !text.is_empty()
+            {
+                last_user["content"] = json!([{
+                    "type": "text",
+                    "text": text,
+                    "cache_control": { "type": "ephemeral" },
+                }]);
+            } else if let Some(blocks) = last_user.get_mut("content").and_then(Value::as_array_mut)
+                && let Some(last_block) = blocks.last_mut()
+                && let Some(obj) = last_block.as_object_mut()
+            {
+                obj.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
+            }
+        }
+
         let mut body = json!({
             "model": request.model,
             "max_tokens": request.max_tokens.unwrap_or(4096),
@@ -83,14 +107,20 @@ impl AnthropicProvider {
             "messages": messages,
         });
 
-        if let Some(system) = &request.system {
-            body["system"] = json!(system);
+        if let Some(system) = &request.system
+            && !system.trim().is_empty()
+        {
+            body["system"] = json!([{
+                "type": "text",
+                "text": system,
+                "cache_control": { "type": "ephemeral" },
+            }]);
         }
         if let Some(temp) = request.temperature {
             body["temperature"] = json!(temp);
         }
         if !request.tools.is_empty() {
-            let tools: Vec<Value> = request
+            let mut tools: Vec<Value> = request
                 .tools
                 .iter()
                 .map(|t| {
@@ -101,6 +131,11 @@ impl AnthropicProvider {
                     })
                 })
                 .collect();
+            if let Some(last_tool) = tools.last_mut()
+                && let Some(obj) = last_tool.as_object_mut()
+            {
+                obj.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
+            }
             body["tools"] = json!(tools);
         }
         body
@@ -129,7 +164,9 @@ impl LlmProvider for AnthropicProvider {
 
         req = match self.auth_mode {
             AuthMode::ApiKey | AuthMode::Cli => req.header("x-api-key", &self.secret),
-            _ => req.bearer_auth(&self.secret),
+            _ => req
+                .bearer_auth(&self.secret)
+                .header("anthropic-beta", "oauth-2025-04-20"),
         };
 
         let resp = req.send().await?;

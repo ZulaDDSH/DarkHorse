@@ -74,6 +74,7 @@ impl HarnessRuntime {
             params.frame_id,
             params.force,
         )?;
+        self.forget_completed_items(&params.thread_id);
 
         let _ = self.event_tx.send(HarnessEvent::ThreadRewound {
             thread_id: outcome.thread_id.clone(),

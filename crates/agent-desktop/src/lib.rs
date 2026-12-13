@@ -6,6 +6,9 @@ pub mod commands;
 pub mod error;
 pub mod git;
 pub mod harness;
+pub mod hooks;
+pub mod importer;
+pub mod logs;
 pub mod state;
 
 pub use bridge::{DesktopApp, EmbeddedHarness, HARNESS_DISCONNECTED_CODE, UPSTREAM_TIMEOUT_CODE};
@@ -15,17 +18,24 @@ pub use browser::{
     PersistedBrowserState,
 };
 pub use commands::{
-    HARNESS_EVENT_CHANNEL, TauriState, browser_close_tab, browser_dock_active_tab,
-    browser_focus_tab, browser_list_tabs, browser_navigate_tab, browser_open_tab,
-    browser_reload_tab, browser_set_muted, get_config, get_health, get_snapshot, git_accept_file,
-    git_revert_file, git_workspace_diffs, memory_delete, memory_list, memory_pin, memory_save,
-    memory_search, open_external_url, pick_folder, plugin_install, plugin_list_available,
-    plugin_list_installed, plugin_registry_sync, plugin_set_enabled, plugin_uninstall, send_rpc,
+    HARNESS_EVENT_CHANNEL, RepoAgentsInspection, TauriState, browser_close_tab,
+    browser_dock_active_tab, browser_focus_tab, browser_hide_all_tabs, browser_list_tabs,
+    browser_navigate_tab, browser_open_tab, browser_reload_tab, browser_set_muted, clear_app_logs,
+    discover_external_chats, get_app_logs, get_config, get_health, get_snapshot, git_accept_file,
+    git_revert_file, git_workspace_diffs, hooks_delete, hooks_discover, hooks_import, hooks_list,
+    hooks_save, hooks_toggle, inspect_repo_agents_dir, inspect_repo_agents_dir_at, memory_ask,
+    memory_commitments_list, memory_commitments_update, memory_delete, memory_graph, memory_list,
+    memory_organize, memory_pin, memory_save, memory_search, memory_voice_ingest,
+    open_external_url, pick_folder, plugin_install, plugin_list_available, plugin_list_installed,
+    plugin_registry_sync, plugin_set_enabled, plugin_uninstall, read_external_chat, send_rpc,
     spawn_event_forwarder, spawn_tauri_event_bridge, thread_fork, thread_rewind, thread_set_model,
+    upload_logs_github_issue, workspace_list_files,
 };
 pub use error::DesktopError;
 pub use git::WorkspaceDiffFile;
 pub use harness::LocalHarness;
+pub use hooks::HookConfig;
+pub use logs::{AppLogEntry, AppLogLayer, AppLogStore};
 pub use state::{
     BoardMessage, DesktopConfig, DiffEntry, EMBEDDED_HARNESS_URL, GoalSummary,
     HarnessConnectionState, HealthResponse, MAX_BOARD_MESSAGES, MAX_DIFF_ENTRIES,

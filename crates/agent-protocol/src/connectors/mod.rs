@@ -22,6 +22,49 @@ pub enum ProviderKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorAccountSummary {
+    pub id: String,
+    pub label: String,
+    pub auth_mode: AuthMode,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorUsageSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_left_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_limit_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_reset_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_left_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_limit_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sessions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_mins_left: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorCliPackageStatus {
+    pub package_name: String,
+    pub binary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorStatus {
     pub provider: ProviderKind,
     pub auth_mode: AuthMode,
@@ -32,6 +75,16 @@ pub struct ConnectorStatus {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub accounts: Vec<ConnectorAccountSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ConnectorUsageSummary>,
+    #[serde(default)]
+    pub available_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_package: Option<ConnectorCliPackageStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

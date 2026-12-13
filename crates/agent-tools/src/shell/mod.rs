@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use agent_core::truncation::truncate_head_tail;
+use agent_core::truncation::{
+    DEFAULT_RING_BUFFER_BYTES, OutputRingBuffer, collapse_ansi_and_spinners, truncate_head_tail,
+};
 use agent_core::{CoreError, Tool, ToolContext};
 use agent_protocol::{ApprovalKind, ToolOutputEnvelope};
 use async_trait::async_trait;
@@ -16,7 +19,7 @@ use crate::error::ToolsError;
 use crate::fs::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, resolve_workspace_path};
 
 pub const DEFAULT_SHELL_TIMEOUT_MS: u64 = 30_000;
-const MAX_CAPTURE_BYTES_PER_STREAM: usize = 8 * 1024 * 1024;
+const MAX_CAPTURE_BYTES_PER_STREAM: usize = DEFAULT_RING_BUFFER_BYTES;
 
 #[derive(Debug, Clone)]
 pub struct ShellExecTool {
@@ -67,28 +70,33 @@ struct ShellExecInput {
 async fn read_bounded<R: AsyncRead + Unpin>(
     mut reader: R,
     cap: usize,
+    spill_path: PathBuf,
 ) -> Result<(Vec<u8>, bool), std::io::Error> {
-    let mut buf = Vec::new();
+    let mut ring = OutputRingBuffer::with_spill_path(cap, spill_path);
     let mut chunk = [0u8; 8192];
-    let mut overflowed = false;
 
     loop {
         let n = reader.read(&mut chunk).await?;
         if n == 0 {
             break;
         }
-        if buf.len() < cap {
-            let take = n.min(cap - buf.len());
-            buf.extend_from_slice(&chunk[..take]);
-            if take < n {
-                overflowed = true;
-            }
-        } else {
-            overflowed = true;
-        }
+        ring.push(&chunk[..n]);
     }
 
-    Ok((buf, overflowed))
+    let (bytes, overflowed, _spilled) = ring.finish_bytes();
+    Ok((bytes, overflowed))
+}
+
+fn spawn_bounded_pipe_reader<R: AsyncRead + Unpin + Send + 'static>(
+    pipe: Option<R>,
+    spill_path: PathBuf,
+) -> tokio::task::JoinHandle<Result<(Vec<u8>, bool), std::io::Error>> {
+    tokio::spawn(async move {
+        match pipe {
+            Some(pipe) => read_bounded(pipe, MAX_CAPTURE_BYTES_PER_STREAM, spill_path).await,
+            None => Ok((Vec::new(), false)),
+        }
+    })
 }
 
 async fn join_reader_task(
@@ -173,6 +181,8 @@ impl Tool for ShellExecTool {
             .max(1);
         let deadline = Duration::from_millis(timeout_ms);
 
+        let worker_permit = crate::process::acquire_worker_permit().await;
+
         let mut cmd = build_shell_command(&params.command);
         cmd.current_dir(&cwd)
             .envs(&params.env)
@@ -184,33 +194,39 @@ impl Tool for ShellExecTool {
         let mut child = cmd
             .spawn()
             .map_err(|err| ToolsError::Io(err).into_core_error(self.name()))?;
+        let mut proc_guard = crate::process::ProcessTreeGuard::new(child.id(), worker_permit);
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
+        let artifact_dir = ctx.workspace_dir.join(".darkhorse").join("artifacts");
+        let run_id = uuid::Uuid::new_v4().simple().to_string();
+        let stdout_spill = artifact_dir.join(format!("shell-{run_id}-stdout.log"));
+        let stderr_spill = artifact_dir.join(format!("shell-{run_id}-stderr.log"));
 
-        let stdout_task = tokio::spawn(async move {
-            match stdout_pipe {
-                Some(pipe) => read_bounded(pipe, MAX_CAPTURE_BYTES_PER_STREAM).await,
-                None => Ok((Vec::new(), false)),
-            }
-        });
-        let stderr_task = tokio::spawn(async move {
-            match stderr_pipe {
-                Some(pipe) => read_bounded(pipe, MAX_CAPTURE_BYTES_PER_STREAM).await,
-                None => Ok((Vec::new(), false)),
-            }
-        });
+        let stdout_task = spawn_bounded_pipe_reader(stdout_pipe, stdout_spill);
+        let stderr_task = spawn_bounded_pipe_reader(stderr_pipe, stderr_spill);
 
         let status = match timeout(deadline, child.wait()).await {
-            Ok(Ok(status)) => status,
+            Ok(Ok(status)) => {
+                proc_guard.disarm();
+                status
+            }
             Ok(Err(err)) => {
+                if let Some(pid) = child.id() {
+                    crate::process::kill_process_tree(pid);
+                }
+                proc_guard.disarm();
                 stdout_task.abort();
                 stderr_task.abort();
                 return Err(ToolsError::Io(err).into_core_error(self.name()));
             }
             Err(_) => {
+                if let Some(pid) = child.id() {
+                    crate::process::kill_process_tree(pid);
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                proc_guard.disarm();
                 stdout_task.abort();
                 stderr_task.abort();
                 return Err(ToolsError::Timeout {
@@ -226,8 +242,10 @@ impl Tool for ShellExecTool {
         let (stderr_bytes, stderr_overflow) =
             join_reader_task(stderr_task, self.name(), "stderr").await?;
 
-        let stdout_str = String::from_utf8_lossy(&stdout_bytes);
-        let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+        let stdout_raw = String::from_utf8_lossy(&stdout_bytes);
+        let stderr_raw = String::from_utf8_lossy(&stderr_bytes);
+        let stdout_str = collapse_ansi_and_spinners(&stdout_raw);
+        let stderr_str = collapse_ansi_and_spinners(&stderr_raw);
 
         let max_bytes = params.max_bytes.unwrap_or(self.max_bytes).max(1);
         let max_lines = params.max_lines.unwrap_or(self.max_lines).max(1);
@@ -254,6 +272,7 @@ impl Tool for ShellExecTool {
 fn build_shell_command(command: &str) -> Command {
     let mut cmd = Command::new("cmd");
     cmd.args(["/C", command]);
+    cmd.creation_flags(0x0800_0000);
     cmd
 }
 

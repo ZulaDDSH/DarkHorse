@@ -71,13 +71,24 @@ impl WorktreeManager {
             std::fs::create_dir_all(parent)?;
         }
 
+        if path.exists() {
+            self.remove_stale(&path).await;
+        }
+        let _ = self
+            .run_git(
+                &self.repo_root,
+                "branch -D",
+                &["branch".to_owned(), "-D".to_owned(), branch.clone()],
+            )
+            .await;
+
         self.run_git(
             &self.repo_root,
             "worktree add",
             &[
                 "worktree".to_owned(),
                 "add".to_owned(),
-                "-b".to_owned(),
+                "-B".to_owned(),
                 branch.clone(),
                 path.to_string_lossy().into_owned(),
                 "HEAD".to_owned(),
@@ -137,6 +148,114 @@ impl WorktreeManager {
         Ok(())
     }
 
+    async fn remove_stale(&self, path: &Path) {
+        let _ = self
+            .run_git(
+                &self.repo_root,
+                "worktree remove",
+                &[
+                    "worktree".to_owned(),
+                    "remove".to_owned(),
+                    "--force".to_owned(),
+                    path.to_string_lossy().into_owned(),
+                ],
+            )
+            .await;
+        if path.exists() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        let _ = self
+            .run_git(
+                &self.repo_root,
+                "worktree prune",
+                &["worktree".to_owned(), "prune".to_owned()],
+            )
+            .await;
+    }
+
+    pub async fn current_branch(&self) -> Result<String, ControlError> {
+        let out = self
+            .run_git(
+                &self.repo_root,
+                "rev-parse --abbrev-ref HEAD",
+                &[
+                    "rev-parse".to_owned(),
+                    "--abbrev-ref".to_owned(),
+                    "HEAD".to_owned(),
+                ],
+            )
+            .await?;
+        Ok(out.trim().to_owned())
+    }
+
+    pub async fn begin_integration(
+        &self,
+        session_id: &str,
+    ) -> Result<(String, String), ControlError> {
+        let original = self.current_branch().await?;
+        let safe: String = session_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let branch = format!("{BRANCH_PREFIX}/gate/{safe}");
+        self.run_git(
+            &self.repo_root,
+            "checkout -B",
+            &[
+                "checkout".to_owned(),
+                "-B".to_owned(),
+                branch.clone(),
+                original.clone(),
+            ],
+        )
+        .await?;
+        Ok((original, branch))
+    }
+
+    pub async fn checkout_branch(&self, branch: &str) -> Result<(), ControlError> {
+        self.run_git(
+            &self.repo_root,
+            "checkout",
+            &["checkout".to_owned(), branch.to_owned()],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn fast_forward(&self, branch: &str) -> Result<(), ControlError> {
+        self.run_git(
+            &self.repo_root,
+            "merge --ff-only",
+            &[
+                "merge".to_owned(),
+                "--ff-only".to_owned(),
+                branch.to_owned(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_branch(&self, branch: &str) -> Result<(), ControlError> {
+        self.run_git(
+            &self.repo_root,
+            "branch -D",
+            &["branch".to_owned(), "-D".to_owned(), branch.to_owned()],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn abort_merge(&self) -> Result<(), ControlError> {
+        self.run_git(
+            &self.repo_root,
+            "merge --abort",
+            &["merge".to_owned(), "--abort".to_owned()],
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn remove(&self, mapping: &WorkerMapping) -> Result<(), ControlError> {
         self.run_git(
             &self.repo_root,
@@ -159,6 +278,8 @@ impl WorktreeManager {
         args: &[String],
     ) -> Result<String, ControlError> {
         let mut builder = Command::new("git");
+        #[cfg(windows)]
+        builder.creation_flags(0x0800_0000);
         builder
             .args(args)
             .current_dir(cwd)

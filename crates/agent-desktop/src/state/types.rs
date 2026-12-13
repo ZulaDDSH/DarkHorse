@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use agent_protocol::{
-    ApprovalRequest, ConnectorStatus, FrameStatus, HierarchySnapshotResult, ItemId,
+    AccessMode, ApprovalRequest, ConnectorStatus, FrameStatus, HierarchySnapshotResult, ItemId,
     McpServerConfig, SessionRecoverySummary, ThreadId, ThreadRecoveryState, ThreadSummary,
     ToolOutputEnvelope, TurnId,
 };
@@ -9,11 +9,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const MAX_BOARD_MESSAGES: usize = 500;
+pub const MAX_BOARD_MESSAGES: usize = 200;
 
-pub const MAX_ITEMS_PER_THREAD: usize = 500;
+pub const MAX_ITEMS_PER_THREAD: usize = 150;
 
-pub const MAX_DIFF_ENTRIES: usize = 200;
+pub const MAX_DIFF_ENTRIES: usize = 100;
 
 pub const EMBEDDED_HARNESS_URL: &str = "embedded://local";
 
@@ -71,7 +71,7 @@ pub struct GoalSummary {
 impl Default for GoalSummary {
     fn default() -> Self {
         Self {
-            title: "DarkHorse Studio".to_owned(),
+            title: "DarkHorse".to_owned(),
             subtitle: "Connect to agent-harness to stream live threads, swarm tasks, diffs, and approvals.".to_owned(),
         }
     }
@@ -202,6 +202,17 @@ pub struct ThreadTelemetry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveGoalState {
+    pub goal_id: String,
+    pub goal: String,
+    pub status: String,
+    pub iteration: u32,
+    pub max_iterations: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadView {
     pub summary: ThreadSummary,
     pub status_label: String,
@@ -216,6 +227,8 @@ pub struct ThreadView {
     pub pending_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_state: Option<ThreadRecoveryState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_goal: Option<ActiveGoalState>,
     #[serde(default)]
     pub telemetry: ThreadTelemetry,
     pub items: Vec<ThreadItem>,
@@ -252,6 +265,17 @@ pub struct HealthResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUsageEntry {
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub requests: u64,
+    pub cost_micro_usd: u64,
+    pub last_used_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudioSnapshot {
     pub harness_url: String,
     pub harness_connected: bool,
@@ -274,4 +298,8 @@ pub struct StudioSnapshot {
     pub hierarchy: HierarchySnapshotResult,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_summary: Option<SessionRecoverySummary>,
+    #[serde(default)]
+    pub access_mode: AccessMode,
+    #[serde(default)]
+    pub model_usage: Vec<ModelUsageEntry>,
 }

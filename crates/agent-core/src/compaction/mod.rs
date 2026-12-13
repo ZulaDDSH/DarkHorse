@@ -1,6 +1,69 @@
 use crate::provider::{ChatMessage, MessageRole};
 use crate::truncation::truncate_head_tail;
 
+const MIN_COMPACT_TOKENS: u64 = 8_000;
+const DEFAULT_COMPACT_RATIO_NUM: u64 = 4;
+const DEFAULT_COMPACT_RATIO_DEN: u64 = 5;
+
+pub fn model_max_context_tokens(model: &str) -> u64 {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return 200_000;
+    }
+    if lower.contains("subq-savant") {
+        4_194_304
+    } else if lower.contains("gpt-4.1")
+        || lower.contains("gemini")
+        || lower.contains("hy4")
+        || lower.contains("muse-ember")
+        || lower.contains("muse-spark")
+        || lower.contains("nemotron-3.5-super")
+        || lower.contains("tidepool")
+        || (lower.contains("claude") && lower.contains("1m"))
+    {
+        1_048_576
+    } else if lower.contains("gpt-5") || lower.contains("codex") {
+        272_000
+    } else if lower.contains("flint")
+        || lower.contains("iceman")
+        || lower.contains("nemotron-3.5-lightning")
+        || lower.contains("qwen")
+        || lower.contains("kimi")
+        || lower.contains("minimax")
+        || lower.contains("glm-")
+        || lower.contains("grok")
+    {
+        262_144
+    } else if lower.contains("claude")
+        || lower.contains("o1")
+        || lower.contains("o3")
+        || lower.contains("o4")
+        || lower.contains("big-pickle")
+        || lower.contains("deepseek")
+        || lower.contains("mimo")
+        || lower.contains("beam")
+        || lower.contains("longcat")
+    {
+        200_000
+    } else if lower.contains("gpt-4o") || lower.contains("gpt-4-") {
+        128_000
+    } else {
+        200_000
+    }
+}
+
+pub fn default_compact_tokens(model: &str) -> u64 {
+    model_max_context_tokens(model).saturating_mul(DEFAULT_COMPACT_RATIO_NUM)
+        / DEFAULT_COMPACT_RATIO_DEN
+}
+
+pub fn clamp_compact_tokens(model: &str, requested: Option<u64>) -> u64 {
+    let max_ctx = model_max_context_tokens(model);
+    let target = requested.unwrap_or_else(|| default_compact_tokens(model));
+    let floor = MIN_COMPACT_TOKENS.min(max_ctx);
+    target.clamp(floor, max_ctx)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionResult {
     pub messages: Vec<ChatMessage>,
@@ -124,5 +187,37 @@ impl ContextCompactor {
             after_tokens: after_u64,
             summary: Some(bounded_summary),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_limits_and_clamping_respect_model_max() {
+        assert_eq!(
+            model_max_context_tokens("opencode/flint-v1.1-free"),
+            262_144
+        );
+        assert_eq!(
+            model_max_context_tokens("opencode/muse-ember-1.1-free"),
+            1_048_576
+        );
+        assert_eq!(model_max_context_tokens("claude-sonnet-5-5"), 200_000);
+        assert_eq!(default_compact_tokens("claude-sonnet-5-5"), 160_000);
+        assert_eq!(clamp_compact_tokens("claude-sonnet-5-5", None), 160_000);
+        assert_eq!(
+            clamp_compact_tokens("claude-sonnet-5-5", Some(500_000)),
+            200_000
+        );
+        assert_eq!(
+            clamp_compact_tokens("claude-sonnet-5-5", Some(1_000)),
+            8_000
+        );
+        assert_eq!(
+            clamp_compact_tokens("claude-sonnet-5-5", Some(120_000)),
+            120_000
+        );
     }
 }

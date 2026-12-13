@@ -4,13 +4,17 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewBuilder, WebviewUrl,
 };
 use thiserror::Error;
 use tokio::sync::RwLock;
 use tracing::warn;
 
 pub const MAX_BROWSER_TABS: usize = 32;
+
+pub const MAX_LIVE_WEBVIEWS: usize = 2;
+
+pub const DEFAULT_IDLE_SUSPEND_SECS: u64 = 300;
 
 pub const MAX_URL_BYTES: usize = 8 * 1024;
 
@@ -229,6 +233,7 @@ pub struct BrowserTabList {
 #[derive(Debug, Clone, Default)]
 pub struct BrowserTabManager {
     state: Arc<RwLock<PersistedBrowserState>>,
+    last_active: Arc<RwLock<std::collections::HashMap<String, std::time::Instant>>>,
     storage_path: Option<PathBuf>,
 }
 
@@ -244,8 +249,15 @@ impl BrowserTabManager {
 
     pub fn with_storage_path(path: PathBuf) -> Self {
         let loaded = load_persisted_state(&path);
+        let now = std::time::Instant::now();
+        let last_active = loaded
+            .tabs
+            .iter()
+            .map(|tab| (tab.id.clone(), now))
+            .collect();
         Self {
             state: Arc::new(RwLock::new(loaded)),
+            last_active: Arc::new(RwLock::new(last_active)),
             storage_path: Some(path),
         }
     }
@@ -301,6 +313,7 @@ impl BrowserTabManager {
             (tab, state.clone())
         };
 
+        self.touch_tab(&snapshot.0.id).await;
         self.persist_if_configured(&snapshot.1)?;
         Ok(snapshot.0)
     }
@@ -322,6 +335,7 @@ impl BrowserTabManager {
             (removed, state.clone())
         };
 
+        self.last_active.write().await.remove(id);
         self.persist_if_configured(&snapshot.1)?;
         Ok(snapshot.0)
     }
@@ -336,6 +350,7 @@ impl BrowserTabManager {
             (tab, state.clone())
         };
 
+        self.touch_tab(id).await;
         self.persist_if_configured(&snapshot.1)?;
         Ok(snapshot.0)
     }
@@ -403,6 +418,33 @@ impl BrowserTabManager {
 
     pub async fn active_tab_id(&self) -> Option<String> {
         self.state.read().await.active_tab_id.clone()
+    }
+
+    pub async fn idle_tab_ids(&self, max_idle: std::time::Duration) -> Vec<String> {
+        let (tabs, active_id) = {
+            let state = self.state.read().await;
+            (state.tabs.clone(), state.active_tab_id.clone())
+        };
+        if tabs.is_empty() {
+            return Vec::new();
+        }
+        let timestamps = self.last_active.read().await;
+        tabs.into_iter()
+            .filter(|tab| active_id.as_deref() != Some(tab.id.as_str()))
+            .filter(|tab| {
+                timestamps
+                    .get(&tab.id)
+                    .is_some_and(|seen| seen.elapsed() >= max_idle)
+            })
+            .map(|tab| tab.id)
+            .collect()
+    }
+
+    async fn touch_tab(&self, id: &str) {
+        self.last_active
+            .write()
+            .await
+            .insert(id.to_owned(), std::time::Instant::now());
     }
 
     fn persist_if_configured(&self, state: &PersistedBrowserState) -> Result<(), BrowserError> {
@@ -558,38 +600,56 @@ pub fn open_webview_at(
     bounds: Option<BrowserViewportBounds>,
 ) -> Result<(), BrowserError> {
     let label = BrowserTabManager::webview_label(&tab.id);
-    if app.get_webview_window(&label).is_some() {
+    if app.get_webview(&label).is_some() {
         if let Some(bounds) = bounds {
             dock_webview(app, &tab.id, bounds)?;
         }
         return Ok(());
     }
     let parsed = validate_http_url(&tab.url)?;
-    let (width, height) = bounds
-        .filter(|b| b.width > 0.0 && b.height > 0.0)
-        .map_or((1100.0, 760.0), |b| (b.width, b.height));
-    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed))
-        .title(&tab.title)
-        .inner_size(width, height)
-        .initialization_script(MEDIA_HOOK_INIT_SCRIPT)
-        .visible(false);
-    if let Some(b) = bounds.filter(|b| b.width > 0.0 && b.height > 0.0) {
-        builder = builder.position(b.x, b.y);
-    }
-    builder
-        .build()
+    let valid_bounds = bounds.filter(|b| b.width > 0.0 && b.height > 0.0);
+    let (x, y, width, height) =
+        valid_bounds.map_or((0.0, 0.0, 1.0, 1.0), |b| (b.x, b.y, b.width, b.height));
+    let main_window = app
+        .get_window("main")
+        .or_else(|| app.windows().into_values().next())
+        .ok_or_else(|| BrowserError::WebviewUnavailable {
+            tab_id: tab.id.clone(),
+            label: label.clone(),
+        })?;
+    let child = main_window
+        .add_child(
+            WebviewBuilder::new(&label, WebviewUrl::External(parsed))
+                .initialization_script(MEDIA_HOOK_INIT_SCRIPT),
+            LogicalPosition::new(x, y),
+            LogicalSize::new(width, height),
+        )
         .map_err(|err| BrowserError::WebviewCreationFailed {
             label: label.clone(),
             reason: err.to_string(),
         })?;
 
+    if valid_bounds.is_none() {
+        let _ = child.hide();
+    }
     if tab.is_muted {
         apply_webview_mute(app, &tab.id, true)?;
     }
-    if let Some(bounds) = bounds {
+    if let Some(bounds) = valid_bounds {
         dock_webview(app, &tab.id, bounds)?;
     }
     Ok(())
+}
+
+fn child_webview(app: &AppHandle, label: &str) -> Result<Webview, BrowserError> {
+    app.get_webview(label)
+        .ok_or_else(|| BrowserError::WebviewUnavailable {
+            tab_id: label
+                .strip_prefix(WEBVIEW_LABEL_PREFIX)
+                .unwrap_or(label)
+                .to_owned(),
+            label: label.to_owned(),
+        })
 }
 
 pub fn ensure_webview(app: &AppHandle, tab: &BrowserTab) -> Result<(), BrowserError> {
@@ -604,36 +664,74 @@ pub fn ensure_webview_at(
     open_webview_at(app, tab, bounds)
 }
 
+pub fn enforce_live_webview_cap(app: &AppHandle, keep_tab_ids: &[String]) {
+    let mut live_browser_labels: Vec<String> = app
+        .webview_windows()
+        .keys()
+        .filter(|label| label.starts_with(WEBVIEW_LABEL_PREFIX))
+        .cloned()
+        .collect();
+    if live_browser_labels.len() <= MAX_LIVE_WEBVIEWS {
+        return;
+    }
+    let keep_labels: std::collections::HashSet<String> = keep_tab_ids
+        .iter()
+        .take(MAX_LIVE_WEBVIEWS)
+        .map(|id| BrowserTabManager::webview_label(id))
+        .collect();
+    live_browser_labels.sort();
+    let mut remaining = live_browser_labels.len();
+    for label in live_browser_labels {
+        if remaining <= MAX_LIVE_WEBVIEWS {
+            break;
+        }
+        if keep_labels.contains(&label) {
+            continue;
+        }
+        if let Some(win) = app.get_webview_window(&label)
+            && let Err(err) = win.close()
+        {
+            warn!(label = %label, error = %err, "failed to suspend excess browser webview");
+        }
+        remaining = remaining.saturating_sub(1);
+    }
+}
+
+pub async fn suspend_idle_webviews(
+    app: &AppHandle,
+    manager: &BrowserTabManager,
+    max_idle: std::time::Duration,
+) -> usize {
+    let idle_ids = manager.idle_tab_ids(max_idle).await;
+    let mut suspended = 0usize;
+    for tab_id in idle_ids {
+        let label = BrowserTabManager::webview_label(&tab_id);
+        if let Some(win) = app.get_webview_window(&label) {
+            if let Err(err) = win.close() {
+                warn!(label = %label, error = %err, "failed to suspend idle browser webview");
+            } else {
+                suspended = suspended.saturating_add(1);
+            }
+        }
+    }
+    suspended
+}
+
 pub fn dock_webview(
     app: &AppHandle,
     tab_id: &str,
     bounds: BrowserViewportBounds,
 ) -> Result<(), BrowserError> {
+    enforce_live_webview_cap(app, &[tab_id.to_owned()]);
     let label = BrowserTabManager::webview_label(tab_id);
-    let Some(win) = app.get_webview_window(&label) else {
-        return Err(BrowserError::WebviewUnavailable {
-            tab_id: tab_id.to_owned(),
-            label,
-        });
-    };
+    let win = child_webview(app, &label)?;
     if bounds.width <= 0.0 || bounds.height <= 0.0 {
         return Err(BrowserError::WebviewCreationFailed {
             label,
             reason: "viewport bounds must have positive width/height".to_owned(),
         });
     }
-    let (ox, oy) = app
-        .get_webview_window("main")
-        .and_then(|main| main.outer_position().ok())
-        .map_or((0.0, 0.0), |p| (f64::from(p.x), f64::from(p.y)));
-    let scale = app
-        .get_webview_window("main")
-        .and_then(|main| main.scale_factor().ok())
-        .unwrap_or(1.0);
-    let _ = win.set_position(LogicalPosition::new(
-        bounds.x + ox / scale.max(f64::EPSILON),
-        bounds.y + oy / scale.max(f64::EPSILON),
-    ));
+    let _ = win.set_position(LogicalPosition::new(bounds.x, bounds.y));
     let _ = win.set_size(LogicalSize::new(bounds.width, bounds.height));
     if let Err(err) = win.show() {
         warn!(label = %label, error = %err, "failed to show docked browser webview");
@@ -643,21 +741,26 @@ pub fn dock_webview(
 
 pub fn hide_webview(app: &AppHandle, tab_id: &str) {
     let label = BrowserTabManager::webview_label(tab_id);
-    if let Some(win) = app.get_webview_window(&label)
+    if let Some(win) = app.get_webview(&label)
         && let Err(err) = win.hide()
     {
         warn!(label = %label, error = %err, "failed to hide browser webview");
     }
 }
 
+pub fn hide_all_webviews(app: &AppHandle) {
+    for (label, win) in app.webviews() {
+        if label.starts_with(WEBVIEW_LABEL_PREFIX)
+            && let Err(err) = win.hide()
+        {
+            warn!(label = %label, error = %err, "failed to hide browser webview");
+        }
+    }
+}
+
 pub fn reload_webview(app: &AppHandle, tab_id: &str) -> Result<(), BrowserError> {
     let label = BrowserTabManager::webview_label(tab_id);
-    let Some(win) = app.get_webview_window(&label) else {
-        return Err(BrowserError::WebviewUnavailable {
-            tab_id: tab_id.to_owned(),
-            label,
-        });
-    };
+    let win = child_webview(app, &label)?;
     win.reload()
         .map_err(|err| BrowserError::WebviewNavigationFailed {
             label: label.clone(),
@@ -667,7 +770,7 @@ pub fn reload_webview(app: &AppHandle, tab_id: &str) -> Result<(), BrowserError>
 
 pub fn close_webview(app: &AppHandle, tab_id: &str) {
     let label = BrowserTabManager::webview_label(tab_id);
-    if let Some(win) = app.get_webview_window(&label)
+    if let Some(win) = app.get_webview(&label)
         && let Err(err) = win.close()
     {
         warn!(label = %label, error = %err, "failed to close browser webview");
@@ -676,7 +779,7 @@ pub fn close_webview(app: &AppHandle, tab_id: &str) {
 
 pub fn focus_webview(app: &AppHandle, tab_id: &str) {
     let label = BrowserTabManager::webview_label(tab_id);
-    if let Some(win) = app.get_webview_window(&label) {
+    if let Some(win) = app.get_webview(&label) {
         if let Err(err) = win.show() {
             warn!(label = %label, error = %err, "failed to show browser webview");
         }
@@ -688,12 +791,7 @@ pub fn focus_webview(app: &AppHandle, tab_id: &str) {
 
 pub fn navigate_webview(app: &AppHandle, tab: &BrowserTab) -> Result<(), BrowserError> {
     let label = BrowserTabManager::webview_label(&tab.id);
-    let Some(win) = app.get_webview_window(&label) else {
-        return Err(BrowserError::WebviewUnavailable {
-            tab_id: tab.id.clone(),
-            label,
-        });
-    };
+    let win = child_webview(app, &label)?;
     let parsed = validate_http_url(&tab.url)?;
     win.navigate(parsed)
         .map_err(|err| BrowserError::WebviewNavigationFailed {
@@ -708,12 +806,7 @@ pub fn navigate_webview(app: &AppHandle, tab: &BrowserTab) -> Result<(), Browser
 
 pub fn apply_webview_mute(app: &AppHandle, tab_id: &str, muted: bool) -> Result<(), BrowserError> {
     let label = BrowserTabManager::webview_label(tab_id);
-    let Some(win) = app.get_webview_window(&label) else {
-        return Err(BrowserError::WebviewUnavailable {
-            tab_id: tab_id.to_owned(),
-            label,
-        });
-    };
+    let win = child_webview(app, &label)?;
 
     #[cfg(target_os = "linux")]
     {
@@ -951,5 +1044,17 @@ mod tests {
         let unmuted = build_mute_script(false);
         assert!(unmuted.contains("__DARKHORSE_MUTED__=false"));
         assert!(unmuted.contains("__darkhorseSetMuted(false)"));
+    }
+
+    #[tokio::test]
+    async fn idle_tab_ids_excludes_active_and_returns_expired_background_tabs()
+    -> Result<(), BrowserError> {
+        let mgr = BrowserTabManager::new();
+        let tab1 = mgr.open_tab("https://example.com/one", None).await?;
+        let tab2 = mgr.open_tab("https://example.com/two", None).await?;
+        let idle = mgr.idle_tab_ids(std::time::Duration::ZERO).await;
+        assert!(idle.contains(&tab1.id));
+        assert!(!idle.contains(&tab2.id));
+        Ok(())
     }
 }

@@ -1,23 +1,27 @@
+mod freebuff_pty;
+pub mod provider;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::{
-    AnthropicProvider, ContextCompactor, CredentialStore, HierarchyStore, JsonlSessionStore,
-    LlmProvider, MockProvider, OpenAiProvider, StreamEvent, TokenUsage, ToolRegistry,
+    ContextCompactor, CredentialStore, HierarchyStore, JsonlSessionStore, LlmProvider, ToolRegistry,
 };
 use agent_harness::{
-    ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy, dispatch_request,
+    ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy,
+    dispatch_request_async,
 };
 use agent_protocol::methods::names;
 use agent_protocol::{
     ConnectorStatusParams, ConnectorStatusResult, HarnessEvent, HierarchySnapshotParams,
-    HierarchySnapshotResult, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpAddResult,
-    McpListParams, McpListResult, McpRemoveResult, McpToggleResult, RequestId, RpcMessage,
-    ThreadCreateResult, ThreadForkResult, ThreadListParams, ThreadListResult, ThreadRewindResult,
-    ThreadSetModelResult,
+    HierarchySnapshotResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    McpAddResult, McpListParams, McpListResult, McpRemoveResult, McpToggleResult,
+    PolicySetAccessModeResult, RequestId, RpcMessage, ThreadCreateResult, ThreadForkResult,
+    ThreadId, ThreadListParams, ThreadListResult, ThreadRewindResult, ThreadSetModelResult, TurnId,
 };
+use agent_swarm::{AgentRole, AgentScope, SubAgentTask, SwarmBudget, SwarmCoordinator, SwarmPlan};
 use agent_tools::register_builtin_tools;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -32,6 +36,8 @@ use crate::state::{
     StudioStore,
 };
 
+pub const SWARM_PROGRESS_METHOD: &str = "swarm/progress";
+
 pub const HARNESS_DISCONNECTED_CODE: i32 = -32001;
 
 pub const UPSTREAM_TIMEOUT_CODE: i32 = -32002;
@@ -44,44 +50,43 @@ const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
 type PendingMap = HashMap<String, oneshot::Sender<JsonRpcResponse>>;
 
+#[derive(Debug, Clone, serde::Deserialize)]
+struct SwarmRunRequest {
+    goal: Option<String>,
+    objective: Option<String>,
+    thread_id: Option<String>,
+    session_id: Option<String>,
+    workspace: Option<String>,
+    max_explorers: Option<usize>,
+    max_agents: Option<usize>,
+}
+
 #[derive(Debug)]
 pub struct EmbeddedHarness {
     pub runtime: Arc<HarnessRuntime>,
 }
 
 pub fn embedded_provider() -> Arc<dyn LlmProvider> {
-    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
-        && !key.trim().is_empty()
-    {
-        return Arc::new(AnthropicProvider::new(
-            key,
-            agent_protocol::AuthMode::ApiKey,
-        ));
-    }
-    if let Ok(key) = std::env::var("OPENAI_API_KEY")
-        && !key.trim().is_empty()
-    {
-        return Arc::new(OpenAiProvider::new(key));
-    }
-    let turns: Vec<Vec<Result<StreamEvent, agent_core::CoreError>>> = (0..128)
-        .map(|idx| {
-            vec![
-                Ok(StreamEvent::TextDelta(format!(
-                    "[embedded mock response #{}] configure ANTHROPIC_API_KEY or OPENAI_API_KEY for live completions.",
-                    idx + 1
-                ))),
-                Ok(StreamEvent::Usage(TokenUsage {
-                    input_tokens: 12,
-                    output_tokens: 8,
-                    total_tokens: 20,
-                })),
-                Ok(StreamEvent::Finished {
-                    stop_reason: Some("end_turn".to_owned()),
-                }),
-            ]
-        })
-        .collect();
-    Arc::new(MockProvider::new(turns))
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let store = CredentialStore::default_store()
+        .unwrap_or_else(|_| CredentialStore::new(cwd.join(".darkhorse").join("credentials.json")));
+    provider::embedded_provider_with_store(store, cwd)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DesktopPatch {
+    AppendDelta {
+        thread_id: String,
+        turn_id: String,
+        item_id: String,
+        delta: String,
+    },
+    ToolChunk {
+        thread_id: String,
+        item_id: String,
+        tail: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +95,7 @@ pub struct DesktopApp {
     store: Arc<RwLock<StudioStore>>,
     metrics: Arc<RuntimeMetrics>,
     broadcast_tx: broadcast::Sender<String>,
+    patch_tx: broadcast::Sender<DesktopPatch>,
     upstream_tx: Arc<RwLock<Option<mpsc::Sender<JsonRpcRequest>>>>,
     pending: Arc<RwLock<PendingMap>>,
 }
@@ -98,14 +104,20 @@ impl DesktopApp {
     pub fn new(config: DesktopConfig) -> Self {
         let store = StudioStore::new(&config);
         let (broadcast_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (patch_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
             config: Arc::new(config),
             store: Arc::new(RwLock::new(store)),
             metrics: Arc::new(RuntimeMetrics::default()),
             broadcast_tx,
+            patch_tx,
             upstream_tx: Arc::new(RwLock::new(None)),
             pending: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub fn subscribe_patches(&self) -> broadcast::Receiver<DesktopPatch> {
+        self.patch_tx.subscribe()
     }
 
     pub fn config(&self) -> &DesktopConfig {
@@ -124,6 +136,7 @@ impl DesktopApp {
         self.broadcast_tx.subscribe()
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn boot_embedded_harness(
         &self,
         workspace: Option<&std::path::Path>,
@@ -143,21 +156,40 @@ impl DesktopApp {
             )?,
         );
         let sessions = JsonlSessionStore::new(workspace_dir.join(".darkhorse").join("sessions"));
+        let cred_store = match CredentialStore::default_store() {
+            Ok(global_store) => {
+                let legacy_path = workspace_dir.join(".darkhorse").join("credentials.json");
+                if !global_store.path().exists() && legacy_path.is_file() {
+                    if let Some(parent) = global_store.path().parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::copy(&legacy_path, global_store.path());
+                }
+                global_store
+            }
+            Err(_) => {
+                CredentialStore::new(workspace_dir.join(".darkhorse").join("credentials.json"))
+            }
+        };
+        let shared_workspace = Arc::new(std::sync::RwLock::new(workspace_dir.clone()));
         let runtime = Arc::new(
             HarnessRuntime::new(
-                embedded_provider(),
+                provider::embedded_provider_with_shared_workspace(
+                    cred_store.clone(),
+                    Arc::clone(&shared_workspace),
+                ),
                 Arc::new(registry),
                 policy,
                 Arc::new(ApprovalBroker::default()),
                 sessions,
-                ContextCompactor::new(100_000, 12),
-                HarnessConfig::new(workspace_dir.clone(), "claude-sonnet-4-20250514"),
+                ContextCompactor::new(1_000_000, 12),
+                HarnessConfig::new(workspace_dir.clone(), ""),
             )
             .with_hierarchy_store(HierarchyStore::new(
                 workspace_dir.join(".darkhorse").join("projects"),
             ))
             .with_auth_resolver(Arc::new(agent_core::AuthResolver::new(
-                CredentialStore::new(workspace_dir.join(".darkhorse").join("credentials.json")),
+                cred_store,
                 agent_core::AuthOverrides::default(),
             ))),
         );
@@ -177,24 +209,63 @@ impl DesktopApp {
                 let mut store = app.store.write().await;
                 store.set_harness_status(HarnessConnectionState::Connected, None);
             }
-            app.broadcast_status().await;
-            let _ = app.refresh_from_harness().await;
             let mut events = runtime2.subscribe();
             let dispatch_app = app.clone();
             let dispatch_runtime = Arc::clone(&runtime2);
+            let dispatch_workspace = Arc::clone(&shared_workspace);
             tokio::spawn(async move {
                 while let Some(req) = rx.recv().await {
-                    let method = req.method.clone();
-                    let resp = dispatch_request(&dispatch_runtime, req);
-                    dispatch_app.apply_rpc_response(&method, &resp).await;
-                    let _ = dispatch_app.handle_rpc_message(resp).await;
+                    let app_clone = dispatch_app.clone();
+                    let rt_clone = Arc::clone(&dispatch_runtime);
+                    let ws_clone = Arc::clone(&dispatch_workspace);
+                    tokio::spawn(async move {
+                        let method = req.method.clone();
+                        if let Some(params) = req.params.as_ref() {
+                            let resolved_ws = if method == names::THREAD_CREATE {
+                                params
+                                    .get("workspace_dir")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(PathBuf::from)
+                                    .filter(|p| p.is_dir())
+                            } else if method == names::TURN_START || method == names::GOAL_START {
+                                params
+                                    .get("thread_id")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(|tid| {
+                                        rt_clone.resolve_thread_workspace(&ThreadId::new(tid))
+                                    })
+                                    .filter(|p| p.is_dir())
+                            } else {
+                                None
+                            };
+                            if let Some(dir) = resolved_ws
+                                && let Ok(mut guard) = ws_clone.write()
+                            {
+                                *guard = dir;
+                            }
+                        }
+                        let resp = if method == names::SWARM_RUN {
+                            app_clone.handle_swarm_run(&rt_clone, &req)
+                        } else {
+                            dispatch_request_async(&rt_clone, req).await
+                        };
+                        app_clone.apply_rpc_response(&method, &resp).await;
+                        let _ = app_clone.handle_rpc_message(resp).await;
+                    });
                 }
+            });
+            app.broadcast_status().await;
+            let _ = app.refresh_threads_fast(&runtime2).await;
+            let bg_app = app.clone();
+            tokio::spawn(async move {
+                let _ = bg_app.refresh_connectors_and_mcp().await;
             });
             loop {
                 match events.recv().await {
-                    Ok(event) => {
+                    Ok(event) if !matches!(event, HarnessEvent::SwarmProgress { .. }) => {
                         app.apply_harness_event_direct(event).await;
                     }
+                    Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         debug!(skipped = n, "embedded harness events lagged");
                     }
@@ -203,6 +274,201 @@ impl DesktopApp {
             }
         });
         Ok(embedded)
+    }
+
+    async fn apply_swarm_progress(&self, event: &HarnessEvent) {
+        if let HarnessEvent::SwarmProgress {
+            thread_id,
+            turn_id,
+            sub_agent_id,
+            role,
+            status,
+            message,
+        } = event
+        {
+            self.broadcast_notification(
+                SWARM_PROGRESS_METHOD,
+                json!({
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
+                    "sub_agent_id": sub_agent_id,
+                    "role": role,
+                    "status": status,
+                    "message": message,
+                }),
+            );
+        }
+        self.apply_harness_event_direct(event.clone()).await;
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_swarm_run(
+        &self,
+        runtime: &Arc<HarnessRuntime>,
+        req: &JsonRpcRequest,
+    ) -> JsonRpcResponse {
+        let request_id = req.id.clone();
+        let params = req.params.clone().unwrap_or_else(|| json!({}));
+        let parsed = match serde_json::from_value::<SwarmRunRequest>(params) {
+            Ok(value) => value,
+            Err(err) => {
+                return JsonRpcResponse::err(
+                    Some(request_id),
+                    JsonRpcError::invalid_params(err.to_string()),
+                );
+            }
+        };
+        let goal = parsed
+            .goal
+            .as_deref()
+            .or(parsed.objective.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let Some(goal) = goal else {
+            return JsonRpcResponse::err(
+                Some(request_id),
+                JsonRpcError::invalid_params(
+                    "swarm/run requires a non-empty `goal` (or `objective`)".to_owned(),
+                ),
+            );
+        };
+        let goal = goal.to_owned();
+
+        let thread_id = parsed
+            .thread_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .map_or_else(ThreadId::new_v4, |value| ThreadId::new(value.to_owned()));
+        let turn_id = TurnId::new_v4();
+
+        let workspace_dir = parsed
+            .workspace
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.config.workspace.clone())
+            .unwrap_or_else(|| runtime.config().workspace_dir.clone());
+
+        let explorers = parsed
+            .max_explorers
+            .or(parsed.max_agents)
+            .unwrap_or(1)
+            .clamp(1, 8);
+        let mut explorer_tasks = Vec::new();
+        for _ in 0..explorers {
+            explorer_tasks.push(SubAgentTask::new(
+                AgentRole::Explorer,
+                format!("Explore codebase for goal: {goal}"),
+                AgentScope::ReadOnlySlice {
+                    allowed_paths: vec![workspace_dir.clone()],
+                },
+            ));
+        }
+
+        let coordinator = SwarmCoordinator::new(
+            Arc::clone(runtime.provider()),
+            Arc::clone(runtime.tools()),
+            Arc::clone(runtime.policy()),
+            Arc::clone(runtime.approvals()),
+            runtime.event_sender().clone(),
+            runtime.config().default_model.clone(),
+        );
+
+        let session_id = parsed
+            .session_id
+            .clone()
+            .unwrap_or_else(|| thread_id.as_str().to_owned());
+        let plan = SwarmPlan {
+            objective: goal.clone(),
+            explorers: explorer_tasks,
+            implementer: Some(SubAgentTask::new(
+                AgentRole::Implementer,
+                format!("Implement goal: {goal}"),
+                AgentScope::WorkspaceScoped {
+                    root: workspace_dir.clone(),
+                },
+            )),
+            verifier: Some(SubAgentTask::new(
+                AgentRole::Verifier,
+                format!("Verify goal: {goal}"),
+                AgentScope::WorkspaceScoped {
+                    root: workspace_dir,
+                },
+            )),
+            budget: SwarmBudget {
+                max_concurrency: explorers.min(4),
+                ..SwarmBudget::default()
+            },
+        };
+
+        let app = self.clone();
+        let app_for_run = self.clone();
+        let runtime_for_task = Arc::clone(runtime);
+        let run_thread = thread_id.clone();
+        let run_turn = turn_id.clone();
+        let progress_thread = thread_id.clone();
+        let progress_turn = turn_id.clone();
+        let progress_session = session_id.clone();
+        tokio::spawn(async move {
+            let mut events = runtime_for_task.subscribe();
+            let mut spawned = tokio::spawn(async move {
+                match coordinator.run_plan(&run_thread, &run_turn, plan).await {
+                    Ok(report) => {
+                        app_for_run.broadcast_notification(
+                            SWARM_PROGRESS_METHOD,
+                            json!({
+                                "thread_id": progress_thread,
+                                "session_id": progress_session,
+                                "turn_id": progress_turn,
+                                "status": if report.succeeded { "completed" } else { "failed" },
+                                "message": format!("swarm finished: {} explorer(s), total_tokens={}", report.explorer_results.len(), report.total_tokens),
+                                "succeeded": report.succeeded,
+                                "total_tokens": report.total_tokens,
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        app_for_run.broadcast_notification(
+                            SWARM_PROGRESS_METHOD,
+                            json!({
+                                "thread_id": progress_thread,
+                                "session_id": progress_session,
+                                "turn_id": progress_turn,
+                                "status": "failed",
+                                "message": err.to_string(),
+                            }),
+                        );
+                        warn!(error = %err, "in-process swarm run failed");
+                    }
+                }
+            });
+            loop {
+                let outcome = tokio::select! {
+                    _ = &mut spawned => break,
+                    event = events.recv() => event,
+                };
+                match outcome {
+                    Ok(event) => {
+                        if let HarnessEvent::SwarmProgress { .. } = &event {
+                            app.apply_swarm_progress(&event).await;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
+        JsonRpcResponse::ok(
+            request_id,
+            json!({
+                "status": "started",
+                "goal": goal,
+                "session_id": session_id,
+                "thread_id": thread_id,
+                "turn_id": turn_id,
+            }),
+        )
     }
 
     async fn handle_rpc_message(&self, resp: JsonRpcResponse) -> Result<(), DesktopError> {
@@ -220,10 +486,20 @@ impl DesktopApp {
             let mut store = self.store.write().await;
             store.apply_harness_event(&event);
         }
-        let notif =
-            JsonRpcNotification::new(names::HARNESS_EVENT, serde_json::to_value(&event).ok());
-        if let Ok(serialized) = serde_json::to_string(&notif) {
-            let _ = self.broadcast_tx.send(serialized);
+        if let HarnessEvent::TextDelta {
+            thread_id,
+            turn_id,
+            item_id,
+            delta,
+        } = &event
+        {
+            let _ = self.patch_tx.send(DesktopPatch::AppendDelta {
+                thread_id: thread_id.as_str().to_owned(),
+                turn_id: turn_id.as_str().to_owned(),
+                item_id: item_id.as_str().to_owned(),
+                delta: delta.clone(),
+            });
+            return;
         }
         self.broadcast_notification("desktop/snapshot", json!(null));
     }
@@ -277,6 +553,33 @@ impl DesktopApp {
         &self,
         request: JsonRpcRequest,
     ) -> Result<JsonRpcResponse, DesktopError> {
+        let method = request.method.clone();
+        if method == names::TURN_CANCEL
+            && let Some(thread_id) = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("thread_id"))
+                .and_then(serde_json::Value::as_str)
+        {
+            {
+                let mut store = self.store.write().await;
+                store.clear_active_turn(thread_id, "Idle");
+            }
+            self.broadcast_notification("desktop/snapshot", json!(null));
+        } else if method == names::GOAL_STOP
+            && let Some(thread_id) = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("thread_id"))
+                .and_then(serde_json::Value::as_str)
+        {
+            {
+                let mut store = self.store.write().await;
+                store.stop_active_goal(thread_id, "Stopped by user");
+            }
+            self.broadcast_notification("desktop/snapshot", json!(null));
+        }
+
         let sender = { self.upstream_tx.read().await.clone() };
         let Some(tx) = sender else {
             let reason = {
@@ -293,7 +596,6 @@ impl DesktopApp {
             });
         };
 
-        let method = request.method.clone();
         let req_key = request.id.as_str().to_owned();
         let (resp_tx, resp_rx) = oneshot::channel();
 
@@ -311,7 +613,13 @@ impl DesktopApp {
             });
         }
 
-        match tokio::time::timeout(REQUEST_TIMEOUT, resp_rx).await {
+        let timeout_duration =
+            if method == names::PROMPT_ENHANCE || method == names::CONNECTOR_UPDATE_CLI {
+                Duration::from_secs(90)
+            } else {
+                REQUEST_TIMEOUT
+            };
+        match tokio::time::timeout(timeout_duration, resp_rx).await {
             Ok(Ok(response)) => {
                 self.apply_rpc_response(&method, &response).await;
                 Ok(response)
@@ -544,6 +852,37 @@ impl DesktopApp {
         }
     }
 
+    pub async fn refresh_threads_fast(&self, runtime: &HarnessRuntime) -> Result<(), DesktopError> {
+        let threads = self
+            .request_typed(names::THREAD_LIST, &ThreadListParams::default())
+            .await;
+        let hierarchy = self
+            .request_typed(
+                names::HIERARCHY_SNAPSHOT,
+                &HierarchySnapshotParams::default(),
+            )
+            .await;
+        self.hydrate_threads_from_runtime(runtime).await;
+        self.broadcast_status().await;
+        threads.and(hierarchy)
+    }
+
+    pub async fn refresh_connectors_and_mcp(&self) -> Result<(), DesktopError> {
+        let connectors = self
+            .request_typed(names::CONNECTOR_STATUS, &ConnectorStatusParams::default())
+            .await;
+        let servers = self
+            .request_typed(
+                names::MCP_LIST,
+                &McpListParams {
+                    include_disabled: true,
+                },
+            )
+            .await;
+        self.broadcast_status().await;
+        connectors.and(servers)
+    }
+
     pub async fn refresh_from_harness(&self) -> Result<(), DesktopError> {
         let threads = self
             .request_typed(names::THREAD_LIST, &ThreadListParams::default())
@@ -571,6 +910,33 @@ impl DesktopApp {
         Ok(())
     }
 
+    async fn hydrate_threads_from_runtime(&self, runtime: &HarnessRuntime) {
+        let thread_ids: Vec<ThreadId> = {
+            let store = self.store.read().await;
+            store
+                .threads
+                .keys()
+                .map(|id| ThreadId::new(id.clone()))
+                .collect()
+        };
+        if thread_ids.is_empty() {
+            return;
+        }
+        let mut hydrated_any = false;
+        for tid in thread_ids {
+            if let Ok((_summary, records)) = runtime.resume_thread(&tid)
+                && !records.is_empty()
+            {
+                let mut store = self.store.write().await;
+                store.hydrate_thread_records(&tid, &records);
+                hydrated_any = true;
+            }
+        }
+        if hydrated_any {
+            self.broadcast_status().await;
+        }
+    }
+
     async fn request_typed<P: serde::Serialize>(
         &self,
         method: &'static str,
@@ -591,6 +957,7 @@ impl DesktopApp {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn apply_rpc_response(&self, method: &str, response: &JsonRpcResponse) {
         let Some(result) = response.result.as_ref() else {
             return;
@@ -640,11 +1007,71 @@ impl DesktopApp {
                     }
                 }
                 names::CONNECTOR_STATUS => {
-                    if let Ok(parsed) =
-                        serde_json::from_value::<ConnectorStatusResult>(result.clone())
-                    {
-                        store.set_connectors(parsed.connectors);
+                    match serde_json::from_value::<ConnectorStatusResult>(result.clone()) {
+                        Ok(parsed) => {
+                            store.set_connectors(parsed.connectors);
+                        }
+                        Err(err) => {
+                            warn!(error = %err, method = %method, "failed to parse connector status response");
+                        }
                     }
+                }
+                names::CONNECTOR_CONFIGURE => {
+                    match serde_json::from_value::<agent_protocol::ConnectorConfigureResult>(
+                        result.clone(),
+                    ) {
+                        Ok(parsed) => {
+                            if let Some(existing) = store.connectors.iter_mut().find(|c| {
+                                provider_matches_bridge(&c.provider, &parsed.status.provider)
+                            }) {
+                                *existing = parsed.status;
+                            } else {
+                                store.connectors.push(parsed.status);
+                            }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, method = %method, "failed to parse connector configure response");
+                        }
+                    }
+                }
+                names::CONNECTOR_LOGOUT => {
+                    match serde_json::from_value::<agent_protocol::ConnectorLogoutResult>(
+                        result.clone(),
+                    ) {
+                        Ok(parsed) => {
+                            if let Some(existing) = store.connectors.iter_mut().find(|c| {
+                                provider_matches_bridge(&c.provider, &parsed.status.provider)
+                            }) {
+                                *existing = parsed.status;
+                            } else {
+                                store.connectors.push(parsed.status);
+                            }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, method = %method, "failed to parse connector logout response");
+                        }
+                    }
+                }
+                names::CONNECTOR_SWITCH_ACCOUNT => {
+                    match serde_json::from_value::<agent_protocol::ConnectorSwitchAccountResult>(
+                        result.clone(),
+                    ) {
+                        Ok(parsed) => {
+                            if let Some(existing) = store.connectors.iter_mut().find(|c| {
+                                provider_matches_bridge(&c.provider, &parsed.status.provider)
+                            }) {
+                                *existing = parsed.status;
+                            } else {
+                                store.connectors.push(parsed.status);
+                            }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, method = %method, "failed to parse connector switch_account response");
+                        }
+                    }
+                }
+                names::CONNECTOR_OAUTH_START => {
+                    let _ = store;
                 }
                 names::MCP_LIST => {
                     if let Ok(parsed) = serde_json::from_value::<McpListResult>(result.clone()) {
@@ -673,10 +1100,37 @@ impl DesktopApp {
                         store.set_hierarchy(parsed);
                     }
                 }
+                names::POLICY_SET_ACCESS_MODE => {
+                    if let Ok(parsed) =
+                        serde_json::from_value::<PolicySetAccessModeResult>(result.clone())
+                    {
+                        store.set_access_mode(parsed.mode);
+                    }
+                }
                 _ => {}
             }
         }
 
         self.broadcast_notification("desktop/snapshot", json!(null));
     }
+}
+
+fn provider_matches_bridge(
+    a: &agent_protocol::ProviderKind,
+    b: &agent_protocol::ProviderKind,
+) -> bool {
+    let key = |provider: &agent_protocol::ProviderKind| match provider {
+        agent_protocol::ProviderKind::Custom(name) => {
+            format!("custom:{}", name.trim().to_ascii_lowercase())
+        }
+        agent_protocol::ProviderKind::Anthropic => "anthropic".to_owned(),
+        agent_protocol::ProviderKind::OpenAi => "openai".to_owned(),
+        agent_protocol::ProviderKind::OpenAiCompatible => "openai_compatible".to_owned(),
+        _ => "unknown".to_owned(),
+    };
+    if key(a) == key(b) {
+        return true;
+    }
+    let github = |provider: &agent_protocol::ProviderKind| matches!(provider, agent_protocol::ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case("github") || n.trim().eq_ignore_ascii_case("github-mcp"));
+    github(a) && github(b)
 }

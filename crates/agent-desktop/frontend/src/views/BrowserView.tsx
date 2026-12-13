@@ -12,6 +12,7 @@ import {
   browserCloseTab,
   browserDockActiveTab,
   browserFocusTab,
+  browserHideAllTabs,
   browserListTabs,
   browserNavigateTab,
   browserOpenTab,
@@ -76,6 +77,10 @@ export function BrowserView({
   const syncedRef = useRef(false);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const lastDockedBoundsRef = useRef<string>("");
+  const tabsRef = useRef<BrowserTab[]>(tabs);
+  const activeTabIdRef = useRef<string | null>(activeTabId);
+  tabsRef.current = tabs;
+  activeTabIdRef.current = activeTabId;
 
   useEffect(() => {
     if (activeTab) {
@@ -104,7 +109,8 @@ export function BrowserView({
     if (!isTauriRuntime()) return;
     const el = viewportRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
+    const { left, top, width, height } = el.getBoundingClientRect();
+    const rect = { left, top, width, height };
     if (rect.width <= 0 || rect.height <= 0) return;
     const bounds: BrowserViewportBounds = {
       x: rect.left,
@@ -113,15 +119,17 @@ export function BrowserView({
       height: rect.height,
     };
     const effectiveActiveId =
-      tabs.find((t) => t.id === activeTabId)?.id ?? tabs[0]?.id ?? "";
+      tabsRef.current.find((t) => t.id === activeTabIdRef.current)?.id ?? tabsRef.current[0]?.id ?? "";
     const key = `${effectiveActiveId}|${bounds.x}|${bounds.y}|${bounds.width}|${bounds.height}`;
     if (lastDockedBoundsRef.current === key) return;
     lastDockedBoundsRef.current = key;
     try {
       const docked = await browserDockActiveTab(bounds);
+      const latestTabs = tabsRef.current;
+      const latestActiveId = activeTabIdRef.current;
       onChangeTabs(
-        tabs.map((t) => (t.id === docked.id ? docked : t)),
-        docked.id,
+        latestTabs.map((t) => (t.id === docked.id ? docked : t)),
+        latestTabs.some((t) => t.id === latestActiveId) ? (latestActiveId as string) : docked.id,
       );
     } catch (err) {
       lastDockedBoundsRef.current = "";
@@ -130,7 +138,7 @@ export function BrowserView({
         true,
       );
     }
-  }, [activeTabId, onChangeTabs, onNotify, tabs]);
+  }, [onChangeTabs, onNotify]);
 
   useEffect(() => {
     if (!isTauri || !activeTab) return;
@@ -153,6 +161,12 @@ export function BrowserView({
   }, [isTauri, activeTab?.id, syncViewportBounds]);
 
   useEffect(() => {
+    return () => {
+      if (isTauriRuntime()) void browserHideAllTabs().catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
     if (!contextMenu) return;
     const close = () => setContextMenu(null);
     window.addEventListener("click", close);
@@ -167,11 +181,18 @@ export function BrowserView({
     async (tabId: string) => {
       const target = tabs.find((t) => t.id === tabId);
       if (!target) return;
+      if (!isTauriRuntime()) {
+        onNotify(
+          "Native tab muting is unavailable in browser preview — mute only works in the desktop app and will not silence iframe audio.",
+          true,
+        );
+        return;
+      }
       const nextMuted = !target.is_muted;
       try {
         const res = await browserSetMuted(tabId, nextMuted);
         onChangeTabs(
-          tabs.map((t) => (t.id === tabId ? res : t)),
+          tabsRef.current.map((t) => (t.id === tabId ? res : t)),
           activeTab?.id ?? tabId,
         );
         onNotify(
@@ -514,8 +535,7 @@ export function BrowserView({
                   />
                 </div>
                 <p className="border-t border-white/[0.05] bg-[#101218] px-4 py-1.5 text-[11px] text-slate-500">
-                  Browser preview only — launch darkhorse-desktop for the native
-                  WebView with per-tab mute ({MUTE_SHORTCUT_LABEL}).
+                  Inline preview — launch darkhorse-desktop for inline child WebViews ({MUTE_SHORTCUT_LABEL}).
                 </p>
               </>
             )}

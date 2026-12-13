@@ -60,6 +60,28 @@ pub enum HarnessEvent {
         started_at: DateTime<Utc>,
     },
 
+    UserMessage {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        item_id: ItemId,
+        text: String,
+        timestamp: DateTime<Utc>,
+    },
+
+    UsageUpdated {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        model: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        #[serde(default)]
+        cache_read_input_tokens: u64,
+        #[serde(default)]
+        cache_creation_input_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_micro_usd: Option<u64>,
+    },
+
     TextDelta {
         thread_id: ThreadId,
         turn_id: TurnId,
@@ -181,5 +203,45 @@ pub enum HarnessEvent {
         restored_files: usize,
         truncated_frames: usize,
         rewound_at: DateTime<Utc>,
+    },
+
+    GoalStarted {
+        thread_id: ThreadId,
+        goal_id: String,
+        goal: String,
+        max_iterations: u32,
+        started_at: DateTime<Utc>,
+    },
+
+    GoalReviewing {
+        thread_id: ThreadId,
+        goal_id: String,
+        iteration: u32,
+        max_iterations: u32,
+        message: String,
+    },
+
+    GoalFollowUpSent {
+        thread_id: ThreadId,
+        goal_id: String,
+        iteration: u32,
+        max_iterations: u32,
+        prompt: String,
+    },
+
+    GoalCompleted {
+        thread_id: ThreadId,
+        goal_id: String,
+        iterations: u32,
+        summary: String,
+        completed_at: DateTime<Utc>,
+    },
+
+    GoalStopped {
+        thread_id: ThreadId,
+        goal_id: String,
+        iterations: u32,
+        reason: String,
+        stopped_at: DateTime<Utc>,
     },
 }

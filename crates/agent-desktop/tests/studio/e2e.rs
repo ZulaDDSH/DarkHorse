@@ -44,6 +44,7 @@ fn scripted_turns() -> Vec<Vec<Result<StreamEvent, agent_core::CoreError>>> {
                 input_tokens: 6,
                 output_tokens: 4,
                 total_tokens: 10,
+                ..TokenUsage::default()
             })),
             Ok(StreamEvent::Finished {
                 stop_reason: Some("end_turn".to_owned()),
@@ -102,12 +103,12 @@ async fn harness_ws_and_studio_bridge_stream_turns_approvals_and_hierarchy() {
         .with_hierarchy_store(HierarchyStore::new(temp.path().join("projects"))),
     );
 
-    let (addr, server_handle) = WsServer::bind("127.0.0.1:0", Arc::clone(&runtime))
+    let (addr, token, server_handle) = WsServer::bind("127.0.0.1:0", Arc::clone(&runtime))
         .await
         .expect("bind harness ws");
 
     let desktop = DesktopApp::new(DesktopConfig {
-        harness_url: format!("ws://{addr}/ws"),
+        harness_url: format!("ws://{addr}/ws?token={token}"),
         workspace: Some(workspace.clone()),
         ..DesktopConfig::default()
     });
@@ -197,6 +198,7 @@ async fn harness_ws_and_studio_bridge_stream_turns_approvals_and_hierarchy() {
                 title: Some("e2e thread".to_owned()),
                 workspace_dir: None,
                 model: None,
+                session_id: None,
             },
         ))
         .await
@@ -214,6 +216,8 @@ async fn harness_ws_and_studio_bridge_stream_turns_approvals_and_hierarchy() {
                 thread_id: thread_id.clone(),
                 input: "run the verification command".to_owned(),
                 model: None,
+                compact_at_tokens: None,
+                access_mode: None,
             },
         ))
         .await
@@ -331,6 +335,58 @@ async fn harness_ws_and_studio_bridge_stream_turns_approvals_and_hierarchy() {
             .and_then(serde_json::Value::as_bool),
         Some(false)
     );
+
+    let _ = shutdown_tx.send(true);
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn studio_bridge_rejects_a_wrong_harness_token() {
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+
+    let policy = Arc::new(
+        PolicyEngine::new(SandboxPolicy::workspace_default(workspace.clone())).expect("policy"),
+    );
+    let runtime = Arc::new(HarnessRuntime::new(
+        Arc::new(MockProvider::new(Vec::new())),
+        Arc::new(ToolRegistry::new()),
+        policy,
+        Arc::new(ApprovalBroker::default()),
+        JsonlSessionStore::new(workspace.join(".darkhorse").join("sessions")),
+        ContextCompactor::new(100_000, 12),
+        HarnessConfig::new(workspace.clone(), "mock-v1"),
+    ));
+
+    let (addr, _token, server_handle) = WsServer::bind("127.0.0.1:0", Arc::clone(&runtime))
+        .await
+        .expect("bind harness ws");
+
+    let desktop = DesktopApp::new(DesktopConfig {
+        harness_url: format!("ws://{addr}/ws?token=wrong-token"),
+        workspace: Some(workspace),
+        ..DesktopConfig::default()
+    });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    desktop.spawn_upstream_bridge(shutdown_rx);
+
+    let started = Instant::now();
+    loop {
+        let health = desktop.health().await;
+        if health.last_error.is_some() {
+            assert!(
+                !health.harness_connected,
+                "a wrong token must never report a connected harness"
+            );
+            break;
+        }
+        assert!(
+            started.elapsed() <= Duration::from_secs(10),
+            "the bridge must report the rejected handshake"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     let _ = shutdown_tx.send(true);
     server_handle.abort();

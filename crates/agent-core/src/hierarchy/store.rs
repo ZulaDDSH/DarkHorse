@@ -160,7 +160,24 @@ impl HierarchyStore {
         let line = self
             .codec
             .encode_line(&ThreadRecord::Header(thread.clone()))?;
-        fs::write(path, line)?;
+
+        // Never truncate an existing log: a repeated id must not erase history.
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .map_err(|err| {
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    CoreError::InvalidConfig(format!(
+                        "thread log `{}` already exists; refusing to overwrite it",
+                        path.display()
+                    ))
+                } else {
+                    CoreError::from(err)
+                }
+            })?;
+        file.write_all(line.as_bytes())?;
+        file.flush()?;
         Ok(())
     }
 
@@ -205,15 +222,15 @@ impl HierarchyStore {
             if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
                 continue;
             }
-            match self.load_thread_from_path(&path) {
-                Ok(records) => {
-                    if let Some(header) = latest_header(&records) {
-                        threads.push(header);
-                    }
-                }
+            let header = match self.read_latest_header(&path) {
+                Ok(header) => header,
                 Err(err) => {
                     warn!(path = %path.display(), error = %err, "skipping unreadable thread");
+                    None
                 }
+            };
+            if let Some(header) = header {
+                threads.push(header);
             }
         }
 
@@ -235,6 +252,53 @@ impl HierarchyStore {
 
     pub fn load_thread_from_path_pub(&self, path: &Path) -> Result<Vec<ThreadRecord>, CoreError> {
         self.load_thread_from_path(path)
+    }
+
+    pub fn read_latest_header(&self, path: &Path) -> Result<Option<ThreadInfo>, CoreError> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        const CHUNK_BYTES: u64 = 64 * 1024;
+
+        let mut file = fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        let mut head = Vec::new();
+        (&mut file).take(CHUNK_BYTES).read_to_end(&mut head)?;
+        let mut best = Self::newest_header_in(self.codec, &String::from_utf8_lossy(&head));
+
+        if len > CHUNK_BYTES {
+            file.seek(SeekFrom::Start(len.saturating_sub(CHUNK_BYTES)))?;
+            let mut tail = Vec::new();
+            file.read_to_end(&mut tail)?;
+            if let Some(tail_header) =
+                Self::newest_header_in(self.codec, &String::from_utf8_lossy(&tail))
+            {
+                best = match best {
+                    Some(head_header) if head_header.updated_at >= tail_header.updated_at => {
+                        Some(head_header)
+                    }
+                    _ => Some(tail_header),
+                };
+            }
+        }
+
+        if best.is_none() {
+            let records = self.load_thread_from_path(path)?;
+            return Ok(records
+                .into_iter()
+                .rev()
+                .find_map(ThreadRecord::into_header));
+        }
+        Ok(best)
+    }
+
+    fn newest_header_in(codec: StdioCodec, text: &str) -> Option<ThreadInfo> {
+        text.lines()
+            .filter_map(|line| codec.decode_line::<ThreadRecord>(line.trim()).ok())
+            .filter_map(|record| match record {
+                ThreadRecord::Header(info) => Some(info),
+                _ => None,
+            })
+            .max_by_key(|info| info.updated_at)
     }
 
     fn load_thread_from_path(&self, path: &Path) -> Result<Vec<ThreadRecord>, CoreError> {
@@ -286,13 +350,6 @@ impl ThreadRecord {
     }
 }
 
-fn latest_header(records: &[ThreadRecord]) -> Option<ThreadInfo> {
-    records.iter().rev().find_map(|record| match record {
-        ThreadRecord::Header(info) => Some(info.clone()),
-        _ => None,
-    })
-}
-
 fn bound(limit: Option<usize>) -> usize {
     limit.map_or(MAX_LIST_LIMIT, |value| value.clamp(1, MAX_LIST_LIMIT))
 }
@@ -311,10 +368,22 @@ fn sanitize(id: &str) -> String {
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), CoreError> {
     let serialized = serde_json::to_string_pretty(value)?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serialized)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let file_name = path
+        .file_name()
+        .map_or_else(|| "record".to_owned(), |n| n.to_string_lossy().into_owned());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<(), CoreError> {
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        file.write_all(serialized.as_bytes())?;
+        file.flush()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]

@@ -14,17 +14,21 @@ pub mod tool;
 pub mod truncation;
 
 pub use auth::{
-    AuthOverrides, AuthResolver, CredentialStore, DeviceCodeResponse, OAuthConfig, OAuthFlow,
-    PkceChallenge, ResolvedCredential, StoredToken,
+    AuthOverrides, AuthResolver, CredentialFile, CredentialStore, DeviceCodeResponse, OAuthConfig,
+    OAuthFlow, PkceChallenge, ResolvedCredential, StoredAccount, StoredToken,
 };
 pub use codec::{read_message_async, write_message_async};
-pub use compaction::{CompactionResult, ContextCompactor};
+pub use compaction::{
+    CompactionResult, ContextCompactor, clamp_compact_tokens, default_compact_tokens,
+    model_max_context_tokens,
+};
 pub use error::CoreError;
 pub use hierarchy::{HierarchyStore, MAX_LIST_LIMIT, ThreadRecord};
 pub use memory::{
     DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_LIST_LIMIT, DEFAULT_MAX_PINNED_BLOCK_BYTES,
     DEFAULT_MAX_SEARCH_RESULTS, DEFAULT_MAX_SNIPPET_BYTES, MAX_MEMORY_FILES, MemoryError,
-    MemoryStore, SaveMemoryRequest, default_global_memory_dir, project_memory_dir,
+    MemoryReadRecord, MemoryStore, SaveMemoryRequest, default_global_memory_dir,
+    extract_commitments, project_memory_dir,
 };
 pub use plugins::{
     DEFAULT_REGISTRY_URL, DiscoveredPlugin, GitRegistry, PluginError, PluginStore,
@@ -39,4 +43,7 @@ pub use provider::{
 pub use session::{CheckpointStore, JsonlSessionStore, RewindOutcome, SessionRecord};
 pub use skill::{Skill, SkillLoader, WorkspaceRules};
 pub use tool::{Tool, ToolContext, ToolRegistry};
-pub use truncation::{TruncatedOutput, truncate_head_tail};
+pub use truncation::{
+    DEFAULT_RING_BUFFER_BYTES, OutputRingBuffer, TruncatedOutput, collapse_ansi_and_spinners,
+    truncate_head_tail,
+};

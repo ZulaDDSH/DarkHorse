@@ -7,19 +7,23 @@ use std::str::FromStr;
 use agent_protocol::methods::names;
 use agent_protocol::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ApprovalRespondParams,
-    ApprovalRespondResult, AuthMode, ConnectorStatus, ConnectorStatusParams, ConnectorStatusResult,
-    FrameStatus, HarnessEvent, InterruptedToolInfo, ItemId, JSONRPC_VERSION, JsonRpcError,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpListParams, McpListResult,
-    McpServerConfig, McpToggleParams, McpToggleResult, McpTransport, MemoryDeleteParams,
-    MemoryDeleteResult, MemoryEntry, MemoryListParams, MemoryListResult, MemoryPinParams,
-    MemoryPinResult, MemorySaveParams, MemorySaveResult, MemoryScope, MemorySearchHit,
-    MemorySearchParams, MemorySearchResult, ProjectId, ProtocolError, ProviderKind, RequestId,
-    RpcMessage, SessionId, SessionRecoverySummary, StdioCodec, SubAgentId, SwarmRunParams,
-    SwarmRunResult, ThreadCreateParams, ThreadCreateResult, ThreadForkParams, ThreadForkResult,
-    ThreadId, ThreadInfo, ThreadListParams, ThreadListResult, ThreadRecoveryState,
-    ThreadRecoverySummary, ThreadResumeParams, ThreadResumeResult, ThreadRole,
-    ThreadSetModelParams, ThreadSetModelResult, ThreadSummary, ToolOutputEnvelope,
-    TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams, TurnStartResult, error_codes,
+    ApprovalRespondResult, AuthMode, CommitmentAction, CommitmentStatus, ConnectorStatus,
+    ConnectorStatusParams, ConnectorStatusResult, FrameStatus, GraphSnapshot, HarnessEvent,
+    InterruptedToolInfo, ItemId, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, McpListParams, McpListResult, McpServerConfig,
+    McpToggleParams, McpToggleResult, McpTransport, MemoryAskParams, MemoryAskResult,
+    MemoryCitation, MemoryCommitmentsListParams, MemoryCommitmentsListResult,
+    MemoryCommitmentsUpdateParams, MemoryDeleteParams, MemoryDeleteResult, MemoryEntry,
+    MemoryGraphParams, MemoryGraphResult, MemoryKind, MemoryListParams, MemoryListResult,
+    MemoryOrganizeParams, MemoryOrganizeResult, MemoryPinParams, MemoryPinResult, MemorySaveParams,
+    MemorySaveResult, MemoryScope, MemorySearchHit, MemorySearchParams, MemorySearchResult,
+    MemoryVoiceIngestParams, ProjectId, ProtocolError, ProviderKind, RequestId, RpcMessage,
+    SessionId, SessionRecoverySummary, StdioCodec, SubAgentId, SwarmRunParams, SwarmRunResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadForkParams, ThreadForkResult, ThreadId,
+    ThreadInfo, ThreadListParams, ThreadListResult, ThreadRecoveryState, ThreadRecoverySummary,
+    ThreadResumeParams, ThreadResumeResult, ThreadRole, ThreadSetModelParams, ThreadSetModelResult,
+    ThreadSummary, ToolOutputEnvelope, TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams,
+    TurnStartResult, error_codes,
 };
 use chrono::Utc;
 use serde::Serialize;
@@ -241,6 +245,7 @@ fn harness_events_all_variants_round_trip() -> TestResult {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn approval_and_connector_types_round_trip() -> TestResult {
     for kind in [
         ApprovalKind::FileWrite,
@@ -270,6 +275,11 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             account_label: Some("personal".to_owned()),
             model: Some("claude-sonnet-4-6".to_owned()),
             error: None,
+            accounts: Vec::new(),
+            active_account_id: None,
+            usage: None,
+            available_models: vec!["claude-sonnet-4-6".to_owned()],
+            cli_package: None,
         },
         ConnectorStatus {
             provider: ProviderKind::OpenAi,
@@ -278,6 +288,11 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             account_label: None,
             model: Some("gpt-5".to_owned()),
             error: None,
+            accounts: Vec::new(),
+            active_account_id: None,
+            usage: None,
+            available_models: vec!["claude-sonnet-4-6".to_owned()],
+            cli_package: None,
         },
         ConnectorStatus {
             provider: ProviderKind::OpenAiCompatible,
@@ -286,6 +301,11 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             account_label: None,
             model: None,
             error: Some("missing base url".to_owned()),
+            accounts: Vec::new(),
+            active_account_id: None,
+            usage: None,
+            available_models: vec!["claude-sonnet-4-6".to_owned()],
+            cli_package: None,
         },
         ConnectorStatus {
             provider: ProviderKind::Custom("local-ollama".to_owned()),
@@ -294,6 +314,11 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             account_label: None,
             model: Some("qwen2.5-coder".to_owned()),
             error: None,
+            accounts: Vec::new(),
+            active_account_id: None,
+            usage: None,
+            available_models: vec!["claude-sonnet-4-6".to_owned()],
+            cli_package: None,
         },
     ];
     for status in &connectors {
@@ -332,6 +357,7 @@ fn approval_and_connector_types_round_trip() -> TestResult {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn rpc_method_payloads_round_trip() -> TestResult {
     let now = Utc::now();
     let thread_id = ThreadId::new_v4();
@@ -352,6 +378,7 @@ fn rpc_method_payloads_round_trip() -> TestResult {
             title: Some("DarkHorse".to_owned()),
             workspace_dir: Some("e:/AI APP".to_owned()),
             model: None,
+            session_id: None,
         },
     )?;
     assert_eq!(req.method, "thread/create");
@@ -381,6 +408,14 @@ fn rpc_method_payloads_round_trip() -> TestResult {
         thread_id: thread_id.clone(),
         input: "Implement workspace".to_owned(),
         model: None,
+        compact_at_tokens: Some(120_000),
+        access_mode: Some(agent_protocol::AccessMode::FullAccess),
+    })?;
+    round_trip(&agent_protocol::PolicySetAccessModeParams {
+        mode: agent_protocol::AccessMode::ReadOnly,
+    })?;
+    round_trip(&agent_protocol::PolicySetAccessModeResult {
+        mode: agent_protocol::AccessMode::FullAccess,
     })?;
     round_trip(&TurnStartResult {
         thread_id: thread_id.clone(),
@@ -630,6 +665,7 @@ fn recovery_events_and_statuses_round_trip() -> TestResult {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn memory_types_and_rpc_contracts_round_trip() -> TestResult {
     assert_eq!(names::MEMORY_LIST, "memory/list");
     assert_eq!(names::MEMORY_SEARCH, "memory/search");
@@ -677,6 +713,11 @@ fn memory_types_and_rpc_contracts_round_trip() -> TestResult {
         content: entry.content.clone(),
         tags: entry.tags.clone(),
         pinned: true,
+        kind: MemoryKind::Decision,
+        topic: Some("architecture".to_owned()),
+        links: vec!["other-note".to_owned()],
+        supersedes: None,
+        source_thread_id: None,
     })?;
     round_trip(&MemorySaveResult {
         entry: entry.clone(),
@@ -691,9 +732,59 @@ fn memory_types_and_rpc_contracts_round_trip() -> TestResult {
         id: entry.id.clone(),
         pinned: false,
         scope: Some(MemoryScope::Project),
-        project_id: Some(project_id),
+        project_id: Some(project_id.clone()),
     })?;
-    round_trip(&MemoryPinResult { entry })?;
+    round_trip(&MemoryPinResult {
+        entry: entry.clone(),
+    })?;
+    round_trip(&MemoryGraphParams {
+        project_id: Some(project_id.clone()),
+    })?;
+    round_trip(&MemoryGraphResult {
+        snapshot: GraphSnapshot::default(),
+    })?;
+    round_trip(&MemoryAskParams {
+        question: "What did we decide?".to_owned(),
+        project_id: Some(project_id.clone()),
+        limit: Some(5),
+    })?;
+    round_trip(&MemoryAskResult {
+        answer: "Keep protocol sync.".to_owned(),
+        citations: vec![MemoryCitation {
+            note_id: entry.id.clone(),
+            title: entry.title.clone(),
+            project_name: Some("DarkHorse".to_owned()),
+            created_at: entry.created_at,
+            excerpt: "Keep agent-protocol zero-async.".to_owned(),
+        }],
+    })?;
+    round_trip(&MemoryOrganizeParams {
+        apply: false,
+        use_llm: false,
+        undo_snapshot_id: None,
+        project_id: None,
+    })?;
+    round_trip(&MemoryOrganizeResult::default())?;
+    round_trip(&MemoryCommitmentsListParams {
+        project_id: Some(project_id.clone()),
+        status: Some(CommitmentStatus::Open),
+        include_snoozed: false,
+    })?;
+    round_trip(&MemoryCommitmentsListResult::default())?;
+    round_trip(&MemoryCommitmentsUpdateParams {
+        id: "cmt-1".to_owned(),
+        action: CommitmentAction::Snooze,
+        snooze_days: Some(3),
+        project_id: Some(project_id.clone()),
+    })?;
+    round_trip(&MemoryVoiceIngestParams {
+        audio_path: Some("/tmp/note.wav".to_owned()),
+        audio_base64: None,
+        mime_type: Some("audio/wav".to_owned()),
+        project_id: Some(project_id),
+        title: None,
+        source_thread_id: None,
+    })?;
 
     Ok(())
 }

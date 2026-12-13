@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -14,6 +14,8 @@ import type { WorkspaceDiffFile } from "../lib/types";
 interface DiffDrawerPanelProps {
   workspacePath: string | null;
   refreshSignal: number;
+  selectedFilePath?: string | null;
+  selectedFileSeq?: number;
   onNotify: (message: string, isError?: boolean) => void;
   onCountChange?: (count: number) => void;
 }
@@ -39,19 +41,50 @@ function statusPill(status: string, untracked: boolean): { code: string; classNa
 export function DiffDrawerPanel({
   workspacePath,
   refreshSignal,
+  selectedFilePath = null,
+  selectedFileSeq = 0,
   onNotify,
   onCountChange,
 }: DiffDrawerPanelProps) {
   const [files, setFiles] = useState<WorkspaceDiffFile[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [expandedPath, setExpandedPath] = useState<string | null>(null);
+  const [expandedPath, setExpandedPath] = useState<string | null>(selectedFilePath);
   const [busyPath, setBusyPath] = useState<string | null>(null);
+  const [confirmRevertPath, setConfirmRevertPath] = useState<string | null>(null);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const fileCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    if (!selectedFilePath) return;
+    setExpandedPath(selectedFilePath);
+    const el = fileCardRefs.current[selectedFilePath];
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [selectedFilePath, selectedFileSeq, files]);
+
+  const loadSeqRef = useRef(0);
+  const workspaceRef = useRef(workspacePath);
+  workspaceRef.current = workspacePath;
+  const loadedForRef = useRef<string | null>(null);
+  const [prevWorkspacePath, setPrevWorkspacePath] = useState(workspacePath);
+  if (workspacePath !== prevWorkspacePath) {
+    setPrevWorkspacePath(workspacePath);
+    setFiles([]);
+    setConfirmRevertPath(null);
+    setExpandedPath(null);
+    loadedForRef.current = null;
+  }
 
   const loadDiffs = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const requestedWorkspace = workspacePath;
     setLoading(true);
     try {
-      const next = await gitWorkspaceDiffs(workspacePath);
+      const next = await gitWorkspaceDiffs(requestedWorkspace);
+      if (seq !== loadSeqRef.current || workspaceRef.current !== requestedWorkspace) return;
+      loadedForRef.current = requestedWorkspace;
       setFiles(next);
       setError(null);
       onCountChange?.(next.length);
@@ -59,20 +92,39 @@ export function DiffDrawerPanel({
         prev && next.some((f) => f.path === prev) ? prev : (next[0]?.path ?? null),
       );
     } catch (err) {
+      if (seq !== loadSeqRef.current || workspaceRef.current !== requestedWorkspace) return;
       const msg = err instanceof Error ? err.message : String(err);
-      setFiles([]);
       setError(msg);
-      onCountChange?.(0);
+      setConfirmRevertPath(null);
+      if (loadedForRef.current !== requestedWorkspace) {
+        setFiles([]);
+        onCountChange?.(0);
+      }
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+        setHasLoaded(true);
+      }
     }
   }, [workspacePath, onCountChange]);
 
+  const firstSignal = useRef(true);
   useEffect(() => {
-    void loadDiffs();
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (firstSignal.current) {
+      firstSignal.current = false;
+      void loadDiffs();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void loadDiffs();
+    }, 1500);
+    return () => window.clearTimeout(timer);
   }, [loadDiffs, refreshSignal]);
 
   const handleAccept = async (file: WorkspaceDiffFile) => {
+    if (busyPath) return;
     setBusyPath(file.path);
     try {
       const msg = await gitAcceptFile(file.path, workspacePath);
@@ -86,7 +138,9 @@ export function DiffDrawerPanel({
   };
 
   const handleRevert = async (file: WorkspaceDiffFile) => {
+    if (busyPath) return;
     setBusyPath(file.path);
+    setConfirmRevertPath(null);
     try {
       const msg = await gitRevertFile(file.path, file.untracked, workspacePath);
       onNotify(msg, false);
@@ -99,9 +153,9 @@ export function DiffDrawerPanel({
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] px-3.5 py-2 text-[11px] text-slate-400">
-        <span className="truncate font-mono" title={workspacePath ?? "No workspace"}>
+        <span className="min-w-0 truncate font-mono" title={workspacePath ?? "No workspace"}>
           {workspacePath || "No workspace configured"}
         </span>
         <button
@@ -116,17 +170,37 @@ export function DiffDrawerPanel({
         </button>
       </div>
 
-      <div className="flex-1 space-y-2.5 overflow-y-auto p-3 text-xs">
+      <div className="min-w-0 flex-1 space-y-2.5 overflow-y-auto overflow-x-hidden p-3 text-xs">
         {error && (
-          <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 p-3 text-rose-200">
+          <div role="alert" className="rounded-lg border border-rose-500/35 bg-rose-500/10 p-3 text-rose-200">
             <div className="flex items-start gap-2">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-300" />
-              <div className="min-w-0 break-words text-[11.5px]">{error}</div>
+              <div className="min-w-0 flex-1">
+                <div className="break-words text-[11.5px]">{error}</div>
+                {files.length > 0 && (
+                  <div className="mt-1 text-[11px] text-slate-400">
+                    Showing last loaded files.
+                  </div>
+                )}
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void loadDiffs()}
+                  className="mt-2 inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#141720] px-2 py-1 text-[11px] text-slate-200 transition hover:bg-[#1b1f2b] disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+                  Retry
+                </button>
+              </div>
             </div>
           </div>
         )}
 
-        {!error && !loading && files.length === 0 && (
+        {loading && files.length === 0 && !error && (
+          <div className="studio-card p-5 text-center text-slate-400">Loading git diffs…</div>
+        )}
+
+        {!loading && hasLoaded && !error && files.length === 0 && (
           <div className="studio-card p-5 text-center text-slate-400">
             Working tree is clean. Modified files appear here with per-file Accept and Revert
             actions.
@@ -141,11 +215,19 @@ export function DiffDrawerPanel({
           return (
             <div
               key={file.path}
-              className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#0d0f15]"
+              ref={(el) => {
+                fileCardRefs.current[file.path] = el;
+              }}
+              className={`min-w-0 overflow-hidden rounded-xl border bg-[#0d0f15] ${
+                selectedFilePath === file.path
+                  ? "border-indigo-400/50 ring-1 ring-indigo-400/25"
+                  : "border-white/[0.08]"
+              }`}
             >
-              <div className="flex items-center justify-between gap-1.5 px-2.5 py-2">
+              <div className="flex min-w-0 items-center justify-between gap-1.5 px-2.5 py-2">
                 <button
                   type="button"
+                  aria-expanded={isOpen}
                   onClick={() => setExpandedPath(isOpen ? null : file.path)}
                   className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                 >
@@ -160,7 +242,7 @@ export function DiffDrawerPanel({
                     {pill.code}
                   </span>
                   <FileCode2 className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-                  <span className="truncate font-mono text-[11.5px] text-slate-200" title={file.path}>
+                  <span className="min-w-0 truncate font-mono text-[11.5px] text-slate-200" title={file.path}>
                     {file.path}
                   </span>
                 </button>
@@ -178,31 +260,55 @@ export function DiffDrawerPanel({
                 </div>
               </div>
 
-              <div className="flex items-center justify-end gap-1.5 border-t border-white/[0.05] bg-[#101218] px-2.5 py-1.5">
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => void handleAccept(file)}
-                  title="Stage this file in git"
-                  className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-45"
-                >
-                  <Check className="h-3 w-3" />
-                  <span>Accept</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => void handleRevert(file)}
-                  title={
-                    file.untracked
-                      ? "Remove this untracked file"
-                      : "Discard changes and restore file from HEAD"
-                  }
-                  className="inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/15 px-2 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-45"
-                >
-                  <Undo2 className="h-3 w-3" />
-                  <span>Revert</span>
-                </button>
+              <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-white/[0.05] bg-[#101218] px-2.5 py-1.5">
+                {confirmRevertPath === file.path ? (
+                  <>
+                    <span className="text-[11px] text-rose-200">Discard changes?</span>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleRevert(file)}
+                      className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/20 px-2 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-45"
+                    >
+                      Confirm Revert
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setConfirmRevertPath(null)}
+                      className="rounded-md border border-white/[0.08] bg-[#141720] px-2 py-1 text-[11px] text-slate-300 transition hover:text-white disabled:opacity-45"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={isBusy || busyPath !== null}
+                      onClick={() => void handleAccept(file)}
+                      title={file.staged ? "Re-stage this file in git" : "Stage this file in git"}
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-45"
+                    >
+                      <Check className="h-3 w-3 shrink-0" />
+                      <span>{isBusy ? "Working…" : file.staged ? "Accept" : "Accept"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy || busyPath !== null}
+                      onClick={() => setConfirmRevertPath(file.path)}
+                      title={
+                        file.untracked
+                          ? "Remove this untracked file"
+                          : "Discard changes and restore file from HEAD"
+                      }
+                      className="inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/15 px-2 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-45"
+                    >
+                      <Undo2 className="h-3 w-3 shrink-0" />
+                      <span>Revert</span>
+                    </button>
+                  </>
+                )}
               </div>
 
               {isOpen && (

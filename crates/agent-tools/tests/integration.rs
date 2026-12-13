@@ -13,8 +13,8 @@ use agent_protocol::{
     ThreadId, TurnId,
 };
 use agent_tools::{
-    EditFileTool, GitDiffTool, GitStatusTool, GitWorktreeHelper, GlobFilesTool, GrepSearchTool,
-    McpManager, McpToolAdapter, ReadFileTool, ShellExecTool, WriteFileTool, register_builtin_tools,
+    EditFileTool, GitDiffTool, GitStatusTool, GlobFilesTool, GrepSearchTool, McpManager,
+    McpToolAdapter, ReadFileTool, ShellExecTool, WriteFileTool, register_builtin_tools,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -56,6 +56,8 @@ fn register_builtin_tools_populates_registry() {
         "git_diff",
         "shell_exec",
         "memory_search",
+        "memory_read",
+        "memory_commitments",
         "memory_save",
         "memory_delete",
         "memory_pin",
@@ -65,7 +67,7 @@ fn register_builtin_tools_populates_registry() {
             "missing built-in tool: {expected}"
         );
     }
-    assert_eq!(registry.len(), 12);
+    assert_eq!(registry.len(), 14);
 }
 
 #[tokio::test]
@@ -275,20 +277,6 @@ async fn git_status_diff_and_worktree_lifecycle() {
         .await
         .unwrap();
     assert!(staged_env.stdout.contains("+v2"));
-
-    let wt_helper = GitWorktreeHelper::new(repo.clone());
-    let wt_path = tmp.path().join("worker-wt");
-    let created = wt_helper
-        .create_worktree(&wt_path, Some("worker-branch"), None)
-        .await
-        .unwrap();
-    assert!(created.join("hello.txt").is_file());
-
-    let listed = wt_helper.list_worktrees().await.unwrap();
-    assert!(listed.len() >= 2);
-
-    wt_helper.remove_worktree(&wt_path, true).await.unwrap();
-    assert!(!wt_path.exists());
 }
 
 #[tokio::test]
@@ -327,7 +315,7 @@ async fn shell_exec_captures_output_truncates_and_enforces_timeout() {
     assert!(trunc_env.stdout.contains("omitted"));
 
     #[cfg(windows)]
-    let sleep_cmd = "ping -n 6 127.0.0.1 >nul";
+    let sleep_cmd = "for /l %i in (1,1,400000000) do @rem";
     #[cfg(not(windows))]
     let sleep_cmd = "sleep 5";
 

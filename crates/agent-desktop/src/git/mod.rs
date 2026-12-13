@@ -57,10 +57,11 @@ pub fn validate_relative_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 async fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .output()
+    let mut cmd = Command::new("git");
+    cmd.args(args).current_dir(root);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd.output()
         .await
         .map_err(|err| format!("failed to execute git: {err}"))
 }
@@ -282,6 +283,64 @@ pub async fn revert_workspace_file(
     }
 
     Ok(format!("Reverted `{relative_path}`"))
+}
+
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    "dist",
+    ".next",
+    ".turbo",
+    ".venv",
+    "__pycache__",
+];
+
+const MAX_WORKSPACE_FILES: usize = 300;
+
+pub fn list_workspace_files(root: &Path, query: Option<&str>) -> Result<Vec<String>, String> {
+    if !root.is_dir() {
+        return Err(format!("workspace directory not found: {}", root.display()));
+    }
+    let q = query.unwrap_or_default().trim().to_ascii_lowercase();
+    let mut results = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+
+        for path in children {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_dir = path.is_dir();
+            if is_dir && SKIP_DIRS.iter().any(|skip| skip.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let mut rel_str = rel.to_string_lossy().replace('\\', "/");
+            if is_dir {
+                rel_str.push('/');
+            }
+            if q.is_empty() || rel_str.to_ascii_lowercase().contains(&q) {
+                results.push(rel_str);
+                if results.len() >= MAX_WORKSPACE_FILES {
+                    return Ok(results);
+                }
+            }
+            if is_dir {
+                stack.push(path);
+            }
+        }
+    }
+
+    Ok(results)
 }
 
 #[cfg(test)]

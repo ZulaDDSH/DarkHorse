@@ -1,13 +1,18 @@
+mod batch;
 mod checkpoint;
+mod coalescer;
 mod connectors;
 mod fork_model;
+mod goal;
 mod memory;
 mod plugins;
 mod recovery;
 
+pub use coalescer::{DEFAULT_COALESCE_INTERVAL, DEFAULT_COALESCE_MAX_BYTES, DeltaCoalescer};
 pub use fork_model::ThreadModelState;
+pub use memory::SttConfig;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -18,7 +23,7 @@ use agent_core::{
     StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, truncate_head_tail,
 };
 use agent_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent, ItemId,
+    AccessMode, ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent, ItemId,
     McpServerConfig, ThreadCreateParams, ThreadId, ThreadListParams, ThreadSummary,
     ToolOutputEnvelope, TurnId,
 };
@@ -39,6 +44,8 @@ pub struct HarnessConfig {
     pub max_output_bytes: usize,
     pub max_output_lines: usize,
     pub workspace_dir: PathBuf,
+    pub distill_on_compaction: bool,
+    pub stt: Option<SttConfig>,
 }
 
 impl HarnessConfig {
@@ -49,7 +56,19 @@ impl HarnessConfig {
             max_output_bytes: 32 * 1024,
             max_output_lines: 400,
             workspace_dir,
+            distill_on_compaction: false,
+            stt: None,
         }
+    }
+
+    pub const fn with_distill_on_compaction(mut self, enabled: bool) -> Self {
+        self.distill_on_compaction = enabled;
+        self
+    }
+
+    pub fn with_stt_config(mut self, stt: SttConfig) -> Self {
+        self.stt = Some(stt);
+        self
     }
 }
 
@@ -57,6 +76,7 @@ pub struct HarnessRuntime {
     provider: Arc<dyn LlmProvider>,
     tools: Arc<ToolRegistry>,
     policy: Arc<PolicyEngine>,
+    access_mode: Mutex<AccessMode>,
     approvals: Arc<ApprovalBroker>,
     sessions: JsonlSessionStore,
     checkpoints: CheckpointStore,
@@ -66,7 +86,10 @@ pub struct HarnessRuntime {
     auth_resolver: Option<Arc<AuthResolver>>,
     mcp_servers: Mutex<Vec<McpServerConfig>>,
     active_turns: Mutex<HashMap<TurnId, (ThreadId, watch::Sender<bool>)>>,
+    active_goals: Mutex<HashMap<ThreadId, (String, watch::Sender<bool>)>>,
     thread_models: Mutex<HashMap<ThreadId, ThreadModelState>>,
+    completed_items: Mutex<HashMap<ThreadId, HashSet<String>>>,
+    thread_workspaces: Mutex<HashMap<ThreadId, PathBuf>>,
     hierarchy: Option<Arc<HierarchyService>>,
     plugins: PluginStore,
     event_tx: broadcast::Sender<HarnessEvent>,
@@ -95,10 +118,16 @@ impl HarnessRuntime {
         let (event_tx, _) = broadcast::channel(512);
         let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
         let memory = MemoryStore::for_workspace(&config.workspace_dir);
+        let initial_access_mode = if policy.policy().read_only {
+            AccessMode::ReadOnly
+        } else {
+            AccessMode::WorkspaceWrite
+        };
         Self {
             provider,
             tools,
             policy,
+            access_mode: Mutex::new(initial_access_mode),
             approvals,
             sessions,
             checkpoints,
@@ -108,7 +137,10 @@ impl HarnessRuntime {
             auth_resolver: None,
             mcp_servers: Mutex::new(Vec::new()),
             active_turns: Mutex::new(HashMap::new()),
+            active_goals: Mutex::new(HashMap::new()),
             thread_models: Mutex::new(HashMap::new()),
+            completed_items: Mutex::new(HashMap::new()),
+            thread_workspaces: Mutex::new(HashMap::new()),
             hierarchy: None,
             plugins: PluginStore::default_home(),
             event_tx,
@@ -156,6 +188,19 @@ impl HarnessRuntime {
         &self.policy
     }
 
+    pub fn access_mode(&self) -> AccessMode {
+        self.access_mode
+            .lock()
+            .map_or(AccessMode::WorkspaceWrite, |guard| *guard)
+    }
+
+    pub fn set_access_mode(&self, mode: AccessMode) -> AccessMode {
+        if let Ok(mut guard) = self.access_mode.lock() {
+            *guard = mode;
+        }
+        mode
+    }
+
     pub fn approvals(&self) -> &Arc<ApprovalBroker> {
         &self.approvals
     }
@@ -170,6 +215,56 @@ impl HarnessRuntime {
 
     pub fn config(&self) -> &HarnessConfig {
         &self.config
+    }
+
+    pub fn resolve_thread_workspace(&self, thread_id: &ThreadId) -> PathBuf {
+        if let Ok(guard) = self.thread_workspaces.lock()
+            && let Some(path) = guard.get(thread_id)
+        {
+            return path.clone();
+        }
+
+        let resolved = self.resolve_thread_workspace_uncached(thread_id);
+        if let Ok(mut guard) = self.thread_workspaces.lock() {
+            guard.insert(thread_id.clone(), resolved.clone());
+        }
+        resolved
+    }
+
+    fn resolve_thread_workspace_uncached(&self, thread_id: &ThreadId) -> PathBuf {
+        if let Ok((summary, _)) = self.sessions.resume_thread(thread_id)
+            && let Some(ws) = summary.workspace_dir.as_deref()
+        {
+            let trimmed = ws.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_dir() {
+                    return path;
+                }
+            }
+        }
+        if let Some(hierarchy) = self.hierarchy()
+            && let Ok(info) = hierarchy.thread_info(thread_id)
+            && let Ok(project) = hierarchy.store().load_project(&info.project_id)
+        {
+            let trimmed = project.workspace_root.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_dir() {
+                    return path;
+                }
+            }
+        }
+        self.config.workspace_dir.clone()
+    }
+
+    fn policy_for_workspace(&self, workspace_dir: &std::path::Path) -> Option<PolicyEngine> {
+        if workspace_dir == self.config.workspace_dir {
+            return None;
+        }
+        let mut policy = self.policy.policy().clone();
+        policy.workspace_root = workspace_dir.to_path_buf();
+        PolicyEngine::new(policy).ok()
     }
 
     pub fn checkpoints(&self) -> &CheckpointStore {
@@ -191,6 +286,61 @@ impl HarnessRuntime {
         };
         self.sessions.create_thread(summary.clone())?;
 
+        let clean_model = params
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+        if let Some(ref model_name) = clean_model
+            && let Ok(mut guard) = self.thread_models.lock()
+        {
+            guard.entry(thread_id.clone()).or_default().active_model = Some(model_name.clone());
+        }
+
+        if let Some(hierarchy) = self.hierarchy()
+            && let Ok(snap) = hierarchy.snapshot(None)
+        {
+            let target_ids = if let Some(ref wanted_sid) = params.session_id {
+                snap.projects.iter().find_map(|pv| {
+                    pv.sessions
+                        .iter()
+                        .find(|sv| &sv.session.id == wanted_sid)
+                        .map(|sv| (pv.project.id.clone(), sv.session.id.clone()))
+                })
+            } else {
+                let norm = |p: &str| {
+                    p.trim()
+                        .replace('\\', "/")
+                        .trim_end_matches('/')
+                        .to_ascii_lowercase()
+                };
+                summary.workspace_dir.as_deref().and_then(|ws| {
+                    let wanted_ws = norm(ws);
+                    snap.projects.iter().find_map(|pv| {
+                        if norm(&pv.project.workspace_root) == wanted_ws {
+                            pv.sessions
+                                .first()
+                                .map(|sv| (pv.project.id.clone(), sv.session.id.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                })
+            };
+            if let Some((project_id, session_id)) = target_ids {
+                let mut info = agent_protocol::ThreadInfo::new(
+                    project_id,
+                    session_id,
+                    agent_protocol::ThreadRole::Master,
+                    params.title.as_deref().unwrap_or("Untitled"),
+                );
+                info.id = thread_id.clone();
+                info.active_model = clean_model;
+                let _ = hierarchy.store().create_thread(&info);
+            }
+        }
+
         let event = HarnessEvent::ThreadCreated {
             thread_id,
             title: params.title,
@@ -204,11 +354,29 @@ impl HarnessRuntime {
         &self,
         params: &ThreadListParams,
     ) -> Result<Vec<ThreadSummary>, HarnessError> {
-        let mut threads = self.sessions.list_threads()?;
-        if let Some(limit) = params.limit {
-            threads.truncate(limit);
-        }
-        Ok(threads)
+        Ok(self.list_threads_page(params)?.0)
+    }
+
+    pub fn list_threads_page(
+        &self,
+        params: &ThreadListParams,
+    ) -> Result<(Vec<ThreadSummary>, Option<String>), HarnessError> {
+        let threads = self.sessions.list_threads()?;
+        let offset = params
+            .cursor
+            .as_deref()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let limit = params.limit.unwrap_or(threads.len()).max(1);
+        let total = threads.len();
+        let page: Vec<ThreadSummary> = threads.into_iter().skip(offset).take(limit).collect();
+        let next_offset = offset.saturating_add(page.len());
+        let next_cursor = if next_offset < total {
+            Some(next_offset.to_string())
+        } else {
+            None
+        };
+        Ok((page, next_cursor))
     }
 
     pub fn resume_thread(
@@ -216,6 +384,107 @@ impl HarnessRuntime {
         thread_id: &ThreadId,
     ) -> Result<(ThreadSummary, Vec<SessionRecord>), HarnessError> {
         Ok(self.sessions.resume_thread(thread_id)?)
+    }
+
+    pub fn compact_thread(
+        &self,
+        params: agent_protocol::ThreadCompactParams,
+    ) -> Result<agent_protocol::ThreadCompactResult, HarnessError> {
+        if self.is_thread_running(&params.thread_id) {
+            return Err(HarnessError::InvalidState(
+                "cannot compact thread while a turn is running".to_owned(),
+            ));
+        }
+        let records = self.sessions.load(&params.thread_id)?;
+        let messages: Vec<ChatMessage> = records
+            .into_iter()
+            .filter_map(|rec| match rec {
+                SessionRecord::Message(msg) => Some(msg),
+                _ => None,
+            })
+            .collect();
+        let preserve = if messages.len() > 4 { 4 } else { 1 };
+        let compactor = ContextCompactor::new(0, preserve);
+        let result = compactor.compact(params.instructions.as_deref(), &messages);
+        if result.compacted {
+            let header = self
+                .sessions
+                .resume_thread(&params.thread_id)
+                .map(|(h, _)| h)?;
+            self.sessions
+                .rewrite_messages(&params.thread_id, &header, &result.messages)?;
+            let event = HarnessEvent::ContextCompacted {
+                thread_id: params.thread_id.clone(),
+                turn_id: TurnId::new_v4(),
+                before_tokens: result.before_tokens,
+                after_tokens: result.after_tokens,
+                summary: result.summary.clone(),
+            };
+            let _ = self.event_tx.send(event.clone());
+            let _ = self
+                .sessions
+                .append(&params.thread_id, &SessionRecord::Event(event));
+        }
+        Ok(agent_protocol::ThreadCompactResult {
+            thread_id: params.thread_id,
+            compacted: result.compacted,
+            before_tokens: result.before_tokens,
+            after_tokens: result.after_tokens,
+            summary: result.summary,
+        })
+    }
+
+    pub fn import_thread_messages(
+        &self,
+        params: agent_protocol::ThreadImportMessagesParams,
+    ) -> Result<agent_protocol::ThreadImportMessagesResult, HarnessError> {
+        let _ = self.sessions.load(&params.thread_id)?;
+        let mut imported_count = 0usize;
+        let turn_id = TurnId::new_v4();
+        for msg in params.messages.into_iter().take(400) {
+            let text = msg.content.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let role = msg.role.trim().to_ascii_lowercase();
+            let item_id = ItemId::new_v4();
+            let now = Utc::now();
+            if role == "user" {
+                let chat_msg = ChatMessage::user(text.to_owned());
+                self.sessions
+                    .append(&params.thread_id, &SessionRecord::Message(chat_msg))?;
+                let _ = self.event_tx.send(HarnessEvent::UserMessage {
+                    thread_id: params.thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item_id,
+                    text: text.to_owned(),
+                    timestamp: now,
+                });
+                imported_count += 1;
+            } else if role == "assistant" || role == "model" {
+                let chat_msg = ChatMessage::assistant(text.to_owned());
+                self.sessions
+                    .append(&params.thread_id, &SessionRecord::Message(chat_msg))?;
+                let _ = self.event_tx.send(HarnessEvent::TextDelta {
+                    thread_id: params.thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item_id,
+                    delta: text.to_owned(),
+                });
+                imported_count += 1;
+            }
+        }
+        if imported_count > 0 {
+            let _ = self.event_tx.send(HarnessEvent::TurnCompleted {
+                thread_id: params.thread_id.clone(),
+                turn_id,
+                completed_at: Utc::now(),
+            });
+        }
+        Ok(agent_protocol::ThreadImportMessagesResult {
+            thread_id: params.thread_id,
+            imported_count,
+        })
     }
 
     pub fn cancel_turn(&self, turn_id: &TurnId) -> bool {
@@ -282,6 +551,60 @@ impl HarnessRuntime {
         tool_name: &str,
         arguments: Value,
     ) -> Result<ToolOutputEnvelope, HarnessError> {
+        self.execute_tool_with_access_mode(
+            thread_id,
+            turn_id,
+            item_id,
+            tool_name,
+            arguments,
+            self.access_mode(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn execute_tool_with_access_mode(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        item_id: &ItemId,
+        tool_name: &str,
+        arguments: Value,
+        access_mode: AccessMode,
+    ) -> Result<ToolOutputEnvelope, HarnessError> {
+        if self.journal_has_completed_tool_for_item(thread_id, item_id) {
+            return Err(HarnessError::InvalidState(format!(
+                "tool `{tool_name}` item `{item_id}` already completed; refusing to re-execute on resume"
+            )));
+        }
+
+        if tool_name == batch::BATCH_TOOL_NAME {
+            return self
+                .execute_batch_tool(thread_id, turn_id, item_id, arguments, access_mode)
+                .await;
+        }
+
+        self.execute_single_tool_with_access_mode(
+            thread_id,
+            turn_id,
+            item_id,
+            tool_name,
+            arguments,
+            access_mode,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn execute_single_tool_with_access_mode(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        item_id: &ItemId,
+        tool_name: &str,
+        arguments: Value,
+        access_mode: AccessMode,
+    ) -> Result<ToolOutputEnvelope, HarnessError> {
         if self.journal_has_completed_tool_for_item(thread_id, item_id) {
             return Err(HarnessError::InvalidState(format!(
                 "tool `{tool_name}` item `{item_id}` already completed; refusing to re-execute on resume"
@@ -293,7 +616,16 @@ impl HarnessRuntime {
             .get(tool_name)
             .ok_or_else(|| agent_core::CoreError::ToolNotFound(tool_name.to_owned()))?;
 
-        let decision = self.evaluate_tool_policy(tool.approval_kind(), tool_name, &arguments);
+        let thread_workspace = self.resolve_thread_workspace(thread_id);
+        let thread_policy = self.policy_for_workspace(&thread_workspace);
+        let policy_ref = thread_policy.as_ref().unwrap_or(&self.policy);
+        let decision = Self::evaluate_tool_policy_with(
+            policy_ref,
+            tool.approval_kind(),
+            tool_name,
+            &arguments,
+            access_mode,
+        );
 
         match decision {
             PolicyDecision::Allow => {}
@@ -358,18 +690,7 @@ impl HarnessRuntime {
             .sessions
             .append(thread_id, &SessionRecord::Event(started_event));
 
-        if matches!(
-            tool.approval_kind(),
-            Some(ApprovalKind::FileWrite | ApprovalKind::ShellCommand)
-        ) {
-            self.record_checkpoint_at_current_frame(thread_id);
-        }
-
-        let ctx = ToolContext::new(
-            self.config.workspace_dir.clone(),
-            thread_id.clone(),
-            turn_id.clone(),
-        );
+        let ctx = ToolContext::new(thread_workspace, thread_id.clone(), turn_id.clone());
 
         let (envelope, is_error) = match tool.execute(arguments, &ctx).await {
             Ok(raw) => (self.bound_tool_output(raw), false),
@@ -392,6 +713,7 @@ impl HarnessRuntime {
         let _ = self
             .sessions
             .append(thread_id, &SessionRecord::Event(completed_event));
+        self.mark_tool_item_completed(thread_id, item_id);
 
         Ok(envelope)
     }
@@ -403,8 +725,47 @@ impl HarnessRuntime {
         input: String,
         model_override: Option<String>,
     ) -> Result<String, HarnessError> {
-        self.run_turn_with_input(thread_id, turn_id, Some(input), model_override)
+        self.run_turn_with_input(thread_id, turn_id, Some(input), model_override, None, None)
             .await
+    }
+
+    pub async fn run_turn_with_options(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        input: String,
+        model_override: Option<String>,
+        compact_at_tokens: Option<u64>,
+    ) -> Result<String, HarnessError> {
+        self.run_turn_with_input(
+            thread_id,
+            turn_id,
+            Some(input),
+            model_override,
+            compact_at_tokens,
+            None,
+        )
+        .await
+    }
+
+    pub async fn run_turn_with_access_mode(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        input: String,
+        model_override: Option<String>,
+        compact_at_tokens: Option<u64>,
+        access_mode: Option<AccessMode>,
+    ) -> Result<String, HarnessError> {
+        self.run_turn_with_input(
+            thread_id,
+            turn_id,
+            Some(input),
+            model_override,
+            compact_at_tokens,
+            access_mode,
+        )
+        .await
     }
 
     pub async fn resume_turn_from_journal(
@@ -412,8 +773,23 @@ impl HarnessRuntime {
         thread_id: &ThreadId,
         turn_id: &TurnId,
     ) -> Result<String, HarnessError> {
-        self.run_turn_with_input(thread_id, turn_id, None, None)
+        self.run_turn_with_input(thread_id, turn_id, None, None, None, None)
             .await
+    }
+
+    pub(crate) fn forget_completed_items(&self, thread_id: &ThreadId) {
+        if let Ok(mut guard) = self.completed_items.lock() {
+            guard.remove(thread_id);
+        }
+    }
+
+    fn mark_tool_item_completed(&self, thread_id: &ThreadId, item_id: &ItemId) {
+        if let Ok(mut guard) = self.completed_items.lock() {
+            guard
+                .entry(thread_id.clone())
+                .or_default()
+                .insert(item_id.as_str().to_owned());
+        }
     }
 
     pub(crate) fn journal_has_completed_tool_for_item(
@@ -421,10 +797,18 @@ impl HarnessRuntime {
         thread_id: &ThreadId,
         item_id: &ItemId,
     ) -> bool {
+        if let Ok(guard) = self.completed_items.lock()
+            && guard
+                .get(thread_id)
+                .is_some_and(|done| done.contains(item_id.as_str()))
+        {
+            return true;
+        }
+
         let Ok(records) = self.sessions.load(thread_id) else {
             return false;
         };
-        records.iter().any(|record| {
+        let found = records.iter().any(|record| {
             matches!(
                 record,
                 SessionRecord::Event(HarnessEvent::ToolCallCompleted {
@@ -432,7 +816,11 @@ impl HarnessRuntime {
                     ..
                 }) if done_id == item_id
             )
-        })
+        });
+        if found {
+            self.mark_tool_item_completed(thread_id, item_id);
+        }
+        found
     }
 
     pub(crate) fn journal_has_completed_or_mutating_inflight_tool_for_turn(
@@ -505,6 +893,8 @@ impl HarnessRuntime {
         turn_id: &TurnId,
         input: Option<String>,
         model_override: Option<String>,
+        compact_at_tokens: Option<u64>,
+        access_mode_override: Option<AccessMode>,
     ) -> Result<String, HarnessError> {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
@@ -516,7 +906,15 @@ impl HarnessRuntime {
         }
 
         let result = self
-            .run_turn_inner(thread_id, turn_id, input, model_override, cancel_rx)
+            .run_turn_inner(
+                thread_id,
+                turn_id,
+                input,
+                model_override,
+                compact_at_tokens,
+                access_mode_override,
+                cancel_rx,
+            )
             .await;
 
         if let Ok(mut guard) = self.active_turns.lock() {
@@ -552,14 +950,16 @@ impl HarnessRuntime {
         result
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn run_turn_inner(
         &self,
         thread_id: &ThreadId,
         turn_id: &TurnId,
         input: Option<String>,
         model_override: Option<String>,
-        cancel_rx: watch::Receiver<bool>,
+        compact_at_tokens: Option<u64>,
+        access_mode_override: Option<AccessMode>,
+        mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, HarnessError> {
         let model = self.promote_and_resolve_turn_model(thread_id, model_override)?;
 
@@ -584,6 +984,14 @@ impl HarnessRuntime {
             .collect();
 
         if let Some(user_input) = input {
+            let user_event = HarnessEvent::UserMessage {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                item_id: ItemId::new_v4(),
+                text: user_input.clone(),
+                timestamp: Utc::now(),
+            };
+            let _ = self.event_tx.send(user_event);
             let user_msg = ChatMessage::user(user_input);
             self.sessions
                 .append(thread_id, &SessionRecord::Message(user_msg.clone()))?;
@@ -591,7 +999,8 @@ impl HarnessRuntime {
             self.record_checkpoint_at_current_frame(thread_id);
         }
 
-        let rules = SkillLoader::load_workspace_rules(&self.config.workspace_dir)?;
+        let thread_workspace = self.resolve_thread_workspace(thread_id);
+        let rules = SkillLoader::load_workspace_rules(&thread_workspace)?;
         let pinned_memory = self.pinned_memory_prefix_for_thread(thread_id);
         let plugin_prefix = self.render_enabled_skill_pack_prefix()?;
         let mut sections: Vec<String> = Vec::new();
@@ -604,13 +1013,22 @@ impl HarnessRuntime {
         if let Some(prefix) = plugin_prefix {
             sections.push(prefix);
         }
+        let mut tool_specs = self.tools.list_specs();
+        if !tool_specs.is_empty() {
+            sections.push(format!("Working directory: {}", thread_workspace.display()));
+            sections.push(batch::BATCH_TOOL_SYSTEM_GUIDANCE.to_owned());
+            if !tool_specs
+                .iter()
+                .any(|spec| spec.name == batch::BATCH_TOOL_NAME)
+            {
+                tool_specs.push(batch::batch_tool_spec());
+            }
+        }
         let system_prompt = if sections.is_empty() {
             None
         } else {
             Some(sections.join("\n\n---\n\n"))
         };
-
-        let tool_specs = self.tools.list_specs();
 
         for _step in 0..self.config.max_tool_steps {
             if *cancel_rx.borrow() {
@@ -619,9 +1037,18 @@ impl HarnessRuntime {
                 });
             }
 
-            let compaction = self.compactor.compact(system_prompt.as_deref(), &messages);
+            let effective_compact_tokens =
+                agent_core::clamp_compact_tokens(&model, compact_at_tokens);
+            let turn_compactor = ContextCompactor::new(
+                usize::try_from(effective_compact_tokens).unwrap_or(usize::MAX),
+                self.compactor.preserve_recent_messages(),
+            );
+            let compaction = turn_compactor.compact(system_prompt.as_deref(), &messages);
             if compaction.compacted {
                 messages = compaction.messages;
+                if let Some(summary) = compaction.summary.as_deref() {
+                    self.distill_compaction_to_memory(thread_id, summary);
+                }
                 let event = HarnessEvent::ContextCompacted {
                     thread_id: thread_id.clone(),
                     turn_id: turn_id.clone(),
@@ -643,32 +1070,86 @@ impl HarnessRuntime {
                 temperature: None,
             };
 
-            let mut stream = self.provider.stream_completion(req).await?;
-            let text_item_id = ItemId::new_v4();
-            let mut assistant_text = String::new();
-            let mut tool_calls: Vec<ToolCallRequest> = Vec::new();
-
-            while let Some(item) = stream.next().await {
-                if *cancel_rx.borrow() {
+            let mut stream = tokio::select! {
+                biased;
+                () = wait_for_cancel(&mut cancel_rx) => {
                     return Err(HarnessError::TurnCancelled {
                         turn_id: turn_id.clone(),
                     });
                 }
+                res = self.provider.stream_completion(req) => res?,
+            };
+            let text_item_id = ItemId::new_v4();
+            let mut assistant_text = String::new();
+            let mut tool_calls: Vec<ToolCallRequest> = Vec::new();
+            let mut coalescer = DeltaCoalescer::default();
+
+            loop {
+                let next_item = tokio::select! {
+                    biased;
+                    () = wait_for_cancel(&mut cancel_rx) => {
+                        if let Some(pending) = coalescer.flush() {
+                            let _ = self.event_tx.send(HarnessEvent::TextDelta {
+                                thread_id: thread_id.clone(),
+                                turn_id: turn_id.clone(),
+                                item_id: text_item_id.clone(),
+                                delta: pending,
+                            });
+                        }
+                        return Err(HarnessError::TurnCancelled {
+                            turn_id: turn_id.clone(),
+                        });
+                    }
+                    item = stream.next() => item,
+                };
+                let Some(item) = next_item else {
+                    break;
+                };
                 match item? {
                     StreamEvent::TextDelta(delta) => {
                         assistant_text.push_str(&delta);
-                        let _ = self.event_tx.send(HarnessEvent::TextDelta {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            item_id: text_item_id.clone(),
-                            delta,
-                        });
+                        if let Some(batch) = coalescer.push(&delta) {
+                            let _ = self.event_tx.send(HarnessEvent::TextDelta {
+                                thread_id: thread_id.clone(),
+                                turn_id: turn_id.clone(),
+                                item_id: text_item_id.clone(),
+                                delta: batch,
+                            });
+                        }
                     }
                     StreamEvent::ToolCall(call) => {
+                        if let Some(pending) = coalescer.flush() {
+                            let _ = self.event_tx.send(HarnessEvent::TextDelta {
+                                thread_id: thread_id.clone(),
+                                turn_id: turn_id.clone(),
+                                item_id: text_item_id.clone(),
+                                delta: pending,
+                            });
+                        }
                         tool_calls.push(call);
                     }
-                    StreamEvent::Usage(_) | StreamEvent::Finished { .. } | _ => {}
+                    StreamEvent::Usage(usage) => {
+                        let _ = self.event_tx.send(HarnessEvent::UsageUpdated {
+                            thread_id: thread_id.clone(),
+                            turn_id: turn_id.clone(),
+                            model: model.clone(),
+                            input_tokens: usage.input_tokens,
+                            output_tokens: usage.output_tokens,
+                            cache_read_input_tokens: usage.cache_read_input_tokens,
+                            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+                            cost_micro_usd: usage.cost_micro_usd,
+                        });
+                    }
+                    StreamEvent::Finished { .. } | _ => {}
                 }
+            }
+            if let Some(pending) = coalescer.flush() {
+                let _ = self.event_tx.send(HarnessEvent::TextDelta {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item_id: text_item_id.clone(),
+                    delta: pending,
+                });
             }
 
             let mut assistant_msg = ChatMessage::assistant(assistant_text.clone());
@@ -688,15 +1169,46 @@ impl HarnessRuntime {
                     });
                 }
                 let item_id = ItemId::new(call.id.clone());
-                let envelope = self
-                    .execute_tool_with_policy(
+                let effective_access_mode =
+                    access_mode_override.unwrap_or_else(|| self.access_mode());
+                let executed = self
+                    .execute_tool_with_access_mode(
                         thread_id,
                         turn_id,
                         &item_id,
                         &call.name,
                         call.arguments,
+                        effective_access_mode,
                     )
-                    .await?;
+                    .await;
+
+                let envelope = match executed {
+                    Ok(envelope) => envelope,
+                    Err(err) if Self::is_recoverable_tool_error(&err) => {
+                        // A denied or blocked tool must not end the turn. The model receives an error result and can pick another path; previously one Deny...
+                        let denied = self.bound_tool_output(ToolOutputEnvelope::from_output(
+                            Some(1),
+                            0,
+                            String::new(),
+                            format!("tool `{}` was not run: {err}", call.name),
+                        ));
+                        let completed = HarnessEvent::ToolCallCompleted {
+                            thread_id: thread_id.clone(),
+                            turn_id: turn_id.clone(),
+                            item_id: item_id.clone(),
+                            tool_name: call.name.clone(),
+                            output: denied.clone(),
+                            is_error: true,
+                        };
+                        let _ = self.event_tx.send(completed.clone());
+                        let _ = self
+                            .sessions
+                            .append(thread_id, &SessionRecord::Event(completed));
+                        self.mark_tool_item_completed(thread_id, &item_id);
+                        denied
+                    }
+                    Err(err) => return Err(err),
+                };
                 let content = serde_json::to_string(&envelope)?;
                 let tool_msg = ChatMessage::tool_result(call.id, call.name, content);
                 self.sessions
@@ -710,15 +1222,44 @@ impl HarnessRuntime {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn evaluate_tool_policy(
         &self,
         approval_kind: Option<ApprovalKind>,
         tool_name: &str,
         arguments: &Value,
+        access_mode: AccessMode,
+    ) -> PolicyDecision {
+        Self::evaluate_tool_policy_with(
+            &self.policy,
+            approval_kind,
+            tool_name,
+            arguments,
+            access_mode,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn evaluate_tool_policy_with(
+        policy: &PolicyEngine,
+        approval_kind: Option<ApprovalKind>,
+        tool_name: &str,
+        arguments: &Value,
+        access_mode: AccessMode,
     ) -> PolicyDecision {
         match tool_name {
-            "memory_search" => return self.policy.evaluate_memory_read(),
+            "memory_search" | "memory_read" | "memory_commitments" => {
+                return policy.evaluate_memory_read();
+            }
             "memory_save" | "memory_delete" | "memory_pin" => {
+                if access_mode == AccessMode::ReadOnly {
+                    return PolicyDecision::Deny {
+                        reason: format!("access mode is read-only; `{tool_name}` is disabled"),
+                    };
+                }
+                if access_mode == AccessMode::FullAccess {
+                    return PolicyDecision::Allow;
+                }
                 let scope = arguments.get("scope").and_then(Value::as_str).map_or(
                     agent_protocol::MemoryScope::Project,
                     |s| match s {
@@ -726,60 +1267,127 @@ impl HarnessRuntime {
                         _ => agent_protocol::MemoryScope::Project,
                     },
                 );
-                return self
-                    .policy
-                    .evaluate_memory_write(tool_name, scope, arguments);
+                return policy.evaluate_memory_write(tool_name, scope, arguments);
             }
             _ => {}
         }
         match approval_kind {
             Some(ApprovalKind::FileWrite) => {
+                if access_mode == AccessMode::ReadOnly {
+                    return PolicyDecision::Deny {
+                        reason: "access mode is read-only; file writes are disabled".to_owned(),
+                    };
+                }
                 let path = arguments
                     .get("path")
                     .and_then(Value::as_str)
                     .map(PathBuf::from);
                 match path {
-                    Some(p) => self.policy.evaluate_file_write(&p),
+                    Some(p) => {
+                        let base = policy.evaluate_file_write(&p);
+                        if access_mode == AccessMode::FullAccess
+                            && matches!(base, PolicyDecision::RequireApproval { .. })
+                        {
+                            PolicyDecision::Allow
+                        } else {
+                            base
+                        }
+                    }
                     None => PolicyDecision::Deny {
                         reason: format!("tool `{tool_name}` missing required `path` argument"),
                     },
                 }
             }
             Some(ApprovalKind::ShellCommand) => {
+                if access_mode == AccessMode::ReadOnly {
+                    return PolicyDecision::Deny {
+                        reason: "access mode is read-only; shell commands are disabled".to_owned(),
+                    };
+                }
                 let cmd = arguments
                     .get("command")
                     .or_else(|| arguments.get("cmd"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                self.policy.evaluate_shell(cmd)
+                let base = policy.evaluate_shell(cmd);
+                if access_mode == AccessMode::FullAccess
+                    && matches!(base, PolicyDecision::RequireApproval { .. })
+                {
+                    PolicyDecision::Allow
+                } else {
+                    base
+                }
             }
             Some(ApprovalKind::NetworkAccess) => {
+                if access_mode == AccessMode::ReadOnly {
+                    return PolicyDecision::Deny {
+                        reason: "access mode is read-only; network access is disabled".to_owned(),
+                    };
+                }
+                if access_mode == AccessMode::FullAccess {
+                    return PolicyDecision::Allow;
+                }
                 let url = arguments
                     .get("url")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                self.policy.evaluate_network(url)
+                policy.evaluate_network(url)
             }
             Some(ApprovalKind::McpTool) => {
+                if access_mode == AccessMode::ReadOnly {
+                    return PolicyDecision::Deny {
+                        reason: format!(
+                            "access mode is read-only; MCP tool `{tool_name}` is disabled"
+                        ),
+                    };
+                }
+                if access_mode == AccessMode::FullAccess {
+                    return PolicyDecision::Allow;
+                }
                 let server = arguments
                     .get("server")
                     .and_then(Value::as_str)
                     .unwrap_or("mcp");
-                self.policy.evaluate_mcp_tool(server, tool_name, arguments)
+                policy.evaluate_mcp_tool(server, tool_name, arguments)
             }
             None => {
                 if let Some(path_str) = arguments.get("path").and_then(Value::as_str) {
-                    self.policy.evaluate_file_read(&PathBuf::from(path_str))
+                    if access_mode == AccessMode::FullAccess {
+                        PolicyDecision::Allow
+                    } else {
+                        policy.evaluate_file_read(&PathBuf::from(path_str))
+                    }
                 } else {
                     PolicyDecision::Allow
                 }
             }
-            _ => PolicyDecision::RequireApproval {
-                kind: ApprovalKind::McpTool,
-                summary: format!("Invoke tool `{tool_name}`"),
-                details: json!({ "tool": tool_name, "arguments": arguments }),
-            },
+            _ => {
+                if access_mode == AccessMode::ReadOnly {
+                    PolicyDecision::Deny {
+                        reason: format!("access mode is read-only; `{tool_name}` is disabled"),
+                    }
+                } else if access_mode == AccessMode::FullAccess {
+                    PolicyDecision::Allow
+                } else {
+                    PolicyDecision::RequireApproval {
+                        kind: ApprovalKind::McpTool,
+                        summary: format!("Invoke tool `{tool_name}`"),
+                        details: json!({ "tool": tool_name, "arguments": arguments }),
+                    }
+                }
+            }
         }
+    }
+
+    fn is_recoverable_tool_error(err: &HarnessError) -> bool {
+        matches!(
+            err,
+            HarnessError::PolicyDenied { .. }
+                | HarnessError::ApprovalDenied { .. }
+                | HarnessError::ApprovalTimedOut { .. }
+                | HarnessError::ApprovalChannelClosed { .. }
+                | HarnessError::Core(agent_core::CoreError::ToolNotFound(_))
+        )
     }
 
     fn bound_tool_output(&self, mut env: ToolOutputEnvelope) -> ToolOutputEnvelope {
@@ -799,5 +1407,114 @@ impl HarnessRuntime {
         env.stdout = out_t.content;
         env.stderr = err_t.content;
         env
+    }
+}
+
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    while cancel_rx.changed().await.is_ok() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+#[cfg(test)]
+mod access_mode_tests {
+    use std::sync::Arc;
+
+    use agent_core::{ContextCompactor, JsonlSessionStore, MockProvider, ToolRegistry};
+    use agent_protocol::{AccessMode, ApprovalKind};
+    use serde_json::json;
+
+    use super::{HarnessConfig, HarnessRuntime};
+    use crate::approval::ApprovalBroker;
+    use crate::policy::{PolicyDecision, PolicyEngine, SandboxPolicy};
+
+    fn test_runtime(root: &std::path::Path) -> Result<HarnessRuntime, Box<dyn std::error::Error>> {
+        let policy = PolicyEngine::new(SandboxPolicy::workspace_default(root.to_path_buf()))?;
+        Ok(HarnessRuntime::new(
+            Arc::new(MockProvider::new(Vec::new())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(policy),
+            Arc::new(ApprovalBroker::default()),
+            JsonlSessionStore::new(root.join("sessions")),
+            ContextCompactor::new(32_000, 8),
+            HarnessConfig::new(root.to_path_buf(), "test-model"),
+        ))
+    }
+
+    #[test]
+    fn access_modes_enforce_read_only_workspace_write_and_full_access()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let rt = test_runtime(tmp.path())?;
+        assert_eq!(rt.access_mode(), AccessMode::WorkspaceWrite);
+
+        let write_args = json!({ "path": "hello.txt" });
+        let shell_args = json!({ "command": "echo hi" });
+        let danger_shell = json!({ "command": "rm -rf /" });
+
+        assert!(matches!(
+            rt.evaluate_tool_policy(
+                Some(ApprovalKind::FileWrite),
+                "write_file",
+                &write_args,
+                AccessMode::ReadOnly,
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            rt.evaluate_tool_policy(
+                Some(ApprovalKind::ShellCommand),
+                "shell",
+                &shell_args,
+                AccessMode::ReadOnly,
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            rt.evaluate_tool_policy(
+                Some(ApprovalKind::FileWrite),
+                "write_file",
+                &write_args,
+                AccessMode::WorkspaceWrite,
+            ),
+            PolicyDecision::RequireApproval { .. }
+        ));
+        assert_eq!(
+            rt.evaluate_tool_policy(
+                Some(ApprovalKind::FileWrite),
+                "write_file",
+                &write_args,
+                AccessMode::FullAccess,
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            rt.evaluate_tool_policy(
+                Some(ApprovalKind::ShellCommand),
+                "shell",
+                &shell_args,
+                AccessMode::FullAccess,
+            ),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            rt.evaluate_tool_policy(
+                Some(ApprovalKind::ShellCommand),
+                "shell",
+                &danger_shell,
+                AccessMode::FullAccess,
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+
+        rt.set_access_mode(AccessMode::FullAccess);
+        assert_eq!(rt.access_mode(), AccessMode::FullAccess);
+        Ok(())
     }
 }

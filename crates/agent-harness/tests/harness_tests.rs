@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use agent_core::{
     ContextCompactor, CoreError, DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_SNIPPET_BYTES,
-    JsonlSessionStore, MemoryStore, MockProvider, SaveMemoryRequest, StreamEvent, Tool,
-    ToolCallRequest, ToolContext, ToolRegistry,
+    JsonlSessionStore, MemoryStore, MockProvider, PluginStore, SaveMemoryRequest, StreamEvent,
+    Tool, ToolCallRequest, ToolContext, ToolRegistry,
 };
 use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessError, HarnessRuntime, PolicyDecision, PolicyEngine,
@@ -177,7 +177,7 @@ async fn approval_broker_pause_resume_session_cache_deny_and_timeout() -> TestRe
             &turn_id,
             ApprovalKind::ShellCommand,
             "Second shell cmd".to_owned(),
-            json!({}),
+            json!({"command": "cargo test"}),
             &tx,
         )
         .await?;
@@ -237,6 +237,7 @@ async fn approval_broker_pause_resume_session_cache_deny_and_timeout() -> TestRe
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn runtime_turn_tool_loop_approval_and_jsonl_persistence() -> TestResult {
     let dir = tempdir()?;
     let workspace = dir.path().join("ws");
@@ -292,6 +293,7 @@ async fn runtime_turn_tool_loop_approval_and_jsonl_persistence() -> TestResult {
         title: Some("Integration".to_owned()),
         workspace_dir: None,
         model: None,
+        session_id: None,
     })?;
     assert_eq!(runtime.list_threads(&ThreadListParams::default())?.len(), 1);
 
@@ -388,12 +390,13 @@ async fn websocket_and_stdio_servers_round_trip_jsonrpc() -> TestResult {
         }]),
     );
 
-    let (addr, _server_handle) = WsServer::bind("127.0.0.1:0", Arc::clone(&runtime)).await?;
+    let (addr, token, _server_handle) = WsServer::bind("127.0.0.1:0", Arc::clone(&runtime)).await?;
 
     let health = reqwest::get(format!("http://{addr}/health")).await?;
     assert!(health.status().is_success());
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await?;
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={token}")).await?;
 
     let create_req = JsonRpcRequest::typed(
         RequestId::new("1"),
@@ -402,6 +405,7 @@ async fn websocket_and_stdio_servers_round_trip_jsonrpc() -> TestResult {
             title: Some("WS Thread".to_owned()),
             workspace_dir: None,
             model: None,
+            session_id: None,
         },
     )?;
     ws.send(WsMessage::Text(
@@ -433,6 +437,8 @@ async fn websocket_and_stdio_servers_round_trip_jsonrpc() -> TestResult {
             thread_id: thread_id.clone(),
             input: "Say hi".to_owned(),
             model: None,
+            compact_at_tokens: None,
+            access_mode: None,
         },
     )?;
     ws.send(WsMessage::Text(
@@ -501,6 +507,115 @@ async fn websocket_and_stdio_servers_round_trip_jsonrpc() -> TestResult {
     let decoded: RpcMessage = codec.decode_line(first_line)?;
     assert!(matches!(decoded, RpcMessage::Response(r) if !r.is_error()));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn ws_server_guards_token_origin_and_header_auth() -> TestResult {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+    let dir = tempdir()?;
+    let workspace = dir.path().join("ws-guard");
+    fs::create_dir_all(&workspace)?;
+
+    let policy = Arc::new(PolicyEngine::new(SandboxPolicy::workspace_default(
+        workspace.clone(),
+    ))?);
+    let runtime = Arc::new(HarnessRuntime::new(
+        Arc::new(MockProvider::new(Vec::new())),
+        Arc::new(ToolRegistry::new()),
+        policy,
+        Arc::new(ApprovalBroker::default()),
+        JsonlSessionStore::new(dir.path().join("sessions")),
+        ContextCompactor::new(64_000, 4),
+        HarnessConfig::new(workspace, "mock-model"),
+    ));
+
+    let empty =
+        WsServer::bind_with_token("127.0.0.1:0", Arc::clone(&runtime), "   ".to_owned()).await;
+    assert!(
+        matches!(empty, Err(HarnessError::InvalidState(_))),
+        "an empty shared token must be rejected"
+    );
+
+    let remote = WsServer::bind("0.0.0.0:0", Arc::clone(&runtime)).await;
+    assert!(
+        matches!(remote, Err(HarnessError::InvalidState(_))),
+        "a non-loopback bind must be refused without the remote opt-in"
+    );
+
+    let (addr, token, handle) = WsServer::bind_with_token(
+        "127.0.0.1:0",
+        Arc::clone(&runtime),
+        "shared-secret".to_owned(),
+    )
+    .await?;
+    assert_eq!(token, "shared-secret");
+
+    let unauthenticated = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await;
+    match unauthenticated {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status().as_u16(), 401);
+        }
+        Err(err) => return Err(format!("unexpected handshake error: {err}").into()),
+        Ok(_) => return Err("the app-server must reject connections without a token".into()),
+    }
+
+    let wrong = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token=wrong")).await;
+    match wrong {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status().as_u16(), 401);
+        }
+        Err(err) => return Err(format!("unexpected handshake error: {err}").into()),
+        Ok(_) => return Err("the app-server must reject a wrong token".into()),
+    }
+
+    let mut cross_origin = format!("ws://{addr}/ws?token={token}").into_client_request()?;
+    cross_origin
+        .headers_mut()
+        .insert("origin", HeaderValue::from_static("https://evil.example"));
+    match tokio_tungstenite::connect_async(cross_origin).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status().as_u16(), 403);
+        }
+        Err(err) => return Err(format!("unexpected handshake error: {err}").into()),
+        Ok(_) => return Err("cross-origin WebSocket upgrades must be rejected".into()),
+    }
+
+    let mut header_auth = format!("ws://{addr}/ws").into_client_request()?;
+    header_auth
+        .headers_mut()
+        .insert("x-darkhorse-token", HeaderValue::from_str(&token)?);
+    let (mut ws, _) = tokio_tungstenite::connect_async(header_auth).await?;
+
+    let create_req = JsonRpcRequest::typed(
+        RequestId::new("hdr-1"),
+        names::THREAD_CREATE,
+        &ThreadCreateParams::default(),
+    )?;
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&RpcMessage::Request(create_req))?.into(),
+    ))
+    .await?;
+
+    let mut authorized = false;
+    for _ in 0..4 {
+        let next_frame = tokio::time::timeout(Duration::from_secs(3), ws.next()).await?;
+        let Some(Ok(WsMessage::Text(txt))) = next_frame else {
+            break;
+        };
+        let msg: RpcMessage = serde_json::from_str(txt.as_str())?;
+        if let RpcMessage::Response(resp) = msg
+            && resp.id == Some(RequestId::new("hdr-1"))
+        {
+            authorized = !resp.is_error();
+            break;
+        }
+    }
+    assert!(authorized, "the x-darkhorse-token header must authenticate");
+
+    handle.abort();
     Ok(())
 }
 
@@ -598,10 +713,29 @@ async fn connector_and_mcp_management_rpcs_persist_and_validate() -> TestResult 
     let oauth_missing = JsonRpcRequest::new(
         RequestId::new("c3"),
         names::CONNECTOR_OAUTH_START,
-        Some(json!({ "provider": { "kind": "open_ai" } })),
+        Some(json!({ "provider": { "kind": "open_ai_compatible", "name": "custom-gw" } })),
     );
     let oauth_err = agent_harness::dispatch_request(&runtime, oauth_missing);
     assert!(oauth_err.is_error());
+
+    let oauth_default = JsonRpcRequest::new(
+        RequestId::new("c3b"),
+        names::CONNECTOR_OAUTH_START,
+        Some(json!({ "provider": { "kind": "open_ai" } })),
+    );
+    let oauth_default_resp = agent_harness::dispatch_request(&runtime, oauth_default);
+    assert!(!oauth_default_resp.is_error());
+    let oauth_default_res: agent_protocol::ConnectorOAuthStartResult = serde_json::from_value(
+        oauth_default_resp
+            .result
+            .ok_or("missing default oauth result")?,
+    )?;
+    assert!(
+        oauth_default_res
+            .auth_url
+            .contains("code_challenge_method=S256")
+    );
+    assert_ne!(oauth_default_res.state, "");
 
     let oauth_ok = JsonRpcRequest::new(
         RequestId::new("c4"),
@@ -906,12 +1040,14 @@ async fn pinned_only_static_prefix_injection_is_deterministic_and_budget_capped(
         ContextCompactor::new(64_000, 4),
         HarnessConfig::new(workspace, "mock-model"),
     )
-    .with_memory_store(store);
+    .with_memory_store(store)
+    .with_plugin_store(PluginStore::new(dir.path().join("plugins")));
 
     let thread = runtime.create_thread(ThreadCreateParams {
         title: Some("Pinned Prefix".to_owned()),
         workspace_dir: None,
         model: None,
+        session_id: None,
     })?;
 
     runtime
@@ -946,7 +1082,12 @@ async fn pinned_only_static_prefix_injection_is_deterministic_and_budget_capped(
     assert!(sys_1.contains("## Pinned Memory"));
     assert!(sys_1.contains("Global Rule"));
     assert!(!sys_1.contains("UNPINNED_SECRET_TOKEN_NEVER_IN_SYSTEM_PROMPT"));
-    assert!(sys_1.len() <= budget_bytes);
+    assert!(
+        sys_1.len() <= budget_bytes,
+        "system prefix is {} bytes but budget is {budget_bytes}: {:?}",
+        sys_1.len(),
+        sys_1.chars().take(600).collect::<String>()
+    );
 
     Ok(())
 }

@@ -6,6 +6,7 @@ pub mod git;
 pub mod mcp;
 pub mod memory;
 pub mod plugins;
+pub mod process;
 pub mod registry;
 pub mod shell;
 
@@ -14,16 +15,23 @@ pub use fs::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, DEFAULT_MAX_RESULTS, EditFileTool, GlobFilesTool,
     GrepSearchTool, ReadFileTool, WriteFileTool, resolve_workspace_path,
 };
-pub use git::{GitDiffTool, GitStatusTool, GitWorktreeHelper};
-pub use mcp::{McpCallResult, McpClient, McpContentBlock, McpManager, McpToolAdapter, McpToolInfo};
+pub use git::{GitDiffTool, GitStatusTool};
+pub use mcp::{
+    DEFAULT_MCP_IDLE_TIMEOUT, McpCallResult, McpClient, McpContentBlock, McpManager,
+    McpToolAdapter, McpToolInfo,
+};
 pub use memory::{
     DEFAULT_MEMORY_OUTPUT_BYTES, DEFAULT_MEMORY_OUTPUT_LINES, DEFAULT_MEMORY_SEARCH_LIMIT,
-    MemoryDeleteTool, MemoryPinTool, MemorySaveTool, MemorySearchTool,
+    MemoryCommitmentsTool, MemoryDeleteTool, MemoryPinTool, MemoryReadTool, MemorySaveTool,
+    MemorySearchTool,
 };
 pub use plugins::{
     LoadedSkillPack, LoadedSkillPackFile, load_enabled_mcp_bundles,
     load_enabled_mcp_bundles_with_env, load_enabled_skill_packs, load_mcp_bundle_config,
     load_skill_packs_from_store, render_skill_pack_prompt_prefix,
+};
+pub use process::{
+    MAX_CONCURRENT_WORKERS, ProcessTreeGuard, acquire_worker_permit, kill_process_tree,
 };
 pub use registry::register_builtin_tools;
 pub use shell::{DEFAULT_SHELL_TIMEOUT_MS, ShellExecTool};

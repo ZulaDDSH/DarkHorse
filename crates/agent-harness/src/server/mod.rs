@@ -1,28 +1,36 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use agent_protocol::{AccessMode, error_codes, methods::names};
 use agent_protocol::{
     ApprovalRespondParams, ApprovalRespondResult, ConnectorConfigureParams,
     ConnectorConfigureResult, ConnectorLogoutParams, ConnectorLogoutResult,
-    ConnectorOAuthStartParams, ConnectorStatusParams, ConnectorStatusResult, ControlStatusParams,
-    HierarchySnapshotParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    McpAddParams, McpAddResult, McpListParams, McpListResult, McpRemoveParams, McpRemoveResult,
-    McpToggleParams, McpToggleResult, MemoryDeleteParams, MemoryListParams, MemoryPinParams,
-    MemorySaveParams, MemorySearchParams, PluginInstallParams, PluginInstallResult,
+    ConnectorOAuthStartParams, ConnectorStatusParams, ConnectorStatusResult,
+    ConnectorSwitchAccountParams, ConnectorSwitchAccountResult, ConnectorUpdateCliParams,
+    ControlPlanParams, ControlRunParams, ControlStatusParams, GoalStartParams, GoalStopParams,
+    GoalStopResult, HierarchySnapshotParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, McpAddParams, McpAddResult, McpListParams, McpListResult, McpRemoveParams,
+    McpRemoveResult, McpToggleParams, McpToggleResult, MemoryAskParams,
+    MemoryCommitmentsListParams, MemoryCommitmentsUpdateParams, MemoryDeleteParams,
+    MemoryGraphParams, MemoryListParams, MemoryOrganizeParams, MemoryPinParams, MemorySaveParams,
+    MemorySearchParams, MemoryVoiceIngestParams, PluginInstallParams, PluginInstallResult,
     PluginListAvailableParams, PluginListAvailableResult, PluginListInstalledParams,
     PluginListInstalledResult, PluginRegistrySyncParams, PluginSetEnabledParams,
-    PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult, ProjectCreateParams,
-    ProjectCreateResult, ProjectListParams, ProjectListResult, RpcMessage, SessionCreateParams,
-    SessionCreateResult, SessionListParams, SessionListResult, StdioCodec, ThreadCreateParams,
-    ThreadCreateResult, ThreadForkParams, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
+    PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
+    PolicySetAccessModeParams, PolicySetAccessModeResult, ProjectCreateParams, ProjectCreateResult,
+    ProjectListParams, ProjectListResult, PromptEnhanceParams, PromptEnhanceResult, RpcMessage,
+    SessionCreateParams, SessionCreateResult, SessionListParams, SessionListResult, StdioCodec,
+    ThreadCompactParams, ThreadCreateParams, ThreadCreateResult, ThreadForkParams,
+    ThreadImportMessagesParams, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
     ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
     ThreadSetModelParams, TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams,
     TurnStartResult,
 };
-use agent_protocol::{error_codes, methods::names};
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::response::IntoResponse;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -36,6 +44,110 @@ use tracing::warn;
 
 use crate::error::HarnessError;
 use crate::runtime::HarnessRuntime;
+
+#[allow(clippy::too_many_lines)]
+pub async fn dispatch_request_async(
+    runtime: &Arc<HarnessRuntime>,
+    req: JsonRpcRequest,
+) -> JsonRpcResponse {
+    if let Err(err) = req.validate() {
+        return JsonRpcResponse::err(Some(req.id), JsonRpcError::invalid_request(err.to_string()));
+    }
+
+    let id = req.id.clone();
+    let params_val = req.params.clone().unwrap_or_else(|| json!({}));
+
+    match req.method.as_str() {
+        names::CONNECTOR_STATUS => match parse_params::<ConnectorStatusParams>(params_val) {
+            Ok(params) => {
+                let mut connectors = runtime.connector_statuses_async().await;
+                if let Some(filter) = params.provider {
+                    connectors.retain(|c| c.provider == filter);
+                }
+                ok_response(id, &ConnectorStatusResult { connectors })
+            }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::CONNECTOR_UPDATE_CLI => match parse_params::<ConnectorUpdateCliParams>(params_val) {
+            Ok(params) => match runtime.update_connector_cli_async(&params.provider).await {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::PROMPT_ENHANCE => match parse_params::<PromptEnhanceParams>(params_val) {
+            Ok(params) => match runtime
+                .enhance_prompt(&params.prompt, params.model.as_deref())
+                .await
+            {
+                Ok(enhanced_prompt) => ok_response(id, &PromptEnhanceResult { enhanced_prompt }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::PLUGIN_LIST_AVAILABLE => {
+            match parse_params::<PluginListAvailableParams>(params_val) {
+                Ok(params) => match runtime.list_available_plugins_async(&params).await {
+                    Ok(plugins) => ok_response(id, &PluginListAvailableResult { plugins }),
+                    Err(err) => plugin_error_response(id, &err),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
+        names::PLUGIN_INSTALL => match parse_params::<PluginInstallParams>(params_val) {
+            Ok(params) => match runtime.install_plugin_async(&params.plugin_id).await {
+                Ok(plugin) => ok_response(id, &PluginInstallResult { plugin }),
+                Err(err) => plugin_error_response(id, &err),
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_ASK => match parse_params::<MemoryAskParams>(params_val) {
+            Ok(params) => match runtime.memory_ask(&params).await {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_ORGANIZE => match parse_params::<MemoryOrganizeParams>(params_val) {
+            Ok(params) => match runtime.memory_organize(&params).await {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_VOICE_INGEST => match parse_params::<MemoryVoiceIngestParams>(params_val) {
+            Ok(params) => match runtime.memory_voice_ingest(params).await {
+                Ok(result) => ok_response(id, &result),
+                Err(HarnessError::Memory(agent_core::MemoryError::SttNotConfigured(msg))) => {
+                    JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::with_data(
+                            error_codes::STT_NOT_CONFIGURED,
+                            msg.clone(),
+                            json!({
+                                "error_kind": "stt_not_configured",
+                                "setup_guidance": msg,
+                            }),
+                        ),
+                    )
+                }
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        _ => dispatch_request(runtime, req),
+    }
+}
 
 #[allow(clippy::too_many_lines)]
 pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> JsonRpcResponse {
@@ -57,12 +169,12 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::THREAD_LIST => match parse_params::<ThreadListParams>(params_val) {
-            Ok(params) => match runtime.list_threads(&params) {
-                Ok(threads) => ok_response(
+            Ok(params) => match runtime.list_threads_page(&params) {
+                Ok((threads, next_cursor)) => ok_response(
                     id,
                     &ThreadListResult {
                         threads,
-                        next_cursor: None,
+                        next_cursor,
                     },
                 ),
                 Err(err) => {
@@ -110,6 +222,27 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::THREAD_COMPACT => match parse_params::<ThreadCompactParams>(params_val) {
+            Ok(params) => match runtime.compact_thread(params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::THREAD_IMPORT_MESSAGES => {
+            match parse_params::<ThreadImportMessagesParams>(params_val) {
+                Ok(params) => match runtime.import_thread_messages(params) {
+                    Ok(result) => ok_response(id, &result),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
         names::THREAD_SET_MODEL => match parse_params::<ThreadSetModelParams>(params_val) {
             Ok(params) => match runtime.set_thread_model(params) {
                 Ok(result) => ok_response(id, &result),
@@ -125,9 +258,20 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                 let rt = Arc::clone(runtime);
                 let tid = params.thread_id.clone();
                 let turn_clone = turn_id.clone();
+                let access_mode = Some(restrict_access_mode(
+                    runtime.access_mode(),
+                    params.access_mode,
+                ));
                 tokio::spawn(async move {
                     if let Err(err) = rt
-                        .run_turn(&tid, &turn_clone, params.input, params.model)
+                        .run_turn_with_access_mode(
+                            &tid,
+                            &turn_clone,
+                            params.input,
+                            params.model,
+                            params.compact_at_tokens,
+                            access_mode,
+                        )
                         .await
                     {
                         warn!(error = %err, "background turn failed");
@@ -150,6 +294,27 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             }
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::GOAL_START => match parse_params::<GoalStartParams>(params_val) {
+            Ok(mut params) => {
+                let access_mode = restrict_access_mode(runtime.access_mode(), params.access_mode);
+                params.access_mode = Some(access_mode);
+                match runtime.start_goal(params) {
+                    Ok(result) => ok_response(id, &result),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                }
+            }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::GOAL_STOP => match parse_params::<GoalStopParams>(params_val) {
+            Ok(params) => {
+                let stopped = runtime.stop_goal(&params.thread_id);
+                ok_response(id, &GoalStopResult { stopped })
+            }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
         names::APPROVAL_RESPOND => match parse_params::<ApprovalRespondParams>(params_val) {
             Ok(params) => {
                 let accepted = runtime.resolve_approval(&params.approval_id, params.decision);
@@ -157,6 +322,15 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             }
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::POLICY_SET_ACCESS_MODE => {
+            match parse_params::<PolicySetAccessModeParams>(params_val) {
+                Ok(params) => {
+                    let mode = runtime.set_access_mode(params.mode);
+                    ok_response(id, &PolicySetAccessModeResult { mode })
+                }
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
         names::CONNECTOR_STATUS => match parse_params::<ConnectorStatusParams>(params_val) {
             Ok(params) => {
                 let mut connectors = runtime.connector_statuses();
@@ -168,7 +342,7 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::CONNECTOR_CONFIGURE => match parse_params::<ConnectorConfigureParams>(params_val) {
-            Ok(params) => match runtime.configure_connector(params) {
+            Ok(params) => match runtime.configure_connector(&params) {
                 Ok(status) => ok_response(id, &ConnectorConfigureResult { status }),
                 Err(err) => {
                     JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
@@ -177,7 +351,9 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::CONNECTOR_LOGOUT => match parse_params::<ConnectorLogoutParams>(params_val) {
-            Ok(params) => match runtime.logout_connector(&params.provider) {
+            Ok(params) => match runtime
+                .logout_connector(&params.provider, params.account_id.as_deref())
+            {
                 Ok(status) => ok_response(id, &ConnectorLogoutResult { status }),
                 Err(err) => {
                     JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
@@ -185,6 +361,18 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::CONNECTOR_SWITCH_ACCOUNT => {
+            match parse_params::<ConnectorSwitchAccountParams>(params_val) {
+                Ok(params) => match runtime.switch_connector_account(&params) {
+                    Ok(status) => ok_response(id, &ConnectorSwitchAccountResult { status }),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
         names::CONNECTOR_OAUTH_START => {
             match parse_params::<ConnectorOAuthStartParams>(params_val) {
                 Ok(params) => match runtime.start_connector_oauth(params) {
@@ -286,6 +474,32 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                 Err(err) => JsonRpcResponse::err(Some(id), err),
             },
         },
+        names::CONTROL_PLAN => match runtime.hierarchy() {
+            None => hierarchy_unavailable(id),
+            Some(service) => match parse_params::<ControlPlanParams>(params_val) {
+                Ok(params) => match service.plan_session(params) {
+                    Ok(planned) => ok_response(id, &planned),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            },
+        },
+        names::CONTROL_RUN => match runtime.hierarchy() {
+            None => hierarchy_unavailable(id),
+            Some(service) => match parse_params::<ControlRunParams>(params_val) {
+                Ok(params) => match service.run_session(&params) {
+                    Ok(ran) => ok_response(id, &ran),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            },
+        },
         names::CONTROL_STATUS => match runtime.hierarchy() {
             None => hierarchy_unavailable(id),
             Some(service) => match parse_params::<ControlStatusParams>(params_val) {
@@ -370,6 +584,48 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::MEMORY_GRAPH => match parse_params::<MemoryGraphParams>(params_val) {
+            Ok(params) => match runtime.memory_graph(&params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_ASK | names::MEMORY_ORGANIZE | names::MEMORY_VOICE_INGEST => {
+            JsonRpcResponse::err(
+                Some(id),
+                JsonRpcError::internal_error(format!(
+                    "method `{}` requires async dispatch",
+                    req.method
+                )),
+            )
+        }
+        names::MEMORY_COMMITMENTS_LIST => {
+            match parse_params::<MemoryCommitmentsListParams>(params_val) {
+                Ok(params) => match runtime.memory_commitments_list(&params) {
+                    Ok(result) => ok_response(id, &result),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::internal_error(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
+        names::MEMORY_COMMITMENTS_UPDATE => {
+            match parse_params::<MemoryCommitmentsUpdateParams>(params_val) {
+                Ok(params) => match runtime.memory_commitments_update(&params) {
+                    Ok(result) => ok_response(id, &result),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
         names::PLUGIN_REGISTRY_SYNC => match parse_params::<PluginRegistrySyncParams>(params_val) {
             Ok(params) => match runtime.sync_plugin_registry(&params) {
                 Ok(result) => ok_response(id, &result),
@@ -518,7 +774,7 @@ impl StdioServer {
                 incoming = agent_core::codec::read_message_async::<_, RpcMessage>(&self.codec, &mut reader) => {
                     match incoming {
                         Ok(Some(RpcMessage::Request(req))) => {
-                            let resp = dispatch_request(&runtime, req);
+                            let resp = dispatch_request_async(&runtime, req).await;
                             agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
                         }
                         Ok(Some(_)) => {}
@@ -550,29 +806,135 @@ impl StdioServer {
 #[derive(Debug, Clone, Copy)]
 pub struct WsServer;
 
-impl WsServer {
-    pub fn router(runtime: Arc<HarnessRuntime>) -> Router {
-        Router::new()
-            .route("/health", get(health_handler))
-            .route("/ws", get(ws_upgrade_handler))
-            .with_state(runtime)
-    }
+#[derive(Clone)]
+struct WsState {
+    runtime: Arc<HarnessRuntime>,
+    token: Arc<String>,
+}
 
+impl WsServer {
     pub async fn bind(
         addr: &str,
         runtime: Arc<HarnessRuntime>,
-    ) -> Result<(SocketAddr, JoinHandle<Result<(), HarnessError>>), HarnessError> {
+    ) -> Result<(SocketAddr, String, JoinHandle<Result<(), HarnessError>>), HarnessError> {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        Self::bind_with_token(addr, runtime, token).await
+    }
+
+    pub async fn bind_remote(
+        addr: &str,
+        runtime: Arc<HarnessRuntime>,
+    ) -> Result<(SocketAddr, String, JoinHandle<Result<(), HarnessError>>), HarnessError> {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        Self::bind_inner(addr, runtime, token, true).await
+    }
+
+    pub async fn bind_with_token(
+        addr: &str,
+        runtime: Arc<HarnessRuntime>,
+        token: String,
+    ) -> Result<(SocketAddr, String, JoinHandle<Result<(), HarnessError>>), HarnessError> {
+        Self::bind_inner(addr, runtime, token, false).await
+    }
+
+    pub async fn bind_remote_with_token(
+        addr: &str,
+        runtime: Arc<HarnessRuntime>,
+        token: String,
+    ) -> Result<(SocketAddr, String, JoinHandle<Result<(), HarnessError>>), HarnessError> {
+        Self::bind_inner(addr, runtime, token, true).await
+    }
+
+    async fn bind_inner(
+        addr: &str,
+        runtime: Arc<HarnessRuntime>,
+        token: String,
+        allow_remote: bool,
+    ) -> Result<(SocketAddr, String, JoinHandle<Result<(), HarnessError>>), HarnessError> {
+        if token.trim().is_empty() {
+            return Err(HarnessError::InvalidState(
+                "harness token must not be empty".to_owned(),
+            ));
+        }
+        if !allow_remote && !binds_loopback_only(addr) {
+            return Err(HarnessError::InvalidState(format!(
+                "refusing to bind `{addr}`: the app-server binds loopback only; pass the remote-bind opt-in (CLI: `darkhorse serve --allow-remote`) to expose it"
+            )));
+        }
         let listener = TcpListener::bind(addr).await?;
         let bound_addr = listener.local_addr()?;
         if let Err(err) = runtime.recover_incomplete_turns() {
             warn!(error = %err, "startup session recovery failed");
         }
-        let app = Self::router(runtime);
+        let app = Self::router(runtime, token.clone());
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await?;
             Ok(())
         });
-        Ok((bound_addr, handle))
+        Ok((bound_addr, token, handle))
+    }
+
+    fn router(runtime: Arc<HarnessRuntime>, token: String) -> Router {
+        Router::new()
+            .route("/health", get(health_handler))
+            .route("/ws", get(ws_upgrade_handler))
+            .with_state(WsState {
+                runtime,
+                token: Arc::new(token),
+            })
+    }
+}
+
+fn binds_loopback_only(addr: &str) -> bool {
+    if let Ok(socket) = addr.parse::<SocketAddr>() {
+        return socket.ip().is_loopback();
+    }
+    let host = addr
+        .rsplit_once(':')
+        .map_or(addr, |(host, _port)| host)
+        .trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost")
+}
+
+const ALLOWED_WS_ORIGINS: [&str; 7] = [
+    "http://localhost",
+    "http://127.0.0.1",
+    "https://localhost",
+    "https://127.0.0.1",
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+];
+
+fn origin_is_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get("origin").and_then(|value| value.to_str().ok()) else {
+        return true;
+    };
+    let lowered = origin.trim().to_ascii_lowercase();
+    ALLOWED_WS_ORIGINS.iter().any(|allowed| {
+        lowered == *allowed
+            || lowered
+                .strip_prefix(allowed)
+                .is_some_and(|rest| rest.starts_with(':'))
+    })
+}
+
+fn access_mode_rank(mode: AccessMode) -> u8 {
+    match mode {
+        AccessMode::WorkspaceWrite => 1,
+        AccessMode::FullAccess => 2,
+        _ => 0,
+    }
+}
+
+fn restrict_access_mode(current: AccessMode, requested: Option<AccessMode>) -> AccessMode {
+    match requested {
+        Some(mode) if access_mode_rank(mode) <= access_mode_rank(current) => mode,
+        Some(_) => {
+            warn!("ignoring wire access_mode escalation; use policy/set_access_mode");
+            current
+        }
+        None => current,
     }
 }
 
@@ -582,9 +944,29 @@ async fn health_handler() -> impl IntoResponse {
 
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
-    State(runtime): State<Arc<HarnessRuntime>>,
-) -> impl IntoResponse {
+    State(state): State<WsState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !origin_is_allowed(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            "cross-origin WebSocket connections are not allowed",
+        )
+            .into_response();
+    }
+    let header_token = headers
+        .get("x-darkhorse-token")
+        .and_then(|value| value.to_str().ok());
+    let provided = query
+        .get("token")
+        .map_or(header_token, |value| Some(value.as_str()));
+    if provided != Some(state.token.as_str()) {
+        return (StatusCode::UNAUTHORIZED, "missing or invalid harness token").into_response();
+    }
+    let runtime = state.runtime;
     ws.on_upgrade(move |socket| handle_ws_connection(socket, runtime))
+        .into_response()
 }
 
 async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
@@ -597,7 +979,9 @@ async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
                 match ws_msg {
                     Some(Ok(Message::Text(text))) => {
                         let resp = match serde_json::from_str::<RpcMessage>(text.as_str()) {
-                            Ok(RpcMessage::Request(req)) => dispatch_request(&runtime, req),
+                            Ok(RpcMessage::Request(req)) => {
+                                dispatch_request_async(&runtime, req).await
+                            }
                             Ok(_) => continue,
                             Err(err) => JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string())),
                         };
@@ -626,5 +1010,73 @@ async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn origin_headers(origin: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("origin", HeaderValue::from_static(origin));
+        headers
+    }
+
+    #[test]
+    fn wire_requests_cannot_escalate_the_access_mode() {
+        assert_eq!(
+            restrict_access_mode(AccessMode::ReadOnly, Some(AccessMode::FullAccess)),
+            AccessMode::ReadOnly
+        );
+        assert_eq!(
+            restrict_access_mode(AccessMode::WorkspaceWrite, Some(AccessMode::FullAccess)),
+            AccessMode::WorkspaceWrite
+        );
+        assert_eq!(
+            restrict_access_mode(AccessMode::FullAccess, Some(AccessMode::FullAccess)),
+            AccessMode::FullAccess
+        );
+        assert_eq!(
+            restrict_access_mode(AccessMode::FullAccess, Some(AccessMode::ReadOnly)),
+            AccessMode::ReadOnly
+        );
+        assert_eq!(
+            restrict_access_mode(AccessMode::WorkspaceWrite, None),
+            AccessMode::WorkspaceWrite
+        );
+    }
+
+    #[test]
+    fn bind_guard_accepts_loopback_only() {
+        assert!(binds_loopback_only("127.0.0.1:7878"));
+        assert!(binds_loopback_only("127.0.0.1:0"));
+        assert!(binds_loopback_only("localhost:7878"));
+        assert!(binds_loopback_only("LOCALHOST:7878"));
+        assert!(binds_loopback_only("[::1]:7878"));
+        assert!(!binds_loopback_only("0.0.0.0:7878"));
+        assert!(!binds_loopback_only("[::]:7878"));
+        assert!(!binds_loopback_only("192.168.1.20:7878"));
+        assert!(!binds_loopback_only("harness.example.com:7878"));
+        assert!(!binds_loopback_only("0.0.0.0"));
+    }
+
+    #[test]
+    fn origin_guard_allows_loopback_and_tauri_only() {
+        assert!(origin_is_allowed(&HeaderMap::new()));
+        assert!(origin_is_allowed(&origin_headers("http://localhost:1420")));
+        assert!(origin_is_allowed(&origin_headers("http://127.0.0.1:7878")));
+        assert!(origin_is_allowed(&origin_headers("tauri://localhost")));
+        assert!(origin_is_allowed(&origin_headers(
+            "https://tauri.localhost"
+        )));
+        assert!(!origin_is_allowed(&origin_headers("https://evil.example")));
+        assert!(!origin_is_allowed(&origin_headers(
+            "http://localhost.evil.example"
+        )));
+        assert!(!origin_is_allowed(&origin_headers(
+            "http://127.0.0.1.evil.example"
+        )));
     }
 }

@@ -177,6 +177,7 @@ pub async fn execute_run<W: Write>(
                     .into_owned(),
             ),
             model: args.common.model.clone(),
+            session_id: None,
         })?;
         summary.thread_id
     };
@@ -205,6 +206,7 @@ pub async fn execute_run<W: Write>(
     Ok(response)
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn execute_chat(args: &ChatArgs, paths: &CliPaths) -> Result<()> {
     let runtime = build_runtime(&args.common, paths, 64).await?;
     let mut current_thread = if let Some(ref existing) = args.thread {
@@ -223,6 +225,7 @@ pub async fn execute_chat(args: &ChatArgs, paths: &CliPaths) -> Result<()> {
                         .into_owned(),
                 ),
                 model: args.common.model.clone(),
+                session_id: None,
             })?
             .thread_id
     };
@@ -322,9 +325,26 @@ pub async fn execute_serve(args: &ServeArgs, paths: &CliPaths) -> Result<()> {
         let writer = tokio::io::stdout();
         server.run(runtime, reader, writer).await?;
     } else {
-        let (addr, handle) = WsServer::bind(&args.ws, runtime).await?;
+        let shared_token = std::env::var("DARKHORSE_HARNESS_TOKEN")
+            .ok()
+            .filter(|token| !token.trim().is_empty());
+        let (addr, token, handle) = match (shared_token, args.allow_remote) {
+            (Some(token), true) => {
+                eprintln!(
+                    "WARNING: binding {} on a non-loopback address; remote clients can reach this harness",
+                    args.ws
+                );
+                WsServer::bind_remote_with_token(&args.ws, runtime, token).await?
+            }
+            (Some(token), false) => WsServer::bind_with_token(&args.ws, runtime, token).await?,
+            (None, true) => WsServer::bind_remote(&args.ws, runtime).await?,
+            (None, false) => WsServer::bind(&args.ws, runtime).await?,
+        };
         eprintln!(
-            "DarkHorse app-server listening on ws://{addr}/ws (health: http://{addr}/health)"
+            "DarkHorse app-server listening on ws://{addr}/ws?token={token} (health: http://{addr}/health)"
+        );
+        eprintln!(
+            "Pass this URL to the Studio with `--harness-url`, or set DARKHORSE_HARNESS_TOKEN."
         );
         handle.await??;
     }

@@ -4,13 +4,21 @@ import type {
   BrowserTab,
   BrowserTabList,
   BrowserViewportBounds,
+  Commitment,
+  CommitmentAction,
+  CommitmentStatus,
   DesktopConfig,
+  GraphSnapshot,
   HealthResponse,
   JsonRpcError,
   JsonRpcResponse,
+  MemoryAskResult,
   MemoryEntry,
+  MemoryKind,
+  MemoryOrganizeResult,
   MemoryScope,
   MemorySearchHit,
+  MemoryVoiceIngestResult,
   PluginInstallResult,
   PluginKind,
   PluginListAvailableResult,
@@ -25,6 +33,22 @@ import type {
 } from "./types";
 
 export const HARNESS_EVENT_CHANNEL = "harness-event";
+export const HARNESS_PATCH_CHANNEL = "harness-patch";
+
+export type DesktopPatch =
+  | {
+      kind: "append_delta";
+      thread_id: string;
+      turn_id: string;
+      item_id: string;
+      delta: string;
+    }
+  | {
+      kind: "tool_chunk";
+      thread_id: string;
+      item_id: string;
+      tail: string;
+    };
 
 declare global {
   interface Window {
@@ -85,6 +109,8 @@ export function createOfflineSnapshot(reason?: string): StudioSnapshot {
     diffs: [],
     plan_markdown: "",
     hierarchy: { projects: [] },
+    access_mode: "workspace_write",
+    model_usage: [],
   };
 }
 
@@ -129,6 +155,36 @@ export async function pickFolder(): Promise<string | null> {
   return invoke<string | null>("pick_folder");
 }
 
+export interface BackendAppLogEntry {
+  id: number;
+  timestamp: string;
+  level: string;
+  source: string;
+  target: string;
+  message: string;
+}
+
+export async function getAppLogs(): Promise<BackendAppLogEntry[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<BackendAppLogEntry[]>("get_app_logs");
+}
+
+export async function clearAppLogs(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke<void>("clear_app_logs");
+}
+
+export async function uploadLogsGithubIssue(title: string, body: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("GitHub CLI upload requires the desktop runtime.");
+  }
+  return invoke<string>("upload_logs_github_issue", { title, body });
+}
+
 export async function openExternalUrl(url: string): Promise<void> {
   if (!url.startsWith("https://") && !url.startsWith("http://")) {
     throw new Error("Only http:// and https:// URLs can be opened externally.");
@@ -157,6 +213,19 @@ export async function sendRpc(
     throw new Error(response.error.message || `RPC error (${response.error.code})`);
   }
   return response;
+}
+
+export async function listenHarnessPatches(
+  onPatch: (patch: DesktopPatch) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<DesktopPatch>(HARNESS_PATCH_CHANNEL, (event) => {
+    if (event.payload) {
+      onPatch(event.payload);
+    }
+  });
 }
 
 export async function listenHarnessEvents(
@@ -315,6 +384,34 @@ export async function gitRevertFile(
   });
 }
 
+export interface RepoAgentsInspection {
+  has_skills: boolean;
+  has_mcp: boolean;
+  skill_count: number;
+}
+
+export async function inspectRepoAgentsDir(
+  workspace?: string | null,
+): Promise<RepoAgentsInspection> {
+  if (!isTauriRuntime() || !workspace?.trim()) {
+    return { has_skills: false, has_mcp: false, skill_count: 0 };
+  }
+  return invoke<RepoAgentsInspection>("inspect_repo_agents_dir", {
+    workspace: workspace ?? null,
+  });
+}
+
+export async function workspaceListFiles(
+  workspace?: string | null,
+  query?: string | null,
+): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<string[]>("workspace_list_files", {
+    workspace: workspace ?? null,
+    query: query ?? null,
+  });
+}
+
 export async function browserListTabs(): Promise<BrowserTabList> {
   if (!isTauriRuntime()) {
     return { tabs: [], active_tab_id: null };
@@ -381,6 +478,11 @@ export async function browserDockActiveTab(
 }
 
 export const browserSetBounds = browserDockActiveTab;
+
+export async function browserHideAllTabs(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("browser_hide_all_tabs");
+}
 
 export async function browserSetMuted(
   id: string,
@@ -473,6 +575,11 @@ export async function memorySave(params: {
   content: string;
   tags: string[];
   pinned: boolean;
+  kind?: MemoryKind;
+  topic?: string | null;
+  links?: string[];
+  supersedes?: string | null;
+  source_thread_id?: string | null;
 }): Promise<MemoryEntry | null> {
   if (!isTauriRuntime()) {
     throw new Error("Harness Offline / Disconnected: cannot save memory in browser preview mode.");
@@ -532,6 +639,114 @@ export async function memoryPin(
   }
 }
 
+export async function memoryGraph(projectId?: string | null): Promise<GraphSnapshot> {
+  if (!isTauriRuntime()) {
+    return { nodes: [], edges: [], projects: [] };
+  }
+  const args = { project_id: projectId ?? null };
+  const res = await invoke<JsonRpcResponse>("memory_graph", args);
+  const result = unwrapRpcResult<{ snapshot?: GraphSnapshot } | undefined>(res);
+  return result?.snapshot ?? { nodes: [], edges: [], projects: [] };
+}
+
+export async function memoryAsk(
+  question: string,
+  projectId?: string | null,
+  limit?: number,
+): Promise<MemoryAskResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Harness Offline / Disconnected: cannot ask Second Brain in browser preview.");
+  }
+  const res = await invoke<JsonRpcResponse>("memory_ask", {
+    question,
+    project_id: projectId ?? null,
+    limit: limit ?? null,
+  });
+  const result = unwrapRpcResult<MemoryAskResult | undefined>(res);
+  return result ?? { answer: "", citations: [] };
+}
+
+export async function memoryOrganize(params: {
+  apply?: boolean;
+  use_llm?: boolean;
+  undo_snapshot_id?: string | null;
+  project_id?: string | null;
+}): Promise<MemoryOrganizeResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Harness Offline / Disconnected: cannot organize memory in browser preview.");
+  }
+  const res = await invoke<JsonRpcResponse>("memory_organize", {
+    apply: params.apply ?? false,
+    use_llm: params.use_llm ?? false,
+    undo_snapshot_id: params.undo_snapshot_id ?? null,
+    project_id: params.project_id ?? null,
+  });
+  const result = unwrapRpcResult<MemoryOrganizeResult | undefined>(res);
+  return result ?? { applied: false, suggestions: [], rollback_snapshot_id: null, undone_notes: 0 };
+}
+
+export async function memoryCommitmentsList(params?: {
+  project_id?: string | null;
+  status?: CommitmentStatus | null;
+  include_snoozed?: boolean;
+}): Promise<Commitment[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  const res = await invoke<JsonRpcResponse>("memory_commitments_list", {
+    project_id: params?.project_id ?? null,
+    status: params?.status ?? null,
+    include_snoozed: params?.include_snoozed ?? false,
+  });
+  const result = unwrapRpcResult<{ commitments?: Commitment[] } | undefined>(res);
+  return result?.commitments ?? [];
+}
+
+export async function memoryCommitmentsUpdate(params: {
+  id: string;
+  action: CommitmentAction;
+  snooze_days?: number;
+  project_id?: string | null;
+}): Promise<Commitment | null> {
+  if (!isTauriRuntime()) {
+    throw new Error("Harness Offline / Disconnected: cannot update commitment in browser preview.");
+  }
+  const res = await invoke<JsonRpcResponse>("memory_commitments_update", {
+    id: params.id,
+    action: params.action,
+    snooze_days: params.snooze_days ?? null,
+    project_id: params.project_id ?? null,
+  });
+  const result = unwrapRpcResult<{ commitment?: Commitment } | undefined>(res);
+  return result?.commitment ?? null;
+}
+
+export async function memoryVoiceIngest(params: {
+  audio_path?: string | null;
+  audio_base64?: string | null;
+  mime_type?: string | null;
+  project_id?: string | null;
+  title?: string | null;
+  source_thread_id?: string | null;
+}): Promise<MemoryVoiceIngestResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Harness Offline / Disconnected: cannot ingest voice note in browser preview.");
+  }
+  const res = await invoke<JsonRpcResponse>("memory_voice_ingest", {
+    audio_path: params.audio_path ?? null,
+    audio_base64: params.audio_base64 ?? null,
+    mime_type: params.mime_type ?? null,
+    project_id: params.project_id ?? null,
+    title: params.title ?? null,
+    source_thread_id: params.source_thread_id ?? null,
+  });
+  const result = unwrapRpcResult<MemoryVoiceIngestResult | undefined>(res);
+  if (!result) {
+    throw new Error("Voice ingest returned empty response");
+  }
+  return result;
+}
+
 function assertTauriForPlugin(command: string): void {
   if (!isTauriRuntime()) {
     throw new Error(
@@ -585,4 +800,125 @@ export async function pluginSetEnabled(
 ): Promise<PluginSetEnabledResult> {
   assertTauriForPlugin("plugin/set_enabled");
   return invoke<PluginSetEnabledResult>("plugin_set_enabled", { pluginId, enabled });
+}
+
+export interface ExternalChatSummary {
+  id: string;
+  source: string;
+  title: string;
+  workspace_dir?: string | null;
+  message_count: number;
+  updated_at: string;
+  file_path: string;
+}
+
+export interface ExternalChatMessage {
+  role: string;
+  content: string;
+}
+
+export async function discoverExternalChats(): Promise<ExternalChatSummary[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ExternalChatSummary[]>("discover_external_chats");
+}
+
+export async function readExternalChat(
+  source: string,
+  idOrPath: string,
+): Promise<ExternalChatMessage[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ExternalChatMessage[]>("read_external_chat", {
+    source,
+    id_or_path: idOrPath,
+  });
+}
+
+const LOCAL_HOOKS_KEY = "darkhorse.hooks.v1";
+
+function readLocalHooks(): import("./types").HookConfig[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_HOOKS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalHooks(hooks: import("./types").HookConfig[]): void {
+  try {
+    localStorage.setItem(LOCAL_HOOKS_KEY, JSON.stringify(hooks));
+  } catch {
+    void 0;
+  }
+}
+
+export async function hooksList(): Promise<import("./types").HookConfig[]> {
+  if (!isTauriRuntime()) return readLocalHooks();
+  return invoke<import("./types").HookConfig[]>("hooks_list");
+}
+
+export async function hooksDiscover(
+  workspace?: string | null,
+): Promise<import("./types").HookConfig[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<import("./types").HookConfig[]>("hooks_discover", {
+    workspace: workspace ?? null,
+  });
+}
+
+export async function hooksSave(
+  hook: import("./types").HookConfig,
+): Promise<import("./types").HookConfig[]> {
+  if (!isTauriRuntime()) {
+    const list = readLocalHooks();
+    const next = list.some((h) => h.id === hook.id)
+      ? list.map((h) => (h.id === hook.id ? hook : h))
+      : [...list, hook];
+    writeLocalHooks(next);
+    return next;
+  }
+  return invoke<import("./types").HookConfig[]>("hooks_save", { hook });
+}
+
+export async function hooksImport(
+  hooks: import("./types").HookConfig[],
+): Promise<import("./types").HookConfig[]> {
+  if (!isTauriRuntime()) {
+    const list = readLocalHooks();
+    const seen = new Set(list.map((h) => `${h.event}:${h.matcher ?? ""}:${h.command}`));
+    const merged = [...list];
+    for (const h of hooks) {
+      const k = `${h.event}:${h.matcher ?? ""}:${h.command}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        merged.push(h);
+      }
+    }
+    writeLocalHooks(merged);
+    return merged;
+  }
+  return invoke<import("./types").HookConfig[]>("hooks_import", { hooks });
+}
+
+export async function hooksToggle(
+  id: string,
+  enabled: boolean,
+): Promise<import("./types").HookConfig[]> {
+  if (!isTauriRuntime()) {
+    const next = readLocalHooks().map((h) => (h.id === id ? { ...h, enabled } : h));
+    writeLocalHooks(next);
+    return next;
+  }
+  return invoke<import("./types").HookConfig[]>("hooks_toggle", { id, enabled });
+}
+
+export async function hooksDelete(id: string): Promise<import("./types").HookConfig[]> {
+  if (!isTauriRuntime()) {
+    const next = readLocalHooks().filter((h) => h.id !== id);
+    writeLocalHooks(next);
+    return next;
+  }
+  return invoke<import("./types").HookConfig[]>("hooks_delete", { id });
 }

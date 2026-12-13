@@ -13,13 +13,44 @@ export interface PersistedWorkspaceState {
   settings: AppSettingsState;
 }
 
+export const AUTO_CONTEXT_LEVEL_TOKENS: Record<AppSettingsState["auto_context_level"], number> = {
+  compact: 32_000,
+  balanced: 100_000,
+  deep: 160_000,
+  max: 200_000,
+};
+
+export const AUTO_CONTEXT_LEVEL_OPTIONS: { value: AppSettingsState["auto_context_level"]; label: string }[] = [
+  { value: "compact", label: "Compact · 32k" },
+  { value: "balanced", label: "Balanced · 100k" },
+  { value: "deep", label: "Deep · 160k" },
+  { value: "max", label: "Max · 200k" },
+];
+
+export function autoContextTokensForLevel(level: AppSettingsState["auto_context_level"] | string | undefined | null): number {
+  return AUTO_CONTEXT_LEVEL_TOKENS[level as AppSettingsState["auto_context_level"]] ?? AUTO_CONTEXT_LEVEL_TOKENS.balanced;
+}
+
+export function sanitizeAutoContextLevel(raw: unknown): AppSettingsState["auto_context_level"] {
+  return raw === "compact" || raw === "balanced" || raw === "deep" || raw === "max" ? raw : "balanced";
+}
+
+export function sanitizeAutoCompactThreshold(raw: unknown): number {
+  const parsed = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(parsed)) return 80;
+  return Math.min(95, Math.max(50, Math.round(parsed)));
+}
+
 export const DEFAULT_APP_SETTINGS: AppSettingsState = {
-  default_model: "claude-sonnet-4-20250514",
+  default_model: "",
+  auto_context_level: "balanced",
+  auto_compact_threshold_pct: 80,
   allow_mid_turn_model_switch: true,
   prompt_cache_static_pinned_only: true,
   auto_resume_mid_stream_turns: true,
   block_auto_rerun_mutating_tools: true,
   restore_workspace_on_launch: true,
+  git_commit_user_only: true,
   fork_copy_full_prefix: true,
   fork_show_tree_in_sidebar: true,
   mcp_auto_connect_on_startup: true,
@@ -88,6 +119,20 @@ export function loadWorkspaceState(): PersistedWorkspaceState {
       ...DEFAULT_APP_SETTINGS,
       ...(parsed.settings && typeof parsed.settings === "object" ? parsed.settings : {}),
     };
+    const legacyPlaceholders = new Set([
+      "claude-sonnet-4-20250514",
+      "claude-sonnet-4",
+      "gpt-4o",
+      "gpt-5",
+    ]);
+    if (
+      legacyPlaceholders.has(mergedSettings.default_model.trim()) ||
+      /^m-[0-9a-f]{6,}$/i.test(mergedSettings.default_model.trim())
+    ) {
+      mergedSettings.default_model = "";
+    }
+    mergedSettings.auto_context_level = sanitizeAutoContextLevel(mergedSettings.auto_context_level);
+    mergedSettings.auto_compact_threshold_pct = sanitizeAutoCompactThreshold(mergedSettings.auto_compact_threshold_pct);
     if (!mergedSettings.restore_workspace_on_launch) {
       return {
         ...defaults,

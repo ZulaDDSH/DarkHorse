@@ -1,5 +1,6 @@
+use agent_core::{MessageRole, SessionRecord};
 use agent_protocol::{
-    FrameStatus, ItemId, ThreadId, ThreadInfo, ThreadRecoveryState, ThreadSummary,
+    FrameStatus, HarnessEvent, ItemId, ThreadId, ThreadInfo, ThreadRecoveryState, ThreadSummary,
     ToolOutputEnvelope, TurnId,
 };
 use chrono::{DateTime, Utc};
@@ -7,7 +8,9 @@ use serde_json::Value;
 
 use super::StudioStore;
 use super::bounded::push_bounded;
-use super::types::{MAX_ITEMS_PER_THREAD, ThreadItem, ThreadTelemetry, ThreadView};
+use super::types::{
+    MAX_ITEMS_PER_THREAD, ModelUsageEntry, ThreadItem, ThreadTelemetry, ThreadView,
+};
 
 impl StudioStore {
     pub fn merge_thread_summaries(&mut self, summaries: Vec<ThreadSummary>) {
@@ -27,6 +30,7 @@ impl StudioStore {
                     active_model: None,
                     pending_model: None,
                     recovery_state: None,
+                    active_goal: None,
                     telemetry: ThreadTelemetry::default(),
                     items: Vec::new(),
                 });
@@ -54,6 +58,7 @@ impl StudioStore {
                 active_model: info.active_model.clone(),
                 pending_model: info.pending_model.clone(),
                 recovery_state: None,
+                active_goal: None,
                 telemetry: ThreadTelemetry::default(),
                 items: Vec::new(),
             });
@@ -244,9 +249,113 @@ impl StudioStore {
                 active_model: None,
                 pending_model: None,
                 recovery_state: None,
+                active_goal: None,
                 telemetry: ThreadTelemetry::default(),
                 items: Vec::new(),
             })
+    }
+
+    pub(crate) fn push_user_message(
+        &mut self,
+        thread_id: &ThreadId,
+        item_id: &ItemId,
+        text: &str,
+        ts: DateTime<Utc>,
+    ) {
+        let thread = self.ensure_thread(thread_id, ts);
+        thread.summary.updated_at = ts;
+        if thread
+            .items
+            .iter()
+            .rev()
+            .any(|item| matches!(item, ThreadItem::UserMessage { item_id: id, .. } if id == item_id.as_str()))
+        {
+            return;
+        }
+        let frame_id = next_frame_id(&thread.items);
+        push_bounded(
+            &mut thread.items,
+            ThreadItem::UserMessage {
+                item_id: item_id.as_str().to_owned(),
+                text: text.to_owned(),
+                frame_id,
+                timestamp: ts,
+            },
+            MAX_ITEMS_PER_THREAD,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_usage(
+        &mut self,
+        thread_id: &ThreadId,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_input_tokens: u64,
+        cache_creation_input_tokens: u64,
+        cost_micro_usd: Option<u64>,
+        ts: DateTime<Utc>,
+    ) {
+        let thread = self.ensure_thread(thread_id, ts);
+        thread.summary.updated_at = ts;
+        let total_input = input_tokens.max(cache_read_input_tokens);
+        thread.telemetry.input_tokens = thread.telemetry.input_tokens.saturating_add(total_input);
+        thread.telemetry.output_tokens =
+            thread.telemetry.output_tokens.saturating_add(output_tokens);
+        thread.telemetry.cached_input_tokens = thread
+            .telemetry
+            .cached_input_tokens
+            .saturating_add(cache_read_input_tokens);
+        thread.telemetry.context_tokens = thread
+            .telemetry
+            .context_tokens
+            .max(total_input.saturating_add(output_tokens));
+        thread.telemetry.max_context_tokens = agent_core::model_max_context_tokens(model);
+        let step_cost = cost_micro_usd.or_else(|| {
+            estimate_cost_micro_usd(
+                model,
+                total_input,
+                output_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+            )
+        });
+        if let Some(delta_cost) = step_cost {
+            thread.telemetry.cost_micro_usd = Some(
+                thread
+                    .telemetry
+                    .cost_micro_usd
+                    .unwrap_or(0)
+                    .saturating_add(delta_cost),
+            );
+        }
+
+        let model_key = model.trim();
+        if !model_key.is_empty() {
+            let entry = self
+                .model_usage
+                .entry(model_key.to_owned())
+                .or_insert_with(|| ModelUsageEntry {
+                    model: model_key.to_owned(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    requests: 0,
+                    cost_micro_usd: 0,
+                    last_used_at: ts,
+                });
+            entry.input_tokens = entry.input_tokens.saturating_add(total_input);
+            entry.output_tokens = entry.output_tokens.saturating_add(output_tokens);
+            entry.cached_input_tokens = entry
+                .cached_input_tokens
+                .saturating_add(cache_read_input_tokens);
+            entry.requests = entry.requests.saturating_add(1);
+            if let Some(delta_cost) = step_cost {
+                entry.cost_micro_usd = entry.cost_micro_usd.saturating_add(delta_cost);
+            }
+            entry.last_used_at = ts;
+        }
     }
 
     pub(crate) fn append_text_delta(
@@ -391,11 +500,186 @@ impl StudioStore {
             }
         }
     }
+
+    pub fn hydrate_thread_records(&mut self, thread_id: &ThreadId, records: &[SessionRecord]) {
+        let already_populated = self
+            .threads
+            .get(thread_id.as_str())
+            .is_some_and(|t| !t.items.is_empty());
+        if already_populated {
+            return;
+        }
+
+        let mut ts = Utc::now();
+        for (idx, record) in records.iter().enumerate() {
+            let frame_id = u64::try_from(idx).ok();
+            match record {
+                SessionRecord::Header(summary) => {
+                    ts = summary.updated_at;
+                    let thread = self.ensure_thread(thread_id, ts);
+                    thread.summary = summary.clone();
+                }
+                SessionRecord::Message(msg) => {
+                    let body = msg.content.trim();
+                    if body.is_empty() {
+                        continue;
+                    }
+                    let thread = self.ensure_thread(thread_id, ts);
+                    match msg.role {
+                        MessageRole::User => {
+                            push_bounded(
+                                &mut thread.items,
+                                ThreadItem::UserMessage {
+                                    item_id: format!("hist-user-{idx}"),
+                                    text: msg.content.clone(),
+                                    frame_id,
+                                    timestamp: ts,
+                                },
+                                MAX_ITEMS_PER_THREAD,
+                            );
+                        }
+                        MessageRole::Assistant => {
+                            push_bounded(
+                                &mut thread.items,
+                                ThreadItem::AssistantText {
+                                    item_id: ItemId::new(format!("hist-asst-{idx}")),
+                                    turn_id: TurnId::new(format!("hist-turn-{idx}")),
+                                    text: msg.content.clone(),
+                                    status: Some(FrameStatus::Completed),
+                                    frame_id,
+                                    timestamp: ts,
+                                },
+                                MAX_ITEMS_PER_THREAD,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                SessionRecord::Event(event) => match event {
+                    HarnessEvent::ToolCallStarted {
+                        item_id,
+                        turn_id,
+                        tool_name,
+                        arguments,
+                        ..
+                    } => {
+                        self.start_tool_call(thread_id, turn_id, item_id, tool_name, arguments, ts);
+                    }
+                    HarnessEvent::ToolCallCompleted {
+                        item_id,
+                        tool_name,
+                        output,
+                        is_error,
+                        ..
+                    } => {
+                        self.complete_tool_call(
+                            thread_id, item_id, tool_name, output, *is_error, ts,
+                        );
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        if let Some(thread) = self.threads.get_mut(thread_id.as_str()) {
+            thread.active_turn_id = None;
+            "Idle".clone_into(&mut thread.status_label);
+        }
+    }
 }
 
 fn next_frame_id(items: &[ThreadItem]) -> Option<u64> {
     match items.iter().filter_map(ThreadItem::frame_id).max() {
         Some(max) => Some(max.saturating_add(1)),
         None => u64::try_from(items.len()).ok(),
+    }
+}
+
+fn estimate_cost_micro_usd(
+    model: &str,
+    total_input: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_create_tokens: u64,
+) -> Option<u64> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.ends_with("-free") || lower.contains("free") {
+        return Some(0);
+    }
+    let (in_per_m, out_per_m, cache_read_per_m, cache_write_per_m): (u64, u64, u64, u64) =
+        if lower.contains("opus") {
+            (15_000_000, 75_000_000, 1_500_000, 18_750_000)
+        } else if lower.contains("sonnet") || lower.contains("fable") {
+            (3_000_000, 15_000_000, 300_000, 3_750_000)
+        } else if lower.contains("haiku") {
+            (800_000, 4_000_000, 80_000, 1_000_000)
+        } else if lower.contains("gpt-5") || lower.contains("codex") {
+            (2_500_000, 10_000_000, 625_000, 2_500_000)
+        } else if lower.contains("gpt-4o-mini") || lower.contains("mini") {
+            (150_000, 600_000, 75_000, 150_000)
+        } else if lower.contains("gpt-4") || lower.contains("o1") || lower.contains("o3") {
+            (2_500_000, 10_000_000, 1_250_000, 2_500_000)
+        } else if lower.contains("deepseek") {
+            (270_000, 1_100_000, 70_000, 270_000)
+        } else {
+            return None;
+        };
+    let uncached_input = total_input
+        .saturating_sub(cache_read_tokens)
+        .saturating_sub(cache_create_tokens);
+    let total_pico = u128::from(uncached_input)
+        .saturating_mul(u128::from(in_per_m))
+        .saturating_add(u128::from(cache_read_tokens).saturating_mul(u128::from(cache_read_per_m)))
+        .saturating_add(
+            u128::from(cache_create_tokens).saturating_mul(u128::from(cache_write_per_m)),
+        )
+        .saturating_add(u128::from(output_tokens).saturating_mul(u128::from(out_per_m)));
+    u64::try_from(total_pico / 1_000_000).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_core::{ChatMessage, SessionRecord};
+    use agent_protocol::{ThreadId, ThreadSummary};
+    use chrono::Utc;
+
+    use crate::state::{DesktopConfig, StudioStore, ThreadItem};
+
+    #[test]
+    fn hydrates_saved_session_records_without_duplicating() {
+        let mut store = StudioStore::new(&DesktopConfig::default());
+        let tid = ThreadId::new("thread-hydrate-test");
+        let now = Utc::now();
+        let records = vec![
+            SessionRecord::Header(ThreadSummary {
+                thread_id: tid.clone(),
+                title: Some("Audit Repo".to_owned()),
+                workspace_dir: Some(".".to_owned()),
+                created_at: now,
+                updated_at: now,
+                turn_count: 1,
+            }),
+            SessionRecord::Message(ChatMessage::user("Find 20 issues")),
+            SessionRecord::Message(ChatMessage::assistant("Here are all 20 issues...")),
+        ];
+
+        store.hydrate_thread_records(&tid, &records);
+        store.hydrate_thread_records(&tid, &records);
+
+        let snap = store.snapshot();
+        let thread = snap.threads.iter().find(|t| t.summary.thread_id == tid);
+        assert!(thread.is_some());
+        if let Some(thread) = thread {
+            assert_eq!(thread.items.len(), 2);
+            assert!(matches!(
+                &thread.items[0],
+                ThreadItem::UserMessage { text, .. } if text == "Find 20 issues"
+            ));
+            assert!(matches!(
+                &thread.items[1],
+                ThreadItem::AssistantText { text, .. } if text == "Here are all 20 issues..."
+            ));
+        }
     }
 }

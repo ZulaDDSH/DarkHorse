@@ -1,11 +1,14 @@
 use agent_protocol::methods::names;
 use agent_protocol::{
-    JsonRpcRequest, JsonRpcResponse, MemoryDeleteParams, MemoryListParams, MemoryPinParams,
-    MemorySaveParams, MemoryScope, MemorySearchParams, PluginInstallParams, PluginInstallResult,
-    PluginKind, PluginListAvailableParams, PluginListAvailableResult, PluginListInstalledParams,
-    PluginListInstalledResult, PluginRegistrySyncParams, PluginRegistrySyncResult,
-    PluginSetEnabledParams, PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
-    ProjectId, RequestId, ThreadForkParams, ThreadId, ThreadRewindParams, ThreadSetModelParams,
+    CommitmentAction, CommitmentStatus, JsonRpcRequest, JsonRpcResponse, MemoryAskParams,
+    MemoryCommitmentsListParams, MemoryCommitmentsUpdateParams, MemoryDeleteParams,
+    MemoryGraphParams, MemoryKind, MemoryListParams, MemoryOrganizeParams, MemoryPinParams,
+    MemorySaveParams, MemoryScope, MemorySearchParams, MemoryVoiceIngestParams,
+    PluginInstallParams, PluginInstallResult, PluginKind, PluginListAvailableParams,
+    PluginListAvailableResult, PluginListInstalledParams, PluginListInstalledResult,
+    PluginRegistrySyncParams, PluginRegistrySyncResult, PluginSetEnabledParams,
+    PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult, ProjectId, RequestId,
+    ThreadForkParams, ThreadId, ThreadRewindParams, ThreadSetModelParams,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
@@ -19,6 +22,7 @@ use crate::git::{
     WorkspaceDiffFile, accept_workspace_file, list_workspace_diffs, resolve_workspace_root,
     revert_workspace_file,
 };
+use crate::logs::{AppLogEntry, AppLogStore};
 use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
 
 pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
@@ -27,6 +31,7 @@ pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
 pub struct TauriState {
     pub bridge: DesktopApp,
     pub browser: BrowserTabManager,
+    pub logs: AppLogStore,
 }
 
 #[tauri::command]
@@ -162,39 +167,94 @@ pub async fn pick_folder() -> Result<Option<String>, String> {
 
 #[tauri::command]
 pub async fn open_external_url(url: String) -> Result<(), String> {
-    let trimmed = url.trim();
+    let trimmed = url.trim().to_owned();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return Err(format!(
             "refusing to open non-HTTP(S) URL `{trimmed}`; expected http:// or https://"
         ));
     }
 
-    #[cfg(target_os = "windows")]
-    let status = tokio::process::Command::new("cmd")
-        .args(["/C", "start", "", trimmed])
-        .status()
+    let redacted = tauri::Url::parse(&trimmed).map_or_else(
+        |_| "<redacted>".to_owned(),
+        |parsed| {
+            let host = parsed.host_str().unwrap_or("");
+            format!("{}://{}{}", parsed.scheme(), host, parsed.path())
+        },
+    );
+    tracing::info!(url = %redacted, "opening external URL in default browser");
+    tokio::task::spawn_blocking(move || open::that_detached(&trimmed))
         .await
-        .map_err(|err| format!("failed to launch browser: {err}"))?;
-
-    #[cfg(target_os = "macos")]
-    let status = tokio::process::Command::new("open")
-        .arg(trimmed)
-        .status()
-        .await
-        .map_err(|err| format!("failed to launch browser: {err}"))?;
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let status = tokio::process::Command::new("xdg-open")
-        .arg(trimmed)
-        .status()
-        .await
-        .map_err(|err| format!("failed to launch browser: {err}"))?;
-
-    if !status.success() {
-        return Err(format!("browser launcher exited with status {status}"));
-    }
+        .map_err(|err| format!("failed to join browser launcher task: {err}"))?
+        .map_err(|err| format!("failed to launch default browser: {err}"))?;
 
     Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn get_app_logs(state: State<'_, TauriState>) -> Vec<AppLogEntry> {
+    state.logs.list()
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn clear_app_logs(state: State<'_, TauriState>) -> Result<(), String> {
+    state.logs.clear();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn upload_logs_github_issue(title: String, body: String) -> Result<String, String> {
+    let clean_title = title.trim();
+    let final_title = if clean_title.is_empty() {
+        "DarkHorse Studio diagnostic logs"
+    } else {
+        clean_title
+    };
+    let mut gh_cmd = tokio::process::Command::new("gh");
+    #[cfg(windows)]
+    gh_cmd.creation_flags(0x0800_0000);
+    let mut child = gh_cmd
+        .args([
+            "issue",
+            "create",
+            "--repo",
+            "ZulaDDSH/DarkHorse",
+            "--title",
+            final_title,
+            "--body-file",
+            "-",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("GitHub CLI (`gh`) is unavailable: {err}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(body.as_bytes()).await;
+    }
+
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|err| format!("failed waiting for `gh issue create`: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("`gh issue create` failed with status {}", output.status)
+        } else {
+            stderr
+        });
+    }
+
+    let url = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if url.starts_with("https://") || url.starts_with("http://") {
+        let _ = open_external_url(url.clone()).await;
+    }
+    Ok(url)
 }
 
 #[tauri::command]
@@ -209,6 +269,7 @@ pub async fn browser_open_tab(
         .open_tab(&url, title.as_deref())
         .await
         .map_err(|err| err.to_string())?;
+    browser::hide_all_webviews(&app);
     if let Err(err) = browser::open_webview(&app, &tab) {
         warn!(tab_id = %tab.id, error = %err, "unable to attach native child webview for browser tab");
     }
@@ -241,6 +302,7 @@ pub async fn browser_focus_tab(
         .focus_tab(&id)
         .await
         .map_err(|err| err.to_string())?;
+    browser::hide_all_webviews(&app);
     if let Err(err) = browser::ensure_webview(&app, &tab) {
         warn!(tab_id = %tab.id, error = %err, "unable to attach native child webview on focus");
     }
@@ -327,6 +389,12 @@ pub async fn browser_set_muted(
         .set_muted(&id, muted)
         .await
         .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+pub async fn browser_hide_all_tabs(app: AppHandle) -> Result<(), String> {
+    browser::hide_all_webviews(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -425,6 +493,88 @@ pub async fn git_revert_file(
     revert_workspace_file(&root, &path, untracked).await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RepoAgentsInspection {
+    pub has_skills: bool,
+    pub has_mcp: bool,
+    pub skill_count: usize,
+}
+
+const MAX_REPO_SKILL_SCAN_ENTRIES: usize = 512;
+
+pub fn inspect_repo_agents_dir_at(root: &std::path::Path) -> RepoAgentsInspection {
+    let agents_dir = root.join(".agents");
+    if !agents_dir.is_dir() {
+        return RepoAgentsInspection {
+            has_skills: false,
+            has_mcp: false,
+            skill_count: 0,
+        };
+    }
+
+    let skills_dir = agents_dir.join("skills");
+    let has_skills = skills_dir.is_dir();
+    let mut skill_count = 0usize;
+
+    if has_skills && let Ok(entries) = std::fs::read_dir(&skills_dir) {
+        for entry in entries.take(MAX_REPO_SKILL_SCAN_ENTRIES).flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') {
+                continue;
+            }
+            if let Ok(file_type) = entry.file_type()
+                && (file_type.is_dir()
+                    || (file_type.is_file()
+                        && std::path::Path::new(name_str.as_ref())
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))))
+            {
+                skill_count = skill_count.saturating_add(1);
+            }
+        }
+    }
+
+    let has_mcp = agents_dir.join("mcp.json").is_file();
+
+    RepoAgentsInspection {
+        has_skills,
+        has_mcp,
+        skill_count,
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn inspect_repo_agents_dir(
+    workspace: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<RepoAgentsInspection, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let Ok(root) = resolve_workspace_root(workspace.as_deref(), fallback.as_deref()) else {
+        return Ok(RepoAgentsInspection {
+            has_skills: false,
+            has_mcp: false,
+            skill_count: 0,
+        });
+    };
+    tokio::task::spawn_blocking(move || inspect_repo_agents_dir_at(&root))
+        .await
+        .map_err(|err| format!("repo .agents inspection failed: {err}"))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn workspace_list_files(
+    workspace: Option<String>,
+    query: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<Vec<String>, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
+    tokio::task::spawn_blocking(move || crate::git::list_workspace_files(&root, query.as_deref()))
+        .await
+        .map_err(|err| format!("workspace file listing failed: {err}"))?
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn memory_list(
     scope: Option<MemoryScope>,
@@ -471,6 +621,11 @@ pub async fn memory_save(
     content: String,
     tags: Option<Vec<String>>,
     pinned: Option<bool>,
+    kind: Option<MemoryKind>,
+    topic: Option<String>,
+    links: Option<Vec<String>>,
+    supersedes: Option<String>,
+    source_thread_id: Option<ThreadId>,
     state: State<'_, TauriState>,
 ) -> Result<JsonRpcResponse, String> {
     let params = MemorySaveParams {
@@ -481,6 +636,11 @@ pub async fn memory_save(
         content,
         tags: tags.unwrap_or_default(),
         pinned: pinned.unwrap_or(false),
+        kind: kind.unwrap_or_default(),
+        topic,
+        links: links.unwrap_or_default(),
+        supersedes,
+        source_thread_id,
     };
     forward_typed_rpc(&state, names::MEMORY_SAVE, &params).await
 }
@@ -517,21 +677,273 @@ pub async fn memory_pin(
     forward_typed_rpc(&state, names::MEMORY_PIN, &params).await
 }
 
+#[tauri::command]
+pub async fn discover_external_chats() -> Result<Vec<crate::importer::ExternalChatSummary>, String>
+{
+    tokio::task::spawn_blocking(crate::importer::discover_external_chats)
+        .await
+        .map_err(|err| format!("chat discovery failed: {err}"))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn read_external_chat(
+    source: String,
+    id_or_path: String,
+) -> Result<Vec<crate::importer::ExternalChatMessage>, String> {
+    tokio::task::spawn_blocking(move || {
+        crate::importer::read_external_chat_messages(&source, &id_or_path)
+    })
+    .await
+    .map_err(|err| format!("chat read failed: {err}"))?
+}
+
+#[tauri::command]
+pub async fn hooks_list() -> Result<Vec<crate::hooks::HookConfig>, String> {
+    tokio::task::spawn_blocking(crate::hooks::list_hooks)
+        .await
+        .map_err(|err| format!("hooks list failed: {err}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hooks_discover(
+    workspace: Option<String>,
+) -> Result<Vec<crate::hooks::HookConfig>, String> {
+    tokio::task::spawn_blocking(move || {
+        let ws_path = workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        crate::hooks::discover_machine_hooks(ws_path.as_deref())
+    })
+    .await
+    .map_err(|err| format!("hooks discovery failed: {err}"))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hooks_save(
+    hook: crate::hooks::HookConfig,
+) -> Result<Vec<crate::hooks::HookConfig>, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = crate::hooks::default_hooks_store_path();
+        crate::hooks::upsert_hook_at(&path, hook)
+    })
+    .await
+    .map_err(|err| format!("hooks save failed: {err}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hooks_import(
+    hooks: Vec<crate::hooks::HookConfig>,
+) -> Result<Vec<crate::hooks::HookConfig>, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = crate::hooks::default_hooks_store_path();
+        crate::hooks::import_hooks_at(&path, hooks)
+    })
+    .await
+    .map_err(|err| format!("hooks import failed: {err}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hooks_toggle(
+    id: String,
+    enabled: bool,
+) -> Result<Vec<crate::hooks::HookConfig>, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = crate::hooks::default_hooks_store_path();
+        crate::hooks::toggle_hook_at(&path, &id, enabled)
+    })
+    .await
+    .map_err(|err| format!("hooks toggle failed: {err}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hooks_delete(id: String) -> Result<Vec<crate::hooks::HookConfig>, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = crate::hooks::default_hooks_store_path();
+        crate::hooks::delete_hook_at(&path, &id)
+    })
+    .await
+    .map_err(|err| format!("hooks delete failed: {err}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_graph(
+    project_id: Option<ProjectId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryGraphParams { project_id };
+    forward_typed_rpc(&state, names::MEMORY_GRAPH, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_ask(
+    question: String,
+    project_id: Option<ProjectId>,
+    limit: Option<usize>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryAskParams {
+        question,
+        project_id,
+        limit,
+    };
+    forward_typed_rpc(&state, names::MEMORY_ASK, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_organize(
+    apply: Option<bool>,
+    use_llm: Option<bool>,
+    undo_snapshot_id: Option<String>,
+    project_id: Option<ProjectId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryOrganizeParams {
+        apply: apply.unwrap_or(false),
+        use_llm: use_llm.unwrap_or(false),
+        undo_snapshot_id,
+        project_id,
+    };
+    forward_typed_rpc(&state, names::MEMORY_ORGANIZE, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_commitments_list(
+    project_id: Option<ProjectId>,
+    status: Option<CommitmentStatus>,
+    include_snoozed: Option<bool>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryCommitmentsListParams {
+        project_id,
+        status,
+        include_snoozed: include_snoozed.unwrap_or(false),
+    };
+    forward_typed_rpc(&state, names::MEMORY_COMMITMENTS_LIST, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_commitments_update(
+    id: String,
+    action: CommitmentAction,
+    snooze_days: Option<u32>,
+    project_id: Option<ProjectId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryCommitmentsUpdateParams {
+        id,
+        action,
+        snooze_days,
+        project_id,
+    };
+    forward_typed_rpc(&state, names::MEMORY_COMMITMENTS_UPDATE, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_voice_ingest(
+    audio_path: Option<String>,
+    audio_base64: Option<String>,
+    mime_type: Option<String>,
+    project_id: Option<ProjectId>,
+    title: Option<String>,
+    source_thread_id: Option<ThreadId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryVoiceIngestParams {
+        audio_path,
+        audio_base64,
+        mime_type,
+        project_id,
+        title,
+        source_thread_id,
+    };
+    forward_typed_rpc(&state, names::MEMORY_VOICE_INGEST, &params).await
+}
+
+#[tauri::command]
+pub fn set_git_commit_user_only(user_only: bool) {
+    crate::bridge::provider::set_git_commit_user_only(user_only);
+}
+
+pub const HARNESS_PATCH_CHANNEL: &str = "harness-patch";
+const SNAPSHOT_COALESCE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(45);
+
 pub fn spawn_event_forwarder<F>(bridge: DesktopApp, emit_snapshot: F) -> JoinHandle<()>
 where
     F: Fn(StudioSnapshot) + Send + 'static,
 {
     let mut rx = bridge.subscribe();
     tokio::spawn(async move {
-        while let Ok(_) | Err(RecvError::Lagged(_)) = rx.recv().await {
-            let snapshot = bridge.snapshot().await;
-            emit_snapshot(snapshot);
+        let mut dirty = false;
+        let mut ticker = tokio::time::interval(SNAPSHOT_COALESCE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(_) | Err(RecvError::Lagged(_)) => {
+                            dirty = true;
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+                _ = ticker.tick(), if dirty => {
+                    dirty = false;
+                    let snapshot = bridge.snapshot().await;
+                    emit_snapshot(snapshot);
+                }
+            }
         }
     })
 }
 
 pub fn spawn_tauri_event_bridge(bridge: DesktopApp, app_handle: AppHandle) -> JoinHandle<()> {
+    let mut patch_rx = bridge.subscribe_patches();
+    let patch_handle = app_handle.clone();
+    tokio::spawn(async move {
+        while let Ok(patch) = patch_rx.recv().await {
+            let _ = patch_handle.emit(HARNESS_PATCH_CHANNEL, &patch);
+        }
+    });
     spawn_event_forwarder(bridge, move |snapshot| {
         let _ = app_handle.emit(HARNESS_EVENT_CHANNEL, &snapshot);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_repo_agents_dir_detects_skills_and_mcp() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let empty = inspect_repo_agents_dir_at(dir.path());
+        assert_eq!(
+            empty,
+            RepoAgentsInspection {
+                has_skills: false,
+                has_mcp: false,
+                skill_count: 0,
+            }
+        );
+
+        let skills = dir.path().join(".agents").join("skills");
+        std::fs::create_dir_all(skills.join("alpha"))?;
+        std::fs::create_dir_all(skills.join("beta"))?;
+        std::fs::write(skills.join("gamma.md"), "# gamma")?;
+        std::fs::write(skills.join(".hidden.md"), "ignored")?;
+        std::fs::write(dir.path().join(".agents").join("mcp.json"), "{}")?;
+
+        let found = inspect_repo_agents_dir_at(dir.path());
+        assert_eq!(
+            found,
+            RepoAgentsInspection {
+                has_skills: true,
+                has_mcp: true,
+                skill_count: 3,
+            }
+        );
+        Ok(())
+    }
 }

@@ -11,6 +11,8 @@ pub struct AnthropicSseParser {
     current_event: Option<String>,
     active_tool: Option<(String, String, String)>,
     input_tokens: u64,
+    cache_read_input_tokens: u64,
+    cache_creation_input_tokens: u64,
 }
 
 impl AnthropicSseParser {
@@ -78,6 +80,18 @@ impl AnthropicSseParser {
                 {
                     self.input_tokens = input;
                 }
+                if let Some(cache_read) = payload
+                    .pointer("/message/usage/cache_read_input_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    self.cache_read_input_tokens = cache_read;
+                }
+                if let Some(cache_create) = payload
+                    .pointer("/message/usage/cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    self.cache_creation_input_tokens = cache_create;
+                }
             }
             "content_block_start" => {
                 if payload
@@ -141,10 +155,24 @@ impl AnthropicSseParser {
                     .and_then(Value::as_u64)
                 {
                     let input_tokens = self.input_tokens;
+                    let cache_read = payload
+                        .pointer("/usage/cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.cache_read_input_tokens);
+                    let cache_create = payload
+                        .pointer("/usage/cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.cache_creation_input_tokens);
+                    let total_input = input_tokens
+                        .saturating_add(cache_read)
+                        .saturating_add(cache_create);
                     out.push(StreamEvent::Usage(TokenUsage {
-                        input_tokens,
+                        input_tokens: total_input,
                         output_tokens,
-                        total_tokens: input_tokens.saturating_add(output_tokens),
+                        total_tokens: total_input.saturating_add(output_tokens),
+                        cache_read_input_tokens: cache_read,
+                        cache_creation_input_tokens: cache_create,
+                        cost_micro_usd: None,
                     }));
                 }
                 if let Some(reason) = payload
@@ -267,6 +295,10 @@ impl OpenAiSseParser {
                             .get("output_tokens")
                             .and_then(Value::as_u64)
                             .unwrap_or(0);
+                        let cached = usage
+                            .pointer("/input_tokens_details/cached_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
                         let total = usage
                             .get("total_tokens")
                             .and_then(Value::as_u64)
@@ -275,6 +307,9 @@ impl OpenAiSseParser {
                             input_tokens: input,
                             output_tokens: output,
                             total_tokens: total,
+                            cache_read_input_tokens: cached,
+                            cache_creation_input_tokens: 0,
+                            cost_micro_usd: None,
                         }));
                     }
                     self.finished_emitted = true;
@@ -296,6 +331,11 @@ impl OpenAiSseParser {
                 .get("completion_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            let cached = usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+                .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+                .unwrap_or(0);
             let total = usage
                 .get("total_tokens")
                 .and_then(Value::as_u64)
@@ -304,6 +344,9 @@ impl OpenAiSseParser {
                 input_tokens: input,
                 output_tokens: output,
                 total_tokens: total,
+                cache_read_input_tokens: cached,
+                cache_creation_input_tokens: 0,
+                cost_micro_usd: None,
             }));
         }
 

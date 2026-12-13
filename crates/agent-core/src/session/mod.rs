@@ -118,17 +118,40 @@ impl JsonlSessionStore {
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
             }
-            let records = Self::load_from_path(&path)?;
-            if let Some(summary) = records.into_iter().rev().find_map(|rec| match rec {
-                SessionRecord::Header(summary) => Some(summary),
-                _ => None,
-            }) {
+            if let Some(summary) = Self::read_latest_header(&path)? {
                 summaries.push(summary);
             }
         }
 
         summaries.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         Ok(summaries)
+    }
+
+    pub fn rewrite_messages(
+        &self,
+        thread_id: &ThreadId,
+        header: &ThreadSummary,
+        messages: &[ChatMessage],
+    ) -> Result<(), CoreError> {
+        fs::create_dir_all(&self.root_dir)?;
+        let path = self.thread_path(thread_id);
+        if path.is_file() {
+            let backup = path.with_extension("jsonl.bak");
+            fs::copy(&path, &backup)?;
+        }
+
+        let mut out = String::new();
+        out.push_str(&serde_json::to_string(&SessionRecord::Header(
+            header.clone(),
+        ))?);
+        out.push('\n');
+        for message in messages {
+            out.push_str(&serde_json::to_string(&SessionRecord::Message(
+                message.clone(),
+            ))?);
+            out.push('\n');
+        }
+        write_file_atomic(&path, out.as_bytes())
     }
 
     pub fn frame_count(&self, thread_id: &ThreadId) -> Result<u64, CoreError> {
@@ -220,6 +243,51 @@ impl JsonlSessionStore {
 
     pub(crate) fn load_path(path: &Path) -> Result<Vec<SessionRecord>, CoreError> {
         Self::load_from_path(path)
+    }
+
+    fn read_latest_header(path: &Path) -> Result<Option<ThreadSummary>, CoreError> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        const CHUNK_BYTES: u64 = 64 * 1024;
+
+        let mut file = fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        let mut head = Vec::new();
+        (&mut file).take(CHUNK_BYTES).read_to_end(&mut head)?;
+        let mut best = Self::newest_header_in(&String::from_utf8_lossy(&head));
+
+        if len > CHUNK_BYTES {
+            file.seek(SeekFrom::Start(len.saturating_sub(CHUNK_BYTES)))?;
+            let mut tail = Vec::new();
+            file.read_to_end(&mut tail)?;
+            if let Some(tail_header) = Self::newest_header_in(&String::from_utf8_lossy(&tail)) {
+                best = match best {
+                    Some(head_header) if head_header.updated_at >= tail_header.updated_at => {
+                        Some(head_header)
+                    }
+                    _ => Some(tail_header),
+                };
+            }
+        }
+
+        if best.is_none() {
+            let records = Self::load_from_path(path)?;
+            return Ok(records.into_iter().rev().find_map(|rec| match rec {
+                SessionRecord::Header(summary) => Some(summary),
+                _ => None,
+            }));
+        }
+        Ok(best)
+    }
+
+    fn newest_header_in(text: &str) -> Option<ThreadSummary> {
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<SessionRecord>(line.trim()).ok())
+            .filter_map(|record| match record {
+                SessionRecord::Header(summary) => Some(summary),
+                _ => None,
+            })
+            .max_by_key(|summary| summary.updated_at)
     }
 
     fn load_from_path(path: &Path) -> Result<Vec<SessionRecord>, CoreError> {

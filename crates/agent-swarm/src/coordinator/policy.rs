@@ -38,22 +38,28 @@ pub fn derive_child_policy(
                 } else {
                     parent_root.join(p)
                 };
-                if let Ok(canon) = fs::canonicalize(&candidate) {
-                    if canon.starts_with(&parent_root) {
-                        narrowed.push(canon);
-                    } else {
-                        return Err(SwarmError::PolicyViolation {
-                            role: role.as_str().to_owned(),
-                            reason: format!(
-                                "scope path `{}` escapes parent workspace `{}`",
-                                canon.display(),
-                                parent_root.display()
-                            ),
-                        });
-                    }
+                let canon =
+                    fs::canonicalize(&candidate).map_err(|err| SwarmError::PolicyViolation {
+                        role: role.as_str().to_owned(),
+                        reason: format!("invalid read slice path `{}`: {err}", candidate.display()),
+                    })?;
+                if !canon.starts_with(&parent_root) {
+                    return Err(SwarmError::PolicyViolation {
+                        role: role.as_str().to_owned(),
+                        reason: format!(
+                            "scope path `{}` escapes parent workspace `{}`",
+                            canon.display(),
+                            parent_root.display()
+                        ),
+                    });
                 }
+                narrowed.push(canon);
             }
-            child.allowed_read_paths = Some(narrowed);
+            child.allowed_read_paths = if narrowed.is_empty() {
+                None
+            } else {
+                Some(narrowed)
+            };
         }
         AgentScope::WorkspaceScoped { root } => {
             let candidate = if root.is_absolute() {

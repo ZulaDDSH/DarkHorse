@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -13,8 +13,6 @@ use tokio::time::timeout;
 
 use crate::error::ToolsError;
 use crate::fs::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, resolve_workspace_path};
-
-const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 struct GitCommandOutput {
@@ -36,6 +34,8 @@ async fn run_git(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
 
     let child = cmd.spawn()?;
     let output = timeout(max_duration, child.wait_with_output())
@@ -289,89 +289,5 @@ impl Tool for GitDiffTool {
             stdout: out_trunc.content,
             stderr: err_trunc.content,
         })
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct GitWorktreeHelper {
-    repo_root: PathBuf,
-    timeout: Duration,
-}
-
-impl GitWorktreeHelper {
-    pub fn new(repo_root: PathBuf) -> Self {
-        Self {
-            repo_root,
-            timeout: DEFAULT_GIT_TIMEOUT,
-        }
-    }
-
-    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    pub fn repo_root(&self) -> &Path {
-        &self.repo_root
-    }
-
-    pub async fn create_worktree(
-        &self,
-        path: &Path,
-        branch: Option<&str>,
-        start_point: Option<&str>,
-    ) -> Result<PathBuf, ToolsError> {
-        let mut args = vec!["worktree".to_owned(), "add".to_owned()];
-        if let Some(branch_name) = branch {
-            if branch_name.trim().is_empty() || branch_name.starts_with('-') {
-                return Err(ToolsError::InvalidInput(
-                    "invalid branch name for worktree".to_owned(),
-                ));
-            }
-            args.push("-b".to_owned());
-            args.push(branch_name.to_owned());
-        } else {
-            args.push("--detach".to_owned());
-        }
-
-        args.push(path.to_string_lossy().into_owned());
-        if let Some(ref_name) = start_point {
-            if ref_name.starts_with('-') {
-                return Err(ToolsError::InvalidInput(
-                    "invalid start_point for worktree".to_owned(),
-                ));
-            }
-            args.push(ref_name.to_owned());
-        }
-
-        let _ = run_git(&self.repo_root, "worktree add", &args, self.timeout).await?;
-        Ok(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
-    }
-
-    pub async fn remove_worktree(&self, path: &Path, force: bool) -> Result<(), ToolsError> {
-        let mut args = vec!["worktree".to_owned(), "remove".to_owned()];
-        if force {
-            args.push("--force".to_owned());
-        }
-        args.push(path.to_string_lossy().into_owned());
-
-        let _ = run_git(&self.repo_root, "worktree remove", &args, self.timeout).await?;
-        Ok(())
-    }
-
-    pub async fn list_worktrees(&self) -> Result<Vec<PathBuf>, ToolsError> {
-        let args = vec![
-            "worktree".to_owned(),
-            "list".to_owned(),
-            "--porcelain".to_owned(),
-        ];
-        let output = run_git(&self.repo_root, "worktree list", &args, self.timeout).await?;
-        let paths = output
-            .stdout
-            .lines()
-            .filter_map(|line| line.strip_prefix("worktree "))
-            .map(PathBuf::from)
-            .collect();
-        Ok(paths)
     }
 }

@@ -10,7 +10,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::plugins::manifest::{validate_plugin_id, validate_supported_kind};
-use crate::plugins::registry::{DiscoveredPlugin, GitRegistry};
+use crate::plugins::registry::{
+    DiscoveredPlugin, GitRegistry, default_curated_plugins, fetch_live_mcp_registry,
+    fetch_live_mcp_registry_blocking, hydrate_skills_sh_plugin, lookup_search_plugin,
+    merge_curated_and_live, remember_search_plugins, search_live_mcp_plugins,
+    search_live_skills_sh,
+};
 use crate::plugins::{DEFAULT_REGISTRY_URL, PluginError, default_darkhorse_dir};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -98,12 +103,35 @@ impl PluginStore {
         kind: Option<PluginKind>,
         query: Option<&str>,
     ) -> Result<Vec<RegistryPluginEntry>, PluginError> {
-        let discovered = match self.registry.scan() {
-            Ok(items) => items,
-            Err(PluginError::RegistryNotSynced) => return Ok(Vec::new()),
-            Err(err) => return Err(err),
-        };
+        let discovered = self.available_discovered()?;
+        self.filter_available(discovered, kind, query)
+    }
 
+    pub async fn list_available_async(
+        &self,
+        kind: Option<PluginKind>,
+        query: Option<&str>,
+    ) -> Result<Vec<RegistryPluginEntry>, PluginError> {
+        let base = if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
+            let (mcp_res, skills_res) =
+                tokio::join!(search_live_mcp_plugins(q), search_live_skills_sh(q));
+            let mut live = mcp_res.unwrap_or_default();
+            live.extend(skills_res.unwrap_or_default());
+            remember_search_plugins(&live);
+            merge_curated_and_live(default_curated_plugins(), live)
+        } else {
+            default_curated_plugins()
+        };
+        let discovered = self.available_discovered_with_base(base)?;
+        self.filter_available(discovered, kind, query)
+    }
+
+    fn filter_available(
+        &self,
+        discovered: Vec<DiscoveredPlugin>,
+        kind: Option<PluginKind>,
+        query: Option<&str>,
+    ) -> Result<Vec<RegistryPluginEntry>, PluginError> {
         let state = self.load_state()?;
         let normalized_query = query
             .map(str::trim)
@@ -149,7 +177,25 @@ impl PluginStore {
 
     pub fn install(&self, plugin_id: &str) -> Result<InstalledPluginInfo, PluginError> {
         validate_plugin_id(plugin_id)?;
-        let discovered = self.registry.scan()?;
+        let discovered = self.available_discovered()?;
+        self.install_from_discovered(plugin_id, discovered)
+    }
+
+    pub async fn install_async(&self, plugin_id: &str) -> Result<InstalledPluginInfo, PluginError> {
+        validate_plugin_id(plugin_id)?;
+        if let Some(found) = lookup_search_plugin(plugin_id) {
+            let hydrated = hydrate_skills_sh_plugin(found).await;
+            return self.install_from_discovered(plugin_id, vec![hydrated]);
+        }
+        let discovered = self.available_discovered_async().await?;
+        self.install_from_discovered(plugin_id, discovered)
+    }
+
+    fn install_from_discovered(
+        &self,
+        plugin_id: &str,
+        discovered: Vec<DiscoveredPlugin>,
+    ) -> Result<InstalledPluginInfo, PluginError> {
         let target = discovered
             .into_iter()
             .find(|item| item.manifest.id == plugin_id)
@@ -162,20 +208,57 @@ impl PluginStore {
         if install_dir.exists() {
             fs::remove_dir_all(&install_dir)?;
         }
-        copy_dir_recursive(&target.source_dir, &install_dir)?;
+        if target.source_dir.is_dir() {
+            copy_dir_recursive(&target.source_dir, &install_dir)?;
+        } else {
+            materialize_curated_plugin(&target, &install_dir)?;
+        }
 
         let mut state = self.load_state()?;
+        let source_registry = if target.registry_name.is_empty() {
+            state.registry_url.clone()
+        } else {
+            Some(target.registry_name.clone())
+        };
         let info = InstalledPluginInfo {
             manifest: target.manifest.clone(),
             enabled: true,
             install_dir: install_dir.to_string_lossy().into_owned(),
             installed_at: Utc::now(),
-            source_registry: state.registry_url.clone(),
+            source_registry,
         };
         state.plugins.insert(target.manifest.id, info.clone());
         self.save_state(&state)?;
 
         Ok(info)
+    }
+
+    fn available_discovered(&self) -> Result<Vec<DiscoveredPlugin>, PluginError> {
+        self.available_discovered_with_base(fetch_live_mcp_registry_blocking())
+    }
+
+    async fn available_discovered_async(&self) -> Result<Vec<DiscoveredPlugin>, PluginError> {
+        self.available_discovered_with_base(fetch_live_mcp_registry().await)
+    }
+
+    fn available_discovered_with_base(
+        &self,
+        base: Vec<DiscoveredPlugin>,
+    ) -> Result<Vec<DiscoveredPlugin>, PluginError> {
+        let mut merged: BTreeMap<String, DiscoveredPlugin> = BTreeMap::new();
+        for plugin in base {
+            merged.insert(plugin.manifest.id.clone(), plugin);
+        }
+        match self.registry.scan() {
+            Ok(items) => {
+                for plugin in items {
+                    merged.insert(plugin.manifest.id.clone(), plugin);
+                }
+            }
+            Err(PluginError::RegistryNotSynced) => {}
+            Err(err) => return Err(err),
+        }
+        Ok(merged.into_values().collect())
     }
 
     pub fn uninstall(&self, plugin_id: &str) -> Result<bool, PluginError> {
@@ -229,14 +312,40 @@ impl PluginStore {
     }
 }
 
+fn query_token_variants(token: &str) -> Vec<&str> {
+    match token {
+        "c++" | "cpp" | "cxx" => vec!["c++", "cpp", "cxx", "clang", "cmake"],
+        "c#" | "csharp" => vec!["c#", "csharp", "dotnet"],
+        "ts" | "typescript" => vec!["ts", "typescript"],
+        "js" | "javascript" => vec!["js", "javascript", "node"],
+        "py" | "python" => vec!["py", "python"],
+        "pg" | "postgres" | "postgresql" => vec!["pg", "postgres", "postgresql"],
+        "k8s" | "kubernetes" => vec!["k8s", "kubernetes"],
+        _ => vec![token],
+    }
+}
+
 fn matches_query(item: &DiscoveredPlugin, query: &str) -> bool {
     let m = &item.manifest;
-    m.id.to_ascii_lowercase().contains(query)
-        || m.name.to_ascii_lowercase().contains(query)
-        || m.description.to_ascii_lowercase().contains(query)
-        || m.tags
-            .iter()
-            .any(|tag| tag.to_ascii_lowercase().contains(query))
+    let id = m.id.to_ascii_lowercase();
+    let name = m.name.to_ascii_lowercase();
+    let desc = m.description.to_ascii_lowercase();
+    let author = m.author.to_ascii_lowercase();
+    let tags: Vec<String> = m.tags.iter().map(|t| t.to_ascii_lowercase()).collect();
+
+    let tokens: Vec<&str> = query.split_whitespace().filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    tokens.into_iter().all(|token| {
+        query_token_variants(token).into_iter().any(|needle| {
+            id.contains(needle)
+                || name.contains(needle)
+                || desc.contains(needle)
+                || author.contains(needle)
+                || tags.iter().any(|tag| tag.contains(needle))
+        })
+    })
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), PluginError> {
@@ -268,6 +377,32 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), PluginError> {
         } else if metadata.is_file() {
             fs::copy(&path, &dest_path)?;
         }
+    }
+    Ok(())
+}
+
+fn materialize_curated_plugin(
+    target: &DiscoveredPlugin,
+    install_dir: &Path,
+) -> Result<(), PluginError> {
+    fs::create_dir_all(install_dir)?;
+    let manifest_toml = target.manifest_toml.as_deref().ok_or_else(|| {
+        PluginError::InvalidManifest(format!(
+            "curated plugin `{}` is missing its manifest payload",
+            target.manifest.id
+        ))
+    })?;
+    fs::write(install_dir.join("plugin.toml"), manifest_toml)?;
+    for (relative_path, content) in &target.extra_files {
+        let safe = crate::plugins::manifest::validate_relative_plugin_path(
+            &target.manifest.id,
+            relative_path,
+        )?;
+        let dest = install_dir.join(safe);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, content)?;
     }
     Ok(())
 }

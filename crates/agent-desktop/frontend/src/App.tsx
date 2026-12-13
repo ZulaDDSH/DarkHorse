@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Boxes,
@@ -10,6 +10,7 @@ import {
   Globe,
   KeyRound,
   MessageSquare,
+  MessageSquareDashed,
   Minus,
   Network,
   PanelLeftOpen,
@@ -22,6 +23,29 @@ import {
   X,
 } from "lucide-react";
 import { ApprovalModal } from "./components/ApprovalModal";
+import { ArchiveSettingsPanel } from "./components/ArchiveSettingsPanel";
+import { RepoTrustBanner } from "./components/RepoTrustBanner";
+import { resolveLocalSlashPrompt } from "./lib/slashCommands";
+import { HooksSettingsPanel } from "./components/HooksSettingsPanel";
+import {
+  BtwSideChatDrawer,
+  buildMainChatContextSnapshot,
+} from "./components/BtwSideChatDrawer";
+import {
+  SparkyCompanion,
+  type SparkySpeechBubble,
+} from "./components/SparkyCompanion";
+import { SparkyDrawer } from "./components/SparkyDrawer";
+import {
+  SPARKY_THREAD_PREFIX,
+  buildAllChatsContextSnapshot,
+  buildSimpleSparkyContext,
+  computeSparkyRadar,
+  isInternalHelperThread,
+  shouldAttachAllChatsContext,
+} from "./lib/sparkyMonitor";
+import { clampCompactTokens } from "./lib/modelLimits";
+import type { ExternalChatMessage } from "./lib/tauri";
 import { CommandPalette } from "./components/CommandPalette";
 import type { ComposerMode } from "./components/ComposerCard";
 import { InspectorDrawer, type InspectorTab } from "./components/InspectorDrawer";
@@ -36,17 +60,30 @@ import {
   type NewThreadSelection,
 } from "./components/NewThreadModal";
 import { deriveThreadTitle, Sidebar } from "./components/Sidebar";
+import { installGlobalLogCapture, logAppEvent } from "./lib/appLogger";
 import {
   browserListTabs,
   createOfflineSnapshot,
   getSnapshot,
+  hooksDelete,
+  hooksImport,
+  hooksList,
+  hooksSave,
+  hooksToggle,
   isTauriRuntime,
   listenHarnessEvents,
+  listenHarnessPatches,
+  memoryAsk,
+  memoryCommitmentsList,
+  memoryCommitmentsUpdate,
   memoryDelete,
+  memoryGraph,
   memoryList,
+  memoryOrganize,
   memoryPin,
   memorySave,
   memorySearch,
+  memoryVoiceIngest,
   openExternalUrl,
   pluginInstall,
   pluginListAvailable,
@@ -65,19 +102,39 @@ import type {
   ApprovalDecision,
   AuthMode,
   BrowserTab,
+  Commitment,
   McpServerConfig,
+  MemoryEntry,
+  MemoryKind,
   MemoryScope,
   PluginKind,
+  AccessMode,
+  HookConfig,
   ProviderKind,
   SessionView,
   StudioSnapshot,
   StudioViewId,
 } from "./lib/types";
 import {
+  applyThemeToDocument,
+  getWallpaperStyle,
+  loadAppearancePrefs,
+  saveAppearancePrefs,
+  type AppearancePrefs,
+} from "./lib/themes";
+import {
   DEFAULT_APP_SETTINGS,
   loadWorkspaceState,
   saveWorkspaceState,
 } from "./lib/workspaceState";
+import {
+  displayNameFor,
+  getEntityColorDef,
+  getEntityIconDef,
+  loadEntityMetaStore as loadEntityMeta,
+  saveEntityMetaStore as saveEntityMeta,
+  type EntityMetaStore,
+} from "./lib/entityMeta";
 import { ApprovalsView } from "./views/ApprovalsView";
 import { BrowserView } from "./views/BrowserView";
 import { ChatView } from "./views/ChatView";
@@ -85,7 +142,8 @@ import { ConnectorsView } from "./views/ConnectorsView";
 import { DiffsView } from "./views/DiffsView";
 import { MemoryView } from "./views/MemoryView";
 import { PluginsView } from "./views/PluginsView";
-import { SettingsView } from "./views/SettingsView";
+import { SettingsView, type SettingsCategory } from "./views/SettingsView";
+import { SparkyControlCenterView } from "./views/SparkyControlCenterView";
 import { SwarmBoardView } from "./views/SwarmBoardView";
 
 interface ToastState {
@@ -95,6 +153,7 @@ interface ToastState {
 
 const VIEW_LABELS: Record<StudioViewId, string> = {
   chat: "Chat",
+  sparky: "Sparky Master Control",
   swarm: "Swarm Board",
   diffs: "Diffs",
   approvals: "Approvals",
@@ -113,9 +172,27 @@ export function App() {
   const [historyIndex, setHistoryIndex] = useState(0);
   const activeView = viewHistory[historyIndex] ?? "swarm";
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("session");
   const [liveDiffCount, setLiveDiffCount] = useState(0);
+  const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
+  const [selectedDiffFileSeq, setSelectedDiffFileSeq] = useState(0);
+  const [btwOpen, setBtwOpen] = useState(false);
+  const [btwThreadByMain, setBtwThreadByMain] = useState<Record<string, string>>({});
+  const [hooks, setHooks] = useState<HookConfig[]>([]);
+  const [settingsCategory, setSettingsCategory] = useState<SettingsCategory | undefined>(undefined);
+  const [settingsCategorySeq, setSettingsCategorySeq] = useState(0);
+  const [accessMode, setAccessMode] = useState<AccessMode>(() => {
+    try {
+      const saved = localStorage.getItem("darkhorse.accessMode");
+      if (saved === "read_only" || saved === "workspace_write" || saved === "full_access") {
+        return saved;
+      }
+    } catch {
+      return "workspace_write";
+    }
+    return "workspace_write";
+  });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [newConvOpen, setNewConvOpen] = useState(false);
   const [rewindConflict, setRewindConflict] = useState<{
@@ -140,9 +217,14 @@ export function App() {
     initialWorkspace.draftsByThread,
   );
   const [openTabs, setOpenTabs] = useState<string[]>(initialWorkspace.openTabs);
+  const [entityMetaStore, setEntityMetaStore] = useState<EntityMetaStore>(() => loadEntityMeta());
   const [appSettings, setAppSettings] = useState<AppSettingsState>(initialWorkspace.settings);
-  const [selectedModel, setSelectedModel] = useState("claude-sonnet-4-5");
+  const [appearancePrefs, setAppearancePrefs] = useState<AppearancePrefs>(() => loadAppearancePrefs());
+  const [selectedModel, setSelectedModel] = useState("");
   const [pendingModel, setPendingModel] = useState<string | null>(null);
+  const [compactAtTokensByThread, setCompactAtTokensByThread] = useState<
+    Record<string, number | null>
+  >({});
   const [modalOpen, setModalOpen] = useState(false);
   const [modalIntent, setModalIntent] = useState<"thread" | "project">("thread");
   const [folderModalOpen, setFolderModalOpen] = useState(false);
@@ -152,8 +234,54 @@ export function App() {
   const [isMaximized, setIsMaximized] = useState(false);
   const [splashFading, setSplashFading] = useState(false);
   const [splashMounted, setSplashMounted] = useState(true);
+  const [sparkyDrawerOpen, setSparkyDrawerOpen] = useState(false);
+  const [sparkyFloatingVisible, setSparkyFloatingVisible] = useState<boolean>(() => {
+    if (typeof window === "undefined" || !window.localStorage) return true;
+    try {
+      const saved = window.localStorage.getItem("darkhorse.sparky.visible.v1");
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
+  const [sparkyResetSignal, setSparkyResetSignal] = useState(0);
+  const [sparkyThreadId, setSparkyThreadId] = useState<string | null>(null);
+  const [sparkyModelPref, setSparkyModelPref] = useState<string>(() => {
+    if (typeof window === "undefined" || !window.localStorage) return "";
+    try {
+      return window.localStorage.getItem("darkhorse.sparky.model.v1") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [sparkyRecentlyFinishedIds, setSparkyRecentlyFinishedIds] = useState<string[]>([]);
+  const [sparkySpeechBubble, setSparkySpeechBubble] = useState<SparkySpeechBubble | null>(null);
+  const prevRunningThreadsRef = useRef<Set<string>>(new Set());
+  const prevApprovalIdsRef = useRef<Set<string>>(new Set());
 
   const inTauri = isTauriRuntime();
+  useEffect(() => {
+    applyThemeToDocument(appearancePrefs);
+    saveAppearancePrefs(appearancePrefs);
+  }, [appearancePrefs]);
+  const handleAppearanceChange = (next: AppearancePrefs) => {
+    setAppearancePrefs(next);
+    saveAppearancePrefs(next);
+    applyThemeToDocument(next);
+  };
+  useEffect(() => {
+    saveEntityMeta(entityMetaStore);
+  }, [entityMetaStore]);
+  useEffect(() => {
+    if (!inTauri) return;
+    void import("@tauri-apps/api/core")
+      .then(({ invoke }) =>
+        invoke("set_git_commit_user_only", {
+          userOnly: appSettings.git_commit_user_only,
+        }),
+      )
+      .catch(() => undefined);
+  }, [appSettings.git_commit_user_only, inTauri]);
   useEffect(() => {
     saveWorkspaceState({
       version: 1,
@@ -201,7 +329,12 @@ export function App() {
     setHistoryIndex((idx) => Math.min(viewHistory.length - 1, idx + 1));
   }, [viewHistory.length]);
   const showToast = useCallback((message: string, isError = false) => {
+    logAppEvent(isError ? "error" : "info", "studio.toast", message);
     setToast({ message, isError });
+  }, []);
+
+  useEffect(() => {
+    installGlobalLogCapture();
   }, []);
 
   useEffect(() => {
@@ -215,13 +348,25 @@ export function App() {
     setSelectedThreadId((prev) => prev ?? next.threads[0]?.summary.thread_id ?? null);
     const uniqueProjects = deduplicateProjects(next.hierarchy?.projects ?? []);
     const firstProj = uniqueProjects[0];
-    if (firstProj) {
-      setSelectedProjectId((prev) => prev ?? firstProj.project.id);
-      if (firstProj.sessions[0]) {
-        setSelectedSessionId((prev) => prev ?? firstProj.sessions[0].session.id);
+    setSelectedProjectId((prev) => {
+      if (prev && uniqueProjects.some((p) => p.project.id === prev)) {
+        return prev;
       }
+      return firstProj?.project.id ?? null;
+    });
+    if (firstProj?.sessions[0]) {
+      setSelectedSessionId((prev) => {
+        if (prev && uniqueProjects.some((p) => p.sessions.some((s) => s.session.id === prev))) {
+          return prev;
+        }
+        return firstProj.sessions[0].session.id;
+      });
+    } else if (uniqueProjects.length === 0) {
+      setSelectedSessionId(null);
     }
-    const connectedModel = next.connectors.find((c) => c.connected && c.model)?.model;
+    const connectedModel =
+      next.connectors.find((c) => c.connected && c.model)?.model ||
+      next.connectors.flatMap((c) => c.available_models ?? [])[0];
     if (connectedModel) {
       setSelectedModel((prev) => prev || connectedModel);
     }
@@ -247,9 +392,46 @@ export function App() {
     });
 
     let unlisten: (() => void) | null = null;
+    let unlistenPatch: (() => void) | null = null;
     void listenHarnessEvents(applySnapshot).then((fn) => {
       unlisten = fn;
     });
+    void listenHarnessPatches((patch) => {
+      if (patch.kind !== "append_delta") return;
+      setSnapshot((prev) => {
+        const idx = prev.threads.findIndex((t) => t.summary.thread_id === patch.thread_id);
+        if (idx === -1) return prev;
+        const target = prev.threads[idx];
+        const items = [...target.items];
+        const existingIdx = items.findIndex(
+          (it) => it.kind === "assistant_text" && it.item_id === patch.item_id,
+        );
+        if (existingIdx !== -1) {
+          const cur = items[existingIdx];
+          if (cur.kind === "assistant_text") {
+            items[existingIdx] = { ...cur, text: cur.text + patch.delta };
+          }
+        } else {
+          items.push({
+            kind: "assistant_text",
+            item_id: patch.item_id,
+            turn_id: patch.turn_id,
+            text: patch.delta,
+            timestamp: new Date().toISOString(),
+          });
+        }
+        const nextThreads = [...prev.threads];
+        nextThreads[idx] = { ...target, items };
+        return { ...prev, threads: nextThreads };
+      });
+    }).then((fn) => {
+      unlistenPatch = fn;
+    });
+    const onVisChange = () => {
+      document.documentElement.dataset.docHidden = document.hidden ? "true" : "false";
+    };
+    onVisChange();
+    document.addEventListener("visibilitychange", onVisChange);
     if (isTauriRuntime()) {
       void browserListTabs()
         .then(({ tabs: restoredTabs, active_tab_id: restoredActiveId }) => {
@@ -268,6 +450,8 @@ export function App() {
     return () => {
       if (fadeTimer !== null) window.clearTimeout(fadeTimer);
       if (unlisten) unlisten();
+      if (unlistenPatch) unlistenPatch();
+      document.removeEventListener("visibilitychange", onVisChange);
     };
   }, [applySnapshot, refreshSnapshot]);
 
@@ -323,10 +507,78 @@ export function App() {
   }, [activeThread?.active_turn_id, pendingModel]);
 
   const availableModels = useMemo(() => {
-    return snapshot.connectors
-      .map((c) => c.model)
-      .filter((m): m is string => Boolean(m));
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const connector of snapshot.connectors) {
+      if (!connector.connected) continue;
+      const isOpencode =
+        connector.provider.kind === "custom" &&
+        connector.provider.name.trim().toLowerCase() === "opencode";
+      const liveModels = (connector.available_models ?? [])
+        .map((m) => m?.trim())
+        .filter((m): m is string => Boolean(m && !/^m-[0-9a-f]{6,}$/i.test(m)))
+        .map((m) =>
+          isOpencode && !m.toLowerCase().startsWith("opencode/") && !m.toLowerCase().startsWith("opencode-go/")
+            ? `opencode/${m}`
+            : m,
+        );
+      for (const trimmed of liveModels) {
+        if (!seen.has(trimmed)) {
+          seen.add(trimmed);
+          out.push(trimmed);
+        }
+      }
+      if (liveModels.length === 0) {
+        const current = connector.model?.trim();
+        if (current && !/^m-[0-9a-f]{6,}$/i.test(current) && !seen.has(current)) {
+          seen.add(current);
+          out.push(current);
+        }
+      }
+    }
+    return out;
   }, [snapshot.connectors]);
+
+  const connectorsLoading = useMemo(() => {
+    if (!snapshot.harness_connected) return true;
+    if (snapshot.connectors.length === 0) return true;
+    return snapshot.connectors.some((c) =>
+      (c.error ?? "").toLowerCase().includes("waiting for agent-harness"),
+    );
+  }, [snapshot.connectors, snapshot.harness_connected]);
+
+  const [cachedModels, setCachedModels] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("darkhorse.cachedModels");
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((m): m is string => typeof m === "string" && m.trim().length > 0) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    if (!connectorsLoading) {
+      setCachedModels(availableModels);
+      try {
+        localStorage.setItem("darkhorse.cachedModels", JSON.stringify(availableModels));
+      } catch {
+        void 0;
+      }
+    }
+  }, [availableModels, connectorsLoading]);
+
+  const effectiveAvailableModels =
+    availableModels.length > 0 ? availableModels : connectorsLoading ? cachedModels : [];
+
+  useEffect(() => {
+    if (
+      effectiveAvailableModels.length > 0 &&
+      (!selectedModel || !effectiveAvailableModels.includes(selectedModel))
+    ) {
+      setSelectedModel(effectiveAvailableModels[0]);
+    }
+  }, [effectiveAvailableModels, selectedModel]);
 
   const activeModalApproval = useMemo(() => {
     return (
@@ -340,9 +592,9 @@ export function App() {
     snapshot.pending_approvals.length;
 
   const activeWorkspacePath =
-    activeThread?.summary.workspace_dir ||
-    activeProject?.project.workspace_root ||
-    snapshot.workspace ||
+    activeThread?.summary.workspace_dir?.trim() ||
+    activeProject?.project.workspace_root?.trim() ||
+    snapshot.workspace?.trim() ||
     null;
 
   const runRpcAction = useCallback(
@@ -364,6 +616,20 @@ export function App() {
     [refreshSnapshot, showToast],
   );
 
+  const runRpcActionOrThrow = useCallback(
+    async (
+      method: string,
+      params: Record<string, unknown> | null,
+      successMsg?: string,
+    ) => {
+      const res = await sendRpc(method, params);
+      if (successMsg) showToast(successMsg);
+      await refreshSnapshot();
+      return res;
+    },
+    [refreshSnapshot, showToast],
+  );
+
   const handleModelChange = useCallback(
     (nextModel: string) => {
       if (activeThread?.active_turn_id) {
@@ -380,36 +646,37 @@ export function App() {
     async (projectId: string, customTitle?: string) => {
       const pv = uniqueProjects.find((p) => p.project.id === projectId);
       if (!pv) {
-        showToast("Project not found", true);
-        return;
+        throw new Error("Project not found");
       }
       const displayName = folderBasename(pv.project.workspace_root || pv.project.name);
       setSelectedProjectId(projectId);
       let sessionId: string | undefined = pv.sessions[0]?.session.id;
       if (!sessionId) {
-        const sessRes = await runRpcAction("session/create", {
+        const sessRes = await runRpcActionOrThrow("session/create", {
           project_id: projectId,
           title: `${displayName} Session`,
         });
         sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session?.id;
+        if (!sessionId) throw new Error("Session creation failed");
       }
       if (sessionId) {
         setSelectedSessionId(sessionId);
       }
       const title = customTitle?.trim() || "Untitled";
-      const thRes = await runRpcAction("thread/create", {
+      const thRes = await runRpcActionOrThrow("thread/create", {
         title,
         workspace_dir: pv.project.workspace_root,
         model: selectedModel,
+        session_id: sessionId,
       });
       const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)?.thread
         ?.thread_id;
-      if (threadId) {
-        setSelectedThreadId(threadId);
-        navigateView("chat");
-      }
+      if (!threadId) throw new Error("Thread creation failed");
+      void sendRpc("hierarchy/snapshot", {}).catch(() => {});
+      setSelectedThreadId(threadId);
+      navigateView("chat");
     },
-    [navigateView, runRpcAction, selectedModel, showToast, uniqueProjects],
+    [navigateView, runRpcActionOrThrow, selectedModel, uniqueProjects],
   );
 
   const createProjectFromPath = useCallback(
@@ -425,23 +692,30 @@ export function App() {
         );
         const projectId = (projRes?.result as { project?: { id?: string } } | undefined)?.project
           ?.id;
+        let createdSessionId: string | undefined;
         if (projectId) {
           setSelectedProjectId(projectId);
           const sessRes = await runRpcAction("session/create", {
             project_id: projectId,
             title: `${name} Session`,
           });
-          const sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
+          createdSessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
             ?.id;
-          if (sessionId) {
-            setSelectedSessionId(sessionId);
+          if (createdSessionId) {
+            setSelectedSessionId(createdSessionId);
           }
         }
         const thRes = await runRpcAction(
           "thread/create",
-          { title: `${name} Chat`, workspace_dir: trimmed, model: selectedModel },
+          {
+            title: `${name} Chat`,
+            workspace_dir: trimmed,
+            model: selectedModel,
+            ...(createdSessionId ? { session_id: createdSessionId } : {}),
+          },
           `Started "${name} Chat"`,
         );
+        void sendRpc("hierarchy/snapshot", {}).catch(() => {});
         const createdThreadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)
           ?.thread?.thread_id;
         if (createdThreadId) {
@@ -467,35 +741,40 @@ export function App() {
     async (projectId: string, customTitle?: string) => {
       const pv = (snapshot.hierarchy?.projects ?? []).find((p) => p.project.id === projectId);
       if (!pv) {
-        showToast("Selected project was not found", true);
-        return;
+        throw new Error("Selected project was not found");
       }
       setSelectedProjectId(projectId);
       let sessionId: string | undefined = pv.sessions[0]?.session.id;
       if (!sessionId) {
-        const sessRes = await runRpcAction("session/create", {
+        const sessRes = await runRpcActionOrThrow("session/create", {
           project_id: projectId,
           title: `${pv.project.name} Session`,
         });
         sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session?.id;
+        if (!sessionId) throw new Error("Session creation failed");
       }
       if (sessionId) {
         setSelectedSessionId(sessionId);
       }
       const title = customTitle?.trim() || `${pv.project.name} Chat`;
-      const thRes = await runRpcAction(
+      const thRes = await runRpcActionOrThrow(
         "thread/create",
-        { title, workspace_dir: pv.project.workspace_root },
+        {
+          title,
+          workspace_dir: pv.project.workspace_root,
+          model: selectedModel,
+          session_id: sessionId,
+        },
         `Started "${title}" in ${pv.project.name}`,
       );
+      void sendRpc("hierarchy/snapshot", {}).catch(() => {});
       const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)?.thread
         ?.thread_id;
-      if (threadId) {
-        setSelectedThreadId(threadId);
-        navigateView("chat");
-      }
+      if (!threadId) throw new Error("Thread creation failed");
+      setSelectedThreadId(threadId);
+      navigateView("chat");
     },
-    [navigateView, runRpcAction, showToast, snapshot.hierarchy],
+    [navigateView, runRpcActionOrThrow, snapshot.hierarchy],
   );
 
   const handleConfirmNewConversation = useCallback(
@@ -507,59 +786,222 @@ export function App() {
       if (selection.mode === "folder") {
         const trimmed = selection.folderPath.trim();
         const name = folderBasename(trimmed);
-        const projRes = await runRpcAction(
+        const projRes = await runRpcActionOrThrow(
           "project/create",
           { name, workspace_root: trimmed },
           `Opened project "${name}"`,
         );
         const projectId = (projRes?.result as { project?: { id?: string } } | undefined)?.project
           ?.id;
-        if (projectId) {
-          setSelectedProjectId(projectId);
-          const sessRes = await runRpcAction("session/create", {
-            project_id: projectId,
-            title: `${name} Session`,
-          });
-          const sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
-            ?.id;
-          if (sessionId) {
-            setSelectedSessionId(sessionId);
-          }
-        }
-        const thRes = await runRpcAction(
+        if (!projectId) throw new Error("Project creation failed");
+        setSelectedProjectId(projectId);
+        const sessRes = await runRpcActionOrThrow("session/create", {
+          project_id: projectId,
+          title: `${name} Session`,
+        });
+        const sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
+          ?.id;
+        if (!sessionId) throw new Error("Session creation failed");
+        setSelectedSessionId(sessionId);
+        const thRes = await runRpcActionOrThrow(
           "thread/create",
-          { title: selection.title, workspace_dir: trimmed },
+          {
+            title: selection.title,
+            workspace_dir: trimmed,
+            model: selectedModel,
+            session_id: sessionId,
+          },
           `Started "${selection.title}"`,
         );
+        void sendRpc("hierarchy/snapshot", {}).catch(() => {});
         const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)?.thread
           ?.thread_id;
-        if (threadId) {
-          setSelectedThreadId(threadId);
-          navigateView("chat");
-        }
+        if (!threadId) throw new Error("Thread creation failed");
+        setSelectedThreadId(threadId);
+        navigateView("chat");
         return;
       }
 
-      const res = await runRpcAction(
+      const res = await runRpcActionOrThrow(
         "thread/create",
         { title: selection.title, workspace_dir: snapshot.workspace ?? undefined },
         `Started "${selection.title}"`,
       );
       const createdId = (res?.result as { thread?: { thread_id?: string } } | undefined)?.thread
         ?.thread_id;
-      if (createdId) {
-        setSelectedThreadId(createdId);
-        navigateView("chat");
-      }
+      if (!createdId) throw new Error("Thread creation failed");
+      setSelectedThreadId(createdId);
+      navigateView("chat");
     },
-    [handleNewConversationInProject, navigateView, runRpcAction, snapshot.workspace],
+    [handleNewConversationInProject, navigateView, runRpcActionOrThrow, snapshot.workspace],
   );
 
-  const handleSendPrompt = useCallback(
-    async (threadId: string, prompt: string) => {
-      await runRpcAction("turn/start", { thread_id: threadId, input: prompt });
+  const handleRefreshHooks = useCallback(async () => {
+    try {
+      const list = await hooksList();
+      setHooks(list);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    void hooksList()
+      .then((list) => setHooks(list))
+      .catch(() => {});
+  }, []);
+
+  const handleSaveHook = useCallback(
+    async (hook: HookConfig) => {
+      try {
+        const next = await hooksSave(hook);
+        setHooks(next);
+        showToast(`Saved hook "${hook.name}"`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleImportHooks = useCallback(
+    async (incoming: HookConfig[]) => {
+      try {
+        const next = await hooksImport(incoming);
+        setHooks(next);
+        showToast(
+          `Imported ${incoming.length} hook${incoming.length === 1 ? "" : "s"}`,
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleToggleHook = useCallback(
+    async (id: string, enabled: boolean) => {
+      try {
+        const next = await hooksToggle(id, enabled);
+        setHooks(next);
+        const target = next.find((h) => h.id === id);
+        showToast(`${enabled ? "Enabled" : "Disabled"} hook "${target?.name ?? id}"`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleDeleteHook = useCallback(
+    async (id: string) => {
+      try {
+        const next = await hooksDelete(id);
+        setHooks(next);
+        showToast("Deleted hook");
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleOpenSettingsCategory = useCallback(
+    (cat: SettingsCategory) => {
+      setSettingsCategory(cat);
+      setSettingsCategorySeq((n) => n + 1);
+      navigateView("settings");
+    },
+    [navigateView],
+  );
+
+  const handleRefreshSettingsCategory = useCallback(
+    async (cat: SettingsCategory) => {
+      if (cat === "hooks") {
+        await handleRefreshHooks();
+        showToast("Hooks refreshed");
+        return;
+      }
+      if (cat === "connectors") {
+        await Promise.all([
+          runRpcAction("connector/status", {}),
+          runRpcAction("mcp/list", { include_disabled: true }),
+        ]);
+        showToast("Connectors & MCP refreshed");
+        return;
+      }
+      if (cat === "plugins") {
+        await runRpcAction("plugin/registry_sync", {});
+        await refreshSnapshot();
+        showToast("Plugins refreshed");
+        return;
+      }
+      await refreshSnapshot();
+      showToast("Settings refreshed");
+    },
+    [handleRefreshHooks, refreshSnapshot, runRpcAction, showToast],
+  );
+
+  const handleAccessModeChange = useCallback(
+    async (mode: AccessMode) => {
+      setAccessMode(mode);
+      try {
+        localStorage.setItem("darkhorse.accessMode", mode);
+      } catch {
+        return;
+      }
+      const label =
+        mode === "full_access"
+          ? "Full access"
+          : mode === "read_only"
+            ? "Read-only"
+            : "Ask before edits";
+      await runRpcAction("policy/set_access_mode", { mode }, `Access control: ${label}`);
     },
     [runRpcAction],
+  );
+
+  useEffect(() => {
+    if (!snapshot.harness_connected) return;
+    if (snapshot.access_mode && snapshot.access_mode !== accessMode) {
+      void sendRpc("policy/set_access_mode", { mode: accessMode }).catch(() => {});
+    }
+  }, [accessMode, snapshot.access_mode, snapshot.harness_connected]);
+
+  const handleOpenFileDiff = useCallback((filePath: string) => {
+    setSelectedDiffFile(filePath);
+    setSelectedDiffFileSeq((n) => n + 1);
+    setBtwOpen(false);
+    setInspectorTab("diffs");
+    setInspectorOpen(true);
+  }, []);
+
+  const handleSendPrompt = useCallback(
+    async (threadId: string, prompt: string, model?: string) => {
+      const slashResolved = resolveLocalSlashPrompt(prompt);
+      if (slashResolved?.error) {
+        showToast(slashResolved.error, true);
+        return;
+      }
+      const resolvedModel =
+        model?.trim() || selectedModel.trim() || availableModels[0]?.trim() || undefined;
+      const customCompact =
+        compactAtTokensByThread[threadId] ?? compactAtTokensByThread.__default__ ?? null;
+      await runRpcAction(
+        "turn/start",
+        {
+          thread_id: threadId,
+          input: slashResolved ? slashResolved.prompt : prompt,
+          access_mode: slashResolved?.accessModeOverride ?? accessMode,
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(customCompact != null
+            ? { compact_at_tokens: clampCompactTokens(resolvedModel, customCompact) }
+            : {}),
+        },
+        slashResolved?.toastMessage,
+      );
+    },
+    [accessMode, availableModels, compactAtTokensByThread, runRpcAction, selectedModel, showToast],
   );
 
   const handleModalSubmit = useCallback(
@@ -571,75 +1013,77 @@ export function App() {
       if (selection.mode === "folder") {
         const trimmed = selection.folderPath.trim();
         const name = folderBasename(trimmed);
-        const projRes = await runRpcAction(
+        const projRes = await runRpcActionOrThrow(
           "project/create",
           { name, workspace_root: trimmed },
           `Opened project ${name}`,
         );
         const projectId = (projRes?.result as { project?: { id?: string } } | undefined)?.project
           ?.id;
-        if (projectId) {
-          setSelectedProjectId(projectId);
-          const sessRes = await runRpcAction("session/create", {
-            project_id: projectId,
-            title: `${name} Session`,
-          });
-          const sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
-            ?.id;
-          if (sessionId) {
-            setSelectedSessionId(sessionId);
-          }
-        }
-        const thRes = await runRpcAction("thread/create", {
+        if (!projectId) throw new Error("Project creation failed");
+        setSelectedProjectId(projectId);
+        const sessRes = await runRpcActionOrThrow("session/create", {
+          project_id: projectId,
+          title: `${name} Session`,
+        });
+        const sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
+          ?.id;
+        if (!sessionId) throw new Error("Session creation failed");
+        setSelectedSessionId(sessionId);
+        const thRes = await runRpcActionOrThrow("thread/create", {
           title: selection.title,
           workspace_dir: trimmed,
           model: selectedModel,
+          session_id: sessionId,
         });
+        void sendRpc("hierarchy/snapshot", {}).catch(() => {});
         const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)?.thread
           ?.thread_id;
-        if (threadId) {
-          setSelectedThreadId(threadId);
-          navigateView("chat");
-        }
+        if (!threadId) throw new Error("Thread creation failed");
+        setSelectedThreadId(threadId);
+        navigateView("chat");
         return;
       }
 
-      const res = await runRpcAction("thread/create", {
+      const res = await runRpcActionOrThrow("thread/create", {
         title: selection.title,
         workspace_dir: snapshot.workspace ?? undefined,
         model: selectedModel,
       });
       const createdId = (res?.result as { thread?: { thread_id?: string } } | undefined)?.thread
         ?.thread_id;
-      if (createdId) {
-        setSelectedThreadId(createdId);
-        navigateView("chat");
-      }
+      if (!createdId) throw new Error("Thread creation failed");
+      setSelectedThreadId(createdId);
+      navigateView("chat");
     },
-    [handleNewThreadInProject, navigateView, runRpcAction, selectedModel, snapshot.workspace],
+    [handleNewThreadInProject, navigateView, runRpcActionOrThrow, selectedModel, snapshot.workspace],
   );
 
   const handleSendMessage = useCallback(
     async (prompt: string, mode: ComposerMode) => {
-      const effectiveModel = pendingModel ?? selectedModel;
-      if (mode === "plan" || mode === "auto") {
-        if (!activeSession) {
-          showToast("Open or select a project workspace first", true);
-          return;
-        }
-        await runRpcAction(
-          "control/plan",
-          { session_id: activeSession.session.id, prompt },
-          mode === "plan" ? "Plan created" : undefined,
-        );
-        if (mode === "auto") {
-          await runRpcAction(
-            "control/run",
-            { session_id: activeSession.session.id },
-            "Execution started",
-          );
-        }
+      const slashResolved = resolveLocalSlashPrompt(prompt);
+      if (slashResolved?.error) {
+        showToast(slashResolved.error, true);
         return;
+      }
+      const effectiveModel =
+        (pendingModel || selectedModel || activeThread?.active_model || availableModels[0] || "").trim();
+      if (mode === "plan" || mode === "auto") {
+        if (activeSession) {
+          await runRpcAction(
+            "control/plan",
+            { session_id: activeSession.session.id, prompt },
+            mode === "plan" ? "Task DAG planned" : undefined,
+          );
+          if (mode === "auto") {
+            await runRpcAction(
+              "control/run",
+              { session_id: activeSession.session.id },
+              "Execution started",
+            );
+          }
+          void sendRpc("hierarchy/snapshot", {}).catch(() => {});
+        }
       }
 
       let threadId: string | undefined = activeThread?.summary.thread_id;
@@ -649,23 +1093,44 @@ export function App() {
           title: autoTitle,
           workspace_dir: activeWorkspacePath ?? undefined,
           model: effectiveModel,
+          ...(activeSession?.session.id ? { session_id: activeSession.session.id } : {}),
         });
+        void sendRpc("hierarchy/snapshot", {}).catch(() => {});
         threadId = (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread
           ?.thread_id;
         if (!threadId) return;
         setSelectedThreadId(threadId);
       }
 
-      await runRpcAction("turn/start", {
-        thread_id: threadId,
-        input: prompt,
-        model: effectiveModel,
-      });
+      const customCompact =
+        compactAtTokensByThread[threadId] ?? compactAtTokensByThread.__default__ ?? null;
+      const finalInput = slashResolved
+        ? slashResolved.prompt
+        : mode === "plan"
+          ? `[PLAN MODE — READ-ONLY]\nAnalyze the request below and produce a clear, numbered step-by-step implementation plan listing exact files to inspect or change, key risks, and verification steps. Do not modify files or run destructive commands yet.\n\nRequest:\n${prompt}`
+          : prompt;
+      await runRpcAction(
+        "turn/start",
+        {
+          thread_id: threadId,
+          input: finalInput,
+          model: effectiveModel,
+          access_mode: slashResolved?.accessModeOverride ?? (mode === "plan" ? "read_only" : accessMode),
+          ...(customCompact != null
+            ? { compact_at_tokens: clampCompactTokens(effectiveModel, customCompact) }
+            : {}),
+        },
+        slashResolved?.toastMessage,
+      );
     },
     [
+      accessMode,
       activeSession,
+      activeThread?.active_model,
       activeThread?.summary.thread_id,
       activeWorkspacePath,
+      availableModels,
+      compactAtTokensByThread,
       pendingModel,
       runRpcAction,
       selectedModel,
@@ -673,11 +1138,492 @@ export function App() {
     ],
   );
 
+  const handleImportExternalChat = useCallback(
+    async (params: {
+      title: string;
+      workspaceDir: string | null;
+      source: string;
+      messages: ExternalChatMessage[];
+    }) => {
+      const norm = (p?: string | null) =>
+        (p ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+      let targetProjectId: string | null = null;
+      let targetSessionId: string | null = null;
+      const cleanDir = params.workspaceDir?.trim() || null;
+
+      if (cleanDir) {
+        const wanted = norm(cleanDir);
+        const existing = uniqueProjects.find((pv) => norm(pv.project.workspace_root) === wanted);
+        if (existing) {
+          targetProjectId = existing.project.id;
+          targetSessionId = existing.sessions[0]?.session.id ?? null;
+        } else {
+          const projName = folderBasename(cleanDir) || "Imported Project";
+          const projRes = await runRpcActionOrThrow("project/create", {
+            name: projName,
+            workspace_root: cleanDir,
+          });
+          targetProjectId =
+            (projRes?.result as { project?: { id?: string } } | undefined)?.project?.id ?? null;
+        }
+        if (targetProjectId && !targetSessionId) {
+          const sessRes = await runRpcActionOrThrow("session/create", {
+            project_id: targetProjectId,
+            title: "Imported",
+          });
+          targetSessionId =
+            (sessRes?.result as { session?: { id?: string } } | undefined)?.session?.id ?? null;
+        }
+      }
+
+      const effectiveModel = (selectedModel || availableModels[0] || "").trim() || undefined;
+      const created = await runRpcActionOrThrow("thread/create", {
+        title: params.title || `Imported (${params.source})`,
+        workspace_dir: cleanDir ?? snapshot.workspace ?? undefined,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        ...(targetSessionId ? { session_id: targetSessionId } : {}),
+      });
+      const threadId = (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread
+        ?.thread_id;
+      if (!threadId) throw new Error("Failed to create thread for imported chat");
+
+      await runRpcActionOrThrow("thread/import_messages", {
+        thread_id: threadId,
+        messages: params.messages,
+      });
+      void sendRpc("hierarchy/snapshot", {}).catch(() => {});
+      if (targetProjectId) setSelectedProjectId(targetProjectId);
+      if (targetSessionId) setSelectedSessionId(targetSessionId);
+      setSelectedThreadId(threadId);
+      showToast(`Imported "${params.title}" (${params.messages.length} messages)`);
+    },
+    [availableModels, runRpcActionOrThrow, selectedModel, showToast, snapshot.workspace, uniqueProjects],
+  );
+
   const handleCancelTurn = useCallback(
     async (threadId: string, turnId: string) => {
       await runRpcAction("turn/cancel", { thread_id: threadId, turn_id: turnId }, "Turn stopped");
     },
     [runRpcAction],
+  );
+
+  const handleStartGoal = useCallback(
+    async (goal: string) => {
+      const trimmed = goal.trim();
+      if (!trimmed) return;
+      const effectiveModel = (
+        pendingModel ||
+        selectedModel ||
+        activeThread?.active_model ||
+        availableModels[0] ||
+        ""
+      ).trim();
+
+      let threadId: string | undefined = activeThread?.summary.thread_id;
+      if (!threadId) {
+        const autoTitle = `Goal: ${trimmed.split("\n")[0].slice(0, 38)}`;
+        const created = await runRpcAction("thread/create", {
+          title: autoTitle,
+          workspace_dir: activeWorkspacePath ?? undefined,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(activeSession?.session.id ? { session_id: activeSession.session.id } : {}),
+        });
+        void sendRpc("hierarchy/snapshot", {}).catch(() => {});
+        threadId = (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread
+          ?.thread_id;
+        if (!threadId) return;
+        setSelectedThreadId(threadId);
+      }
+
+      const customCompact =
+        compactAtTokensByThread[threadId] ?? compactAtTokensByThread.__default__ ?? null;
+      await runRpcAction(
+        "goal/start",
+        {
+          thread_id: threadId,
+          goal: trimmed,
+          access_mode: accessMode,
+          ...(activeWorkspacePath ? { workspace_dir: activeWorkspacePath } : {}),
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(customCompact != null
+            ? { compact_at_tokens: clampCompactTokens(effectiveModel, customCompact) }
+            : {}),
+        },
+        "Autonomous goal loop started",
+      );
+    },
+    [
+      accessMode,
+      activeSession?.session.id,
+      activeThread?.active_model,
+      activeThread?.summary.thread_id,
+      activeWorkspacePath,
+      availableModels,
+      compactAtTokensByThread,
+      pendingModel,
+      runRpcAction,
+      selectedModel,
+    ],
+  );
+
+  const handleStopGoal = useCallback(
+    async (threadId: string) => {
+      const targetThread = snapshot.threads.find((t) => t.summary.thread_id === threadId);
+      const activeTurnId = targetThread?.active_turn_id ?? null;
+      await runRpcAction("goal/stop", { thread_id: threadId }, "Goal loop stopped");
+      if (activeTurnId) {
+        await runRpcAction("turn/cancel", { thread_id: threadId, turn_id: activeTurnId });
+      }
+    },
+    [runRpcAction, snapshot.threads],
+  );
+
+  const handleEnhancePrompt = useCallback(
+    async (draft: string, model?: string): Promise<string | null> => {
+      const effectiveModel = (
+        model ||
+        pendingModel ||
+        selectedModel ||
+        activeThread?.active_model ||
+        availableModels[0] ||
+        ""
+      ).trim();
+      const res = await runRpcAction(
+        "prompt/enhance",
+        {
+          prompt: draft,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+        },
+        "Prompt enhanced",
+      );
+      const enhanced = (res?.result as { enhanced_prompt?: string } | undefined)?.enhanced_prompt;
+      return enhanced?.trim() || null;
+    },
+    [activeThread?.active_model, availableModels, pendingModel, runRpcAction, selectedModel],
+  );
+
+  const mainBtwKey = activeThread?.summary.thread_id ?? "__default__";
+  const activeBtwThreadId = btwThreadByMain[mainBtwKey] ?? null;
+  const activeBtwThread = useMemo(
+    () =>
+      activeBtwThreadId
+        ? (snapshot.threads.find((t) => t.summary.thread_id === activeBtwThreadId) ?? null)
+        : null,
+    [activeBtwThreadId, snapshot.threads],
+  );
+
+  const handleSendBtwPrompt = useCallback(
+    async (prompt: string) => {
+      const effectiveModel = (
+        pendingModel ||
+        selectedModel ||
+        activeThread?.active_model ||
+        availableModels[0] ||
+        ""
+      ).trim();
+      let btwTid = btwThreadByMain[mainBtwKey];
+      if (!btwTid || !snapshot.threads.some((t) => t.summary.thread_id === btwTid)) {
+        const mainTitle = activeThread?.summary.title || "Main Chat";
+        const created = await runRpcAction("thread/create", {
+          title: `[btw] ${mainTitle}`,
+          workspace_dir: activeWorkspacePath ?? undefined,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(activeSession?.session.id ? { session_id: activeSession.session.id } : {}),
+        });
+        btwTid =
+          (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread?.thread_id ??
+          "";
+        if (!btwTid) return;
+        setBtwThreadByMain((prev) => ({ ...prev, [mainBtwKey]: btwTid }));
+      }
+      const contextPrefix = buildMainChatContextSnapshot(activeThread);
+      const wrappedInput = `${contextPrefix}\n\n${prompt}`;
+      await runRpcAction("turn/start", {
+        thread_id: btwTid,
+        input: wrappedInput,
+        access_mode: "read_only",
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+      });
+    },
+    [
+      activeSession?.session.id,
+      activeThread,
+      activeWorkspacePath,
+      availableModels,
+      btwThreadByMain,
+      mainBtwKey,
+      pendingModel,
+      runRpcAction,
+      selectedModel,
+      snapshot.threads,
+    ],
+  );
+
+  const handleOpenBtw = useCallback(
+    async (initialPrompt?: string) => {
+      setInspectorOpen(false);
+      setSparkyDrawerOpen(false);
+      setBtwOpen(true);
+      if (initialPrompt && initialPrompt.trim()) {
+        await handleSendBtwPrompt(initialPrompt.trim());
+      }
+    },
+    [handleSendBtwPrompt],
+  );
+
+  const handleSendBtwToMain = useCallback(
+    async (message: string) => {
+      if (!activeThread) {
+        showToast("No active main thread to send to", true);
+        return;
+      }
+      await handleSendPrompt(activeThread.summary.thread_id, message);
+      showToast("Sent note to main chat");
+    },
+    [activeThread, handleSendPrompt, showToast],
+  );
+
+  const sparkySelectableModels = useMemo(() => {
+    const freebuffOnly = new Set<string>();
+    const nonFreebuff = new Set<string>();
+    for (const connector of snapshot.connectors) {
+      if (!connector.connected) continue;
+      const isFreebuff =
+        connector.provider.kind === "custom" &&
+        connector.provider.name.toLowerCase().includes("freebuff");
+      const models = [connector.model, ...(connector.available_models ?? [])]
+        .map((m) => m?.trim())
+        .filter((m): m is string => Boolean(m));
+      for (const m of models) {
+        if (isFreebuff) {
+          freebuffOnly.add(m.toLowerCase());
+        } else {
+          nonFreebuff.add(m.toLowerCase());
+        }
+      }
+    }
+    return effectiveAvailableModels.filter((m) => {
+      const lower = m.trim().toLowerCase();
+      if (!lower || /freebuff|fbc\//i.test(lower)) return false;
+      if (freebuffOnly.has(lower) && !nonFreebuff.has(lower)) return false;
+      return true;
+    });
+  }, [effectiveAvailableModels, snapshot.connectors]);
+
+  const archivedThreadIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const [tid, meta] of Object.entries(entityMetaStore.threads)) {
+      if (meta?.archived) set.add(tid);
+    }
+    const archivedWorkspaces = new Set<string>();
+    for (const projView of snapshot.hierarchy.projects) {
+      const pid = projView.project.id;
+      if (entityMetaStore.projects[pid]?.archived) {
+        if (projView.project.workspace_root) {
+          archivedWorkspaces.add(projView.project.workspace_root.trim().toLowerCase());
+        }
+        for (const sess of projView.sessions) {
+          for (const th of sess.threads) {
+            set.add(th.id);
+          }
+        }
+      }
+    }
+    if (archivedWorkspaces.size > 0) {
+      for (const th of snapshot.threads) {
+        const ws = th.summary.workspace_dir?.trim().toLowerCase();
+        if (ws && archivedWorkspaces.has(ws)) {
+          set.add(th.summary.thread_id);
+        }
+      }
+    }
+    return set;
+  }, [entityMetaStore, snapshot.hierarchy.projects, snapshot.threads]);
+
+  const sparkyRecentlyFinishedSet = useMemo(
+    () => new Set(sparkyRecentlyFinishedIds),
+    [sparkyRecentlyFinishedIds],
+  );
+  const sparkyRadar = useMemo(
+    () => computeSparkyRadar(snapshot, sparkyRecentlyFinishedSet, archivedThreadIds),
+    [archivedThreadIds, snapshot, sparkyRecentlyFinishedSet],
+  );
+  const sparkyThread = useMemo(() => {
+    if (sparkyThreadId) {
+      const found = snapshot.threads.find((t) => t.summary.thread_id === sparkyThreadId);
+      if (found) return found;
+    }
+    return (
+      snapshot.threads.find((t) =>
+        (t.summary.title ?? "").trimStart().toLowerCase().startsWith(SPARKY_THREAD_PREFIX),
+      ) ?? null
+    );
+  }, [sparkyThreadId, snapshot.threads]);
+
+  useEffect(() => {
+    const currentRunning = new Set<string>();
+    for (const th of snapshot.threads) {
+      if (isInternalHelperThread(th.summary.title)) continue;
+      if (archivedThreadIds.has(th.summary.thread_id)) continue;
+      if (th.active_turn_id) currentRunning.add(th.summary.thread_id);
+    }
+
+    const newlyFinished: string[] = [];
+    for (const prevId of prevRunningThreadsRef.current) {
+      if (!currentRunning.has(prevId) && !archivedThreadIds.has(prevId)) {
+        newlyFinished.push(prevId);
+      }
+    }
+    prevRunningThreadsRef.current = currentRunning;
+
+    if (newlyFinished.length > 0) {
+      const finishedBg = newlyFinished.filter((id) => id !== selectedThreadId);
+      if (finishedBg.length > 0) {
+        setSparkyRecentlyFinishedIds((prev) => Array.from(new Set([...prev, ...finishedBg])));
+        const firstId = finishedBg[0];
+        const finishedThread = snapshot.threads.find((t) => t.summary.thread_id === firstId);
+        const label = finishedThread ? deriveThreadTitle(finishedThread) : "A chat";
+        setSparkySpeechBubble({
+          id: `done-${firstId}-${Date.now()}`,
+          text: `"${label}" finished — click to view.`,
+          threadId: firstId,
+        });
+      }
+    }
+
+    const currentApprovalIds = new Set(snapshot.pending_approvals.map((a) => a.request.id));
+    for (const ap of snapshot.pending_approvals) {
+      if (archivedThreadIds.has(ap.thread_id)) continue;
+      if (!prevApprovalIdsRef.current.has(ap.request.id)) {
+        const th = snapshot.threads.find((t) => t.summary.thread_id === ap.thread_id);
+        const label = th ? deriveThreadTitle(th) : "A chat";
+        setSparkySpeechBubble({
+          id: `ap-${ap.request.id}`,
+          text: `"${label}" needs approval: ${ap.request.summary}`,
+          threadId: ap.thread_id,
+        });
+        break;
+      }
+    }
+    prevApprovalIdsRef.current = currentApprovalIds;
+  }, [archivedThreadIds, selectedThreadId, snapshot.pending_approvals, snapshot.threads]);
+
+  useEffect(() => {
+    if (!sparkySpeechBubble) return;
+    const timer = window.setTimeout(() => setSparkySpeechBubble(null), 9000);
+    return () => window.clearTimeout(timer);
+  }, [sparkySpeechBubble]);
+
+  const handleToggleSparkyFloating = useCallback(() => {
+    setSparkyFloatingVisible((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("darkhorse.sparky.visible.v1", String(next));
+      } catch {
+        void 0;
+      }
+      return next;
+    });
+  }, []);
+
+  const handleResetSparkyPosition = useCallback(() => {
+    setSparkyFloatingVisible(true);
+    try {
+      window.localStorage.setItem("darkhorse.sparky.visible.v1", "true");
+    } catch {
+      void 0;
+    }
+    setSparkyResetSignal((prev) => prev + 1);
+  }, []);
+
+  const handleOpenSparkyDrawer = useCallback(() => {
+    setInspectorOpen(false);
+    setBtwOpen(false);
+    setSparkyDrawerOpen((prev) => !prev);
+    setSparkyRecentlyFinishedIds([]);
+    setSparkySpeechBubble(null);
+  }, []);
+
+  const handleOpenSparkyControlCenter = useCallback(() => {
+    setInspectorOpen(false);
+    setBtwOpen(false);
+    setSparkyDrawerOpen(false);
+    setSparkyRecentlyFinishedIds([]);
+    setSparkySpeechBubble(null);
+    navigateView("sparky");
+  }, [navigateView]);
+
+  const handleJumpFromSparky = useCallback(
+    (threadId: string) => {
+      setSelectedThreadId(threadId);
+      navigateView("chat");
+      setSparkyRecentlyFinishedIds((prev) => prev.filter((id) => id !== threadId));
+    },
+    [navigateView],
+  );
+
+  const resolvedSparkyModel = useMemo(() => {
+    if (sparkyModelPref && sparkySelectableModels.includes(sparkyModelPref)) {
+      return sparkyModelPref;
+    }
+    const fastDefault = sparkySelectableModels.find((m) =>
+      /haiku|flash|mini|sonnet|deepseek-chat/i.test(m),
+    );
+    return (fastDefault || sparkySelectableModels[0] || "").trim();
+  }, [sparkyModelPref, sparkySelectableModels]);
+
+  const handleChangeSparkyModel = useCallback((model: string) => {
+    setSparkyModelPref(model);
+    try {
+      window.localStorage.setItem("darkhorse.sparky.model.v1", model);
+    } catch {
+      void 0;
+    }
+  }, []);
+
+  const handleSendSparkyPrompt = useCallback(
+    async (prompt: string) => {
+      const effectiveModel = resolvedSparkyModel;
+      let tid = sparkyThread?.summary.thread_id ?? sparkyThreadId ?? "";
+      if (!tid || !snapshot.threads.some((t) => t.summary.thread_id === tid)) {
+        const created = await runRpcAction("thread/create", {
+          title: `${SPARKY_THREAD_PREFIX} Companion Monitor`,
+          workspace_dir: activeWorkspacePath ?? undefined,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(activeSession?.session.id ? { session_id: activeSession.session.id } : {}),
+        });
+        tid =
+          (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread?.thread_id ??
+          "";
+        if (!tid) {
+          showToast("Sparky couldn't start a session — check your model/connector in Settings.", true);
+          return;
+        }
+        setSparkyThreadId(tid);
+      }
+      const contextPrefix = shouldAttachAllChatsContext(prompt)
+        ? buildAllChatsContextSnapshot(snapshot, sparkyRadar, selectedThreadId)
+        : buildSimpleSparkyContext();
+      const wrappedInput = `${contextPrefix}\n\n${prompt}`;
+      await runRpcAction("turn/start", {
+        thread_id: tid,
+        input: wrappedInput,
+        access_mode: "read_only",
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+      });
+    },
+    [
+      activeSession?.session.id,
+      activeWorkspacePath,
+      resolvedSparkyModel,
+      runRpcAction,
+      selectedThreadId,
+      showToast,
+      snapshot,
+      sparkyRadar,
+      sparkyThread?.summary.thread_id,
+      sparkyThreadId,
+    ],
   );
 
   const handleDraftChange = useCallback((threadKey: string, text: string) => {
@@ -796,22 +1742,24 @@ export function App() {
   }, [activeSession, runRpcAction, showToast]);
 
   const handleRunSwarm = useCallback(
-    async (objective: string) => {
-      const threadId = selectedThreadId ?? snapshot.threads[0]?.summary.thread_id ?? "default";
-      await runRpcAction("swarm/run", { thread_id: threadId, objective }, "Swarm run started");
+    async (objective: string, sessionId?: string | null) => {
+      const targetSessionId = sessionId ?? activeSession?.session.id ?? null;
+      const sessionThreads = targetSessionId ? activeSession?.session.id === targetSessionId ? activeSession.threads : uniqueProjects.flatMap((p) => p.sessions).find((s) => s.session.id === targetSessionId)?.threads ?? [] : [];
+      const threadId = sessionThreads[0]?.id ?? (targetSessionId && targetSessionId === activeSession?.session.id ? selectedThreadId : null) ?? selectedThreadId ?? snapshot.threads[0]?.summary.thread_id ?? "default";
+      await runRpcActionOrThrow("swarm/run", { session_id: targetSessionId ?? undefined, thread_id: threadId, objective }, "Swarm run started");
     },
-    [runRpcAction, selectedThreadId, snapshot.threads],
+    [activeSession, runRpcActionOrThrow, selectedThreadId, snapshot.threads, uniqueProjects],
   );
 
   const handleApprovalRespond = useCallback(
     async (approvalId: string, decision: ApprovalDecision) => {
-      await runRpcAction(
+      await runRpcActionOrThrow(
         "approval/respond",
         { approval_id: approvalId, decision },
         `Approval sent: ${decision.decision}`,
       );
     },
-    [runRpcAction],
+    [runRpcActionOrThrow],
   );
 
   const handleConfigureConnector = useCallback(
@@ -821,6 +1769,8 @@ export function App() {
       api_key?: string;
       base_url?: string;
       cli_binary?: string;
+      account_label?: string;
+      account_id?: string;
     }) => {
       await runRpcAction("connector/configure", params, "Connector saved");
     },
@@ -828,11 +1778,13 @@ export function App() {
   );
 
   const handleLogoutConnector = useCallback(
-    async (provider: ProviderKind) => {
-      await runRpcAction("connector/logout", { provider }, "Signed out");
+    async (provider: ProviderKind, accountId?: string) => {
+      await runRpcAction("connector/logout", { provider, account_id: accountId }, "Signed out");
     },
     [runRpcAction],
   );
+
+  const handleSwitchAccount = useCallback(async (provider: ProviderKind, accountId: string) => { await runRpcAction("connector/switch_account", { provider, account_id: accountId }, "Switched account"); }, [runRpcAction]);
 
   const handleStartOAuth = useCallback(
     async (params: {
@@ -843,15 +1795,21 @@ export function App() {
       scopes: string[];
     }) => {
       const res = await runRpcAction("connector/oauth_start", params);
-      const authUrl = (res?.result as { auth_url?: string } | undefined)?.auth_url;
-      if (authUrl) {
+      const result = res?.result as { authorize_url?: string; auth_url?: string; state?: string } | undefined;
+      const authorizeUrl = (result?.authorize_url ?? result?.auth_url ?? "").trim();
+      if (result?.state === "claude-cli-login") {
+        showToast("Launching Claude browser sign-in via Claude CLI…");
+      } else if (authorizeUrl) {
         try {
-          await openExternalUrl(authUrl);
+          await openExternalUrl(authorizeUrl);
           showToast("Opened sign-in in browser");
         } catch (err) {
           showToast(err instanceof Error ? err.message : String(err), true);
         }
+      } else if (result?.state === "connected") {
+        showToast("Connected and verified existing CLI session");
       }
+      return authorizeUrl ? { authorize_url: authorizeUrl, auth_url: authorizeUrl } : undefined;
     },
     [runRpcAction, showToast],
   );
@@ -881,6 +1839,25 @@ export function App() {
     [runRpcAction],
   );
 
+  const [selectedMemoryNoteId, setSelectedMemoryNoteId] = useState<string | null>(null);
+  const [openCommitments, setOpenCommitments] = useState<Commitment[]>([]);
+
+  const refreshCommitments = useCallback(async () => {
+    try {
+      const list = await memoryCommitmentsList({
+        project_id: selectedProjectId,
+        include_snoozed: false,
+      });
+      setOpenCommitments(list);
+    } catch {
+      setOpenCommitments([]);
+    }
+  }, [selectedProjectId]);
+
+  useEffect(() => {
+    void refreshCommitments();
+  }, [refreshCommitments]);
+
   const handleListMemory = useCallback(
     (scope: MemoryScope) => memoryList(scope, selectedProjectId),
     [selectedProjectId],
@@ -899,23 +1876,132 @@ export function App() {
       content: string;
       tags: string[];
       pinned: boolean;
+      kind?: MemoryKind;
+      topic?: string | null;
+      links?: string[];
+      supersedes?: string | null;
     }) =>
       memorySave({
         ...entry,
         project_id: entry.scope === "project" ? selectedProjectId : null,
+      }).then((saved) => {
+        void refreshCommitments();
+        return saved;
       }),
-    [selectedProjectId],
+    [refreshCommitments, selectedProjectId],
   );
 
   const handleDeleteMemory = useCallback(
-    (scope: MemoryScope, id: string) => memoryDelete(scope, id, selectedProjectId),
-    [selectedProjectId],
+    (scope: MemoryScope, id: string) =>
+      memoryDelete(scope, id, selectedProjectId).then(() => {
+        void refreshCommitments();
+      }),
+    [refreshCommitments, selectedProjectId],
   );
 
   const handlePinMemory = useCallback(
     (scope: MemoryScope, id: string, pinned: boolean) =>
       memoryPin(scope, id, pinned, selectedProjectId),
     [selectedProjectId],
+  );
+
+  const handleFetchGraph = useCallback(
+    (pid?: string | null) => memoryGraph(pid ?? null),
+    [],
+  );
+
+  const handleAskBrain = useCallback(
+    (question: string, pid?: string | null) => memoryAsk(question, pid ?? null),
+    [],
+  );
+
+  const handleOrganizeMemory = useCallback(
+    (params: { apply?: boolean; undo_snapshot_id?: string | null; project_id?: string | null }) =>
+      memoryOrganize(params),
+    [],
+  );
+
+  const handleIngestVoice = useCallback(
+    (params: { audio_base64: string; mime_type: string; project_id?: string | null }) =>
+      memoryVoiceIngest({
+        ...params,
+        source_thread_id: activeThread?.summary.thread_id ?? null,
+      }).then((res) => {
+        void refreshCommitments();
+        return res;
+      }),
+    [activeThread?.summary.thread_id, refreshCommitments],
+  );
+
+  const handlePullNoteIntoThread = useCallback(
+    (entry: MemoryEntry) => {
+      const date = entry.created_at.slice(0, 10);
+      const cite = `[${entry.id} | ${entry.title} | ${date}]`;
+      const key = activeThread?.summary.thread_id ?? selectedThreadId ?? "__default__";
+      const existing = draftsByThread[key] ?? "";
+      handleDraftChange(key, existing ? `${existing}\n${cite} ` : `${cite} `);
+      navigateView("chat");
+      showToast(`Cited "${entry.title}" in active thread`);
+    },
+    [activeThread?.summary.thread_id, draftsByThread, handleDraftChange, navigateView, selectedThreadId, showToast],
+  );
+
+  const handleOpenMemoryNote = useCallback(
+    (noteId: string) => {
+      setSelectedMemoryNoteId(noteId);
+      navigateView("memory");
+    },
+    [navigateView],
+  );
+
+  const handleStartCommitmentThread = useCallback(
+    (commitment: Commitment) => {
+      const seed = `Follow up on commitment: ${commitment.text}\nSource note: [${commitment.note_id} | Commitment Source]`;
+      const targetProject = commitment.project_id ?? selectedProjectId;
+      if (targetProject) {
+        void handleNewThreadInProject(targetProject, commitment.text.slice(0, 48)).then(() => {
+          const key = selectedThreadId ?? "__default__";
+          handleDraftChange(key, seed);
+        });
+      } else {
+        handleDraftChange("__default__", seed);
+        navigateView("chat");
+      }
+    },
+    [handleDraftChange, handleNewThreadInProject, navigateView, selectedProjectId, selectedThreadId],
+  );
+
+  const handleMarkCommitmentDone = useCallback(
+    (commitment: Commitment) => {
+      void memoryCommitmentsUpdate({
+        id: commitment.id,
+        action: "done",
+        project_id: commitment.project_id ?? selectedProjectId,
+      })
+        .then(() => {
+          showToast("Commitment marked done");
+          void refreshCommitments();
+        })
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+    },
+    [refreshCommitments, selectedProjectId, showToast],
+  );
+
+  const handleSnoozeCommitment = useCallback(
+    (commitment: Commitment) => {
+      void memoryCommitmentsUpdate({
+        id: commitment.id,
+        action: "snooze",
+        snooze_days: 3,
+        project_id: commitment.project_id ?? selectedProjectId,
+      })
+        .then(() => {
+          showToast("Commitment snoozed for 3 days");
+          void refreshCommitments();
+        })
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+    },
+    [refreshCommitments, selectedProjectId, showToast],
   );
 
   const handleChangeBrowserTabs = useCallback(
@@ -941,10 +2027,33 @@ export function App() {
     if (inTauri) void getCurrentWindow().close();
   };
 
+  const activeThreadEntityMeta = activeThread
+    ? entityMetaStore.threads[activeThread.summary.thread_id]
+    : undefined;
+  const ActiveThreadIcon = getEntityIconDef(activeThreadEntityMeta?.icon)?.Icon;
+  const activeThreadColorDef = getEntityColorDef(activeThreadEntityMeta?.color);
+  const activeProjectEntityMeta = activeProject
+    ? entityMetaStore.projects[activeProject.project.id]
+    : undefined;
+  const activeProjectColorDef = getEntityColorDef(activeProjectEntityMeta?.color);
+  const activeProjectDisplayName = activeProject
+    ? displayNameFor(
+        entityMetaStore,
+        "project",
+        activeProject.project.id,
+        folderBasename(activeProject.project.workspace_root || activeProject.project.name),
+      )
+    : null;
+
   const headerTitle =
     activeView === "chat"
       ? activeThread
-        ? deriveThreadTitle(activeThread)
+        ? displayNameFor(
+            entityMetaStore,
+            "thread",
+            activeThread.summary.thread_id,
+            deriveThreadTitle(activeThread),
+          )
         : "New Thread"
       : VIEW_LABELS[activeView];
 
@@ -1098,7 +2207,15 @@ export function App() {
   void navTabs;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#141518] text-[#ECEEF2]">
+    <div className="relative h-screen w-screen overflow-hidden bg-[var(--dh-bg)] text-[var(--dh-text)]">
+      {getWallpaperStyle(appearancePrefs) && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-0"
+          style={getWallpaperStyle(appearancePrefs) ?? undefined}
+        />
+      )}
+      <div className="relative z-10 flex h-full w-full">
       <Sidebar
         snapshot={snapshot}
         collapsed={sidebarCollapsed}
@@ -1131,6 +2248,22 @@ export function App() {
         onNewConversationInProject={(pid) => void handleNewConversationInProject(pid)}
         onNavigateView={navigateView}
         onSearchThreads={() => setPaletteOpen(true)}
+        onRefreshConnectors={() =>
+          runRpcAction("connector/status", {}, "Usage & connectors refreshed").then(() => {})
+        }
+        entityMetaStore={entityMetaStore}
+        onEntityMetaChange={setEntityMetaStore}
+        sparkyRadar={sparkyRadar}
+        sparkyFloatingVisible={sparkyFloatingVisible}
+        onOpenSparkyControlCenter={handleOpenSparkyControlCenter}
+        onToggleSparkyFloating={handleToggleSparkyFloating}
+        onResetSparkyPosition={handleResetSparkyPosition}
+        onToggleForkTree={() =>
+          setAppSettings((prev) => ({
+            ...prev,
+            fork_show_tree_in_sidebar: !prev.fork_show_tree_in_sidebar,
+          }))
+        }
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -1149,7 +2282,24 @@ export function App() {
                 <PanelLeftOpen className="h-4 w-4" />
               </button>
             )}
+            {ActiveThreadIcon && activeView === "chat" && (
+              <span className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[#2D313A] bg-[#191B1F] ${activeThreadColorDef.textClass}`}>
+                <ActiveThreadIcon className="h-3.5 w-3.5" />
+              </span>
+            )}
+            {activeProjectDisplayName && (
+              <>
+                <span className="shrink-0 text-[12px] text-[#687080]">/</span>
+                <span style={activeProjectEntityMeta?.color && activeProjectEntityMeta.color !== "default" ? { color: activeProjectColorDef.hex } : undefined} className="max-w-[180px] shrink-0 truncate text-[13px] font-medium text-[#9AA2B1]">
+                  {activeProjectDisplayName}
+                </span>
+                <span className="shrink-0 text-[12px] text-[#687080]">/</span>
+              </>
+            )}
             <span className="truncate text-[14px] font-medium text-[#ECEEF2]">{headerTitle}</span>
+            {activeThreadEntityMeta?.color && activeThreadEntityMeta.color !== "default" && activeView === "chat" && (
+              <span className={`h-2 w-2 shrink-0 rounded-full ${activeThreadColorDef.dotClass}`} title={activeThreadColorDef.label} />
+            )}
             <button
               type="button"
               onClick={() => {
@@ -1170,9 +2320,33 @@ export function App() {
             <button
               type="button"
               onClick={() => {
+                if (btwOpen) {
+                  setBtwOpen(false);
+                } else {
+                  setInspectorOpen(false);
+                  setBtwOpen(true);
+                }
+              }}
+              title="Toggle /btw Side Chat (watches main chat without interrupting it)"
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[13px] font-medium transition ${
+                btwOpen
+                  ? "border-indigo-400/45 bg-indigo-500/20 text-indigo-200"
+                  : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+              }`}
+            >
+              <MessageSquareDashed className="h-3.5 w-3.5" />
+              <span className="font-mono text-[12px]">/btw</span>
+              {activeBtwThread?.active_turn_id && (
+                <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-400" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
                 if (inspectorOpen && inspectorTab === "diffs") {
                   setInspectorOpen(false);
                 } else {
+                  setBtwOpen(false);
                   setInspectorTab("diffs");
                   setInspectorOpen(true);
                 }
@@ -1198,6 +2372,7 @@ export function App() {
                 if (inspectorOpen && inspectorTab === "session") {
                   setInspectorOpen(false);
                 } else {
+                  setBtwOpen(false);
                   setInspectorTab("session");
                   setInspectorOpen(true);
                 }
@@ -1281,14 +2456,30 @@ export function App() {
             </div>
           )}
 
+        <RepoTrustBanner
+          workspacePath={activeWorkspacePath}
+          onTrust={(_ws, info) => {
+            if (info.has_mcp) {
+              void sendRpc("mcp/list", { include_disabled: true }).catch(() => {});
+            }
+            void refreshSnapshot();
+            showToast("Trusted .agents/ workspace config");
+          }}
+          onIgnore={() => {
+            showToast("Ignored .agents/ workspace config");
+          }}
+        />
+
         <main className="min-h-0 flex-1 overflow-hidden">
           {activeView === "chat" && (
             <ChatView
               thread={activeThread}
               activeSession={activeSession}
+              connectors={snapshot.connectors}
               defaultWorkspace={snapshot.workspace}
               defaultModel={appSettings.default_model}
-              availableModels={availableModels}
+              availableModels={effectiveAvailableModels}
+              connectorsLoading={connectorsLoading}
               allowMidTurnModelSwitch={appSettings.allow_mid_turn_model_switch}
               virtualizeThreshold={appSettings.chat_virtualize_threshold}
               showJumpPills={appSettings.chat_show_jump_pills}
@@ -1311,16 +2502,123 @@ export function App() {
               onCancelTurn={handleCancelTurn}
               onForkThread={handleForkThread}
               onRewindThread={(tid, fid) => handleRewindThread(tid, fid, false)}
+              compactAtTokens={
+                compactAtTokensByThread[activeThread?.summary.thread_id ?? "__default__"] ?? null
+              }
+              onSetCompactAtTokens={(tokens) => {
+                const key = activeThread?.summary.thread_id ?? "__default__";
+                setCompactAtTokensByThread((prev) => ({ ...prev, [key]: tokens }));
+              }}
+              onCompactThread={async (tid, instructions) => {
+                const res = await sendRpc("thread/compact", {
+                  thread_id: tid,
+                  instructions: instructions || null,
+                });
+                const result = (res as { result?: { compacted?: boolean; before_tokens?: number; after_tokens?: number; summary?: string } })?.result;
+                return {
+                  compacted: Boolean(result?.compacted),
+                  before_tokens: result?.before_tokens ?? 0,
+                  after_tokens: result?.after_tokens ?? 0,
+                  summary: result?.summary ?? null,
+                };
+              }}
               onSetThreadModel={handleSetThreadModel}
               onPlanDag={handlePlanDag}
               onRunControl={handleRunControl}
+              onRefreshConnectors={() =>
+                runRpcAction("connector/status", {}, "Connectors refreshed").then(() => {})
+              }
+              onOpenSettings={(section) => {
+                if (section === "hooks") {
+                  handleOpenSettingsCategory("hooks");
+                } else if (section === "memory") {
+                  handleOpenSettingsCategory("memory");
+                } else if (section === "connectors") {
+                  handleOpenSettingsCategory("connectors");
+                } else if (section === "diffs") {
+                  handleOpenSettingsCategory("diffs");
+                } else {
+                  navigateView("settings");
+                }
+              }}
+              onRunSwarm={(objective) => handleRunSwarm(objective, activeSession?.session.id ?? null)}
+              onStartOAuth={async (provider) => {
+                await handleStartOAuth({ provider, scopes: [] });
+              }}
+              onLogoutConnector={async (provider) => {
+                await handleLogoutConnector(provider);
+              }}
+              accessMode={accessMode}
+              onAccessModeChange={(nextMode) => void handleAccessModeChange(nextMode)}
+              diffRefreshSignal={snapshot.diffs.length}
+              onOpenFileDiff={handleOpenFileDiff}
+              onDiffCountChange={setLiveDiffCount}
+              browserTabCount={browserTabs.length}
+              browserPanel={
+                <BrowserView
+                  tabs={browserTabs}
+                  activeTabId={activeBrowserTabId}
+                  muteNewTabsByDefault={false}
+                  muteShortcutEnabled={activeView === "chat"}
+                  onChangeTabs={handleChangeBrowserTabs}
+                  onNotify={showToast}
+                />
+              }
+              onOpenBtw={handleOpenBtw}
+              onStartGoal={handleStartGoal}
+              onStopGoal={handleStopGoal}
+              onEnhancePrompt={handleEnhancePrompt}
+              hooks={hooks}
+              onToggleHook={handleToggleHook}
+              onRefreshHooks={handleRefreshHooks}
+              mcpServers={snapshot.mcp_servers}
+              onToggleMcp={handleToggleMcp}
+              onRefreshMcp={() =>
+                runRpcAction("mcp/list", { include_disabled: true }, "MCP servers refreshed").then(
+                  () => {},
+                )
+              }
+              swarmPanel={
+                <SwarmBoardView snapshot={snapshot} activeSession={activeSession} onRunSwarm={(objective) => handleRunSwarm(objective, activeSession?.session.id ?? null)} />
+              }
+              swarmCounts={{
+                active: snapshot.tasks.filter((t) => t.status === "running" && (!activeSession || activeSession.threads.some((th) => th.id === t.thread_id) || t.thread_id === selectedThreadId)).length,
+                total: snapshot.tasks.filter((t) => !activeSession || activeSession.threads.some((th) => th.id === t.thread_id) || t.thread_id === selectedThreadId).length,
+              }}
+              openCommitments={openCommitments}
+              onStartCommitmentThread={handleStartCommitmentThread}
+              onMarkCommitmentDone={handleMarkCommitmentDone}
+              onSnoozeCommitment={handleSnoozeCommitment}
+              onOpenMemoryNote={handleOpenMemoryNote}
+              onOpenMemoryView={() => navigateView("memory")}
+            />
+          )}
+          {activeView === "sparky" && (
+            <SparkyControlCenterView
+              snapshot={snapshot}
+              radar={sparkyRadar}
+              sparkyThread={sparkyThread}
+              activeThreadId={selectedThreadId}
+              sparkyModel={resolvedSparkyModel}
+              availableModels={sparkySelectableModels}
+              onChangeSparkyModel={handleChangeSparkyModel}
+              hasRealModels={sparkySelectableModels.length > 0}
+              floatingVisible={sparkyFloatingVisible}
+              onToggleFloating={handleToggleSparkyFloating}
+              onResetPosition={handleResetSparkyPosition}
+              onJumpToThread={handleJumpFromSparky}
+              onOpenSwarmBoard={() => navigateView("swarm")}
+              onResolveApproval={handleApprovalRespond}
+              onSendSparkyPrompt={handleSendSparkyPrompt}
+              onCancelSparkyTurn={handleCancelTurn}
+              onSendToActiveChat={handleSendBtwToMain}
             />
           )}
           {activeView === "swarm" && (
             <SwarmBoardView
               snapshot={snapshot}
               activeSession={activeSession}
-              onRunSwarm={handleRunSwarm}
+              onRunSwarm={(objective) => handleRunSwarm(objective, activeSession?.session.id ?? null)}
             />
           )}
           {activeView === "diffs" && (
@@ -1328,6 +2626,7 @@ export function App() {
               diffs={snapshot.diffs}
               planMarkdown={snapshot.plan_markdown}
               activeSession={activeSession}
+              workspacePath={activeWorkspacePath}
             />
           )}
           {activeView === "approvals" && (
@@ -1350,7 +2649,13 @@ export function App() {
               }
               onConfigureConnector={handleConfigureConnector}
               onLogoutConnector={handleLogoutConnector}
+              onSwitchAccount={handleSwitchAccount}
               onStartOAuth={handleStartOAuth}
+              onUpdateCli={(provider) =>
+                runRpcAction("connector/update_cli", { provider }, "CLI package updated").then(
+                  () => {},
+                )
+              }
               onAddMcp={handleAddMcp}
               onRemoveMcp={handleRemoveMcp}
               onToggleMcp={handleToggleMcp}
@@ -1359,19 +2664,120 @@ export function App() {
           {activeView === "settings" && (
             <SettingsView
               settings={appSettings}
+              availableModels={availableModels}
+              initialCategory={settingsCategory}
+              initialCategorySeq={settingsCategorySeq}
               onUpdateSetting={handleUpdateSetting}
               onResetSettings={handleResetSettings}
+              onRefreshCategory={handleRefreshSettingsCategory}
+              appearancePrefs={appearancePrefs}
+              onAppearanceChange={handleAppearanceChange}
+              onNotify={showToast}
+              sections={{
+                connectors: (
+                  <ConnectorsView
+                    connectors={snapshot.connectors}
+                    mcpServers={snapshot.mcp_servers}
+                    onRefreshConnectors={() => runRpcAction("connector/status", {}, "Connectors refreshed").then(() => {})}
+                    onRefreshMcp={() => runRpcAction("mcp/list", { include_disabled: true }, "MCP servers refreshed").then(() => {})}
+                    onConfigureConnector={handleConfigureConnector}
+                    onLogoutConnector={handleLogoutConnector}
+                    onSwitchAccount={handleSwitchAccount}
+                    onStartOAuth={handleStartOAuth}
+                    onUpdateCli={(provider) =>
+                      runRpcAction("connector/update_cli", { provider }, "CLI package updated").then(
+                        () => {},
+                      )
+                    }
+                    onAddMcp={handleAddMcp}
+                    onRemoveMcp={handleRemoveMcp}
+                    onToggleMcp={handleToggleMcp}
+                  />
+                ),
+                hooks: (
+                  <HooksSettingsPanel
+                    hooks={hooks}
+                    workspacePath={activeWorkspacePath}
+                    onRefreshHooks={handleRefreshHooks}
+                    onSaveHook={handleSaveHook}
+                    onImportHooks={handleImportHooks}
+                    onToggleHook={handleToggleHook}
+                    onDeleteHook={handleDeleteHook}
+                    onNotify={showToast}
+                  />
+                ),
+                memory: (
+                  <MemoryView
+                    workspacePath={snapshot.workspace}
+                    projectId={selectedProjectId}
+                    initialSelectedNoteId={selectedMemoryNoteId}
+                    onListMemory={handleListMemory}
+                    onSearchMemory={handleSearchMemory}
+                    onSaveMemory={handleSaveMemory}
+                    onDeleteMemory={handleDeleteMemory}
+                    onPinMemory={handlePinMemory}
+                    onFetchGraph={handleFetchGraph}
+                    onAskBrain={handleAskBrain}
+                    onOrganize={handleOrganizeMemory}
+                    onIngestVoice={handleIngestVoice}
+                    onPullIntoThread={handlePullNoteIntoThread}
+                    onOpenSourceThread={(tid) => {
+                      setSelectedThreadId(tid);
+                      navigateView("chat");
+                    }}
+                    onNotify={showToast}
+                  />
+                ),
+                plugins: (
+                  <PluginsView harnessConnected={snapshot.harness_connected} onSyncRegistry={handleSyncPluginRegistry} onListAvailable={handleListAvailablePlugins} onListInstalled={handleListInstalledPlugins} onInstallPlugin={handleInstallPlugin} onUninstallPlugin={handleUninstallPlugin} onSetPluginEnabled={handleSetPluginEnabled} />
+                ),
+                diffs: (
+                  <div className="flex h-full w-full flex-col">
+                    <DiffsView diffs={snapshot.diffs} planMarkdown={snapshot.plan_markdown} activeSession={activeSession} workspacePath={activeWorkspacePath} />
+                    <ApprovalsView approvals={snapshot.pending_approvals} onRespond={handleApprovalRespond} />
+                  </div>
+                ),
+                archive: (
+                  <ArchiveSettingsPanel
+                    snapshot={snapshot}
+                    entityMetaStore={entityMetaStore}
+                    onEntityMetaChange={setEntityMetaStore}
+                    onOpenThread={(tid) => {
+                      setSelectedThreadId(tid);
+                      navigateView("chat");
+                    }}
+                    onOpenProject={(pid) => {
+                      setSelectedProjectId(pid);
+                      const proj = uniqueProjects.find((p) => p.project.id === pid);
+                      if (proj?.sessions[0]) setSelectedSessionId(proj.sessions[0].session.id);
+                      navigateView("chat");
+                    }}
+                    onImportChat={handleImportExternalChat}
+                    onNotify={showToast}
+                  />
+                ),
+              }}
             />
           )}
           {activeView === "memory" && (
             <MemoryView
               workspacePath={snapshot.workspace}
               projectId={selectedProjectId}
+              initialSelectedNoteId={selectedMemoryNoteId}
               onListMemory={handleListMemory}
               onSearchMemory={handleSearchMemory}
               onSaveMemory={handleSaveMemory}
               onDeleteMemory={handleDeleteMemory}
               onPinMemory={handlePinMemory}
+              onFetchGraph={handleFetchGraph}
+              onAskBrain={handleAskBrain}
+              onOrganize={handleOrganizeMemory}
+              onIngestVoice={handleIngestVoice}
+              onPullIntoThread={handlePullNoteIntoThread}
+              onOpenSourceThread={(tid) => {
+                setSelectedThreadId(tid);
+                navigateView("chat");
+              }}
               onNotify={showToast}
             />
           )}
@@ -1406,10 +2812,63 @@ export function App() {
         activeSession={activeSession}
         workspacePath={activeWorkspacePath}
         diffCount={liveDiffCount}
+        selectedDiffFile={selectedDiffFile}
+        selectedDiffFileSeq={selectedDiffFileSeq}
         onChangeTab={setInspectorTab}
         onDiffCountChange={setLiveDiffCount}
         onNotify={showToast}
         onClose={() => setInspectorOpen(false)}
+      />
+
+      <BtwSideChatDrawer
+        open={btwOpen}
+        mainThread={activeThread}
+        btwThread={activeBtwThread}
+        activeModel={
+          (
+            pendingModel ||
+            selectedModel ||
+            activeThread?.active_model ||
+            availableModels[0] ||
+            ""
+          ).trim()
+        }
+        hasRealModels={availableModels.length > 0}
+        onSendBtwPrompt={handleSendBtwPrompt}
+        onCancelBtwTurn={handleCancelTurn}
+        onSendToMainChat={handleSendBtwToMain}
+        onClose={() => setBtwOpen(false)}
+      />
+
+      <SparkyDrawer
+        open={sparkyDrawerOpen}
+        radar={sparkyRadar}
+        sparkyThread={sparkyThread}
+        activeThreadId={selectedThreadId}
+        sparkyModel={resolvedSparkyModel}
+        availableModels={sparkySelectableModels}
+        onChangeSparkyModel={handleChangeSparkyModel}
+        hasRealModels={sparkySelectableModels.length > 0}
+        floatingVisible={sparkyFloatingVisible}
+        onToggleFloating={handleToggleSparkyFloating}
+        onResetPosition={handleResetSparkyPosition}
+        onJumpToThread={handleJumpFromSparky}
+        onResolveApproval={handleApprovalRespond}
+        onSendSparkyPrompt={handleSendSparkyPrompt}
+        onCancelSparkyTurn={handleCancelTurn}
+        onSendToActiveChat={handleSendBtwToMain}
+        onClose={() => setSparkyDrawerOpen(false)}
+      />
+
+      <SparkyCompanion
+        visible={sparkyFloatingVisible}
+        resetSignal={sparkyResetSignal}
+        radar={sparkyRadar}
+        speechBubble={sparkySpeechBubble}
+        onDismissBubble={() => setSparkySpeechBubble(null)}
+        onClickBubble={handleJumpFromSparky}
+        onOpenDrawer={handleOpenSparkyDrawer}
+        onHide={handleToggleSparkyFloating}
       />
 
       {rewindConflict && (
@@ -1496,6 +2955,7 @@ export function App() {
           setSelectedSessionId(sid);
         }}
         onCreateThread={handleOpenNewConversationModal}
+        onOpenBtw={(prompt) => void handleOpenBtw(prompt)}
         onRefresh={() => void refreshSnapshot()}
       />
 
@@ -1616,6 +3076,7 @@ export function App() {
           {toast.message}
         </div>
       )}
+      </div>
     </div>
   );
 }

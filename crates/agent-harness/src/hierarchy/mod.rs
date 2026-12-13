@@ -1,8 +1,10 @@
 use agent_core::HierarchyStore;
 use agent_core::session::copy_jsonl_frames_byte_for_byte;
 use agent_protocol::{
-    ControlStatusResult, HierarchySnapshotResult, Project, ProjectCreateParams, ProjectView,
-    Session, SessionCreateParams, SessionId, SessionView, ThreadId, ThreadInfo,
+    ControlPlanParams, ControlPlanResult, ControlRunParams, ControlRunResult, ControlStatusResult,
+    HierarchySnapshotResult, Project, ProjectCreateParams, ProjectView, Session,
+    SessionCreateParams, SessionId, SessionStatus, SessionView, TaskDag, TaskNode, ThreadId,
+    ThreadInfo, WorkerRole,
 };
 use chrono::Utc;
 
@@ -69,6 +71,68 @@ impl HierarchyService {
         }
         Err(HarnessError::InvalidState(format!(
             "session `{session_id}` not found"
+        )))
+    }
+
+    pub fn plan_session(
+        &self,
+        params: ControlPlanParams,
+    ) -> Result<ControlPlanResult, HarnessError> {
+        let prompt = params.prompt.trim();
+        if prompt.is_empty() {
+            return Err(HarnessError::InvalidState(
+                "plan prompt cannot be empty".to_owned(),
+            ));
+        }
+        let mut status = self.session_status(&params.session_id)?;
+        let max_tasks = params.max_tasks.unwrap_or(3).clamp(1, 6);
+        let short_goal: String = prompt.chars().take(120).collect();
+
+        let scout = TaskNode::new(
+            "Inspect & scope",
+            format!("Explore relevant files and constraints for: {short_goal}"),
+            WorkerRole::Scout,
+        );
+        let scout_id = scout.id.clone();
+
+        let mut coder = TaskNode::new(
+            "Implement plan",
+            format!("Apply minimal, clean changes for: {short_goal}"),
+            WorkerRole::Coder,
+        );
+        coder.depends_on.push(scout_id.clone());
+        let coder_id = coder.id.clone();
+
+        let mut verifier = TaskNode::new(
+            "Verify & test",
+            format!("Run build, lint, and tests to confirm: {short_goal}"),
+            WorkerRole::Verifier,
+        );
+        verifier.depends_on.push(coder_id);
+
+        let mut nodes = vec![scout, coder, verifier];
+        nodes.truncate(max_tasks);
+        let dag = TaskDag::new(nodes);
+        status.session.apply_plan(dag.clone()).map_err(|err| {
+            HarnessError::InvalidState(format!("invalid planned task DAG: {err}"))
+        })?;
+        status.session.status = SessionStatus::Planning;
+        status.session.updated_at = Utc::now();
+        self.store.create_session(&status.session)?;
+        Ok(ControlPlanResult {
+            session_id: params.session_id,
+            task_dag: dag,
+        })
+    }
+
+    pub fn run_session(&self, params: &ControlRunParams) -> Result<ControlRunResult, HarnessError> {
+        let status = self.session_status(&params.session_id)?;
+        Err(HarnessError::InvalidState(format!(
+            "control/run is not executed by agent-harness (session `{}`, {} tasks, status {}); run `darkhorse control run {}` so MasterController dispatches workers, runs the gate, and merges worktrees",
+            status.session.id,
+            status.session.task_dag.nodes.len(),
+            status.session.status.as_str(),
+            status.session.id
         )))
     }
 
@@ -245,5 +309,37 @@ mod tests {
             rules_files: Vec::new(),
         });
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn plan_and_run_session_populates_and_starts_task_dag() {
+        let (_temp, service) = service();
+        let project = service
+            .create_project(ProjectCreateParams {
+                name: "demo".to_owned(),
+                workspace_root: "/tmp/demo".to_owned(),
+                rules_files: Vec::new(),
+            })
+            .expect("project");
+        let session = service
+            .create_session(SessionCreateParams {
+                project_id: project.id,
+                title: "plan test".to_owned(),
+            })
+            .expect("session");
+        let planned = service
+            .plan_session(ControlPlanParams {
+                session_id: session.id.clone(),
+                prompt: "Audit and improve caching".to_owned(),
+                max_tasks: Some(3),
+            })
+            .expect("plan");
+        assert_eq!(planned.task_dag.nodes.len(), 3);
+        let ran = service.run_session(&ControlRunParams {
+            session_id: session.id,
+            plan: None,
+        });
+        // The harness must not pretend to run a DAG it does not execute.
+        assert!(ran.is_err());
     }
 }

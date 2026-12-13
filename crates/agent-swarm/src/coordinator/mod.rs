@@ -246,6 +246,9 @@ impl SwarmCoordinator {
             .clone()
             .unwrap_or_else(|| self.default_model.clone());
         let tool_specs = self.tools.list_specs();
+        let tool_spec_tokens = serde_json::to_string(&tool_specs)
+            .map(|raw| ContextCompactor::estimate_tokens(&raw))
+            .unwrap_or_default();
 
         let mut steps_used = 0usize;
         let mut agent_tokens = 0u64;
@@ -281,7 +284,13 @@ impl SwarmCoordinator {
             let step_tokens = if reported_usage > 0 {
                 reported_usage
             } else {
-                u64::try_from(ContextCompactor::estimate_tokens(&text_buf)).unwrap_or(u64::MAX)
+                let request_tokens =
+                    ContextCompactor::estimate_total_tokens(Some(&system_prompt), &messages)
+                        .saturating_add(tool_spec_tokens);
+                u64::try_from(
+                    request_tokens.saturating_add(ContextCompactor::estimate_tokens(&text_buf)),
+                )
+                .unwrap_or(u64::MAX)
             };
 
             agent_tokens = agent_tokens.saturating_add(step_tokens);

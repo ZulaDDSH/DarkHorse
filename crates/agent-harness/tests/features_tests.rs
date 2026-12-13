@@ -265,6 +265,7 @@ async fn mid_turn_model_switch_defers_until_next_turn_without_cancelling_stream(
         title: Some("Model Switch Test".to_owned()),
         workspace_dir: None,
         model: None,
+        session_id: None,
     })?;
 
     let idle_req = JsonRpcRequest::typed(
@@ -463,7 +464,10 @@ async fn recovery_rehydrates_approvals_marks_in_flight_tools_and_resumes_mid_str
 
     assert_eq!(summary.rehydrated_approvals, 1);
     assert_eq!(summary.interrupted_tools, 1);
-    assert_eq!(summary.auto_resumed_turns, 1);
+    assert_eq!(
+        summary.auto_resumed_turns, 0,
+        "boot must not call the model again"
+    );
 
     assert!(
         runtime
@@ -486,19 +490,7 @@ async fn recovery_rehydrates_approvals_marks_in_flight_tools_and_resumes_mid_str
         FrameStatus::InterruptedByRestart
     );
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    let mut stream_records = sessions.load(&stream_thread_id)?;
-    while !stream_records.iter().any(|r| {
-        matches!(
-            r,
-            SessionRecord::Message(m)
-                if m.role == MessageRole::Assistant && m.content == "Auto-resumed response"
-        )
-    }) && tokio::time::Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        stream_records = sessions.load(&stream_thread_id)?;
-    }
+    let stream_records = sessions.load(&stream_thread_id)?;
     let user_msg_count = stream_records
         .iter()
         .filter(|r| matches!(r, SessionRecord::Message(m) if m.role == MessageRole::User))
@@ -515,15 +507,23 @@ async fn recovery_rehydrates_approvals_marks_in_flight_tools_and_resumes_mid_str
         "should not duplicate committed user message"
     );
     assert!(
-        assistant_replied,
-        "auto-resumed turn should commit assistant reply"
+        !assistant_replied,
+        "boot must not call the model or commit a reply without a user action"
     );
+
+    let stream_summary = summary
+        .threads
+        .iter()
+        .find(|t| t.thread_id == stream_thread_id)
+        .ok_or("missing stream thread summary")?;
+    assert_eq!(stream_summary.state, ThreadRecoveryState::Interrupted);
+    assert!(!stream_summary.auto_resumed);
 
     let remaining = sessions.scan_incomplete_turns()?;
     assert!(
         remaining
             .iter()
-            .all(|scan| scan.thread_id != tool_thread_id && scan.thread_id != stream_thread_id)
+            .all(|scan| scan.thread_id != tool_thread_id)
     );
 
     Ok(())

@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use agent_protocol::{
-    ConnectorStatus, HierarchySnapshotResult, McpServerConfig, SessionRecoverySummary,
+    AccessMode, ConnectorStatus, HierarchySnapshotResult, McpServerConfig, SessionRecoverySummary,
 };
 
 use super::types::{
-    BoardMessage, DesktopConfig, DiffEntry, GoalSummary, HarnessConnectionState, PendingApproval,
-    StudioSnapshot, SwarmTaskItem, TeamMember, ThreadView,
+    BoardMessage, DesktopConfig, DiffEntry, GoalSummary, HarnessConnectionState, ModelUsageEntry,
+    PendingApproval, StudioSnapshot, SwarmTaskItem, TeamMember, ThreadView,
 };
 
 #[derive(Debug)]
@@ -27,6 +27,8 @@ pub struct StudioStore {
     pub(crate) plan_markdown: String,
     pub(crate) hierarchy: HierarchySnapshotResult,
     pub(crate) recovery_summary: Option<SessionRecoverySummary>,
+    pub(crate) access_mode: AccessMode,
+    pub(crate) model_usage: BTreeMap<String, ModelUsageEntry>,
     pub(crate) next_board_seq: u64,
 }
 
@@ -63,6 +65,8 @@ impl StudioStore {
             plan_markdown: String::new(),
             hierarchy: HierarchySnapshotResult::default(),
             recovery_summary: None,
+            access_mode: AccessMode::WorkspaceWrite,
+            model_usage: BTreeMap::new(),
             next_board_seq: 1,
         }
     }
@@ -79,12 +83,27 @@ impl StudioStore {
         self.last_error.as_deref()
     }
 
+    pub fn set_access_mode(&mut self, mode: AccessMode) {
+        self.access_mode = mode;
+    }
+
     pub fn snapshot(&self) -> StudioSnapshot {
         let mut threads: Vec<ThreadView> = self.threads.values().cloned().collect();
         threads.sort_by_key(|view| std::cmp::Reverse(view.summary.updated_at));
+        for thread in &mut threads {
+            if thread.items.len() > super::types::MAX_ITEMS_PER_THREAD {
+                let excess = thread.items.len() - super::types::MAX_ITEMS_PER_THREAD;
+                thread.items.drain(0..excess);
+            }
+        }
 
         let mut tasks: Vec<SwarmTaskItem> = self.tasks.values().cloned().collect();
         tasks.sort_by_key(|task| std::cmp::Reverse(task.updated_at));
+
+        let mut model_usage: Vec<ModelUsageEntry> = self.model_usage.values().cloned().collect();
+        model_usage.sort_by_key(|entry| {
+            std::cmp::Reverse(entry.input_tokens.saturating_add(entry.output_tokens))
+        });
 
         StudioSnapshot {
             harness_url: self.harness_url.clone(),
@@ -104,6 +123,8 @@ impl StudioStore {
             plan_markdown: self.plan_markdown.clone(),
             hierarchy: self.hierarchy.clone(),
             recovery_summary: self.recovery_summary.clone(),
+            access_mode: self.access_mode,
+            model_usage,
         }
     }
 }
@@ -120,6 +141,11 @@ fn default_connectors() -> Vec<ConnectorStatus> {
             account_label: None,
             model: None,
             error: pending(),
+            accounts: Vec::new(),
+            active_account_id: None,
+            usage: None,
+            available_models: Vec::new(),
+            cli_package: None,
         },
         ConnectorStatus {
             provider: ProviderKind::OpenAi,
@@ -128,6 +154,11 @@ fn default_connectors() -> Vec<ConnectorStatus> {
             account_label: None,
             model: None,
             error: pending(),
+            accounts: Vec::new(),
+            active_account_id: None,
+            usage: None,
+            available_models: Vec::new(),
+            cli_package: None,
         },
         ConnectorStatus {
             provider: ProviderKind::OpenAiCompatible,
@@ -136,6 +167,37 @@ fn default_connectors() -> Vec<ConnectorStatus> {
             account_label: None,
             model: None,
             error: pending(),
+            accounts: Vec::new(),
+            active_account_id: None,
+            usage: None,
+            available_models: Vec::new(),
+            cli_package: None,
+        },
+        ConnectorStatus {
+            provider: ProviderKind::Custom("freebuff".to_owned()),
+            auth_mode: AuthMode::Cli,
+            connected: false,
+            account_label: None,
+            model: None,
+            error: pending(),
+            accounts: Vec::new(),
+            active_account_id: None,
+            usage: None,
+            available_models: Vec::new(),
+            cli_package: None,
+        },
+        ConnectorStatus {
+            provider: ProviderKind::Custom("opencode".to_owned()),
+            auth_mode: AuthMode::Cli,
+            connected: false,
+            account_label: None,
+            model: None,
+            error: pending(),
+            accounts: Vec::new(),
+            active_account_id: None,
+            usage: None,
+            available_models: Vec::new(),
+            cli_package: None,
         },
         ConnectorStatus {
             provider: ProviderKind::Custom("github-mcp".to_owned()),
@@ -144,6 +206,55 @@ fn default_connectors() -> Vec<ConnectorStatus> {
             account_label: None,
             model: None,
             error: pending(),
+            accounts: Vec::new(),
+            active_account_id: None,
+            usage: None,
+            available_models: Vec::new(),
+            cli_package: None,
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_protocol::{AccessMode, ThreadId};
+    use chrono::Utc;
+
+    use super::*;
+
+    #[test]
+    fn tracks_model_usage_and_access_mode_in_snapshot() {
+        let mut store = StudioStore::new(&DesktopConfig::default());
+        assert_eq!(store.snapshot().access_mode, AccessMode::WorkspaceWrite);
+
+        store.set_access_mode(AccessMode::FullAccess);
+        assert_eq!(store.snapshot().access_mode, AccessMode::FullAccess);
+
+        let tid = ThreadId::new("thread-usage-test");
+        let now = Utc::now();
+        store.record_usage(&tid, "gpt-5.4", 1_000, 250, 200, 0, Some(5_000), now);
+        store.record_usage(&tid, "gpt-5.4", 500, 100, 100, 0, Some(2_500), now);
+        store.record_usage(
+            &tid,
+            "claude-sonnet-4-6",
+            800,
+            300,
+            400,
+            0,
+            Some(4_000),
+            now,
+        );
+
+        let snap = store.snapshot();
+        assert_eq!(snap.model_usage.len(), 2);
+        assert_eq!(snap.model_usage[0].model, "gpt-5.4");
+        assert_eq!(snap.model_usage[0].input_tokens, 1_500);
+        assert_eq!(snap.model_usage[0].output_tokens, 350);
+        assert_eq!(snap.model_usage[0].cached_input_tokens, 300);
+        assert_eq!(snap.model_usage[0].requests, 2);
+        assert_eq!(snap.model_usage[0].cost_micro_usd, 7_500);
+
+        assert_eq!(snap.model_usage[1].model, "claude-sonnet-4-6");
+        assert_eq!(snap.model_usage[1].requests, 1);
+    }
 }

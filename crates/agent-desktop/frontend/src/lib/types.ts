@@ -2,6 +2,7 @@ export type HarnessConnectionState = "connecting" | "connected" | "disconnected"
 
 export type StudioViewId =
   | "chat"
+  | "sparky"
   | "swarm"
   | "diffs"
   | "approvals"
@@ -24,13 +25,18 @@ export interface ThreadRecoveryState {
   summary?: string | null;
 }
 
+export type AutoContextLevel = "compact" | "balanced" | "deep" | "max";
+
 export interface AppSettingsState {
   default_model: string;
+  auto_context_level: AutoContextLevel;
+  auto_compact_threshold_pct: number;
   allow_mid_turn_model_switch: boolean;
   prompt_cache_static_pinned_only: boolean;
   auto_resume_mid_stream_turns: boolean;
   block_auto_rerun_mutating_tools: boolean;
   restore_workspace_on_launch: boolean;
+  git_commit_user_only: boolean;
   fork_copy_full_prefix: boolean;
   fork_show_tree_in_sidebar: boolean;
   mcp_auto_connect_on_startup: boolean;
@@ -42,6 +48,14 @@ export interface AppSettingsState {
 
 export type MemoryScope = "global" | "project";
 
+export type MemoryKind = "note" | "decision" | "voice" | "session_distill" | "commitment";
+
+export type MemoryEdgeKind = "explicit" | "semantic" | "same_project" | "supersedes";
+
+export type CommitmentStatus = "open" | "done" | "snoozed" | "dismissed";
+
+export type CommitmentAction = "done" | "snooze" | "dismiss";
+
 export interface MemoryEntry {
   id: string;
   scope: MemoryScope;
@@ -49,14 +63,116 @@ export interface MemoryEntry {
   content: string;
   tags: string[];
   pinned: boolean;
+  kind?: MemoryKind;
+  project_id?: string | null;
+  topic?: string | null;
+  links?: string[];
+  supersedes?: string | null;
+  source_thread_id?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface MemoryNote {
+  id: string;
+  title: string;
+  project_id?: string | null;
+  topic?: string | null;
+  kind: MemoryKind;
+  tags: string[];
+  links: string[];
+  supersedes?: string | null;
+  source_thread_id?: string | null;
+  pinned: boolean;
+  created_at: string;
+  updated_at: string;
+  body: string;
 }
 
 export interface MemorySearchHit {
   entry: MemoryEntry;
   score: number;
   snippet: string;
+}
+
+export interface MemoryEdge {
+  src_id: string;
+  dst_id: string;
+  kind: MemoryEdgeKind;
+  weight: number;
+}
+
+export interface GraphNode {
+  id: string;
+  title: string;
+  project_id?: string | null;
+  project_name?: string | null;
+  topic?: string | null;
+  kind: MemoryKind;
+  created_at: string;
+  link_count: number;
+  pinned: boolean;
+}
+
+export interface GraphProject {
+  id: string;
+  name: string;
+  note_count: number;
+}
+
+export interface GraphSnapshot {
+  nodes: GraphNode[];
+  edges: MemoryEdge[];
+  projects: GraphProject[];
+}
+
+export interface MemoryCitation {
+  note_id: string;
+  title: string;
+  project_name?: string | null;
+  created_at: string;
+  excerpt: string;
+}
+
+export interface MemoryAskResult {
+  answer: string;
+  citations: MemoryCitation[];
+}
+
+export interface OrganizeSuggestion {
+  note_id: string;
+  title: string;
+  current_project_id?: string | null;
+  suggested_project_id?: string | null;
+  suggested_project_name?: string | null;
+  suggested_topic?: string | null;
+  suggested_links: string[];
+  suggested_supersedes?: string | null;
+  reason: string;
+}
+
+export interface MemoryOrganizeResult {
+  applied: boolean;
+  suggestions: OrganizeSuggestion[];
+  rollback_snapshot_id?: string | null;
+  undone_notes: number;
+}
+
+export interface Commitment {
+  id: string;
+  note_id: string;
+  project_id?: string | null;
+  text: string;
+  due_at?: string | null;
+  status: CommitmentStatus;
+  snoozed_until?: string | null;
+  last_nudged_at?: string | null;
+}
+
+export interface MemoryVoiceIngestResult {
+  note: MemoryNote;
+  transcript: string;
+  commitments: Commitment[];
 }
 
 export interface BrowserTab {
@@ -199,6 +315,15 @@ export interface ThreadTelemetry {
   total_tool_duration_ms: number;
 }
 
+export interface ActiveGoalState {
+  goal_id: string;
+  goal: string;
+  status: "running" | "reviewing" | "completed" | "stopped" | string;
+  iteration: number;
+  max_iterations: number;
+  last_summary?: string | null;
+}
+
 export interface ThreadView {
   summary: ThreadSummary;
   status_label: string;
@@ -206,6 +331,7 @@ export interface ThreadView {
   active_model?: string | null;
   pending_model?: string | null;
   recovery?: ThreadRecoveryState | null;
+  active_goal?: ActiveGoalState | null;
   telemetry?: ThreadTelemetry | null;
   items: ThreadItem[];
 }
@@ -268,6 +394,28 @@ export type ProviderKind =
   | { kind: "open_ai_compatible" }
   | { kind: "custom"; name: string };
 
+export interface ConnectorAccountSummary { id: string; label: string; auth_mode: AuthMode; active: boolean; model?: string | null; }
+
+export interface ConnectorUsageSummary {
+  daily_left_label?: string | null;
+  daily_limit_hours?: number | null;
+  daily_reset_at?: string | null;
+  monthly_left_hours?: number | null;
+  monthly_limit_hours?: number | null;
+  active_sessions?: number | null;
+  active_mins_left?: number | null;
+  plan_status?: string | null;
+  summary_text?: string | null;
+}
+
+export interface ConnectorCliPackageStatus {
+  package_name: string;
+  binary: string;
+  installed_version?: string | null;
+  latest_version?: string | null;
+  update_available: boolean;
+}
+
 export interface ConnectorStatus {
   provider: ProviderKind;
   auth_mode: AuthMode;
@@ -275,6 +423,11 @@ export interface ConnectorStatus {
   account_label?: string | null;
   model?: string | null;
   error?: string | null;
+  accounts?: ConnectorAccountSummary[];
+  active_account_id?: string | null;
+  usage?: ConnectorUsageSummary | null;
+  available_models?: string[];
+  cli_package?: ConnectorCliPackageStatus | null;
 }
 
 export type McpTransport =
@@ -415,6 +568,18 @@ export interface HealthResponse {
   uptime_secs: number;
 }
 
+export type AccessMode = "read_only" | "workspace_write" | "full_access";
+
+export interface ModelUsageEntry {
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  requests: number;
+  cost_micro_usd: number;
+  last_used_at: string;
+}
+
 export interface StudioSnapshot {
   harness_url: string;
   harness_connected: boolean;
@@ -433,6 +598,8 @@ export interface StudioSnapshot {
   plan_markdown: string;
   hierarchy: HierarchySnapshotResult;
   recovery_summary?: ThreadRecoveryState | null;
+  access_mode?: AccessMode;
+  model_usage?: ModelUsageEntry[];
 }
 
 export interface JsonRpcError {
@@ -528,4 +695,16 @@ export interface PluginUninstallResult {
 
 export interface PluginSetEnabledResult {
   plugin: InstalledPluginInfo;
+}
+
+export interface HookConfig {
+  id: string;
+  name: string;
+  event: string;
+  matcher?: string | null;
+  command: string;
+  enabled: boolean;
+  source: string;
+  source_path?: string | null;
+  description?: string | null;
 }

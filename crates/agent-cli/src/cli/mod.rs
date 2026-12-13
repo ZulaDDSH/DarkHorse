@@ -84,6 +84,47 @@ pub enum Commands {
         #[command(subcommand)]
         command: ControlCommands,
     },
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemoryCommands {
+    Ask {
+        question: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[command(flatten)]
+        flags: ProviderFlags,
+    },
+    Organize {
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+        #[arg(long)]
+        undo: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    Commitments {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        done: Option<String>,
+        #[arg(long)]
+        snooze: Option<String>,
+        #[arg(long, default_value_t = 3)]
+        snooze_days: u32,
+        #[arg(long, default_value_t = false)]
+        include_snoozed: bool,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Args)]
@@ -143,6 +184,9 @@ pub struct ServeArgs {
 
     #[arg(long, default_value = "127.0.0.1:7878")]
     pub ws: String,
+
+    #[arg(long, default_value_t = false)]
+    pub allow_remote: bool,
 
     #[command(flatten)]
     pub common: ProviderFlags,

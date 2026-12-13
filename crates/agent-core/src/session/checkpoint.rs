@@ -1,7 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+
+#[allow(unused_mut)]
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd
+}
 
 use agent_protocol::{CheckpointInfo, CheckpointStorageKind, ThreadId};
 use chrono::Utc;
@@ -183,7 +193,7 @@ impl CheckpointStore {
         fs::create_dir_all(&self.root_dir)?;
         let tmp_index = self.root_dir.join(format!("index-{}.tmp", Uuid::new_v4()));
 
-        let add_output = Command::new("git")
+        let add_output = git_command()
             .arg("-C")
             .arg(workspace_dir)
             .args(["-c", "core.autocrlf=false"])
@@ -198,7 +208,7 @@ impl CheckpointStore {
             )));
         }
 
-        let tree_output = Command::new("git")
+        let tree_output = git_command()
             .arg("-C")
             .arg(workspace_dir)
             .env("GIT_INDEX_FILE", &tmp_index)
@@ -298,7 +308,7 @@ impl CheckpointStore {
         if !manifest.files.is_empty() {
             fs::create_dir_all(&self.root_dir)?;
             let tmp_index = self.root_dir.join(format!("index-{}.tmp", Uuid::new_v4()));
-            let read_out = Command::new("git")
+            let read_out = git_command()
                 .arg("-C")
                 .arg(workspace_dir)
                 .env("GIT_INDEX_FILE", &tmp_index)
@@ -312,7 +322,7 @@ impl CheckpointStore {
                 )));
             }
 
-            let checkout_out = Command::new("git")
+            let checkout_out = git_command()
                 .arg("-C")
                 .arg(workspace_dir)
                 .args(["-c", "core.autocrlf=false"])
@@ -471,7 +481,7 @@ fn safe_thread_segment(thread_id: &ThreadId) -> String {
 }
 
 fn is_git_worktree(workspace_dir: &Path) -> bool {
-    Command::new("git")
+    git_command()
         .arg("-C")
         .arg(workspace_dir)
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -485,7 +495,7 @@ fn list_git_tree_files(
     workspace_dir: &Path,
     tree_oid: &str,
 ) -> Result<BTreeMap<String, String>, CoreError> {
-    let output = Command::new("git")
+    let output = git_command()
         .arg("-C")
         .arg(workspace_dir)
         .args(["ls-tree", "-r", "-z", "--name-only", tree_oid])
@@ -511,7 +521,7 @@ fn list_git_tree_files(
 }
 
 fn list_git_tracked_files(workspace_dir: &Path) -> Result<Vec<String>, CoreError> {
-    let output = Command::new("git")
+    let output = git_command()
         .arg("-C")
         .arg(workspace_dir)
         .args(["ls-files", "-z"])
@@ -528,7 +538,7 @@ fn list_git_tracked_files(workspace_dir: &Path) -> Result<Vec<String>, CoreError
 }
 
 fn list_git_untracked_files(workspace_dir: &Path) -> Result<Vec<String>, CoreError> {
-    let output = Command::new("git")
+    let output = git_command()
         .arg("-C")
         .arg(workspace_dir)
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
@@ -692,7 +702,7 @@ mod tests {
         let ws = dir.path().join("repo");
         fs::create_dir_all(&ws).expect("create repo dir");
 
-        let init = Command::new("git")
+        let init = git_command()
             .arg("-C")
             .arg(&ws)
             .arg("init")
@@ -701,7 +711,7 @@ mod tests {
         assert!(init.status.success());
 
         fs::write(ws.join("app.rs"), "fn main() { println!(\"v1\"); }\n").expect("write v1");
-        let add = Command::new("git")
+        let add = git_command()
             .arg("-C")
             .arg(&ws)
             .args(["add", "app.rs"])

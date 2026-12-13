@@ -1,16 +1,19 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 
 use agent_desktop::{
-    BrowserTabManager, DesktopApp, DesktopConfig, LocalHarness, TauriState, commands,
-    spawn_tauri_event_bridge,
+    AppLogLayer, AppLogStore, BrowserTabManager, DesktopApp, DesktopConfig, LocalHarness,
+    TauriState, commands, spawn_tauri_event_bridge,
 };
 use clap::Parser;
 use tauri::Manager;
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -29,14 +32,34 @@ struct Cli {
     spawn_harness: bool,
 }
 
+fn bounded_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(2, 4)
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() -> anyhow::Result<()> {
-    let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("agent_desktop=info,darkhorse_desktop=info"));
-    tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(bounded_worker_threads())
+        .enable_all()
+        .build()?;
+    tauri::async_runtime::set(runtime.handle().clone());
+
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new(
+            "agent_desktop=info,darkhorse_desktop=info,agent_harness=info,agent_core=warn",
+        )
+    });
+    let log_store = AppLogStore::new();
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(AppLogLayer::new(log_store.clone()))
+        .init();
 
     let cli = Cli::parse();
-    let config = match cli.harness_url.clone() {
+    let mut config = match cli.harness_url.clone() {
         Some(url) => DesktopConfig {
             remote_harness_url: Some(url.clone()),
             harness_url: url,
@@ -52,10 +75,9 @@ fn main() -> anyhow::Result<()> {
     };
 
     let _local_harness = if config.spawn_harness && config.remote_harness_url.is_some() {
-        Some(LocalHarness::spawn(
-            &config.harness_url,
-            config.workspace.as_deref(),
-        )?)
+        let harness = LocalHarness::spawn(&config.harness_url, config.workspace.as_deref())?;
+        config.harness_url = LocalHarness::with_token(&config.harness_url, harness.token());
+        Some(harness)
     } else {
         None
     };
@@ -65,10 +87,13 @@ fn main() -> anyhow::Result<()> {
 
     info!(url = %config.harness_url, "launching DarkHorse Studio Tauri v2 shell");
     let setup_bridge = bridge.clone();
+    let browser_manager = BrowserTabManager::with_default_storage();
+    let setup_browser = browser_manager.clone();
     let result = tauri::Builder::default()
         .manage(TauriState {
             bridge,
-            browser: BrowserTabManager::with_default_storage(),
+            browser: browser_manager,
+            logs: log_store,
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
@@ -77,18 +102,25 @@ fn main() -> anyhow::Result<()> {
             commands::get_config,
             commands::pick_folder,
             commands::open_external_url,
+            commands::get_app_logs,
+            commands::clear_app_logs,
+            commands::upload_logs_github_issue,
             commands::thread_fork,
             commands::thread_set_model,
             commands::thread_rewind,
             commands::git_workspace_diffs,
             commands::git_accept_file,
             commands::git_revert_file,
+            commands::workspace_list_files,
+            commands::inspect_repo_agents_dir,
+            commands::set_git_commit_user_only,
             commands::browser_open_tab,
             commands::browser_close_tab,
             commands::browser_focus_tab,
             commands::browser_navigate_tab,
             commands::browser_reload_tab,
             commands::browser_dock_active_tab,
+            commands::browser_hide_all_tabs,
             commands::browser_set_muted,
             commands::browser_list_tabs,
             commands::memory_list,
@@ -96,12 +128,26 @@ fn main() -> anyhow::Result<()> {
             commands::memory_save,
             commands::memory_delete,
             commands::memory_pin,
+            commands::memory_graph,
+            commands::memory_ask,
+            commands::memory_organize,
+            commands::memory_commitments_list,
+            commands::memory_commitments_update,
+            commands::memory_voice_ingest,
             commands::plugin_registry_sync,
             commands::plugin_list_available,
             commands::plugin_list_installed,
             commands::plugin_install,
             commands::plugin_uninstall,
-            commands::plugin_set_enabled
+            commands::plugin_set_enabled,
+            commands::discover_external_chats,
+            commands::read_external_chat,
+            commands::hooks_list,
+            commands::hooks_discover,
+            commands::hooks_save,
+            commands::hooks_import,
+            commands::hooks_toggle,
+            commands::hooks_delete
         ])
         .setup(move |app| {
             let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
@@ -123,8 +169,12 @@ fn main() -> anyhow::Result<()> {
                 .build()?,
             };
             main_win.set_title("DarkHorse Studio")?;
+            let _ = main_win.unminimize();
+            let _ = main_win.center();
             main_win.show()?;
+            let _ = main_win.set_always_on_top(true);
             main_win.set_focus()?;
+            let _ = main_win.set_always_on_top(false);
             info!(
                 title = ?main_win.title(),
                 visible = ?main_win.is_visible(),
@@ -134,6 +184,24 @@ fn main() -> anyhow::Result<()> {
             );
 
             let app_handle = app.handle().clone();
+            let reaper_app = app_handle.clone();
+            let reaper_browser = setup_browser.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let _ = agent_desktop::browser::suspend_idle_webviews(
+                        &reaper_app,
+                        &reaper_browser,
+                        std::time::Duration::from_secs(
+                            agent_desktop::browser::DEFAULT_IDLE_SUSPEND_SECS,
+                        ),
+                    )
+                    .await;
+                }
+            });
             let bridge_for_ws = setup_bridge.clone();
             let embedded_config = config.clone();
             tauri::async_runtime::spawn(async move {

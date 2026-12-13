@@ -14,8 +14,27 @@ use crate::error::HarnessError;
 #[derive(Debug)]
 pub struct ApprovalBroker {
     pending: Mutex<HashMap<ApprovalId, oneshot::Sender<ApprovalDecision>>>,
-    session_approved: Mutex<HashSet<ApprovalKind>>,
+    session_approved: Mutex<HashSet<String>>,
     default_timeout: Duration,
+}
+
+/// that the user saw, never for a whole approval kind. One approved write must
+pub fn approval_scope_key(kind: ApprovalKind, details: &Value) -> String {
+    let text = |key: &str| {
+        details
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    match kind {
+        ApprovalKind::ShellCommand => format!("shell:{}", text("command")),
+        ApprovalKind::FileWrite => format!("file_write:{}", text("path")),
+        ApprovalKind::NetworkAccess => format!("network:{}", text("url")),
+        ApprovalKind::McpTool => format!("mcp:{}:{}", text("server"), text("tool")),
+        _ => format!("kind:{kind:?}"),
+    }
 }
 
 impl Default for ApprovalBroker {
@@ -39,10 +58,11 @@ impl ApprovalBroker {
         summary: String,
         details: Value,
     ) -> Result<Option<(ApprovalRequest, oneshot::Receiver<ApprovalDecision>)>, HarnessError> {
+        let scope = approval_scope_key(kind, &details);
         let already_approved = self
             .session_approved
             .lock()
-            .is_ok_and(|guard| guard.contains(&kind));
+            .is_ok_and(|guard| guard.contains(&scope));
 
         if already_approved {
             return Ok(None);
@@ -93,7 +113,7 @@ impl ApprovalBroker {
         event_tx: &broadcast::Sender<HarnessEvent>,
     ) -> Result<ApprovalDecision, HarnessError> {
         let approval_id = request.id.clone();
-        let kind = request.kind;
+        let scope = approval_scope_key(request.kind, &request.details);
 
         let decision = match tokio::time::timeout(self.default_timeout, rx).await {
             Ok(Ok(decision)) => decision,
@@ -114,7 +134,7 @@ impl ApprovalBroker {
         if matches!(decision, ApprovalDecision::ApproveForSession)
             && let Ok(mut guard) = self.session_approved.lock()
         {
-            guard.insert(kind);
+            guard.insert(scope);
         }
 
         let _ = event_tx.send(HarnessEvent::ApprovalResolved {

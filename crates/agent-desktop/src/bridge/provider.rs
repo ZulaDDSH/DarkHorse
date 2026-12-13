@@ -1,0 +1,1171 @@
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+static GIT_COMMIT_USER_ONLY: AtomicBool = AtomicBool::new(true);
+
+const GIT_USER_ONLY_RULE: &str = "Git commit attribution rule: Attribute all git commits strictly to the configured git user only. NEVER add Co-Authored-By, Generated with, or any AI/app attribution trailers to commit messages or PR bodies.";
+
+pub fn set_git_commit_user_only(user_only: bool) {
+    GIT_COMMIT_USER_ONLY.store(user_only, Ordering::Relaxed);
+}
+
+pub fn is_git_commit_user_only() -> bool {
+    GIT_COMMIT_USER_ONLY.load(Ordering::Relaxed)
+}
+
+use agent_core::{
+    AnthropicProvider, CompletionRequest, CoreError, CredentialStore, LlmProvider, MessageRole,
+    OpenAiCompatibleProvider, OpenAiProvider, ProviderEventStream, StoredToken, StreamEvent,
+    TokenUsage,
+};
+use agent_protocol::{AuthMode, ProviderKind};
+use async_trait::async_trait;
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliStreamFormat {
+    PlainText,
+    OpenCodeJson,
+    ClaudeStreamJson,
+}
+
+type OpenCodeSessionMap = Arc<Mutex<HashMap<String, (String, usize)>>>;
+type OpenCodeSessionSlot = (OpenCodeSessionMap, String, usize);
+type ClaudeStepUsage = (u64, u64, u64, u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelRoute {
+    OpenCode,
+    Anthropic,
+    OpenAi,
+    OpenRouter,
+    DeepSeek,
+    Meta,
+    Gemini,
+    Xai,
+    Freebuff,
+    GenericCompat,
+}
+
+fn classify_model_route(model: &str, has_openrouter: bool) -> ModelRoute {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.starts_with("opencode/") || lower.starts_with("opencode-go/") {
+        return ModelRoute::OpenCode;
+    }
+    if super::freebuff_pty::is_freebuff_model(&lower) {
+        return ModelRoute::Freebuff;
+    }
+    if lower.starts_with("claude") {
+        return ModelRoute::Anthropic;
+    }
+    if lower.starts_with("gpt")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("codex")
+        || lower.starts_with("chatgpt")
+    {
+        return ModelRoute::OpenAi;
+    }
+    if lower.starts_with("openrouter/") || (lower.contains('/') && has_openrouter) {
+        return ModelRoute::OpenRouter;
+    }
+    if lower.starts_with("deepseek") {
+        return ModelRoute::DeepSeek;
+    }
+    if lower.starts_with("llama") || lower.starts_with("meta") {
+        return ModelRoute::Meta;
+    }
+    if lower.starts_with("gemini") {
+        return ModelRoute::Gemini;
+    }
+    if lower.starts_with("grok") || lower.starts_with("xai") {
+        return ModelRoute::Xai;
+    }
+    ModelRoute::GenericCompat
+}
+
+fn normalize_openai_compat_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.len() >= 3 && trimmed[trimmed.len() - 3..].eq_ignore_ascii_case("/v1") {
+        trimmed[..trimmed.len() - 3]
+            .trim_end_matches('/')
+            .to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn strip_opencode_model_prefix(model: &str) -> String {
+    let trimmed = model.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("opencode/") {
+        trimmed["opencode/".len()..].to_owned()
+    } else if lower.starts_with("opencode-go/") {
+        trimmed["opencode-go/".len()..].to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct DynamicEmbeddedProvider {
+    cred_store: CredentialStore,
+    workspace_dir: Arc<RwLock<PathBuf>>,
+    opencode_sessions: OpenCodeSessionMap,
+}
+
+impl DynamicEmbeddedProvider {
+    pub(super) fn new(cred_store: CredentialStore, workspace_dir: Arc<RwLock<PathBuf>>) -> Self {
+        Self {
+            cred_store,
+            workspace_dir,
+            opencode_sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn resolve_request_cwd(&self, request: &CompletionRequest) -> PathBuf {
+        if let Some(sys) = request.system.as_deref() {
+            for line in sys.lines() {
+                if let Some(rest) = line.trim().strip_prefix("Working directory:") {
+                    let candidate = PathBuf::from(rest.trim());
+                    if candidate.is_dir() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        self.workspace_dir
+            .read()
+            .map_or_else(|_| PathBuf::from("."), |guard| guard.clone())
+    }
+
+    fn opencode_session_key(model: &str, request: &CompletionRequest) -> String {
+        let first = request
+            .messages
+            .first()
+            .map(|m| format!("{:?}:{}", m.role, m.content.trim()))
+            .unwrap_or_default();
+        format!("{}|{}", model.trim().to_ascii_lowercase(), first)
+    }
+
+    fn is_cli_placeholder(token: &StoredToken) -> bool {
+        let tt = token.token_type.trim();
+        let val = token.access_token.trim();
+        tt.eq_ignore_ascii_case("cli")
+            || val.is_empty()
+            || val.eq_ignore_ascii_case("cli")
+            || val.eq_ignore_ascii_case("cli-authenticated")
+            || val.starts_with("cli:")
+    }
+
+    fn stored_api_secret(&self, provider: &ProviderKind) -> Option<(String, String)> {
+        let token = self.cred_store.get(provider).ok().flatten()?;
+        if Self::is_cli_placeholder(&token) {
+            return None;
+        }
+        Some((token.access_token.trim().to_owned(), token.token_type))
+    }
+
+    fn resolve_custom_compat_token(
+        token: &StoredToken,
+        default_base_url: &str,
+    ) -> Option<(String, String)> {
+        if Self::is_cli_placeholder(token) {
+            return None;
+        }
+        let access = token.access_token.trim();
+        let access_is_url = access.starts_with("http://") || access.starts_with("https://");
+        if access.is_empty() || access_is_url {
+            return None;
+        }
+        let base_url = token
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+            .or_else(|| {
+                token
+                    .account_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+            })
+            .unwrap_or(default_base_url)
+            .to_owned();
+        Some((base_url, access.to_owned()))
+    }
+
+    fn stored_custom_compat_endpoint(
+        &self,
+        provider_name: &str,
+        default_base_url: &str,
+        env_var: Option<&str>,
+    ) -> Option<(String, String)> {
+        let provider = ProviderKind::Custom(provider_name.to_owned());
+        if let Some(token) = self.cred_store.get(&provider).ok().flatten()
+            && let Some(resolved) = Self::resolve_custom_compat_token(&token, default_base_url)
+        {
+            return Some(resolved);
+        }
+        if let Some(var) = env_var
+            && let Ok(key) = std::env::var(var)
+            && !key.trim().is_empty()
+        {
+            return Some((default_base_url.to_owned(), key.trim().to_owned()));
+        }
+        None
+    }
+
+    fn stored_compat_endpoint(&self) -> Option<(String, String)> {
+        let token = self
+            .cred_store
+            .get(&ProviderKind::OpenAiCompatible)
+            .ok()
+            .flatten()?;
+        let label = token.account_label.as_deref().map_or("", str::trim);
+        let access = token.access_token.trim();
+        let label_is_url = label.starts_with("http://") || label.starts_with("https://");
+        let access_is_url = access.starts_with("http://") || access.starts_with("https://");
+        if label_is_url {
+            let key = if access.is_empty() || access_is_url {
+                token.scope.unwrap_or_default().trim().to_owned()
+            } else {
+                access.to_owned()
+            };
+            return Some((label.to_owned(), key));
+        }
+        if access_is_url {
+            let key = token.scope.unwrap_or_default().trim().to_owned();
+            return Some((access.to_owned(), key));
+        }
+        None
+    }
+
+    fn extract_cli_prompt(request: &CompletionRequest) -> String {
+        let user_msgs: Vec<_> = request
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User && !m.content.trim().is_empty())
+            .collect();
+        let non_system_count = request
+            .messages
+            .iter()
+            .filter(|m| m.role != MessageRole::System && !m.content.trim().is_empty())
+            .count();
+        if non_system_count <= 1
+            && let Some(only) = user_msgs.last()
+        {
+            return only.content.trim().to_owned();
+        }
+        let mut lines = Vec::new();
+        for msg in &request.messages {
+            let body = msg.content.trim();
+            if body.is_empty() {
+                continue;
+            }
+            let role = match msg.role {
+                MessageRole::System => "System",
+                MessageRole::User => "User",
+                MessageRole::Assistant => "Assistant",
+                MessageRole::Tool => "Tool",
+                _ => "Message",
+            };
+            lines.push(format!("{role}: {body}"));
+        }
+        lines.join("\n\n")
+    }
+
+    fn build_cli_command(bin: &str, args: &[String], cwd: &Path) -> tokio::process::Command {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.arg("/C").arg(bin).args(args);
+            c.creation_flags(CREATE_NO_WINDOW);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new(bin);
+            c.args(args);
+            c
+        };
+        cmd.current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    }
+
+    fn usd_to_micro_usd(usd: f64) -> Option<u64> {
+        if !usd.is_finite() || usd < 0.0 {
+            return None;
+        }
+        let scaled = (usd * 1_000_000.0).round();
+        if scaled < 0.0 {
+            return Some(0);
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(scaled as u64)
+    }
+
+    fn parse_opencode_line(
+        line: &str,
+        captured_session_id: &mut Option<String>,
+    ) -> Vec<StreamEvent> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        if captured_session_id.is_none()
+            && let Some(sid) = value.get("sessionID").and_then(Value::as_str)
+            && !sid.trim().is_empty()
+        {
+            *captured_session_id = Some(sid.trim().to_owned());
+        }
+        let Some(kind) = value.get("type").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        match kind {
+            "text" => {
+                if let Some(text) = value.pointer("/part/text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    out.push(StreamEvent::TextDelta(text.to_owned()));
+                }
+            }
+            "step_finish" => {
+                if let Some(tokens) = value.pointer("/part/tokens") {
+                    let uncached_in = tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
+                    let output = tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
+                    let cache_read = tokens
+                        .pointer("/cache/read")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_write = tokens
+                        .pointer("/cache/write")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let total_in = tokens
+                        .get("total")
+                        .and_then(Value::as_u64)
+                        .map_or_else(
+                            || {
+                                uncached_in
+                                    .saturating_add(cache_read)
+                                    .saturating_add(cache_write)
+                            },
+                            |t| t.saturating_sub(output),
+                        )
+                        .max(uncached_in)
+                        .max(cache_read);
+                    let total = tokens
+                        .get("total")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(|| total_in.saturating_add(output));
+                    let cost_micro_usd = value
+                        .pointer("/part/cost")
+                        .and_then(Value::as_f64)
+                        .and_then(Self::usd_to_micro_usd);
+                    out.push(StreamEvent::Usage(TokenUsage {
+                        input_tokens: total_in,
+                        output_tokens: output,
+                        total_tokens: total,
+                        cache_read_input_tokens: cache_read,
+                        cache_creation_input_tokens: cache_write,
+                        cost_micro_usd,
+                    }));
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn parse_claude_line(
+        line: &str,
+        saw_stream_deltas: &mut bool,
+        last_step_usage: &mut Option<ClaudeStepUsage>,
+    ) -> Vec<StreamEvent> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        let Some(kind) = value.get("type").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        match kind {
+            "stream_event" => {
+                if value.pointer("/event/type").and_then(Value::as_str)
+                    == Some("content_block_delta")
+                    && value.pointer("/event/delta/type").and_then(Value::as_str)
+                        == Some("text_delta")
+                    && let Some(text) = value.pointer("/event/delta/text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    *saw_stream_deltas = true;
+                    out.push(StreamEvent::TextDelta(text.to_owned()));
+                }
+            }
+            "assistant" => {
+                if let Some(usage) = value.pointer("/message/usage") {
+                    let uncached_in = usage
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let output = usage
+                        .get("output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_read = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_create = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if uncached_in > 0 || cache_read > 0 || cache_create > 0 || output > 0 {
+                        *last_step_usage = Some((uncached_in, output, cache_read, cache_create));
+                    }
+                }
+                if !*saw_stream_deltas
+                    && let Some(blocks) =
+                        value.pointer("/message/content").and_then(Value::as_array)
+                {
+                    for block in blocks {
+                        if block.get("type").and_then(Value::as_str) == Some("text")
+                            && let Some(text) = block.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            *saw_stream_deltas = true;
+                            out.push(StreamEvent::TextDelta(text.to_owned()));
+                        }
+                    }
+                }
+            }
+            "result" => {
+                if !*saw_stream_deltas
+                    && let Some(result_text) = value.get("result").and_then(Value::as_str)
+                    && !result_text.is_empty()
+                {
+                    out.push(StreamEvent::TextDelta(result_text.to_owned()));
+                }
+                let usage_tuple = (*last_step_usage).or_else(|| {
+                    value.get("usage").map(|usage| {
+                        (
+                            usage
+                                .get("input_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            usage
+                                .get("output_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            usage
+                                .get("cache_read_input_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            usage
+                                .get("cache_creation_input_tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                        )
+                    })
+                });
+                if let Some((uncached_in, output, cache_read, cache_create)) = usage_tuple {
+                    let total_in = uncached_in
+                        .saturating_add(cache_read)
+                        .saturating_add(cache_create);
+                    let cost_micro_usd = value
+                        .get("total_cost_usd")
+                        .and_then(Value::as_f64)
+                        .and_then(Self::usd_to_micro_usd);
+                    out.push(StreamEvent::Usage(TokenUsage {
+                        input_tokens: total_in,
+                        output_tokens: output,
+                        total_tokens: total_in.saturating_add(output),
+                        cache_read_input_tokens: cache_read,
+                        cache_creation_input_tokens: cache_create,
+                        cost_micro_usd,
+                    }));
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn stream_cli_command(
+        bin: &str,
+        args: &[String],
+        prompt_stdin: String,
+        cwd: &Path,
+        provider_label: &str,
+        format: CliStreamFormat,
+        opencode_session_slot: Option<OpenCodeSessionSlot>,
+    ) -> Result<ProviderEventStream, CoreError> {
+        let mut cmd = Self::build_cli_command(bin, args, cwd);
+        let mut child = cmd.spawn().map_err(|err| {
+            CoreError::InvalidConfig(format!(
+                "failed to launch {provider_label} CLI (`{bin}`): {err}"
+            ))
+        })?;
+        let proc_guard = agent_tools::ProcessTreeGuard::new(child.id(), None);
+        let stdin_pipe = child.stdin.take();
+        let Some(mut stdout) = child.stdout.take() else {
+            return Err(CoreError::InvalidConfig(format!(
+                "{provider_label} CLI did not expose stdout"
+            )));
+        };
+        let stderr = child.stderr.take();
+        let (tx, rx) = mpsc::channel::<Result<StreamEvent, CoreError>>(64);
+        let provider_name = provider_label.to_owned();
+
+        tokio::spawn(async move {
+            let mut proc_guard = proc_guard;
+            if let Some(mut stdin) = stdin_pipe {
+                tokio::spawn(async move {
+                    let _ = stdin.write_all(prompt_stdin.as_bytes()).await;
+                    let _ = stdin.write_all(b"\n").await;
+                    let _ = stdin.shutdown().await;
+                });
+            }
+            let stderr_task = tokio::spawn(async move {
+                let mut err_buf = Vec::new();
+                if let Some(err_pipe) = stderr {
+                    let mut limited = err_pipe.take(
+                        u64::try_from(agent_core::DEFAULT_RING_BUFFER_BYTES).unwrap_or(65_536),
+                    );
+                    let _ = limited.read_to_end(&mut err_buf).await;
+                }
+                String::from_utf8_lossy(&err_buf).trim().to_owned()
+            });
+
+            let mut emitted_any = false;
+            match format {
+                CliStreamFormat::PlainText => {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let read_res = tokio::select! {
+                            biased;
+                            () = tx.closed() => {
+                                let _ = child.kill().await;
+                                return;
+                            }
+                            res = stdout.read(&mut buf) => res,
+                        };
+                        match read_res {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                if !chunk.is_empty() {
+                                    emitted_any = true;
+                                    if tx.send(Ok(StreamEvent::TextDelta(chunk))).await.is_err() {
+                                        let _ = child.kill().await;
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx
+                                    .send(Err(CoreError::InvalidConfig(format!(
+                                        "{provider_name} CLI read error: {err}"
+                                    ))))
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+                }
+                CliStreamFormat::OpenCodeJson | CliStreamFormat::ClaudeStreamJson => {
+                    let mut reader = BufReader::new(stdout);
+                    let mut line = String::new();
+                    let mut saw_stream_deltas = false;
+                    let mut last_step_usage: Option<ClaudeStepUsage> = None;
+                    let mut captured_session_id: Option<String> = None;
+                    loop {
+                        line.clear();
+                        let read_res = tokio::select! {
+                            biased;
+                            () = tx.closed() => {
+                                let _ = child.kill().await;
+                                return;
+                            }
+                            res = reader.read_line(&mut line) => res,
+                        };
+                        match read_res {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let events = match format {
+                                    CliStreamFormat::OpenCodeJson => {
+                                        Self::parse_opencode_line(trimmed, &mut captured_session_id)
+                                    }
+                                    CliStreamFormat::ClaudeStreamJson => Self::parse_claude_line(
+                                        trimmed,
+                                        &mut saw_stream_deltas,
+                                        &mut last_step_usage,
+                                    ),
+                                    CliStreamFormat::PlainText => Vec::new(),
+                                };
+                                for ev in events {
+                                    if matches!(ev, StreamEvent::TextDelta(_)) {
+                                        emitted_any = true;
+                                    }
+                                    if tx.send(Ok(ev)).await.is_err() {
+                                        let _ = child.kill().await;
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx
+                                    .send(Err(CoreError::InvalidConfig(format!(
+                                        "{provider_name} CLI read error: {err}"
+                                    ))))
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+                    if let (Some(sid), Some((map, key, msg_count))) =
+                        (captured_session_id, opencode_session_slot)
+                        && let Ok(mut guard) = map.lock()
+                    {
+                        guard.insert(key, (sid, msg_count));
+                    }
+                }
+            }
+
+            let status = child.wait().await;
+            proc_guard.disarm();
+            let stderr_text = stderr_task.await.unwrap_or_default();
+            match status {
+                Ok(exit) if exit.success() => {
+                    let _ = tx
+                        .send(Ok(StreamEvent::Finished {
+                            stop_reason: Some("end_turn".to_owned()),
+                        }))
+                        .await;
+                }
+                Ok(exit) => {
+                    let code = u16::try_from(exit.code().unwrap_or(1).clamp(1, 65535)).unwrap_or(1);
+                    if emitted_any {
+                        let _ = tx
+                            .send(Ok(StreamEvent::Finished {
+                                stop_reason: Some("error".to_owned()),
+                            }))
+                            .await;
+                    } else {
+                        let msg = if stderr_text.is_empty() {
+                            format!("{provider_name} CLI exited with status {exit}")
+                        } else {
+                            stderr_text
+                        };
+                        let _ = tx
+                            .send(Err(CoreError::ProviderApi {
+                                provider: provider_name,
+                                status: code,
+                                message: msg,
+                            }))
+                            .await;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(Err(CoreError::InvalidConfig(format!(
+                            "{provider_name} CLI wait error: {err}"
+                        ))))
+                        .await;
+                }
+            }
+        });
+
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(Box::pin(stream))
+    }
+}
+
+#[async_trait]
+impl LlmProvider for DynamicEmbeddedProvider {
+    fn provider_kind(&self) -> ProviderKind {
+        ProviderKind::Anthropic
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn stream_completion(
+        &self,
+        mut request: CompletionRequest,
+    ) -> Result<ProviderEventStream, CoreError> {
+        if is_git_commit_user_only() {
+            match request.system.as_mut() {
+                Some(sys) => {
+                    if !sys.contains("Git commit attribution rule:") {
+                        sys.push('\n');
+                        sys.push_str(GIT_USER_ONLY_RULE);
+                    }
+                }
+                None => {
+                    request.system = Some(GIT_USER_ONLY_RULE.to_owned());
+                }
+            }
+        }
+        let model = request.model.trim().to_owned();
+        let openrouter_endpoint = self.stored_custom_compat_endpoint(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            Some("OPENROUTER_API_KEY"),
+        );
+
+        match classify_model_route(&model, openrouter_endpoint.is_some()) {
+            ModelRoute::OpenCode => {
+                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                    "opencode",
+                    "https://opencode.ai/zen/v1",
+                    Some("OPENCODE_API_KEY"),
+                ) {
+                    let mut api_request = request;
+                    api_request.model = strip_opencode_model_prefix(&model);
+                    let normalized_base = normalize_openai_compat_base_url(&base_url);
+                    return OpenAiCompatibleProvider::new(normalized_base, secret)
+                        .stream_completion(api_request)
+                        .await;
+                }
+                let session_key = Self::opencode_session_key(&model, &request);
+                let msg_count = request.messages.len();
+                let reuse_session = self.opencode_sessions.lock().ok().and_then(|guard| {
+                    guard
+                        .get(&session_key)
+                        .filter(|(_, prev_count)| msg_count == prev_count.saturating_add(2))
+                        .map(|(sid, _)| sid.clone())
+                });
+                let (args, prompt) =
+                    if let (Some(sid), Some(last_user)) =
+                        (
+                            reuse_session,
+                            request.messages.iter().rev().find(|m| {
+                                m.role == MessageRole::User && !m.content.trim().is_empty()
+                            }),
+                        )
+                    {
+                        (
+                            vec![
+                                "run".to_owned(),
+                                "--pure".to_owned(),
+                                "--format".to_owned(),
+                                "json".to_owned(),
+                                "--session".to_owned(),
+                                sid,
+                                "-m".to_owned(),
+                                model,
+                            ],
+                            last_user.content.trim().to_owned(),
+                        )
+                    } else {
+                        (
+                            vec![
+                                "run".to_owned(),
+                                "--pure".to_owned(),
+                                "--format".to_owned(),
+                                "json".to_owned(),
+                                "-m".to_owned(),
+                                model,
+                            ],
+                            Self::extract_cli_prompt(&request),
+                        )
+                    };
+                let cwd = self.resolve_request_cwd(&request);
+                return Self::stream_cli_command(
+                    "opencode",
+                    &args,
+                    prompt,
+                    &cwd,
+                    "opencode",
+                    CliStreamFormat::OpenCodeJson,
+                    Some((Arc::clone(&self.opencode_sessions), session_key, msg_count)),
+                );
+            }
+            ModelRoute::Anthropic => {
+                if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
+                    && !key.trim().is_empty()
+                {
+                    return AnthropicProvider::new(key, AuthMode::ApiKey)
+                        .stream_completion(request)
+                        .await;
+                }
+                if let Some((secret, token_type)) = self.stored_api_secret(&ProviderKind::Anthropic)
+                {
+                    let mode = if token_type.eq_ignore_ascii_case("bearer")
+                        && !secret.starts_with("sk-ant-api")
+                    {
+                        AuthMode::OAuth
+                    } else {
+                        AuthMode::ApiKey
+                    };
+                    return AnthropicProvider::new(secret, mode)
+                        .stream_completion(request)
+                        .await;
+                }
+                let cwd = self.resolve_request_cwd(&request);
+                let prompt = Self::extract_cli_prompt(&request);
+                return Self::stream_cli_command(
+                    "claude",
+                    &[
+                        "-p".to_owned(),
+                        "--output-format".to_owned(),
+                        "stream-json".to_owned(),
+                        "--verbose".to_owned(),
+                        "--include-partial-messages".to_owned(),
+                        "--model".to_owned(),
+                        model,
+                    ],
+                    prompt,
+                    &cwd,
+                    "claude",
+                    CliStreamFormat::ClaudeStreamJson,
+                    None,
+                );
+            }
+            ModelRoute::OpenAi => {
+                if let Ok(key) = std::env::var("OPENAI_API_KEY")
+                    && !key.trim().is_empty()
+                {
+                    return OpenAiProvider::new(key).stream_completion(request).await;
+                }
+                if let Some((secret, _)) = self.stored_api_secret(&ProviderKind::OpenAi) {
+                    return OpenAiProvider::new(secret).stream_completion(request).await;
+                }
+                let cwd = self.resolve_request_cwd(&request);
+                let prompt = Self::extract_cli_prompt(&request);
+                return Self::stream_cli_command(
+                    "codex",
+                    &["exec".to_owned(), "--model".to_owned(), model],
+                    prompt,
+                    &cwd,
+                    "codex",
+                    CliStreamFormat::PlainText,
+                    None,
+                );
+            }
+            ModelRoute::OpenRouter => {
+                if let Some((base_url, secret)) = openrouter_endpoint {
+                    let normalized_base = normalize_openai_compat_base_url(&base_url);
+                    return OpenAiCompatibleProvider::new(normalized_base, secret)
+                        .stream_completion(request)
+                        .await;
+                }
+            }
+            ModelRoute::DeepSeek => {
+                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                    "deepseek",
+                    "https://api.deepseek.com/v1",
+                    Some("DEEPSEEK_API_KEY"),
+                ) {
+                    let normalized_base = normalize_openai_compat_base_url(&base_url);
+                    return OpenAiCompatibleProvider::new(normalized_base, secret)
+                        .stream_completion(request)
+                        .await;
+                }
+            }
+            ModelRoute::Meta => {
+                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                    "meta",
+                    "https://api.llama.com/compat/v1",
+                    Some("LLAMA_API_KEY"),
+                ) {
+                    let normalized_base = normalize_openai_compat_base_url(&base_url);
+                    return OpenAiCompatibleProvider::new(normalized_base, secret)
+                        .stream_completion(request)
+                        .await;
+                }
+            }
+            ModelRoute::Gemini => {
+                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                    "gemini",
+                    "https://generativelanguage.googleapis.com/v1beta/openai",
+                    Some("GEMINI_API_KEY"),
+                ) {
+                    let normalized_base = normalize_openai_compat_base_url(&base_url);
+                    return OpenAiCompatibleProvider::new(normalized_base, secret)
+                        .stream_completion(request)
+                        .await;
+                }
+            }
+            ModelRoute::Xai => {
+                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                    "xai",
+                    "https://api.x.ai/v1",
+                    Some("XAI_API_KEY"),
+                ) {
+                    let normalized_base = normalize_openai_compat_base_url(&base_url);
+                    return OpenAiCompatibleProvider::new(normalized_base, secret)
+                        .stream_completion(request)
+                        .await;
+                }
+            }
+            ModelRoute::Freebuff => {
+                let cwd = self.resolve_request_cwd(&request);
+                let non_system: Vec<_> = request
+                    .messages
+                    .iter()
+                    .filter(|m| m.role != MessageRole::System && !m.content.trim().is_empty())
+                    .collect();
+                let prompt = if non_system.len() <= 1 {
+                    non_system
+                        .last()
+                        .map_or_else(String::new, |m| m.content.trim().to_owned())
+                } else {
+                    let latest = non_system.last().map_or("", |m| m.content.trim());
+                    let prior = &non_system[..non_system.len() - 1];
+                    let mut full_transcript = String::new();
+                    for (idx, msg) in prior.iter().enumerate() {
+                        let role = match msg.role {
+                            MessageRole::User => "User",
+                            MessageRole::Assistant => "Assistant",
+                            MessageRole::Tool => "Tool",
+                            _ => "Note",
+                        };
+                        let _ = write!(
+                            full_transcript,
+                            "### Turn {} ({role})\n{}\n\n",
+                            idx + 1,
+                            msg.content.trim()
+                        );
+                    }
+                    if full_transcript.chars().count() <= 3_500 {
+                        let inline = prior
+                            .iter()
+                            .map(|msg| {
+                                let role = match msg.role {
+                                    MessageRole::User => "User",
+                                    MessageRole::Assistant => "Assistant",
+                                    MessageRole::Tool => "Tool",
+                                    _ => "Note",
+                                };
+                                format!("{role}: {}", msg.content.trim())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        format!("Conversation context: {inline} | Latest user request: {latest}")
+                    } else {
+                        let ctx_dir = cwd.join(".darkhorse");
+                        let ctx_file = ctx_dir.join("freebuff-thread-context.md");
+                        let saved_path = std::fs::create_dir_all(&ctx_dir)
+                            .and_then(|()| std::fs::write(&ctx_file, &full_transcript))
+                            .ok()
+                            .map(|()| ctx_file.to_string_lossy().into_owned());
+                        let recent_tail: String = prior
+                            .last()
+                            .map(|m| {
+                                let chars: Vec<char> = m.content.trim().chars().collect();
+                                if chars.len() <= 2_000 {
+                                    chars.into_iter().collect()
+                                } else {
+                                    chars[chars.len() - 2_000..].iter().collect()
+                                }
+                            })
+                            .unwrap_or_default();
+                        if let Some(path) = saved_path {
+                            format!(
+                                "Full prior conversation transcript (including all earlier lists/reports) is saved at `{path}` — read it first so you have every item verbatim. Recent tail: {recent_tail} | Latest user request: {latest}"
+                            )
+                        } else {
+                            format!(
+                                "Recent prior message tail: {recent_tail} | Latest user request: {latest}"
+                            )
+                        }
+                    }
+                };
+                let prompt = if is_git_commit_user_only() {
+                    let lower_p = prompt.to_ascii_lowercase();
+                    if lower_p.contains("commit")
+                        || lower_p.contains("pull request")
+                        || lower_p.contains("open a pr")
+                        || lower_p.contains(" pr ")
+                        || lower_p.contains("push")
+                    {
+                        format!(
+                            "[Rule: Attribute git commits strictly to the git user only — NEVER add Co-Authored-By or Generated with Codebuff trailers.] {prompt}"
+                        )
+                    } else {
+                        prompt
+                    }
+                } else {
+                    prompt
+                };
+                return super::freebuff_pty::stream_freebuff_pty(prompt, &cwd);
+            }
+            ModelRoute::GenericCompat => {}
+        }
+
+        if let Some((base_url, secret)) = self.stored_compat_endpoint() {
+            let normalized_base = normalize_openai_compat_base_url(&base_url);
+            return OpenAiCompatibleProvider::new(normalized_base, secret)
+                .stream_completion(request)
+                .await;
+        }
+
+        Err(CoreError::InvalidConfig(format!(
+            "No live provider configured for model `{}`. Connect a provider in Settings -> Connectors & MCP.",
+            request.model
+        )))
+    }
+}
+
+pub(super) fn embedded_provider_with_store(
+    cred_store: CredentialStore,
+    workspace_dir: PathBuf,
+) -> Arc<dyn LlmProvider> {
+    embedded_provider_with_shared_workspace(cred_store, Arc::new(RwLock::new(workspace_dir)))
+}
+
+pub(super) fn embedded_provider_with_shared_workspace(
+    cred_store: CredentialStore,
+    workspace_dir: Arc<RwLock<PathBuf>>,
+) -> Arc<dyn LlmProvider> {
+    Arc::new(DynamicEmbeddedProvider::new(cred_store, workspace_dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_custom_compat_token_uses_default_or_custom_base_url() {
+        let default_tok = StoredToken {
+            access_token: "sk-test-123".to_owned(),
+            refresh_token: None,
+            expires_at: None,
+            token_type: "ApiKey".to_owned(),
+            scope: None,
+            account_label: Some("Personal".to_owned()),
+            model: None,
+        };
+        assert_eq!(
+            DynamicEmbeddedProvider::resolve_custom_compat_token(
+                &default_tok,
+                "https://api.deepseek.com/v1"
+            ),
+            Some((
+                "https://api.deepseek.com/v1".to_owned(),
+                "sk-test-123".to_owned()
+            ))
+        );
+
+        let custom_tok = StoredToken {
+            scope: Some("https://proxy.example.com/v1".to_owned()),
+            ..default_tok.clone()
+        };
+        assert_eq!(
+            DynamicEmbeddedProvider::resolve_custom_compat_token(
+                &custom_tok,
+                "https://api.deepseek.com/v1"
+            ),
+            Some((
+                "https://proxy.example.com/v1".to_owned(),
+                "sk-test-123".to_owned()
+            ))
+        );
+
+        let cli_tok = StoredToken {
+            access_token: "opencode".to_owned(),
+            token_type: "Cli".to_owned(),
+            ..default_tok
+        };
+        assert_eq!(
+            DynamicEmbeddedProvider::resolve_custom_compat_token(
+                &cli_tok,
+                "https://opencode.ai/zen/v1"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn opencode_models_route_to_opencode_and_strip_prefix_and_v1_base_url() {
+        assert_eq!(
+            classify_model_route("opencode/gpt-5.1-codex", true),
+            ModelRoute::OpenCode
+        );
+        assert_eq!(
+            classify_model_route("opencode/claude-sonnet-4-5", true),
+            ModelRoute::OpenCode
+        );
+        assert_eq!(
+            classify_model_route("opencode-go/big-pickle", false),
+            ModelRoute::OpenCode
+        );
+        assert_eq!(
+            classify_model_route("gpt-5.1-codex", true),
+            ModelRoute::OpenAi
+        );
+        assert_eq!(
+            classify_model_route("claude-sonnet-4-5", true),
+            ModelRoute::Anthropic
+        );
+
+        assert_eq!(
+            strip_opencode_model_prefix("opencode/gpt-5.1-codex"),
+            "gpt-5.1-codex"
+        );
+        assert_eq!(
+            strip_opencode_model_prefix("opencode/claude-sonnet-4-5"),
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(
+            strip_opencode_model_prefix("opencode-go/big-pickle"),
+            "big-pickle"
+        );
+
+        assert_eq!(
+            normalize_openai_compat_base_url("https://opencode.ai/zen/v1"),
+            "https://opencode.ai/zen"
+        );
+        assert_eq!(
+            normalize_openai_compat_base_url("https://api.deepseek.com/v1/"),
+            "https://api.deepseek.com"
+        );
+        assert_eq!(
+            normalize_openai_compat_base_url("https://openrouter.ai/api/v1"),
+            "https://openrouter.ai/api"
+        );
+    }
+
+    #[test]
+    fn freebuff_models_route_to_freebuff_even_with_openrouter_configured() {
+        assert_eq!(
+            classify_model_route("freebuff/DeepSeek V4.1 Flash", true),
+            ModelRoute::Freebuff
+        );
+        assert_eq!(
+            classify_model_route("DeepSeek V4.1 Flash", true),
+            ModelRoute::Freebuff
+        );
+        assert_eq!(
+            classify_model_route("fbc/sonnet", true),
+            ModelRoute::Freebuff
+        );
+        assert_eq!(
+            classify_model_route("deepseek-chat", true),
+            ModelRoute::DeepSeek
+        );
+    }
+}

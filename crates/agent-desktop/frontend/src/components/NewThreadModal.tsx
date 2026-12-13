@@ -62,17 +62,22 @@ export function NewThreadModal({
   const [browsing, setBrowsing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [browseError, setBrowseError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setBrowseError(null);
+    setSubmitError(null);
     setTitle("");
     setFolderPath("");
     if (intent === "project") {
       setMode("folder");
       return;
     }
-    if (defaultProjectId && uniqueProjects.some((p) => p.project.id === defaultProjectId)) {
+    if (defaultProjectId && projects.some((p) => p.project.id === defaultProjectId)) {
+      setMode("project");
+      setSelectedProjectId(defaultProjectId);
+    } else if (defaultProjectId && uniqueProjects.some((p) => p.project.id === defaultProjectId)) {
       setMode("project");
       setSelectedProjectId(defaultProjectId);
     } else if (uniqueProjects.length > 0) {
@@ -116,6 +121,7 @@ export function NewThreadModal({
   const handleConfirm = async () => {
     if (!canSubmit) return;
     setSubmitting(true);
+    setSubmitError(null);
     try {
       const finalTitle = title.trim() || "Untitled";
       if (mode === "project") {
@@ -126,6 +132,8 @@ export function NewThreadModal({
         await onSubmit({ mode: "standalone", title: finalTitle });
       }
       onClose();
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitting(false);
     }
@@ -169,6 +177,11 @@ export function NewThreadModal({
         </div>
 
         <div className="space-y-4 p-4 text-[13px]">
+          {submitError && (
+            <p role="alert" className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-200">
+              {submitError}
+            </p>
+          )}
           {intent === "thread" && uniqueProjects.length > 0 && (
             <div>
               <div className="mb-1.5 text-[12px] font-medium text-[#9AA2B1]">Projects</div>
@@ -211,7 +224,7 @@ export function NewThreadModal({
             <div className="mb-1.5 text-[12px] font-medium text-[#9AA2B1]">Folder Location</div>
             <div className="flex gap-2">
               <input
-                autoFocus={intent === "project"}
+                autoFocus={intent === "project" || intent === "thread"}
                 type="text"
                 value={folderPath}
                 onFocus={() => setMode("folder")}
