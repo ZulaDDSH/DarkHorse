@@ -149,24 +149,6 @@ impl HarnessRuntime {
             }
         }
         if offline_registry_enabled() {
-            for status in &mut statuses {
-                if status.connected
-                    && matches!(&status.provider, ProviderKind::Anthropic)
-                    && status.auth_mode != AuthMode::ApiKey
-                {
-                    let mut models = vec![
-                        "claude-opus-4-6".to_owned(),
-                        "claude-sonnet-4-6".to_owned(),
-                        "claude-haiku-4-5".to_owned(),
-                    ];
-                    if let Some(model) = status.model.as_deref().filter(|m| !m.trim().is_empty())
-                        && !models.iter().any(|existing| existing == model)
-                    {
-                        models.push(model.to_owned());
-                    }
-                    status.available_models = models;
-                }
-            }
             return statuses;
         }
         let credentials: Vec<(ProviderKind, Option<StoredToken>, Option<String>)> = statuses
@@ -1091,6 +1073,20 @@ fn probe_gh_cli_account() -> Result<String, HarnessError> {
     Ok("github.com (gh CLI)".to_owned())
 }
 
+fn read_claude_cli_oauth_token() -> Option<String> {
+    let base = directories::BaseDirs::new()?;
+    let path = base.home_dir().join(".claude").join(".credentials.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    parsed
+        .get("claudeAiOauth")
+        .and_then(|v| v.get("accessToken"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn freebuff_config_dir() -> Option<PathBuf> {
     let base = directories::BaseDirs::new()?;
     Some(base.home_dir().join(".config").join("manicode"))
@@ -1393,21 +1389,41 @@ async fn fetch_provider_models_async(
                 .map(|t| t.access_token.trim().to_owned())
                 .filter(|v| !v.is_empty())
                 .or_else(|| env_key.map(str::to_owned));
-            if let Some(api_key) = api_key {
-                let Ok(client) = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(3))
-                    .build()
-                else {
-                    return Vec::new();
+            let oauth_bearer = token
+                .filter(|t| {
+                    let tt = t.token_type.trim();
+                    let val = t.access_token.trim();
+                    tt.eq_ignore_ascii_case("bearer")
+                        && !val.is_empty()
+                        && !val.eq_ignore_ascii_case("cli")
+                        && !val.eq_ignore_ascii_case("cli-authenticated")
+                        && !val.starts_with("cli:")
+                })
+                .map(|t| t.access_token.trim().to_owned())
+                .or_else(read_claude_cli_oauth_token);
+            if let Ok(client) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(4))
+                .build()
+            {
+                let req = if let Some(api_key) = api_key {
+                    Some(
+                        client
+                            .get("https://api.anthropic.com/v1/models")
+                            .header("x-api-key", api_key)
+                            .header("anthropic-version", "2023-06-01"),
+                    )
+                } else {
+                    oauth_bearer.map(|bearer| {
+                        client
+                            .get("https://api.anthropic.com/v1/models")
+                            .bearer_auth(bearer)
+                            .header("anthropic-version", "2023-06-01")
+                            .header("anthropic-beta", "oauth-2025-04-20")
+                    })
                 };
-                let body = fetch_json_with_timeout(
-                    client
-                        .get("https://api.anthropic.com/v1/models")
-                        .header("x-api-key", api_key)
-                        .header("anthropic-version", "2023-06-01"),
-                )
-                .await;
-                if let Some(body) = body {
+                if let Some(req) = req
+                    && let Some(body) = fetch_json_with_timeout(req).await
+                {
                     let models = dedup_models(extract_model_ids(
                         &body,
                         &["data", "models"],
@@ -1418,14 +1434,8 @@ async fn fetch_provider_models_async(
                     }
                 }
             }
-            let mut models = vec![
-                "claude-opus-4-6".to_owned(),
-                "claude-sonnet-4-6".to_owned(),
-                "claude-haiku-4-5".to_owned(),
-            ];
-            if let Some(existing) = status_model.filter(|m| !m.trim().is_empty())
-                && !models.iter().any(|m| m == existing)
-            {
+            let mut models = Vec::new();
+            if let Some(existing) = status_model.filter(|m| !m.trim().is_empty()) {
                 models.push(existing.to_owned());
             }
             if let Some(existing) = token
