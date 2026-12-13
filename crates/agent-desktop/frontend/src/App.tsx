@@ -461,9 +461,17 @@ export function App() {
     const out: string[] = [];
     for (const connector of snapshot.connectors) {
       if (!connector.connected) continue;
+      const isOpencode =
+        connector.provider.kind === "custom" &&
+        connector.provider.name.trim().toLowerCase() === "opencode";
       const liveModels = (connector.available_models ?? [])
         .map((m) => m?.trim())
-        .filter((m): m is string => Boolean(m && !/^m-[0-9a-f]{6,}$/i.test(m)));
+        .filter((m): m is string => Boolean(m && !/^m-[0-9a-f]{6,}$/i.test(m)))
+        .map((m) =>
+          isOpencode && !m.toLowerCase().startsWith("opencode/") && !m.toLowerCase().startsWith("opencode-go/")
+            ? `opencode/${m}`
+            : m,
+        );
       for (const trimmed of liveModels) {
         if (!seen.has(trimmed)) {
           seen.add(trimmed);

@@ -10,15 +10,41 @@ export interface ModelPickerProps {
   disabled?: boolean;
 }
 
-const PROVIDER_ORDER = ["Claude", "OpenAI", "Freebuff", "OpenCode", "Endpoint"] as const;
+const PROVIDER_ORDER = [
+  "Claude",
+  "OpenAI",
+  "OpenCode",
+  "Freebuff",
+  "DeepSeek",
+  "Gemini",
+  "Meta",
+  "xAI",
+  "OpenRouter",
+  "Endpoint",
+] as const;
 
 function providerForModel(model: string): string {
   const m = model.trim().toLowerCase();
-  if (m.startsWith("opencode/") || m.startsWith("opencode-go/")) {
+  if (m.startsWith("opencode/") || m.startsWith("opencode-go/") || m.includes("opencode")) {
     return "OpenCode";
   }
   if (m.startsWith("freebuff") || m.includes("freebuff") || m.includes("fbc/") || m.includes("deepseek-v4")) {
     return "Freebuff";
+  }
+  if (m.startsWith("openrouter/")) {
+    return "OpenRouter";
+  }
+  if (m.startsWith("deepseek")) {
+    return "DeepSeek";
+  }
+  if (m.startsWith("gemini")) {
+    return "Gemini";
+  }
+  if (m.startsWith("llama") || m.startsWith("meta")) {
+    return "Meta";
+  }
+  if (m.startsWith("grok") || m.startsWith("xai")) {
+    return "xAI";
   }
   if (m.startsWith("claude") || m.includes("anthropic")) {
     return "Claude";

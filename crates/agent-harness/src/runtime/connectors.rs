@@ -93,6 +93,42 @@ const FIRST_CLASS_API_KEY_PROVIDERS: &[(&str, &str, &[&str])] = &[
 
 const OPENCODE_DEFAULT_API_BASE_URL: &str = "https://opencode.ai/zen/v1";
 
+const OPENCODE_DEFAULT_MODELS: &[&str] = &[
+    "opencode/big-pickle",
+    "opencode/claude-sonnet-4-5",
+    "opencode/claude-opus-4-5",
+    "opencode/gpt-5.1-codex",
+    "opencode/gemini-2.5-pro",
+    "opencode/grok-code",
+    "opencode/kimi-k2",
+    "opencode/qwen3-coder",
+];
+
+fn normalize_opencode_model_id(id: &str) -> String {
+    let trimmed = id.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("opencode/") || lower.starts_with("opencode-go/") {
+        trimmed.to_owned()
+    } else {
+        format!("opencode/{trimmed}")
+    }
+}
+
+fn default_models_for_provider(provider: &ProviderKind) -> Vec<String> {
+    match provider {
+        ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("opencode") => {
+            OPENCODE_DEFAULT_MODELS
+                .iter()
+                .map(|m| (*m).to_owned())
+                .collect()
+        }
+        ProviderKind::Custom(name) => first_class_api_key_spec(name)
+            .map(|(_, _, models)| models.iter().map(|m| (*m).to_owned()).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 fn first_class_api_key_spec(
     name: &str,
 ) -> Option<(&'static str, &'static str, &'static [&'static str])> {
@@ -180,6 +216,11 @@ impl HarnessRuntime {
             .collect();
         let connected = active.is_some_and(|account| !account.token.is_expired());
         let account_label = active.map(|account| account.label.clone());
+        let default_models = if connected {
+            default_models_for_provider(provider)
+        } else {
+            Vec::new()
+        };
         Ok(ConnectorStatus {
             provider: provider.clone(),
             auth_mode,
@@ -194,7 +235,7 @@ impl HarnessRuntime {
             accounts: summaries,
             active_account_id: active_id,
             usage: None,
-            available_models: Vec::new(),
+            available_models: default_models,
             cli_package: None,
         })
     }
@@ -217,13 +258,11 @@ impl HarnessRuntime {
         );
         if offline_registry_enabled() {
             for status in &mut statuses {
-                if status.connected
-                    && status.available_models.is_empty()
-                    && let ProviderKind::Custom(name) = &status.provider
-                    && let Some((_, _, default_models)) = first_class_api_key_spec(name)
-                {
-                    status.available_models =
-                        default_models.iter().map(|m| (*m).to_owned()).collect();
+                if status.connected && status.available_models.is_empty() {
+                    let defaults = default_models_for_provider(&status.provider);
+                    if !defaults.is_empty() {
+                        status.available_models = defaults;
+                    }
                 }
             }
             if has_freebuff && let Some(usage) = fetch_freebuff_usage_async().await {
@@ -1508,6 +1547,7 @@ async fn fetch_provider_models_async(
             )
         }
         ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("opencode") => {
+            let mut combined = Vec::new();
             if let Some(tok) = token
                 && stored_account_auth_mode(&tok.token_type) == AuthMode::ApiKey
             {
@@ -1516,11 +1556,18 @@ async fn fetch_provider_models_async(
                     .unwrap_or_else(|| OPENCODE_DEFAULT_API_BASE_URL.to_owned());
                 let key = tok.access_token.trim().to_owned();
                 let live = fetch_openai_compat_models_async(&base_url, Some(&key)).await;
-                if !live.is_empty() {
-                    return live;
-                }
+                combined.extend(
+                    live.into_iter()
+                        .filter(|id| !is_opaque_model_digest(id))
+                        .map(|id| normalize_opencode_model_id(&id)),
+                );
             }
-            fetch_opencode_models_async().await
+            let cli_models = fetch_opencode_models_async().await;
+            combined.extend(cli_models);
+            if combined.is_empty() {
+                combined.extend(OPENCODE_DEFAULT_MODELS.iter().map(|m| (*m).to_owned()));
+            }
+            dedup_models(combined)
         }
         ProviderKind::Custom(name) if first_class_api_key_spec(name).is_some() => {
             let Some((_, default_base_url, default_models)) = first_class_api_key_spec(name) else {
@@ -2660,5 +2707,26 @@ mod tests {
             default_api_base_url_for(&ProviderKind::Custom("opencode".to_owned())),
             Some("https://opencode.ai/zen/v1")
         );
+    }
+
+    #[test]
+    fn opencode_models_normalize_and_have_defaults() {
+        use super::{default_models_for_provider, normalize_opencode_model_id};
+
+        assert_eq!(
+            normalize_opencode_model_id("big-pickle"),
+            "opencode/big-pickle"
+        );
+        assert_eq!(
+            normalize_opencode_model_id("opencode/claude-sonnet-4-5"),
+            "opencode/claude-sonnet-4-5"
+        );
+        assert_eq!(
+            normalize_opencode_model_id("opencode-go/gpt-5.1-codex"),
+            "opencode-go/gpt-5.1-codex"
+        );
+        let defaults = default_models_for_provider(&ProviderKind::Custom("opencode".to_owned()));
+        assert_ne!(defaults, Vec::<String>::new());
+        assert!(defaults.iter().all(|m| m.starts_with("opencode/")));
     }
 }

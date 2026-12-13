@@ -1,6 +1,5 @@
-use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_core::{CoreError, ProviderEventStream, StreamEvent};
@@ -10,11 +9,10 @@ use tokio::sync::mpsc;
 const PTY_COLS: u16 = 120;
 const PTY_ROWS: u16 = 40;
 const PTY_READ_BUF_BYTES: usize = 4096;
-const MAX_ACCUMULATED_BYTES: usize = 512 * 1024;
-const STARTUP_MAX_WAIT: Duration = Duration::from_millis(2_000);
-const STARTUP_QUIET_SETTLE: Duration = Duration::from_millis(400);
+const STARTUP_MAX_WAIT: Duration = Duration::from_secs(6);
+const STARTUP_QUIET_SETTLE: Duration = Duration::from_millis(700);
 const RESPONSE_IDLE_SETTLE: Duration = Duration::from_millis(2_500);
-const RESPONSE_PROMPT_SETTLE: Duration = Duration::from_millis(800);
+const RESPONSE_DONE_SETTLE: Duration = Duration::from_millis(600);
 const RESPONSE_NO_OUTPUT_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub(super) fn is_freebuff_model(model: &str) -> bool {
@@ -25,6 +23,248 @@ pub(super) fn is_freebuff_model(model: &str) -> bool {
         || lower.starts_with("fbc/")
 }
 
+#[derive(Debug, Clone)]
+struct VtScreen {
+    rows: usize,
+    cols: usize,
+    cells: Vec<Vec<char>>,
+    row: usize,
+    col: usize,
+}
+
+impl VtScreen {
+    fn new(rows: usize, cols: usize) -> Self {
+        Self {
+            rows,
+            cols,
+            cells: vec![vec![' '; cols]; rows],
+            row: 0,
+            col: 0,
+        }
+    }
+
+    fn clear_all(&mut self) {
+        for r in &mut self.cells {
+            r.fill(' ');
+        }
+    }
+
+    fn clear_line_from(&mut self, start_col: usize) {
+        if let Some(line) = self.cells.get_mut(self.row) {
+            for cell in line.iter_mut().skip(start_col) {
+                *cell = ' ';
+            }
+        }
+    }
+
+    fn clear_line_to(&mut self, end_col: usize) {
+        if let Some(line) = self.cells.get_mut(self.row) {
+            for cell in line.iter_mut().take(end_col.saturating_add(1)) {
+                *cell = ' ';
+            }
+        }
+    }
+
+    fn scroll_up(&mut self) {
+        if !self.cells.is_empty() {
+            self.cells.remove(0);
+            self.cells.push(vec![' '; self.cols]);
+        }
+    }
+
+    fn newline(&mut self) {
+        if self.row + 1 < self.rows {
+            self.row += 1;
+        } else {
+            self.scroll_up();
+        }
+    }
+
+    fn put_char(&mut self, ch: char) {
+        if ch == '\r' {
+            self.col = 0;
+            return;
+        }
+        if ch == '\n' {
+            self.newline();
+            return;
+        }
+        if ch == '\x08' {
+            self.col = self.col.saturating_sub(1);
+            return;
+        }
+        if ch == '\t' {
+            let next_tab = ((self.col / 8) + 1) * 8;
+            self.col = next_tab.min(self.cols.saturating_sub(1));
+            return;
+        }
+        if ch.is_control() {
+            return;
+        }
+        if self.col >= self.cols {
+            self.col = 0;
+            self.newline();
+        }
+        if let Some(line) = self.cells.get_mut(self.row)
+            && let Some(cell) = line.get_mut(self.col)
+        {
+            *cell = ch;
+        }
+        self.col += 1;
+    }
+
+    fn apply_csi(&mut self, params: &str, final_byte: char) {
+        let clean = params.trim_start_matches(['?', '>', '!']);
+        let nums: Vec<usize> = if clean.is_empty() {
+            Vec::new()
+        } else {
+            clean
+                .split(';')
+                .map(|part| part.parse::<usize>().unwrap_or(0))
+                .collect()
+        };
+        let p0 = nums.first().copied().unwrap_or(0);
+        let p1 = nums.get(1).copied().unwrap_or(0);
+
+        match final_byte {
+            'H' | 'f' => {
+                let target_r = p0.saturating_sub(1).min(self.rows.saturating_sub(1));
+                let target_c = p1.saturating_sub(1).min(self.cols.saturating_sub(1));
+                self.row = target_r;
+                self.col = target_c;
+            }
+            'A' => {
+                self.row = self.row.saturating_sub(p0.max(1));
+            }
+            'B' => {
+                self.row = (self.row + p0.max(1)).min(self.rows.saturating_sub(1));
+            }
+            'C' => {
+                self.col = (self.col + p0.max(1)).min(self.cols.saturating_sub(1));
+            }
+            'D' => {
+                self.col = self.col.saturating_sub(p0.max(1));
+            }
+            'G' => {
+                self.col = p0.saturating_sub(1).min(self.cols.saturating_sub(1));
+            }
+            'd' => {
+                self.row = p0.saturating_sub(1).min(self.rows.saturating_sub(1));
+            }
+            'J' => match p0 {
+                2 | 3 => self.clear_all(),
+                0 => {
+                    self.clear_line_from(self.col);
+                    for r in (self.row + 1)..self.rows {
+                        if let Some(line) = self.cells.get_mut(r) {
+                            line.fill(' ');
+                        }
+                    }
+                }
+                1 => {
+                    for r in 0..self.row {
+                        if let Some(line) = self.cells.get_mut(r) {
+                            line.fill(' ');
+                        }
+                    }
+                    self.clear_line_to(self.col);
+                }
+                _ => {}
+            },
+            'K' => match p0 {
+                0 => self.clear_line_from(self.col),
+                1 => self.clear_line_to(self.col),
+                2 => self.clear_line_from(0),
+                _ => {}
+            },
+            'X' => {
+                let count = p0.max(1);
+                if let Some(line) = self.cells.get_mut(self.row) {
+                    for cell in line.iter_mut().skip(self.col).take(count) {
+                        *cell = ' ';
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn feed(&mut self, text: &str) {
+        let chars: Vec<char> = text.chars().collect();
+        let len = chars.len();
+        let mut i = 0usize;
+
+        while i < len {
+            if chars[i] == '\x1b' {
+                i += 1;
+                if i >= len {
+                    break;
+                }
+                match chars[i] {
+                    '[' => {
+                        i += 1;
+                        let mut params = String::new();
+                        while i < len {
+                            let c = chars[i];
+                            i += 1;
+                            if ('@'..='~').contains(&c) {
+                                self.apply_csi(&params, c);
+                                break;
+                            }
+                            params.push(c);
+                        }
+                    }
+                    ']' => {
+                        i += 1;
+                        while i < len {
+                            if chars[i] == '\x07' {
+                                i += 1;
+                                break;
+                            }
+                            if chars[i] == '\x1b' && i + 1 < len && chars[i + 1] == '\\' {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    'P' | 'X' | '^' | '_' => {
+                        i += 1;
+                        while i < len {
+                            if chars[i] == '\x1b' && i + 1 < len && chars[i + 1] == '\\' {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    '(' | ')' | '*' | '+' => {
+                        i = (i + 2).min(len);
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            self.put_char(chars[i]);
+            i += 1;
+        }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.cells
+            .iter()
+            .map(|row| {
+                let s: String = row.iter().collect();
+                s.trim_end().to_owned()
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_lines)]
 pub(super) fn strip_ansi_sequences(raw: &str) -> String {
     let bytes = raw.as_bytes();
@@ -146,49 +386,54 @@ fn is_border_only_line(trimmed: &str) -> bool {
         })
 }
 
-fn is_spinner_line(trimmed: &str) -> bool {
-    let mut chars = trimmed.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !is_spinner_char(first) {
-        return false;
-    }
-    let rest = chars.as_str().trim().to_ascii_lowercase();
-    rest.is_empty()
-        || rest.len() <= 48
-            && (rest.contains("thinking")
-                || rest.contains("working")
-                || rest.contains("loading")
-                || rest.contains("connecting")
-                || rest.contains("waiting")
-                || rest.contains("generating")
-                || rest.contains("streaming")
-                || rest.contains("reading")
-                || rest.ends_with("...")
-                || rest.ends_with('…'))
+fn is_box_start_line(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('╭') || t.starts_with('┌') || t.starts_with('╔')
+}
+
+fn is_box_end_line(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('╰') || t.starts_with('└') || t.starts_with('╚')
 }
 
 fn is_tui_chrome_line(trimmed: &str) -> bool {
-    if is_border_only_line(trimmed) || is_spinner_line(trimmed) {
+    if is_border_only_line(trimmed) {
         return true;
     }
-    if matches!(trimmed, ">" | "❯" | "›" | "$" | "?" | "•") {
+    if trimmed.chars().next().is_some_and(is_spinner_char) {
+        return true;
+    }
+    if matches!(trimmed, ">" | "❯" | "›" | "$" | "?" | "•")
+        || trimmed.contains("■ Esc")
+        || trimmed.contains("✕ End session")
+        || (trimmed.contains('⎘') && (trimmed.contains('△') || trimmed.contains('▽')))
+    {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
+    if lower == "thinking..." || lower == "working..." || lower == "session active" {
+        return true;
+    }
     let chrome_markers = [
         "ctrl+c",
         "ctrl+d",
         "esc to cancel",
+        "esc: back to draft",
         "shift+tab",
         "type a message",
+        "enter a coding task",
+        "add to the current task",
         "press enter to send",
         "/? for help",
+        "? for help",
+        "for history",
         "/help for commands",
         "welcome to freebuff",
         "freebuff cli",
         "powered by codebuff",
+        "may use data for ai training",
+        "starting your model session",
+        "your message is saved",
         "sponsored by",
         "advertisement",
         "upgrade to pro",
@@ -198,40 +443,109 @@ fn is_tui_chrome_line(trimmed: &str) -> bool {
     chrome_markers.iter().any(|marker| lower.contains(marker))
 }
 
-fn looks_like_idle_prompt(raw: &str) -> bool {
-    let stripped = strip_ansi_sequences(raw);
-    for line in stripped.lines().rev().take(4) {
-        let trimmed = strip_box_edges(line);
-        if trimmed.is_empty() {
-            continue;
-        }
-        if matches!(trimmed, ">" | "❯" | "›")
-            || trimmed.to_ascii_lowercase().contains("type a message")
-        {
-            return true;
-        }
-        break;
-    }
-    false
+fn screen_has_idle_composer(lines: &[String]) -> bool {
+    lines.iter().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("enter a coding task") || lower.contains("type a message")
+    })
 }
 
+fn screen_has_response_footer(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .any(|l| l.contains('⎘') && (l.contains('△') || l.contains('▽')))
+}
+
+fn screen_is_busy(lines: &[String]) -> bool {
+    lines.iter().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.contains("thinking...")
+            || lower.contains("working...")
+            || lower.contains("starting your model session")
+            || l.contains("■ Esc")
+    })
+}
+
+fn extract_response_from_screen(lines: &[String], submitted_prompt: &str) -> String {
+    let prompt_single = submitted_prompt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let prompt_needle: String = prompt_single.chars().take(40).collect();
+
+    let start_idx = if prompt_needle.is_empty() {
+        0
+    } else {
+        match lines.iter().rposition(|l| l.contains(&prompt_needle)) {
+            Some(idx) => idx + 1,
+            None => return String::new(),
+        }
+    };
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_box = false;
+    let mut last_blank = true;
+
+    for raw_line in lines.iter().skip(start_idx) {
+        let trimmed = raw_line.trim();
+        if trimmed.contains("✕ End session")
+            || trimmed.to_ascii_lowercase().contains("enter a coding task")
+            || trimmed
+                .to_ascii_lowercase()
+                .contains("add to the current task")
+            || (trimmed.contains('⎘') && (trimmed.contains('△') || trimmed.contains('▽')))
+        {
+            break;
+        }
+        if is_box_start_line(trimmed) {
+            in_box = true;
+            continue;
+        }
+        if in_box {
+            if is_box_end_line(trimmed) {
+                in_box = false;
+            }
+            continue;
+        }
+        let cleaned = strip_box_edges(trimmed);
+        if cleaned.is_empty() {
+            if !last_blank {
+                out_lines.push(String::new());
+                last_blank = true;
+            }
+            continue;
+        }
+        if is_tui_chrome_line(cleaned) {
+            continue;
+        }
+        let without_prompt_prefix = cleaned.trim_start_matches(['>', '❯', '›']).trim();
+        if !prompt_single.is_empty()
+            && (without_prompt_prefix == prompt_single || cleaned == prompt_single)
+        {
+            continue;
+        }
+        out_lines.push(cleaned.to_owned());
+        last_blank = false;
+    }
+
+    while out_lines.last().is_some_and(String::is_empty) {
+        out_lines.pop();
+    }
+    out_lines.join("\n")
+}
+
+#[cfg(test)]
 pub(super) fn strip_ansi_and_tui_chrome(raw: &str, submitted_prompt: &str) -> String {
     let stripped = strip_ansi_sequences(raw);
-    let prompt_lines: HashSet<String> = submitted_prompt
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let lines: Vec<String> = stripped.lines().map(str::to_owned).collect();
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut last_blank = true;
     let prompt_single = submitted_prompt
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
 
-    let mut out_lines: Vec<String> = Vec::new();
-    let mut last_blank = true;
-
-    for raw_line in stripped.lines() {
+    for raw_line in &lines {
         let trimmed = strip_box_edges(raw_line);
         if trimmed.is_empty() {
             if !last_blank {
@@ -244,10 +558,8 @@ pub(super) fn strip_ansi_and_tui_chrome(raw: &str, submitted_prompt: &str) -> St
             continue;
         }
         let without_prompt_prefix = trimmed.trim_start_matches(['>', '❯', '›']).trim();
-        if (!prompt_single.is_empty()
-            && (without_prompt_prefix == prompt_single || trimmed == prompt_single))
-            || prompt_lines.contains(without_prompt_prefix)
-            || prompt_lines.contains(trimmed)
+        if !prompt_single.is_empty()
+            && (without_prompt_prefix == prompt_single || trimmed == prompt_single)
         {
             continue;
         }
@@ -261,14 +573,38 @@ pub(super) fn strip_ansi_and_tui_chrome(raw: &str, submitted_prompt: &str) -> St
     out_lines.join("\n")
 }
 
+fn resolve_freebuff_bin() -> String {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let npm_cmd = PathBuf::from(&appdata).join("npm").join("freebuff.cmd");
+            if npm_cmd.is_file() {
+                return npm_cmd.to_string_lossy().into_owned();
+            }
+        }
+        if let Ok(path_env) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                for name in ["freebuff.cmd", "freebuff.exe", "freebuff.bat"] {
+                    let cand = dir.join(name);
+                    if cand.is_file() {
+                        return cand.to_string_lossy().into_owned();
+                    }
+                }
+            }
+        }
+    }
+    "freebuff".to_owned()
+}
+
 fn build_freebuff_command(cwd: &Path) -> CommandBuilder {
     let cwd_str = cwd.to_string_lossy().into_owned();
+    let bin = resolve_freebuff_bin();
     let mut cmd = if cfg!(windows) {
         let mut c = CommandBuilder::new("cmd.exe");
-        c.args(["/C", "freebuff", "--cwd", &cwd_str, "--trust-agents"]);
+        c.args(["/C", &bin, "--cwd", &cwd_str, "--trust-agents"]);
         c
     } else {
-        let mut c = CommandBuilder::new("freebuff");
+        let mut c = CommandBuilder::new(&bin);
         c.args(["--cwd", &cwd_str, "--trust-agents"]);
         c
     };
@@ -303,20 +639,35 @@ pub(super) fn stream_freebuff_pty(
         let _ = child.kill();
         CoreError::InvalidConfig(format!("failed to attach Freebuff PTY reader: {err}"))
     })?;
-    let mut writer = pair.master.take_writer().map_err(|err| {
+    let writer = pair.master.take_writer().map_err(|err| {
         let _ = child.kill();
         CoreError::InvalidConfig(format!("failed to attach Freebuff PTY writer: {err}"))
     })?;
     let master = pair.master;
 
+    let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(32);
+    std::thread::spawn(move || {
+        let mut w = writer;
+        while let Some(bytes) = write_rx.blocking_recv() {
+            if w.write_all(&bytes).is_err() || w.flush().is_err() {
+                break;
+            }
+        }
+    });
+
     let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(128);
+    let dsr_write_tx = write_tx.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; PTY_READ_BUF_BYTES];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if raw_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                    let slice = &buf[..n];
+                    if slice.windows(4).any(|w| w == b"\x1b[6n") {
+                        let _ = dsr_write_tx.blocking_send(b"\x1b[1;1R".to_vec());
+                    }
+                    if raw_tx.blocking_send(slice.to_vec()).is_err() {
                         break;
                     }
                 }
@@ -334,14 +685,16 @@ pub(super) fn stream_freebuff_pty(
 
     tokio::spawn(async move {
         let _keep_master = master;
+        let mut screen = VtScreen::new(usize::from(PTY_ROWS), usize::from(PTY_COLS));
         let startup_deadline = tokio::time::Instant::now() + STARTUP_MAX_WAIT;
-        let mut saw_startup = false;
+        let mut saw_startup_ui = false;
+
         loop {
             let now = tokio::time::Instant::now();
             if now >= startup_deadline {
                 break;
             }
-            let wait_dur = if saw_startup {
+            let wait_dur = if saw_startup_ui {
                 STARTUP_QUIET_SETTLE.min(startup_deadline.saturating_duration_since(now))
             } else {
                 startup_deadline.saturating_duration_since(now)
@@ -355,7 +708,12 @@ pub(super) fn stream_freebuff_pty(
                 chunk = raw_rx.recv() => {
                     match chunk {
                         Some(bytes) if !bytes.is_empty() => {
-                            saw_startup = true;
+                            let text = String::from_utf8_lossy(&bytes);
+                            screen.feed(&text);
+                            let lines = screen.lines();
+                            if screen_has_idle_composer(&lines) {
+                                saw_startup_ui = true;
+                            }
                         }
                         Some(_) => {}
                         None => break,
@@ -368,48 +726,26 @@ pub(super) fn stream_freebuff_pty(
         }
 
         let payload = format!("{single_line_prompt}\r");
-        let write_result =
-            tokio::task::spawn_blocking(move || -> Result<Box<dyn Write + Send>, String> {
-                writer
-                    .write_all(payload.as_bytes())
-                    .map_err(|err| format!("failed to write prompt to Freebuff PTY: {err}"))?;
-                writer
-                    .flush()
-                    .map_err(|err| format!("failed to flush Freebuff PTY: {err}"))?;
-                Ok(writer)
-            })
-            .await;
+        if write_tx.send(payload.into_bytes()).await.is_err() {
+            let _ = child.kill();
+            let _ = tx
+                .send(Err(CoreError::InvalidConfig(
+                    "failed to write prompt to Freebuff PTY".to_owned(),
+                )))
+                .await;
+            return;
+        }
 
-        let _writer_guard = match write_result {
-            Ok(Ok(w)) => w,
-            Ok(Err(msg)) => {
-                let _ = child.kill();
-                let _ = tx.send(Err(CoreError::InvalidConfig(msg))).await;
-                return;
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = tx
-                    .send(Err(CoreError::InvalidConfig(format!(
-                        "Freebuff PTY writer task failed: {err}"
-                    ))))
-                    .await;
-                return;
-            }
-        };
-
-        let mut accumulated = String::new();
-        let mut emitted_len = 0usize;
+        let mut last_emitted = String::new();
         let mut emitted_any = false;
-        let mut last_raw_chunk = String::new();
+        let mut saw_done_footer = false;
+        let mut busy = true;
 
         loop {
-            let idle_dur = if emitted_any {
-                if looks_like_idle_prompt(&last_raw_chunk) {
-                    RESPONSE_PROMPT_SETTLE
-                } else {
-                    RESPONSE_IDLE_SETTLE
-                }
+            let idle_dur = if saw_done_footer {
+                RESPONSE_DONE_SETTLE
+            } else if emitted_any && !busy {
+                RESPONSE_IDLE_SETTLE
             } else {
                 RESPONSE_NO_OUTPUT_TIMEOUT
             };
@@ -424,19 +760,32 @@ pub(super) fn stream_freebuff_pty(
                     match chunk {
                         Some(bytes) => {
                             let text = String::from_utf8_lossy(&bytes);
-                            last_raw_chunk = text.to_string();
-                            if accumulated.len().saturating_add(text.len()) <= MAX_ACCUMULATED_BYTES {
-                                accumulated.push_str(&text);
+                            screen.feed(&text);
+                            let lines = screen.lines();
+                            busy = screen_is_busy(&lines);
+                            if screen_has_response_footer(&lines) && !busy {
+                                saw_done_footer = true;
                             }
-                            let cleaned = strip_ansi_and_tui_chrome(&accumulated, &prompt);
-                            if cleaned.len() > emitted_len && cleaned.is_char_boundary(emitted_len) {
-                                let delta = cleaned[emitted_len..].to_owned();
-                                if !delta.is_empty() {
-                                    emitted_len = cleaned.len();
-                                    emitted_any = true;
-                                    if tx.send(Ok(StreamEvent::TextDelta(delta))).await.is_err() {
-                                        let _ = child.kill();
-                                        return;
+                            if !busy {
+                                let extracted = extract_response_from_screen(&lines, &prompt);
+                                if !extracted.is_empty() && extracted != last_emitted {
+                                    if let Some(delta) = extracted.strip_prefix(&last_emitted)
+                                        && !delta.is_empty()
+                                    {
+                                        let delta_owned = delta.to_owned();
+                                        last_emitted = extracted;
+                                        emitted_any = true;
+                                        if tx.send(Ok(StreamEvent::TextDelta(delta_owned))).await.is_err() {
+                                            let _ = child.kill();
+                                            return;
+                                        }
+                                    } else if !emitted_any {
+                                        last_emitted = extracted.clone();
+                                        emitted_any = true;
+                                        if tx.send(Ok(StreamEvent::TextDelta(extracted))).await.is_err() {
+                                            let _ = child.kill();
+                                            return;
+                                        }
                                     }
                                 }
                             }
@@ -450,6 +799,17 @@ pub(super) fn stream_freebuff_pty(
             }
         }
 
+        let final_lines = screen.lines();
+        let final_extracted = extract_response_from_screen(&final_lines, &prompt);
+        if !emitted_any && !final_extracted.is_empty() {
+            emitted_any = true;
+            let _ = tx.send(Ok(StreamEvent::TextDelta(final_extracted))).await;
+        } else if let Some(delta) = final_extracted.strip_prefix(&last_emitted)
+            && !delta.is_empty()
+        {
+            let _ = tx.send(Ok(StreamEvent::TextDelta(delta.to_owned()))).await;
+        }
+
         let _ = child.kill();
         if emitted_any {
             let _ = tx
@@ -458,11 +818,19 @@ pub(super) fn stream_freebuff_pty(
                 }))
                 .await;
         } else {
-            let _ = tx
-                .send(Err(CoreError::InvalidConfig(
-                    "Freebuff CLI did not produce assistant output in PTY session".to_owned(),
-                )))
-                .await;
+            let status_hint = final_lines
+                .into_iter()
+                .map(|l| strip_box_edges(&l).to_owned())
+                .filter(|l| !l.is_empty() && !is_border_only_line(l))
+                .take(4)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let msg = if status_hint.is_empty() {
+                "Freebuff CLI did not produce assistant output in PTY session".to_owned()
+            } else {
+                format!("Freebuff CLI did not produce assistant output ({status_hint})")
+            };
+            let _ = tx.send(Err(CoreError::InvalidConfig(msg))).await;
         }
     });
 
@@ -474,7 +842,10 @@ pub(super) fn stream_freebuff_pty(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_freebuff_model, strip_ansi_and_tui_chrome, strip_ansi_sequences};
+    use super::{
+        VtScreen, extract_response_from_screen, is_freebuff_model, strip_ansi_and_tui_chrome,
+        strip_ansi_sequences,
+    };
 
     #[test]
     fn detects_freebuff_model_identifiers() {
@@ -516,5 +887,43 @@ mod tests {
             cleaned,
             "Ownership guarantees memory safety without a GC.\nEach value has a single owner at any time."
         );
+    }
+
+    #[test]
+    fn vt_screen_extracts_clean_freebuff_reply_without_ads_or_spinners() {
+        let mut screen = VtScreen::new(12, 80);
+        screen.feed("\x1b[1;1H[03:16 AM] Reply with just: OK ⎘");
+        screen.feed("\x1b[2;1H╭────────────────────────────╮");
+        screen.feed("\x1b[3;1H│ Sponsored Ad Banner        │");
+        screen.feed("\x1b[4;1H╰────────────────────────────╯");
+        screen.feed("\x1b[5;1Hthinking...");
+        screen.feed("\x1b[5;1H\x1b[2KOK");
+        screen.feed("\x1b[6;1H⎘ • 2s • △ ▽");
+        screen.feed("\x1b[7;1H14.2K (1%) ✕ End session");
+        screen.feed("\x1b[8;1HEnter a coding task or / for commands");
+
+        let extracted = extract_response_from_screen(&screen.lines(), "Reply with just: OK");
+        assert_eq!(extracted, "OK");
+    }
+
+    #[tokio::test]
+    #[ignore = "live local freebuff PTY smoke test"]
+    async fn live_freebuff_pty_returns_clean_reply() -> Result<(), Box<dyn std::error::Error>> {
+        use futures_util::StreamExt as _;
+        use std::path::Path;
+
+        let mut stream =
+            super::stream_freebuff_pty("Reply with just: OK".to_owned(), Path::new("."))?;
+        let mut collected = String::new();
+        while let Some(ev) = stream.next().await {
+            match ev? {
+                agent_core::StreamEvent::TextDelta(t) => collected.push_str(&t),
+                agent_core::StreamEvent::Finished { .. } => break,
+                _ => {}
+            }
+        }
+        println!("LIVE FREEBUFF OUTPUT: {collected:?}");
+        assert!(collected.contains("OK"), "expected OK in {collected:?}");
+        Ok(())
     }
 }
