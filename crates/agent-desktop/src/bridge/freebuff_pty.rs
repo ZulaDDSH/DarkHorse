@@ -886,9 +886,11 @@ fn extract_response_from_screen(
             || trimmed
                 .to_ascii_lowercase()
                 .contains("add to the current task")
-            || (trimmed.contains('⎘') && (trimmed.contains('△') || trimmed.contains('▽')))
         {
             break;
+        }
+        if trimmed.contains('⎘') && (trimmed.contains('△') || trimmed.contains('▽')) {
+            continue;
         }
         if is_box_start_line(trimmed) {
             box_buf = Some(vec![trimmed.to_owned()]);
@@ -1493,7 +1495,7 @@ mod tests {
 
     #[test]
     fn preserves_assistant_ascii_box_while_stripping_ad_box() {
-        let mut screen = VtScreen::new(14, 80);
+        let mut screen = VtScreen::new(16, 80);
         screen.feed("\x1b[1;1H[03:40 AM] Show architecture ⎘");
         screen.feed("\x1b[2;1H╭──────────────────────╮");
         screen.feed("\x1b[3;1H│ Sponsored Ad Banner  │");
@@ -1507,12 +1509,16 @@ mod tests {
         screen.feed("\x1b[11;1H│ Turn voice into action.   voiceos.com ↗ │");
         screen.feed("\x1b[12;1H╰────────────────────────────────────────╯");
         screen.feed("\x1b[13;1H⎘ • 2s • △ ▽");
+        screen.feed("\x1b[14;1HSuggested followups:");
+        screen.feed("\x1b[15;1H→ Token test");
         let extracted = extract_response_from_screen(&screen.lines(), "Show architecture", false);
         assert!(!extracted.contains("Sponsored Ad Banner"));
         assert!(!extracted.contains("VoiceOS"));
         assert!(!extracted.contains("voiceos.com"));
         assert!(extracted.contains("Here is the layout:"));
         assert!(extracted.contains("Desktop App"));
+        assert!(extracted.contains("Suggested followups:"));
+        assert!(extracted.contains("→ Token test"));
     }
 
     #[tokio::test]

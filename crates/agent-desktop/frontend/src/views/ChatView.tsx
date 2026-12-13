@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import {
   Activity,
   AlertTriangle,
+  ArrowDownToLine,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -1983,8 +1984,11 @@ export function ChatView({
 
   const chatAndSwarm = (main: ReactNode) => (
     <div className="flex h-full w-full min-w-0">
+      <div className="flex min-w-0 flex-1 flex-col">
+        {main}
+      </div>
       {browserPanel && browserOpen && (
-        <aside className="flex w-[46%] min-w-[360px] max-w-[720px] shrink-0 flex-col overflow-hidden border-r border-[#2D313A] bg-[#141518] transition-all duration-200">
+        <aside className="flex w-[46%] min-w-[360px] max-w-[720px] shrink-0 flex-col overflow-hidden border-l border-[#2D313A] bg-[#141518] transition-all duration-200">
           <div className="flex shrink-0 items-center justify-between border-b border-[#2D313A] px-4 py-2">
             <span className="inline-flex items-center gap-2 text-[13px] font-semibold text-[#ECEEF2]">
               <Globe className="h-4 w-4 text-sky-400" /> Internal Browser
@@ -2006,10 +2010,7 @@ export function ChatView({
           <div className="min-h-0 flex-1 overflow-hidden">{browserPanel}</div>
         </aside>
       )}
-      <div className="flex min-w-0 flex-1 flex-col">
-        {main}
-      </div>
-      {swarmPanel && swarmOpen && (
+      {swarmPanel && swarmOpen && !browserOpen && (
         <aside key={activeSession?.session.id ?? "no-session"} className="flex w-[46%] min-w-[340px] max-w-[640px] shrink-0 flex-col overflow-hidden border-l border-[#2D313A] bg-[#141518]">
           <div className="flex shrink-0 items-center justify-between border-b border-[#2D313A] px-4 py-2.5">
             <span className="inline-flex items-center gap-2 text-[13px] font-semibold text-[#ECEEF2]">
@@ -2025,6 +2026,118 @@ export function ChatView({
           <div className="min-h-0 flex-1 overflow-hidden">{swarmPanel}</div>
         </aside>
       )}
+      <nav
+        aria-label="Workspace panel rail"
+        className="flex w-11 shrink-0 flex-col items-center gap-1.5 border-l border-[#262A32] bg-[#121419] py-2.5"
+      >
+        {activeThread && (
+          <>
+            <button
+              type="button"
+              onClick={() => setChatSubtab("chat")}
+              title="Chat view"
+              aria-label="Chat view"
+              className={`relative flex h-8 w-8 items-center justify-center rounded-lg transition ${
+                chatSubtab === "chat"
+                  ? "bg-[#232732] text-[#ECEEF2]"
+                  : "text-[#848D9E] hover:bg-[#1C1F28] hover:text-[#ECEEF2]"
+              }`}
+            >
+              <MessageSquare className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setChatSubtab(chatSubtab === "tools" ? "chat" : "tools")}
+              title={`Tools (${threadToolCalls.length})`}
+              aria-label={`Tools (${threadToolCalls.length})`}
+              className={`relative flex h-8 w-8 items-center justify-center rounded-lg transition ${
+                chatSubtab === "tools"
+                  ? "bg-sky-500/20 text-sky-300"
+                  : "text-[#848D9E] hover:bg-[#1C1F28] hover:text-sky-300"
+              }`}
+            >
+              <Wrench className="h-4 w-4" />
+              {threadToolCalls.length > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-sky-500 px-1 font-mono text-[9px] font-bold text-white">
+                  {threadToolCalls.length > 99 ? "99+" : threadToolCalls.length}
+                </span>
+              )}
+              {runningToolCount > 0 && (
+                <span className="absolute bottom-0.5 right-0.5 h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-400" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => toggleFollowChat(!followChat)}
+              title={followChat ? "Follow chat: ON (click to pause auto-scroll)" : "Follow chat: OFF (click to follow latest)"}
+              aria-label="Follow chat"
+              aria-pressed={followChat}
+              className={`relative flex h-8 w-8 items-center justify-center rounded-lg transition ${
+                followChat
+                  ? "bg-indigo-500/20 text-indigo-300"
+                  : "text-[#848D9E] hover:bg-[#1C1F28] hover:text-[#ECEEF2]"
+              }`}
+            >
+              <ArrowDownToLine className="h-4 w-4" />
+            </button>
+            <div className="my-0.5 h-px w-5 bg-white/[0.08]" />
+          </>
+        )}
+        {browserPanel && (
+          <button
+            type="button"
+            onClick={() => {
+              setBrowserOpen((v) => {
+                const next = !v;
+                if (next) setSwarmOpen(false);
+                return next;
+              });
+            }}
+            title="Internal Browser (slides open on right)"
+            aria-label="Internal Browser"
+            aria-pressed={browserOpen}
+            className={`relative flex h-8 w-8 items-center justify-center rounded-lg transition ${
+              browserOpen
+                ? "bg-sky-500/20 text-sky-300"
+                : "text-[#848D9E] hover:bg-[#1C1F28] hover:text-sky-300"
+            }`}
+          >
+            <Globe className="h-4 w-4" />
+            {browserTabCount > 0 && (
+              <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#2B3140] px-1 font-mono text-[9px] font-semibold text-[#ECEEF2]">
+                {browserTabCount}
+              </span>
+            )}
+          </button>
+        )}
+        {swarmPanel && (
+          <button
+            type="button"
+            onClick={() => {
+              setSwarmOpen((v) => {
+                const next = !v;
+                if (next) setBrowserOpen(false);
+                return next;
+              });
+            }}
+            title={activeSession ? `Swarm for ${activeSession.session.title}` : "Swarm"}
+            aria-label="Swarm"
+            aria-pressed={swarmOpen}
+            className={`relative flex h-8 w-8 items-center justify-center rounded-lg transition ${
+              swarmOpen
+                ? "bg-violet-500/20 text-violet-300"
+                : "text-[#848D9E] hover:bg-[#1C1F28] hover:text-violet-300"
+            }`}
+          >
+            <Network className="h-4 w-4" />
+            {swarmCounts && swarmCounts.total > 0 && (
+              <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-violet-500/80 px-1 font-mono text-[9px] font-bold text-white">
+                {swarmCounts.total}
+              </span>
+            )}
+          </button>
+        )}
+      </nav>
     </div>
   );
 
@@ -2095,94 +2208,6 @@ export function ChatView({
                 onOpenMemory={onOpenMemoryView}
               />
             )}
-          {activeThread && (
-            <div
-              role="tablist"
-              aria-label="Chat session views"
-              className="inline-flex items-center rounded-lg border border-[#2D313A] bg-[#191B1F] p-0.5"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={chatSubtab === "chat"}
-                onClick={() => setChatSubtab("chat")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                  chatSubtab === "chat"
-                    ? "bg-[#262A32] text-[#ECEEF2] shadow-sm"
-                    : "text-[#9AA2B1] hover:text-[#ECEEF2]"
-                }`}
-              >
-                <MessageSquare className="h-3.5 w-3.5" />
-                <span>Chat</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={chatSubtab === "tools"}
-                onClick={() => setChatSubtab("tools")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                  chatSubtab === "tools"
-                    ? "bg-[#262A32] text-[#ECEEF2] shadow-sm"
-                    : "text-[#9AA2B1] hover:text-[#ECEEF2]"
-                }`}
-              >
-                <Wrench className="h-3.5 w-3.5 text-sky-400" />
-                <span>Tools ({threadToolCalls.length})</span>
-                {runningToolCount > 0 && (
-                  <span
-                    className="h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-400"
-                    title={`${runningToolCount} running`}
-                  />
-                )}
-              </button>
-            </div>
-          )}
-          {activeThread && chatSubtab === "chat" && (
-            <label
-              title="Automatically scroll to the latest message as the chat updates"
-              className="inline-flex cursor-pointer select-none items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#191B1F] px-2.5 py-1.5 text-xs font-medium text-[#C4CCE0] transition hover:bg-[#202329] hover:text-white"
-            >
-              <input
-                type="checkbox"
-                checked={followChat}
-                onChange={(e) => toggleFollowChat(e.target.checked)}
-                className="h-3.5 w-3.5 cursor-pointer rounded border-[#434B5E] bg-[#11141B] accent-indigo-500"
-              />
-              <span>Follow chat</span>
-            </label>
-          )}
-          {browserPanel && (
-            <button
-              type="button"
-              aria-pressed={browserOpen}
-              onClick={() => setBrowserOpen((v) => !v)}
-              title="Slide open the internal browser on the left"
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-                browserOpen
-                  ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
-                  : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
-              }`}
-            >
-              <Globe className="h-3.5 w-3.5 text-sky-400" />
-              <span>Browser</span>
-              {browserTabCount > 0 && (
-                <span className="rounded-full bg-[#262A32] px-1.5 py-0.5 font-mono text-[10px] text-[#ECEEF2]">
-                  {browserTabCount}
-                </span>
-              )}
-            </button>
-          )}
-          {swarmPanel && (
-            <button type="button" aria-pressed={swarmOpen} onClick={() => setSwarmOpen((v) => !v)} title={activeSession ? `Swarm for ${activeSession.session.title}` : "Swarm"} className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${swarmOpen ? "border-violet-500/40 bg-violet-500/15 text-violet-200" : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"}`}>
-              <Network className="h-3.5 w-3.5" />
-              <span>Swarm</span>
-              {swarmCounts && swarmCounts.total > 0 && (
-                <span className="rounded-full bg-[#262A32] px-1.5 py-0.5 font-mono text-[10px] text-[#ECEEF2]">
-                  {swarmCounts.active > 0 ? `${swarmCounts.active} active · ` : ""}{swarmCounts.total}
-                </span>
-              )}
-            </button>
-          )}
           {activeThread && (
             <ModelPicker
               model={activeModel}
