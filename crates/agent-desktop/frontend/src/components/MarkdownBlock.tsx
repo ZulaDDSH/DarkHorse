@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { Check, Copy } from "lucide-react";
 
 interface MarkdownBlockProps {
@@ -35,7 +35,7 @@ function parseMarkdownSegments(text: string): Segment[] {
   return segments;
 }
 
-function CodeFence({ lang, content }: { lang: string; content: string }) {
+const CodeFence = memo(function CodeFence({ lang, content }: { lang: string; content: string }) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -66,7 +66,7 @@ function CodeFence({ lang, content }: { lang: string; content: string }) {
       </pre>
     </div>
   );
-}
+});
 
 function renderInline(line: string) {
   const parts = line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
@@ -92,8 +92,8 @@ function renderInline(line: string) {
   });
 }
 
-export function MarkdownBlock({ text }: MarkdownBlockProps) {
-  const segments = parseMarkdownSegments(text);
+export const MarkdownBlock = memo(function MarkdownBlock({ text }: MarkdownBlockProps) {
+  const segments = useMemo(() => parseMarkdownSegments(text), [text]);
 
   return (
     <div className="space-y-1.5 text-[14px] leading-[1.45] text-[#ECEEF2]">
@@ -137,7 +137,7 @@ export function MarkdownBlock({ text }: MarkdownBlockProps) {
       })}
     </div>
   );
-}
+});
 
 export function renderWithMentions(text: string) {
   const parts = text.split(/(@[a-zA-Z0-9_-]+)/g);

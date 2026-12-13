@@ -29,8 +29,20 @@ struct Cli {
     spawn_harness: bool,
 }
 
+fn bounded_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(2, 4)
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(bounded_worker_threads())
+        .enable_all()
+        .build()?;
+    tauri::async_runtime::set(runtime.handle().clone());
+
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("agent_desktop=info,darkhorse_desktop=info"));
     tracing_subscriber::fmt().with_env_filter(env_filter).init();

@@ -12,6 +12,10 @@ use tracing::warn;
 
 pub const MAX_BROWSER_TABS: usize = 32;
 
+pub const MAX_LIVE_WEBVIEWS: usize = 2;
+
+pub const DEFAULT_IDLE_SUSPEND_SECS: u64 = 300;
+
 pub const MAX_URL_BYTES: usize = 8 * 1024;
 
 pub const MAX_TITLE_BYTES: usize = 512;
@@ -604,11 +608,45 @@ pub fn ensure_webview_at(
     open_webview_at(app, tab, bounds)
 }
 
+pub fn enforce_live_webview_cap(app: &AppHandle, keep_tab_ids: &[String]) {
+    let mut live_browser_labels: Vec<String> = app
+        .webview_windows()
+        .keys()
+        .filter(|label| label.starts_with(WEBVIEW_LABEL_PREFIX))
+        .cloned()
+        .collect();
+    if live_browser_labels.len() <= MAX_LIVE_WEBVIEWS {
+        return;
+    }
+    let keep_labels: std::collections::HashSet<String> = keep_tab_ids
+        .iter()
+        .take(MAX_LIVE_WEBVIEWS)
+        .map(|id| BrowserTabManager::webview_label(id))
+        .collect();
+    live_browser_labels.sort();
+    let mut remaining = live_browser_labels.len();
+    for label in live_browser_labels {
+        if remaining <= MAX_LIVE_WEBVIEWS {
+            break;
+        }
+        if keep_labels.contains(&label) {
+            continue;
+        }
+        if let Some(win) = app.get_webview_window(&label)
+            && let Err(err) = win.close()
+        {
+            warn!(label = %label, error = %err, "failed to suspend excess browser webview");
+        }
+        remaining = remaining.saturating_sub(1);
+    }
+}
+
 pub fn dock_webview(
     app: &AppHandle,
     tab_id: &str,
     bounds: BrowserViewportBounds,
 ) -> Result<(), BrowserError> {
+    enforce_live_webview_cap(app, &[tab_id.to_owned()]);
     let label = BrowserTabManager::webview_label(tab_id);
     let Some(win) = app.get_webview_window(&label) else {
         return Err(BrowserError::WebviewUnavailable {

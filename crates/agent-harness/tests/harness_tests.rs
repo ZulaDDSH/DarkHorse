@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use agent_core::{
     ContextCompactor, CoreError, DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_SNIPPET_BYTES,
-    JsonlSessionStore, MemoryStore, MockProvider, SaveMemoryRequest, StreamEvent, Tool,
-    ToolCallRequest, ToolContext, ToolRegistry,
+    JsonlSessionStore, MemoryStore, MockProvider, PluginStore, SaveMemoryRequest, StreamEvent,
+    Tool, ToolCallRequest, ToolContext, ToolRegistry,
 };
 use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessError, HarnessRuntime, PolicyDecision, PolicyEngine,
@@ -906,7 +906,8 @@ async fn pinned_only_static_prefix_injection_is_deterministic_and_budget_capped(
         ContextCompactor::new(64_000, 4),
         HarnessConfig::new(workspace, "mock-model"),
     )
-    .with_memory_store(store);
+    .with_memory_store(store)
+    .with_plugin_store(PluginStore::new(dir.path().join("plugins")));
 
     let thread = runtime.create_thread(ThreadCreateParams {
         title: Some("Pinned Prefix".to_owned()),

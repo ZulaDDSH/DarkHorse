@@ -69,7 +69,12 @@ export function DiffDrawerPanel({
   }, [workspacePath, onCountChange]);
 
   useEffect(() => {
-    void loadDiffs();
+    if (typeof document !== "undefined" && document.hidden) return;
+    const timer = window.setTimeout(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void loadDiffs();
+    }, 1500);
+    return () => window.clearTimeout(timer);
   }, [loadDiffs, refreshSignal]);
 
   const handleAccept = async (file: WorkspaceDiffFile) => {

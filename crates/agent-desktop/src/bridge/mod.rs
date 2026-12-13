@@ -84,12 +84,29 @@ pub fn embedded_provider() -> Arc<dyn LlmProvider> {
     Arc::new(MockProvider::new(turns))
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DesktopPatch {
+    AppendDelta {
+        thread_id: String,
+        turn_id: String,
+        item_id: String,
+        delta: String,
+    },
+    ToolChunk {
+        thread_id: String,
+        item_id: String,
+        tail: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct DesktopApp {
     config: Arc<DesktopConfig>,
     store: Arc<RwLock<StudioStore>>,
     metrics: Arc<RuntimeMetrics>,
     broadcast_tx: broadcast::Sender<String>,
+    patch_tx: broadcast::Sender<DesktopPatch>,
     upstream_tx: Arc<RwLock<Option<mpsc::Sender<JsonRpcRequest>>>>,
     pending: Arc<RwLock<PendingMap>>,
 }
@@ -98,14 +115,20 @@ impl DesktopApp {
     pub fn new(config: DesktopConfig) -> Self {
         let store = StudioStore::new(&config);
         let (broadcast_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (patch_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
             config: Arc::new(config),
             store: Arc::new(RwLock::new(store)),
             metrics: Arc::new(RuntimeMetrics::default()),
             broadcast_tx,
+            patch_tx,
             upstream_tx: Arc::new(RwLock::new(None)),
             pending: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub fn subscribe_patches(&self) -> broadcast::Receiver<DesktopPatch> {
+        self.patch_tx.subscribe()
     }
 
     pub fn config(&self) -> &DesktopConfig {
@@ -220,10 +243,20 @@ impl DesktopApp {
             let mut store = self.store.write().await;
             store.apply_harness_event(&event);
         }
-        let notif =
-            JsonRpcNotification::new(names::HARNESS_EVENT, serde_json::to_value(&event).ok());
-        if let Ok(serialized) = serde_json::to_string(&notif) {
-            let _ = self.broadcast_tx.send(serialized);
+        if let HarnessEvent::TextDelta {
+            thread_id,
+            turn_id,
+            item_id,
+            delta,
+        } = &event
+        {
+            let _ = self.patch_tx.send(DesktopPatch::AppendDelta {
+                thread_id: thread_id.as_str().to_owned(),
+                turn_id: turn_id.as_str().to_owned(),
+                item_id: item_id.as_str().to_owned(),
+                delta: delta.clone(),
+            });
+            return;
         }
         self.broadcast_notification("desktop/snapshot", json!(null));
     }

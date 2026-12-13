@@ -25,6 +25,22 @@ import type {
 } from "./types";
 
 export const HARNESS_EVENT_CHANNEL = "harness-event";
+export const HARNESS_PATCH_CHANNEL = "harness-patch";
+
+export type DesktopPatch =
+  | {
+      kind: "append_delta";
+      thread_id: string;
+      turn_id: string;
+      item_id: string;
+      delta: string;
+    }
+  | {
+      kind: "tool_chunk";
+      thread_id: string;
+      item_id: string;
+      tail: string;
+    };
 
 declare global {
   interface Window {
@@ -157,6 +173,19 @@ export async function sendRpc(
     throw new Error(response.error.message || `RPC error (${response.error.code})`);
   }
   return response;
+}
+
+export async function listenHarnessPatches(
+  onPatch: (patch: DesktopPatch) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<DesktopPatch>(HARNESS_PATCH_CHANNEL, (event) => {
+    if (event.payload) {
+      onPatch(event.payload);
+    }
+  });
 }
 
 export async function listenHarnessEvents(

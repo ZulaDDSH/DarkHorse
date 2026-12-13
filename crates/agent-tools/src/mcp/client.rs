@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_core::auth::CredentialStore;
 use agent_core::codec::{read_message_async, write_message_async};
@@ -21,6 +21,7 @@ use crate::error::ToolsError;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_MCP_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_MCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpToolInfo {
@@ -73,8 +74,18 @@ impl McpCallResult {
 #[derive(Debug)]
 struct StdioSession {
     _child: Child,
+    pid: Option<u32>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    last_used_at: Instant,
+}
+
+impl Drop for StdioSession {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid {
+            crate::process::kill_process_tree(pid);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -131,6 +142,18 @@ impl McpClient {
 
     pub fn config(&self) -> &McpServerConfig {
         &self.config
+    }
+
+    pub async fn reap_if_idle(&self, max_idle: Duration) -> bool {
+        let mut guard = self.stdio_session.lock().await;
+        let is_idle = guard
+            .as_ref()
+            .is_some_and(|session| session.last_used_at.elapsed() >= max_idle);
+        if is_idle {
+            *guard = None;
+            return true;
+        }
+        false
     }
 
     pub async fn initialize(&self) -> Result<Value, ToolsError> {
@@ -240,10 +263,13 @@ impl McpClient {
                 message: "stdio server child missing stdout pipe".to_owned(),
             })?;
 
+            let pid = child.id();
             *guard = Some(StdioSession {
                 _child: child,
+                pid,
                 stdin,
                 stdout: BufReader::new(stdout),
+                last_used_at: Instant::now(),
             });
         }
 
@@ -259,6 +285,7 @@ impl McpClient {
     ) -> Result<(), ToolsError> {
         let mut guard = self.stdio_session.lock().await;
         if let Some(session) = guard.as_mut() {
+            session.last_used_at = Instant::now();
             write_message_async(&self.codec, &mut session.stdin, notification).await?;
         }
         Ok(())
@@ -273,6 +300,7 @@ impl McpClient {
     ) -> Result<JsonRpcResponse, ToolsError> {
         let mut guard = self.stdio_session.lock().await;
         let session = self.ensure_stdio_session(command, args, env, &mut guard)?;
+        session.last_used_at = Instant::now();
 
         write_message_async(&self.codec, &mut session.stdin, request).await?;
 

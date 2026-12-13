@@ -517,20 +517,46 @@ pub async fn memory_pin(
     forward_typed_rpc(&state, names::MEMORY_PIN, &params).await
 }
 
+pub const HARNESS_PATCH_CHANNEL: &str = "harness-patch";
+const SNAPSHOT_COALESCE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(45);
+
 pub fn spawn_event_forwarder<F>(bridge: DesktopApp, emit_snapshot: F) -> JoinHandle<()>
 where
     F: Fn(StudioSnapshot) + Send + 'static,
 {
     let mut rx = bridge.subscribe();
     tokio::spawn(async move {
-        while let Ok(_) | Err(RecvError::Lagged(_)) = rx.recv().await {
-            let snapshot = bridge.snapshot().await;
-            emit_snapshot(snapshot);
+        let mut dirty = false;
+        let mut ticker = tokio::time::interval(SNAPSHOT_COALESCE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(_) | Err(RecvError::Lagged(_)) => {
+                            dirty = true;
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+                _ = ticker.tick(), if dirty => {
+                    dirty = false;
+                    let snapshot = bridge.snapshot().await;
+                    emit_snapshot(snapshot);
+                }
+            }
         }
     })
 }
 
 pub fn spawn_tauri_event_bridge(bridge: DesktopApp, app_handle: AppHandle) -> JoinHandle<()> {
+    let mut patch_rx = bridge.subscribe_patches();
+    let patch_handle = app_handle.clone();
+    tokio::spawn(async move {
+        while let Ok(patch) = patch_rx.recv().await {
+            let _ = patch_handle.emit(HARNESS_PATCH_CHANNEL, &patch);
+        }
+    });
     spawn_event_forwarder(bridge, move |snapshot| {
         let _ = app_handle.emit(HARNESS_EVENT_CHANNEL, &snapshot);
     })
