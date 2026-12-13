@@ -1,0 +1,163 @@
+use std::time::{Duration, Instant};
+
+use agent_desktop::{DesktopApp, DesktopConfig, StudioSnapshot};
+use agent_protocol::methods::names;
+use agent_protocol::{
+    ControlStatusParams, ControlStatusResult, HierarchySnapshotParams, JsonRpcRequest,
+    ProjectCreateParams, ProjectCreateResult, RequestId, SessionCreateParams, SessionCreateResult,
+    ThreadCreateParams, ThreadCreateResult,
+};
+use serde::Serialize;
+use serde_json::json;
+use tempfile::TempDir;
+
+fn request<P: Serialize>(id: &str, method: &str, params: &P) -> JsonRpcRequest {
+    JsonRpcRequest::typed(RequestId::new(id), method, params).expect("typed request")
+}
+
+fn result_value(response: agent_protocol::JsonRpcResponse, method: &str) -> serde_json::Value {
+    assert!(
+        !response.is_error(),
+        "{method} failed: {:?}",
+        response.error
+    );
+    response.result.expect("result payload")
+}
+
+async fn wait_for_upstream(desktop: &DesktopApp) {
+    let started = Instant::now();
+    loop {
+        let probe = desktop
+            .forward_request(request(
+                "smoke-probe",
+                names::HIERARCHY_SNAPSHOT,
+                &HierarchySnapshotParams::default(),
+            ))
+            .await;
+        match probe {
+            Ok(_) => return,
+            Err(err) => assert!(
+                started.elapsed() <= Duration::from_secs(10),
+                "embedded harness never accepted a request: {err:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn wait_for_thread(desktop: &DesktopApp, thread_id: &str) -> StudioSnapshot {
+    let started = Instant::now();
+    loop {
+        let snapshot = desktop.snapshot().await;
+        if snapshot
+            .threads
+            .iter()
+            .any(|thread| thread.summary.thread_id.as_str() == thread_id)
+        {
+            return snapshot;
+        }
+        assert!(
+            started.elapsed() <= Duration::from_secs(10),
+            "thread {thread_id} never reached the studio store"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn studio_smoke_boots_the_embedded_harness_and_answers_rpc() {
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+
+    let desktop = DesktopApp::new(DesktopConfig {
+        workspace: Some(workspace.clone()),
+        ..DesktopConfig::default()
+    });
+    assert!(
+        desktop.config().is_embedded(),
+        "the default desktop config must use the embedded harness"
+    );
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    desktop.spawn_upstream_bridge(shutdown_rx);
+    wait_for_upstream(&desktop).await;
+    assert!(desktop.health().await.harness_connected);
+
+    let project_response = desktop
+        .forward_request(request(
+            "smoke-p",
+            names::PROJECT_CREATE,
+            &ProjectCreateParams {
+                name: "smoke".to_owned(),
+                workspace_root: workspace.to_string_lossy().into_owned(),
+                rules_files: Vec::new(),
+            },
+        ))
+        .await
+        .expect("project/create");
+    let project: ProjectCreateResult =
+        serde_json::from_value(result_value(project_response, names::PROJECT_CREATE))
+            .expect("project json");
+    assert_eq!(project.project.name, "smoke");
+
+    let session_response = desktop
+        .forward_request(request(
+            "smoke-s",
+            names::SESSION_CREATE,
+            &SessionCreateParams {
+                project_id: project.project.id.clone(),
+                title: "smoke workstream".to_owned(),
+            },
+        ))
+        .await
+        .expect("session/create");
+    let session: SessionCreateResult =
+        serde_json::from_value(result_value(session_response, names::SESSION_CREATE))
+            .expect("session json");
+
+    let thread_response = desktop
+        .forward_request(request(
+            "smoke-t",
+            names::THREAD_CREATE,
+            &ThreadCreateParams {
+                title: Some("smoke thread".to_owned()),
+                workspace_dir: Some(workspace.to_string_lossy().into_owned()),
+                model: None,
+                session_id: Some(session.session.id.clone()),
+            },
+        ))
+        .await
+        .expect("thread/create");
+    let thread: ThreadCreateResult =
+        serde_json::from_value(result_value(thread_response, names::THREAD_CREATE))
+            .expect("thread json");
+    let thread_id = thread.thread.thread_id.to_string();
+
+    let snapshot = wait_for_thread(&desktop, &thread_id).await;
+    assert_eq!(snapshot.pending_approvals.len(), 0);
+
+    let status_response = desktop
+        .forward_request(request(
+            "smoke-status",
+            names::CONTROL_STATUS,
+            &ControlStatusParams {
+                session_id: session.session.id.clone(),
+            },
+        ))
+        .await
+        .expect("control/status");
+    let status: ControlStatusResult =
+        serde_json::from_value(result_value(status_response, names::CONTROL_STATUS))
+            .expect("status json");
+    assert_eq!(status.session.title, "smoke workstream");
+
+    // A bogus method must come back as a JSON-RPC error, not a hang.
+    let unknown = desktop
+        .forward_request(request("smoke-x", "desktop/does-not-exist", &json!({})))
+        .await
+        .expect("unknown method round trip");
+    assert!(unknown.is_error());
+
+    let _ = shutdown_tx.send(true);
+}

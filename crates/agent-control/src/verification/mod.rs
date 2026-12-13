@@ -74,6 +74,25 @@ impl GateReport {
     pub fn failed_count(&self) -> usize {
         self.checks.iter().filter(|check| !check.success).count()
     }
+
+    pub fn failed_checks(&self) -> impl Iterator<Item = &GateCheck> {
+        self.checks.iter().filter(|check| !check.success)
+    }
+
+    pub fn failure_summary(&self) -> Option<String> {
+        let failed: Vec<String> = self
+            .failed_checks()
+            .map(|check| match check.exit_code {
+                Some(code) => format!("{} (exit {code})", check.label),
+                None => format!("{} (no exit code)", check.label),
+            })
+            .collect();
+        if failed.is_empty() {
+            None
+        } else {
+            Some(failed.join("; "))
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +216,50 @@ mod tests {
         assert!(!report.passed);
         assert_eq!(report.failed_count(), 1);
         assert!(!report.checks[0].success);
+    }
+
+    #[test]
+    fn failure_summary_names_only_failed_checks() {
+        let report = GateReport {
+            passed: false,
+            checks: vec![
+                GateCheck {
+                    label: "cargo fmt".to_owned(),
+                    success: true,
+                    exit_code: Some(0),
+                    duration_ms: 5,
+                    output: String::new(),
+                },
+                GateCheck {
+                    label: "cargo clippy".to_owned(),
+                    success: false,
+                    exit_code: Some(101),
+                    duration_ms: 9,
+                    output: "error: unused import".to_owned(),
+                },
+                GateCheck {
+                    label: "cargo test".to_owned(),
+                    success: false,
+                    exit_code: None,
+                    duration_ms: 2,
+                    output: "failed to spawn `cargo`".to_owned(),
+                },
+            ],
+        };
+        assert_eq!(report.failed_count(), 2);
+        assert_eq!(
+            report.failure_summary().as_deref(),
+            Some("cargo clippy (exit 101); cargo test (no exit code)")
+        );
+    }
+
+    #[test]
+    fn passing_report_has_no_failure_summary() {
+        let report = GateReport {
+            passed: true,
+            checks: Vec::new(),
+        };
+        assert!(report.failure_summary().is_none());
     }
 
     #[tokio::test]

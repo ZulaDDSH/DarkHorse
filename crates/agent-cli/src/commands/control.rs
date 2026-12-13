@@ -200,30 +200,8 @@ pub async fn execute_control<W: Write>(
             )?;
             print_dag(&outcome.task_dag, out)?;
             print_threads(&outcome.threads, out)?;
-            if let Some(ref report) = outcome.gate {
-                writeln!(
-                    out,
-                    "Verification gate: {}",
-                    if report.passed { "passed" } else { "failed" }
-                )?;
-                for check in &report.checks {
-                    writeln!(
-                        out,
-                        "  {} — {} ({} ms)",
-                        check.label,
-                        if check.success { "ok" } else { "failed" },
-                        check.duration_ms
-                    )?;
-                }
-            }
-            if !outcome.succeeded() {
-                anyhow::bail!(
-                    "controlled session {} finished with status {}",
-                    outcome.session_id,
-                    outcome.status.as_str()
-                );
-            }
-            Ok(())
+            print_gate_report(outcome.gate.as_ref(), out)?;
+            ensure_succeeded(&outcome)
         }
     }
 }
@@ -296,6 +274,65 @@ fn find_session(paths: &CliPaths, session_id: &SessionId) -> Result<agent_protoc
         }
     }
     anyhow::bail!("session {session_id} not found; run `darkhorse session create` first")
+}
+
+fn print_gate_report<W: Write>(
+    report: Option<&agent_control::GateReport>,
+    out: &mut W,
+) -> Result<()> {
+    let Some(report) = report else {
+        return Ok(());
+    };
+    writeln!(
+        out,
+        "Verification gate: {}",
+        if report.passed { "passed" } else { "failed" }
+    )?;
+    for check in &report.checks {
+        writeln!(
+            out,
+            "  {} — {} ({}, {} ms)",
+            check.label,
+            if check.success { "ok" } else { "failed" },
+            exit_label(check.exit_code),
+            check.duration_ms
+        )?;
+        if !check.success {
+            for line in check.output.lines() {
+                writeln!(out, "      {line}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_succeeded(outcome: &agent_control::ControlOutcome) -> Result<()> {
+    if outcome.succeeded() {
+        return Ok(());
+    }
+    let summary = outcome
+        .gate
+        .as_ref()
+        .and_then(agent_control::GateReport::failure_summary);
+    match summary {
+        Some(summary) => anyhow::bail!(
+            "controlled session {} finished with status {}; failing checks: {summary}",
+            outcome.session_id,
+            outcome.status.as_str()
+        ),
+        None => anyhow::bail!(
+            "controlled session {} finished with status {}",
+            outcome.session_id,
+            outcome.status.as_str()
+        ),
+    }
+}
+
+fn exit_label(exit_code: Option<i32>) -> String {
+    match exit_code {
+        Some(code) => format!("exit {code}"),
+        None => "no exit code".to_owned(),
+    }
 }
 
 fn print_dag<W: Write>(dag: &TaskDag, out: &mut W) -> Result<()> {
