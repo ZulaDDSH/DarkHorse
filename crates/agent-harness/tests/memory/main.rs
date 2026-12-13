@@ -223,3 +223,81 @@ async fn voice_ingest_returns_explicit_stt_not_configured_error() {
         Some("stt_not_configured")
     );
 }
+
+#[tokio::test]
+async fn organize_use_llm_classifies_uncategorized_notes_into_real_projects() {
+    let workspace = TempDir::new().expect("ws");
+    let global_mem = TempDir::new().expect("global mem");
+    let hierarchy_dir = TempDir::new().expect("hierarchy");
+    let project = Project::new("Zephyr", workspace.path().to_string_lossy().into_owned());
+    let pid_str = project.id.as_str().to_owned();
+
+    let llm_json = json!([
+        {
+            "note_id": "ambiguous-1",
+            "project_id": pid_str,
+            "topic": "perf",
+            "reason": "matches telemetry latency goals"
+        },
+        {
+            "note_id": "ambiguous-2",
+            "project_id": "nonexistent-proj",
+            "topic": null,
+            "reason": "hallucinated"
+        }
+    ])
+    .to_string();
+
+    let runtime = build_test_runtime(
+        &workspace,
+        &global_mem,
+        &hierarchy_dir,
+        MockProvider::new(vec![vec![Ok(StreamEvent::TextDelta(llm_json))]]),
+    );
+    runtime
+        .hierarchy()
+        .expect("hierarchy")
+        .store()
+        .create_project(&project)
+        .expect("create project");
+
+    runtime
+        .memory()
+        .save(
+            SaveMemoryRequest::new(
+                MemoryScope::Global,
+                "Latency Budget",
+                "Keep p99 under 40ms across frames.",
+            )
+            .with_id("ambiguous-1"),
+        )
+        .expect("save ambiguous-1");
+
+    runtime
+        .memory()
+        .save(
+            SaveMemoryRequest::new(MemoryScope::Global, "Unrelated", "Grocery list for dinner.")
+                .with_id("ambiguous-2"),
+        )
+        .expect("save ambiguous-2");
+
+    let resp = dispatch_request_async(
+        &runtime,
+        JsonRpcRequest::new(
+            RequestId::new("req-llm-org"),
+            names::MEMORY_ORGANIZE,
+            Some(json!({ "apply": false, "use_llm": true })),
+        ),
+    )
+    .await;
+    assert!(resp.error.is_none());
+    let result: MemoryOrganizeResult =
+        serde_json::from_value(resp.result.expect("org result")).expect("decode org");
+    assert_eq!(result.suggestions.len(), 1);
+    assert_eq!(result.suggestions[0].note_id, "ambiguous-1");
+    assert_eq!(result.suggestions[0].suggested_project_id, Some(project.id));
+    assert_eq!(
+        result.suggestions[0].suggested_topic.as_deref(),
+        Some("perf")
+    );
+}

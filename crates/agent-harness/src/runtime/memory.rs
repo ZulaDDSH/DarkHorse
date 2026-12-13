@@ -343,7 +343,7 @@ impl HarnessRuntime {
         })
     }
 
-    pub fn memory_organize(
+    pub async fn memory_organize(
         &self,
         params: &MemoryOrganizeParams,
     ) -> Result<MemoryOrganizeResult, HarnessError> {
@@ -369,7 +369,12 @@ impl HarnessRuntime {
         }
 
         let hierarchy_store = self.hierarchy().map(|h| h.store());
-        let suggestions = store.organize_plan(hierarchy_store, params.project_id.as_ref())?;
+        let mut suggestions = store.organize_plan(hierarchy_store, params.project_id.as_ref())?;
+
+        if params.use_llm {
+            self.enrich_organize_with_llm(&store, &mut suggestions)
+                .await?;
+        }
 
         if !params.apply {
             return Ok(MemoryOrganizeResult {
@@ -392,6 +397,156 @@ impl HarnessRuntime {
             rollback_snapshot_id: Some(snapshot.snapshot_id),
             undone_notes: 0,
         })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn enrich_organize_with_llm(
+        &self,
+        store: &MemoryStore,
+        suggestions: &mut Vec<agent_protocol::OrganizeSuggestion>,
+    ) -> Result<(), HarnessError> {
+        let Some(hierarchy) = self.hierarchy() else {
+            return Ok(());
+        };
+        let projects = hierarchy.store().list_projects(None)?;
+        if projects.is_empty() {
+            return Ok(());
+        }
+        let valid_projects: HashMap<String, (ProjectId, String)> = projects
+            .iter()
+            .map(|p| (p.id.as_str().to_owned(), (p.id.clone(), p.name.clone())))
+            .collect();
+
+        let suggested_projects: HashMap<String, bool> = suggestions
+            .iter()
+            .map(|s| (s.note_id.clone(), s.suggested_project_id.is_some()))
+            .collect();
+
+        let entries = store.list_filtered(None, None, false, Some(200))?;
+        let uncategorized: Vec<_> = entries
+            .into_iter()
+            .filter(|e| {
+                e.project_id.is_none() && !suggested_projects.get(&e.id).copied().unwrap_or(false)
+            })
+            .take(25)
+            .collect();
+        if uncategorized.is_empty() {
+            return Ok(());
+        }
+
+        let project_list = projects
+            .iter()
+            .map(|p| {
+                format!(
+                    "- id: {} | name: {} | root: {}",
+                    p.id, p.name, p.workspace_root
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let notes_list = uncategorized
+            .iter()
+            .map(|n| {
+                format!(
+                    "- id: {} | title: {} | excerpt: {}",
+                    n.id,
+                    n.title,
+                    excerpt_text(&n.content, 160)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let prompt = format!(
+            "Classify each note into one of the real projects below if it clearly belongs, and suggest a short lowercase topic. Return ONLY a JSON array of objects: [{{\"note_id\":\"...\",\"project_id\":\"...\",\"topic\":\"...\",\"reason\":\"...\"}}]. Omit notes that do not match any project.\n\nProjects:\n{project_list}\n\nNotes:\n{notes_list}"
+        );
+        let req = CompletionRequest {
+            model: self.config.default_model.clone(),
+            system: Some(
+                "You return strict JSON arrays classifying notes into valid project IDs only."
+                    .to_owned(),
+            ),
+            messages: vec![ChatMessage::user(prompt)],
+            tools: Vec::new(),
+            max_tokens: Some(1024),
+            temperature: Some(0.0),
+        };
+
+        let mut stream = self.provider.stream_completion(req).await?;
+        let mut raw = String::new();
+        while let Some(item) = stream.next().await {
+            if let StreamEvent::TextDelta(delta) = item? {
+                raw.push_str(&delta);
+            }
+        }
+
+        let trimmed = raw.trim();
+        let json_slice = trimmed
+            .find('[')
+            .and_then(|start| trimmed.rfind(']').map(|end| &trimmed[start..=end]))
+            .unwrap_or(trimmed);
+
+        let Ok(items) = serde_json::from_str::<Vec<LlmOrganizeClassification>>(json_slice) else {
+            return Ok(());
+        };
+        let note_titles: HashMap<String, String> =
+            uncategorized.into_iter().map(|n| (n.id, n.title)).collect();
+
+        for item in items {
+            let Some(title) = note_titles.get(&item.note_id) else {
+                continue;
+            };
+            let matched_project = item
+                .project_id
+                .as_deref()
+                .and_then(|pid| valid_projects.get(pid).cloned());
+            let clean_topic = item
+                .topic
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_ascii_lowercase);
+            if matched_project.is_none() && clean_topic.is_none() {
+                continue;
+            }
+            let reason = item
+                .reason
+                .filter(|r| !r.trim().is_empty())
+                .unwrap_or_else(|| "LLM project/topic classification".to_owned());
+            if let Some(existing) = suggestions.iter_mut().find(|s| s.note_id == item.note_id) {
+                if existing.suggested_project_id.is_none()
+                    && let Some((pid, pname)) = matched_project
+                {
+                    existing.suggested_project_id = Some(pid);
+                    existing.suggested_project_name = Some(pname);
+                }
+                if existing.suggested_topic.is_none() {
+                    existing.suggested_topic = clean_topic;
+                }
+                if !existing.reason.is_empty() {
+                    existing.reason.push_str("; ");
+                }
+                existing.reason.push_str(&reason);
+            } else {
+                let (suggested_project_id, suggested_project_name) = match matched_project {
+                    Some((pid, pname)) => (Some(pid), Some(pname)),
+                    None => (None, None),
+                };
+                suggestions.push(agent_protocol::OrganizeSuggestion {
+                    note_id: item.note_id,
+                    title: title.clone(),
+                    current_project_id: None,
+                    suggested_project_id,
+                    suggested_project_name,
+                    suggested_topic: clean_topic,
+                    suggested_links: Vec::new(),
+                    suggested_supersedes: None,
+                    reason,
+                });
+            }
+        }
+        suggestions.sort_by(|a, b| a.note_id.cmp(&b.note_id));
+        Ok(())
     }
 
     pub fn memory_commitments_list(
@@ -679,6 +834,17 @@ async fn transcribe_audio(
     Err(HarnessError::Memory(MemoryError::SttNotConfigured(
         "no STT backend configured".to_owned(),
     )))
+}
+
+#[derive(serde::Deserialize)]
+struct LlmOrganizeClassification {
+    note_id: String,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    topic: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 fn excerpt_text(text: &str, max_bytes: usize) -> String {

@@ -59,6 +59,15 @@ pub async fn dispatch_request_async(
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::MEMORY_ORGANIZE => match parse_params::<MemoryOrganizeParams>(params_val) {
+            Ok(params) => match runtime.memory_organize(&params).await {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
         names::MEMORY_VOICE_INGEST => match parse_params::<MemoryVoiceIngestParams>(params_val) {
             Ok(params) => match runtime.memory_voice_ingest(params).await {
                 Ok(result) => ok_response(id, &result),
@@ -427,22 +436,15 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
-        names::MEMORY_ASK | names::MEMORY_VOICE_INGEST => JsonRpcResponse::err(
-            Some(id),
-            JsonRpcError::internal_error(format!(
-                "method `{}` requires async dispatch",
-                req.method
-            )),
-        ),
-        names::MEMORY_ORGANIZE => match parse_params::<MemoryOrganizeParams>(params_val) {
-            Ok(params) => match runtime.memory_organize(&params) {
-                Ok(result) => ok_response(id, &result),
-                Err(err) => {
-                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
-                }
-            },
-            Err(err) => JsonRpcResponse::err(Some(id), err),
-        },
+        names::MEMORY_ASK | names::MEMORY_ORGANIZE | names::MEMORY_VOICE_INGEST => {
+            JsonRpcResponse::err(
+                Some(id),
+                JsonRpcError::internal_error(format!(
+                    "method `{}` requires async dispatch",
+                    req.method
+                )),
+            )
+        }
         names::MEMORY_COMMITMENTS_LIST => {
             match parse_params::<MemoryCommitmentsListParams>(params_val) {
                 Ok(params) => match runtime.memory_commitments_list(&params) {
