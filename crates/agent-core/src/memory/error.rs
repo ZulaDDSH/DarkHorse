@@ -19,6 +19,12 @@ pub enum MemoryError {
     #[error("memory entry `{id}` not found in {scope} scope")]
     NotFound { scope: String, id: String },
 
+    #[error("commitment `{0}` not found")]
+    CommitmentNotFound(String),
+
+    #[error("organize rollback snapshot `{0}` not found")]
+    SnapshotNotFound(String),
+
     #[error("memory content exceeds maximum size ({size} bytes > {max} bytes)")]
     ContentTooLarge { size: usize, max: usize },
 
@@ -27,6 +33,9 @@ pub enum MemoryError {
 
     #[error("project memory scope is not configured for this store")]
     ProjectScopeUnavailable,
+
+    #[error("speech-to-text is not configured: {0}")]
+    SttNotConfigured(String),
 }
 
 impl From<MemoryError> for CoreError {

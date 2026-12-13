@@ -42,6 +42,14 @@ export interface AppSettingsState {
 
 export type MemoryScope = "global" | "project";
 
+export type MemoryKind = "note" | "decision" | "voice" | "session_distill" | "commitment";
+
+export type MemoryEdgeKind = "explicit" | "semantic" | "same_project" | "supersedes";
+
+export type CommitmentStatus = "open" | "done" | "snoozed" | "dismissed";
+
+export type CommitmentAction = "done" | "snooze" | "dismiss";
+
 export interface MemoryEntry {
   id: string;
   scope: MemoryScope;
@@ -49,14 +57,116 @@ export interface MemoryEntry {
   content: string;
   tags: string[];
   pinned: boolean;
+  kind?: MemoryKind;
+  project_id?: string | null;
+  topic?: string | null;
+  links?: string[];
+  supersedes?: string | null;
+  source_thread_id?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface MemoryNote {
+  id: string;
+  title: string;
+  project_id?: string | null;
+  topic?: string | null;
+  kind: MemoryKind;
+  tags: string[];
+  links: string[];
+  supersedes?: string | null;
+  source_thread_id?: string | null;
+  pinned: boolean;
+  created_at: string;
+  updated_at: string;
+  body: string;
 }
 
 export interface MemorySearchHit {
   entry: MemoryEntry;
   score: number;
   snippet: string;
+}
+
+export interface MemoryEdge {
+  src_id: string;
+  dst_id: string;
+  kind: MemoryEdgeKind;
+  weight: number;
+}
+
+export interface GraphNode {
+  id: string;
+  title: string;
+  project_id?: string | null;
+  project_name?: string | null;
+  topic?: string | null;
+  kind: MemoryKind;
+  created_at: string;
+  link_count: number;
+  pinned: boolean;
+}
+
+export interface GraphProject {
+  id: string;
+  name: string;
+  note_count: number;
+}
+
+export interface GraphSnapshot {
+  nodes: GraphNode[];
+  edges: MemoryEdge[];
+  projects: GraphProject[];
+}
+
+export interface MemoryCitation {
+  note_id: string;
+  title: string;
+  project_name?: string | null;
+  created_at: string;
+  excerpt: string;
+}
+
+export interface MemoryAskResult {
+  answer: string;
+  citations: MemoryCitation[];
+}
+
+export interface OrganizeSuggestion {
+  note_id: string;
+  title: string;
+  current_project_id?: string | null;
+  suggested_project_id?: string | null;
+  suggested_project_name?: string | null;
+  suggested_topic?: string | null;
+  suggested_links: string[];
+  suggested_supersedes?: string | null;
+  reason: string;
+}
+
+export interface MemoryOrganizeResult {
+  applied: boolean;
+  suggestions: OrganizeSuggestion[];
+  rollback_snapshot_id?: string | null;
+  undone_notes: number;
+}
+
+export interface Commitment {
+  id: string;
+  note_id: string;
+  project_id?: string | null;
+  text: string;
+  due_at?: string | null;
+  status: CommitmentStatus;
+  snoozed_until?: string | null;
+  last_nudged_at?: string | null;
+}
+
+export interface MemoryVoiceIngestResult {
+  note: MemoryNote;
+  transcript: string;
+  commitments: Commitment[];
 }
 
 export interface BrowserTab {

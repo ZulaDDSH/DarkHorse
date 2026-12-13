@@ -42,11 +42,17 @@ import {
   getSnapshot,
   isTauriRuntime,
   listenHarnessEvents,
+  memoryAsk,
+  memoryCommitmentsList,
+  memoryCommitmentsUpdate,
   memoryDelete,
+  memoryGraph,
   memoryList,
+  memoryOrganize,
   memoryPin,
   memorySave,
   memorySearch,
+  memoryVoiceIngest,
   openExternalUrl,
   pluginInstall,
   pluginListAvailable,
@@ -65,7 +71,10 @@ import type {
   ApprovalDecision,
   AuthMode,
   BrowserTab,
+  Commitment,
   McpServerConfig,
+  MemoryEntry,
+  MemoryKind,
   MemoryScope,
   PluginKind,
   ProviderKind,
@@ -881,6 +890,25 @@ export function App() {
     [runRpcAction],
   );
 
+  const [selectedMemoryNoteId, setSelectedMemoryNoteId] = useState<string | null>(null);
+  const [openCommitments, setOpenCommitments] = useState<Commitment[]>([]);
+
+  const refreshCommitments = useCallback(async () => {
+    try {
+      const list = await memoryCommitmentsList({
+        project_id: selectedProjectId,
+        include_snoozed: false,
+      });
+      setOpenCommitments(list);
+    } catch {
+      setOpenCommitments([]);
+    }
+  }, [selectedProjectId]);
+
+  useEffect(() => {
+    void refreshCommitments();
+  }, [refreshCommitments]);
+
   const handleListMemory = useCallback(
     (scope: MemoryScope) => memoryList(scope, selectedProjectId),
     [selectedProjectId],
@@ -899,23 +927,132 @@ export function App() {
       content: string;
       tags: string[];
       pinned: boolean;
+      kind?: MemoryKind;
+      topic?: string | null;
+      links?: string[];
+      supersedes?: string | null;
     }) =>
       memorySave({
         ...entry,
         project_id: entry.scope === "project" ? selectedProjectId : null,
+      }).then((saved) => {
+        void refreshCommitments();
+        return saved;
       }),
-    [selectedProjectId],
+    [refreshCommitments, selectedProjectId],
   );
 
   const handleDeleteMemory = useCallback(
-    (scope: MemoryScope, id: string) => memoryDelete(scope, id, selectedProjectId),
-    [selectedProjectId],
+    (scope: MemoryScope, id: string) =>
+      memoryDelete(scope, id, selectedProjectId).then(() => {
+        void refreshCommitments();
+      }),
+    [refreshCommitments, selectedProjectId],
   );
 
   const handlePinMemory = useCallback(
     (scope: MemoryScope, id: string, pinned: boolean) =>
       memoryPin(scope, id, pinned, selectedProjectId),
     [selectedProjectId],
+  );
+
+  const handleFetchGraph = useCallback(
+    (pid?: string | null) => memoryGraph(pid ?? null),
+    [],
+  );
+
+  const handleAskBrain = useCallback(
+    (question: string, pid?: string | null) => memoryAsk(question, pid ?? null),
+    [],
+  );
+
+  const handleOrganizeMemory = useCallback(
+    (params: { apply?: boolean; undo_snapshot_id?: string | null; project_id?: string | null }) =>
+      memoryOrganize(params),
+    [],
+  );
+
+  const handleIngestVoice = useCallback(
+    (params: { audio_base64: string; mime_type: string; project_id?: string | null }) =>
+      memoryVoiceIngest({
+        ...params,
+        source_thread_id: activeThread?.summary.thread_id ?? null,
+      }).then((res) => {
+        void refreshCommitments();
+        return res;
+      }),
+    [activeThread?.summary.thread_id, refreshCommitments],
+  );
+
+  const handlePullNoteIntoThread = useCallback(
+    (entry: MemoryEntry) => {
+      const date = entry.created_at.slice(0, 10);
+      const cite = `[${entry.id} | ${entry.title} | ${date}]`;
+      const key = activeThread?.summary.thread_id ?? selectedThreadId ?? "__default__";
+      const existing = draftsByThread[key] ?? "";
+      handleDraftChange(key, existing ? `${existing}\n${cite} ` : `${cite} `);
+      navigateView("chat");
+      showToast(`Cited "${entry.title}" in active thread`);
+    },
+    [activeThread?.summary.thread_id, draftsByThread, handleDraftChange, navigateView, selectedThreadId, showToast],
+  );
+
+  const handleOpenMemoryNote = useCallback(
+    (noteId: string) => {
+      setSelectedMemoryNoteId(noteId);
+      navigateView("memory");
+    },
+    [navigateView],
+  );
+
+  const handleStartCommitmentThread = useCallback(
+    (commitment: Commitment) => {
+      const seed = `Follow up on commitment: ${commitment.text}\nSource note: [${commitment.note_id} | Commitment Source]`;
+      const targetProject = commitment.project_id ?? selectedProjectId;
+      if (targetProject) {
+        void handleNewThreadInProject(targetProject, commitment.text.slice(0, 48)).then(() => {
+          const key = selectedThreadId ?? "__default__";
+          handleDraftChange(key, seed);
+        });
+      } else {
+        handleDraftChange("__default__", seed);
+        navigateView("chat");
+      }
+    },
+    [handleDraftChange, handleNewThreadInProject, navigateView, selectedProjectId, selectedThreadId],
+  );
+
+  const handleMarkCommitmentDone = useCallback(
+    (commitment: Commitment) => {
+      void memoryCommitmentsUpdate({
+        id: commitment.id,
+        action: "done",
+        project_id: commitment.project_id ?? selectedProjectId,
+      })
+        .then(() => {
+          showToast("Commitment marked done");
+          void refreshCommitments();
+        })
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+    },
+    [refreshCommitments, selectedProjectId, showToast],
+  );
+
+  const handleSnoozeCommitment = useCallback(
+    (commitment: Commitment) => {
+      void memoryCommitmentsUpdate({
+        id: commitment.id,
+        action: "snooze",
+        snooze_days: 3,
+        project_id: commitment.project_id ?? selectedProjectId,
+      })
+        .then(() => {
+          showToast("Commitment snoozed for 3 days");
+          void refreshCommitments();
+        })
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+    },
+    [refreshCommitments, selectedProjectId, showToast],
   );
 
   const handleChangeBrowserTabs = useCallback(
@@ -1314,6 +1451,12 @@ export function App() {
               onSetThreadModel={handleSetThreadModel}
               onPlanDag={handlePlanDag}
               onRunControl={handleRunControl}
+              openCommitments={openCommitments}
+              onStartCommitmentThread={handleStartCommitmentThread}
+              onMarkCommitmentDone={handleMarkCommitmentDone}
+              onSnoozeCommitment={handleSnoozeCommitment}
+              onOpenMemoryNote={handleOpenMemoryNote}
+              onOpenMemoryView={() => navigateView("memory")}
             />
           )}
           {activeView === "swarm" && (
@@ -1367,11 +1510,21 @@ export function App() {
             <MemoryView
               workspacePath={snapshot.workspace}
               projectId={selectedProjectId}
+              initialSelectedNoteId={selectedMemoryNoteId}
               onListMemory={handleListMemory}
               onSearchMemory={handleSearchMemory}
               onSaveMemory={handleSaveMemory}
               onDeleteMemory={handleDeleteMemory}
               onPinMemory={handlePinMemory}
+              onFetchGraph={handleFetchGraph}
+              onAskBrain={handleAskBrain}
+              onOrganize={handleOrganizeMemory}
+              onIngestVoice={handleIngestVoice}
+              onPullIntoThread={handlePullNoteIntoThread}
+              onOpenSourceThread={(tid) => {
+                setSelectedThreadId(tid);
+                navigateView("chat");
+              }}
               onNotify={showToast}
             />
           )}

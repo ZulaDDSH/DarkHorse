@@ -18,7 +18,8 @@ pub use git::{GitDiffTool, GitStatusTool, GitWorktreeHelper};
 pub use mcp::{McpCallResult, McpClient, McpContentBlock, McpManager, McpToolAdapter, McpToolInfo};
 pub use memory::{
     DEFAULT_MEMORY_OUTPUT_BYTES, DEFAULT_MEMORY_OUTPUT_LINES, DEFAULT_MEMORY_SEARCH_LIMIT,
-    MemoryDeleteTool, MemoryPinTool, MemorySaveTool, MemorySearchTool,
+    MemoryCommitmentsTool, MemoryDeleteTool, MemoryPinTool, MemoryReadTool, MemorySaveTool,
+    MemorySearchTool,
 };
 pub use plugins::{
     LoadedSkillPack, LoadedSkillPackFile, load_enabled_mcp_bundles,

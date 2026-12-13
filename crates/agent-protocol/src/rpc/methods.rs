@@ -5,7 +5,10 @@ use crate::approval::ApprovalDecision;
 use crate::connectors::{AuthMode, ConnectorStatus, McpServerConfig, ProviderKind};
 use crate::hierarchy::{Project, Session, SessionStatus, TaskDag, ThreadInfo};
 use crate::ids::{ApprovalId, ProjectId, SessionId, SubAgentId, ThreadId, TurnId};
-use crate::memory::{MemoryEntry, MemoryScope, MemorySearchHit};
+use crate::memory::{
+    Commitment, CommitmentAction, CommitmentStatus, GraphSnapshot, MemoryCitation, MemoryEntry,
+    MemoryKind, MemoryNote, MemoryScope, MemorySearchHit, OrganizeSuggestion,
+};
 use crate::plugins::{InstalledPluginInfo, PluginKind, RegistryPluginEntry};
 
 pub mod names {
@@ -42,6 +45,12 @@ pub mod names {
     pub const MEMORY_SAVE: &str = "memory/save";
     pub const MEMORY_DELETE: &str = "memory/delete";
     pub const MEMORY_PIN: &str = "memory/pin";
+    pub const MEMORY_GRAPH: &str = "memory/graph";
+    pub const MEMORY_ASK: &str = "memory/ask";
+    pub const MEMORY_ORGANIZE: &str = "memory/organize";
+    pub const MEMORY_COMMITMENTS_LIST: &str = "memory/commitments/list";
+    pub const MEMORY_COMMITMENTS_UPDATE: &str = "memory/commitments/update";
+    pub const MEMORY_VOICE_INGEST: &str = "memory/voice/ingest";
     pub const PLUGIN_REGISTRY_SYNC: &str = "plugin/registry_sync";
     pub const PLUGIN_LIST_AVAILABLE: &str = "plugin/list_available";
     pub const PLUGIN_LIST_INSTALLED: &str = "plugin/list_installed";
@@ -474,6 +483,16 @@ pub struct MemorySaveParams {
     pub tags: Vec<String>,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
+    pub kind: MemoryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_thread_id: Option<ThreadId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -508,6 +527,111 @@ pub struct MemoryPinParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryPinResult {
     pub entry: MemoryEntry,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryGraphParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MemoryGraphResult {
+    pub snapshot: GraphSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryAskParams {
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryAskResult {
+    pub answer: String,
+    #[serde(default)]
+    pub citations: Vec<MemoryCitation>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryOrganizeParams {
+    #[serde(default)]
+    pub apply: bool,
+    #[serde(default)]
+    pub use_llm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryOrganizeResult {
+    pub applied: bool,
+    #[serde(default)]
+    pub suggestions: Vec<OrganizeSuggestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub undone_notes: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryCommitmentsListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<CommitmentStatus>,
+    #[serde(default)]
+    pub include_snoozed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryCommitmentsListResult {
+    #[serde(default)]
+    pub commitments: Vec<Commitment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryCommitmentsUpdateParams {
+    pub id: String,
+    pub action: CommitmentAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snooze_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryCommitmentsUpdateResult {
+    pub commitment: Commitment,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryVoiceIngestParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_thread_id: Option<ThreadId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryVoiceIngestResult {
+    pub note: MemoryNote,
+    pub transcript: String,
+    #[serde(default)]
+    pub commitments: Vec<Commitment>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

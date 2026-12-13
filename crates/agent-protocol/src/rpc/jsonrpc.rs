@@ -14,6 +14,7 @@ pub mod error_codes {
     pub const INVALID_PARAMS: i32 = -32602;
     pub const INTERNAL_ERROR: i32 = -32603;
     pub const DIRTY_WORKSPACE_CONFLICT: i32 = -32010;
+    pub const STT_NOT_CONFIGURED: i32 = -32020;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

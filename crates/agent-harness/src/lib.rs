@@ -11,5 +11,5 @@ pub use approval::ApprovalBroker;
 pub use error::HarnessError;
 pub use hierarchy::HierarchyService;
 pub use policy::{PolicyDecision, PolicyEngine, SandboxPolicy};
-pub use runtime::{HarnessConfig, HarnessRuntime};
-pub use server::{StdioServer, WsServer, dispatch_request};
+pub use runtime::{HarnessConfig, HarnessRuntime, SttConfig};
+pub use server::{StdioServer, WsServer, dispatch_request, dispatch_request_async};

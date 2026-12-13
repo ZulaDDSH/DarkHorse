@@ -4,7 +4,10 @@ use agent_core::ToolRegistry;
 
 use crate::fs::{EditFileTool, GlobFilesTool, GrepSearchTool, ReadFileTool, WriteFileTool};
 use crate::git::{GitDiffTool, GitStatusTool};
-use crate::memory::{MemoryDeleteTool, MemoryPinTool, MemorySaveTool, MemorySearchTool};
+use crate::memory::{
+    MemoryCommitmentsTool, MemoryDeleteTool, MemoryPinTool, MemoryReadTool, MemorySaveTool,
+    MemorySearchTool,
+};
 use crate::shell::ShellExecTool;
 
 pub fn register_builtin_tools(registry: &mut ToolRegistry) {
@@ -17,6 +20,8 @@ pub fn register_builtin_tools(registry: &mut ToolRegistry) {
     registry.register(Arc::new(GitDiffTool::new()));
     registry.register(Arc::new(ShellExecTool::new()));
     registry.register(Arc::new(MemorySearchTool::new()));
+    registry.register(Arc::new(MemoryReadTool::new()));
+    registry.register(Arc::new(MemoryCommitmentsTool::new()));
     registry.register(Arc::new(MemorySaveTool::new()));
     registry.register(Arc::new(MemoryDeleteTool::new()));
     registry.register(Arc::new(MemoryPinTool::new()));

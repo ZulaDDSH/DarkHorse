@@ -8,7 +8,8 @@ use agent_core::{
     LlmProvider, MockProvider, OpenAiProvider, StreamEvent, TokenUsage, ToolRegistry,
 };
 use agent_harness::{
-    ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy, dispatch_request,
+    ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy,
+    dispatch_request_async,
 };
 use agent_protocol::methods::names;
 use agent_protocol::{
@@ -185,7 +186,7 @@ impl DesktopApp {
             tokio::spawn(async move {
                 while let Some(req) = rx.recv().await {
                     let method = req.method.clone();
-                    let resp = dispatch_request(&dispatch_runtime, req);
+                    let resp = dispatch_request_async(&dispatch_runtime, req).await;
                     dispatch_app.apply_rpc_response(&method, &resp).await;
                     let _ = dispatch_app.handle_rpc_message(resp).await;
                 }

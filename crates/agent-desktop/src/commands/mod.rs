@@ -1,11 +1,14 @@
 use agent_protocol::methods::names;
 use agent_protocol::{
-    JsonRpcRequest, JsonRpcResponse, MemoryDeleteParams, MemoryListParams, MemoryPinParams,
-    MemorySaveParams, MemoryScope, MemorySearchParams, PluginInstallParams, PluginInstallResult,
-    PluginKind, PluginListAvailableParams, PluginListAvailableResult, PluginListInstalledParams,
-    PluginListInstalledResult, PluginRegistrySyncParams, PluginRegistrySyncResult,
-    PluginSetEnabledParams, PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
-    ProjectId, RequestId, ThreadForkParams, ThreadId, ThreadRewindParams, ThreadSetModelParams,
+    CommitmentAction, CommitmentStatus, JsonRpcRequest, JsonRpcResponse, MemoryAskParams,
+    MemoryCommitmentsListParams, MemoryCommitmentsUpdateParams, MemoryDeleteParams,
+    MemoryGraphParams, MemoryKind, MemoryListParams, MemoryOrganizeParams, MemoryPinParams,
+    MemorySaveParams, MemoryScope, MemorySearchParams, MemoryVoiceIngestParams,
+    PluginInstallParams, PluginInstallResult, PluginKind, PluginListAvailableParams,
+    PluginListAvailableResult, PluginListInstalledParams, PluginListInstalledResult,
+    PluginRegistrySyncParams, PluginRegistrySyncResult, PluginSetEnabledParams,
+    PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult, ProjectId, RequestId,
+    ThreadForkParams, ThreadId, ThreadRewindParams, ThreadSetModelParams,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
@@ -471,6 +474,11 @@ pub async fn memory_save(
     content: String,
     tags: Option<Vec<String>>,
     pinned: Option<bool>,
+    kind: Option<MemoryKind>,
+    topic: Option<String>,
+    links: Option<Vec<String>>,
+    supersedes: Option<String>,
+    source_thread_id: Option<ThreadId>,
     state: State<'_, TauriState>,
 ) -> Result<JsonRpcResponse, String> {
     let params = MemorySaveParams {
@@ -481,6 +489,11 @@ pub async fn memory_save(
         content,
         tags: tags.unwrap_or_default(),
         pinned: pinned.unwrap_or(false),
+        kind: kind.unwrap_or_default(),
+        topic,
+        links: links.unwrap_or_default(),
+        supersedes,
+        source_thread_id,
     };
     forward_typed_rpc(&state, names::MEMORY_SAVE, &params).await
 }
@@ -515,6 +528,100 @@ pub async fn memory_pin(
         project_id,
     };
     forward_typed_rpc(&state, names::MEMORY_PIN, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_graph(
+    project_id: Option<ProjectId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryGraphParams { project_id };
+    forward_typed_rpc(&state, names::MEMORY_GRAPH, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_ask(
+    question: String,
+    project_id: Option<ProjectId>,
+    limit: Option<usize>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryAskParams {
+        question,
+        project_id,
+        limit,
+    };
+    forward_typed_rpc(&state, names::MEMORY_ASK, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_organize(
+    apply: Option<bool>,
+    use_llm: Option<bool>,
+    undo_snapshot_id: Option<String>,
+    project_id: Option<ProjectId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryOrganizeParams {
+        apply: apply.unwrap_or(false),
+        use_llm: use_llm.unwrap_or(false),
+        undo_snapshot_id,
+        project_id,
+    };
+    forward_typed_rpc(&state, names::MEMORY_ORGANIZE, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_commitments_list(
+    project_id: Option<ProjectId>,
+    status: Option<CommitmentStatus>,
+    include_snoozed: Option<bool>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryCommitmentsListParams {
+        project_id,
+        status,
+        include_snoozed: include_snoozed.unwrap_or(false),
+    };
+    forward_typed_rpc(&state, names::MEMORY_COMMITMENTS_LIST, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_commitments_update(
+    id: String,
+    action: CommitmentAction,
+    snooze_days: Option<u32>,
+    project_id: Option<ProjectId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryCommitmentsUpdateParams {
+        id,
+        action,
+        snooze_days,
+        project_id,
+    };
+    forward_typed_rpc(&state, names::MEMORY_COMMITMENTS_UPDATE, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn memory_voice_ingest(
+    audio_path: Option<String>,
+    audio_base64: Option<String>,
+    mime_type: Option<String>,
+    project_id: Option<ProjectId>,
+    title: Option<String>,
+    source_thread_id: Option<ThreadId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = MemoryVoiceIngestParams {
+        audio_path,
+        audio_base64,
+        mime_type,
+        project_id,
+        title,
+        source_thread_id,
+    };
+    forward_typed_rpc(&state, names::MEMORY_VOICE_INGEST, &params).await
 }
 
 pub fn spawn_event_forwarder<F>(bridge: DesktopApp, emit_snapshot: F) -> JoinHandle<()>

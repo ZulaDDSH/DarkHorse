@@ -7,17 +7,18 @@ use agent_protocol::{
     ConnectorOAuthStartParams, ConnectorStatusParams, ConnectorStatusResult, ControlStatusParams,
     HierarchySnapshotParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     McpAddParams, McpAddResult, McpListParams, McpListResult, McpRemoveParams, McpRemoveResult,
-    McpToggleParams, McpToggleResult, MemoryDeleteParams, MemoryListParams, MemoryPinParams,
-    MemorySaveParams, MemorySearchParams, PluginInstallParams, PluginInstallResult,
-    PluginListAvailableParams, PluginListAvailableResult, PluginListInstalledParams,
-    PluginListInstalledResult, PluginRegistrySyncParams, PluginSetEnabledParams,
-    PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult, ProjectCreateParams,
-    ProjectCreateResult, ProjectListParams, ProjectListResult, RpcMessage, SessionCreateParams,
-    SessionCreateResult, SessionListParams, SessionListResult, StdioCodec, ThreadCreateParams,
-    ThreadCreateResult, ThreadForkParams, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
-    ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
-    ThreadSetModelParams, TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams,
-    TurnStartResult,
+    McpToggleParams, McpToggleResult, MemoryAskParams, MemoryCommitmentsListParams,
+    MemoryCommitmentsUpdateParams, MemoryDeleteParams, MemoryGraphParams, MemoryListParams,
+    MemoryOrganizeParams, MemoryPinParams, MemorySaveParams, MemorySearchParams,
+    MemoryVoiceIngestParams, PluginInstallParams, PluginInstallResult, PluginListAvailableParams,
+    PluginListAvailableResult, PluginListInstalledParams, PluginListInstalledResult,
+    PluginRegistrySyncParams, PluginSetEnabledParams, PluginSetEnabledResult,
+    PluginUninstallParams, PluginUninstallResult, ProjectCreateParams, ProjectCreateResult,
+    ProjectListParams, ProjectListResult, RpcMessage, SessionCreateParams, SessionCreateResult,
+    SessionListParams, SessionListResult, StdioCodec, ThreadCreateParams, ThreadCreateResult,
+    ThreadForkParams, ThreadInfoParams, ThreadInfoResult, ThreadListParams, ThreadListResult,
+    ThreadResumeParams, ThreadResumeResult, ThreadRewindParams, ThreadSetModelParams,
+    TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams, TurnStartResult,
 };
 use agent_protocol::{error_codes, methods::names};
 use axum::extract::State;
@@ -36,6 +37,53 @@ use tracing::warn;
 
 use crate::error::HarnessError;
 use crate::runtime::HarnessRuntime;
+
+pub async fn dispatch_request_async(
+    runtime: &Arc<HarnessRuntime>,
+    req: JsonRpcRequest,
+) -> JsonRpcResponse {
+    if let Err(err) = req.validate() {
+        return JsonRpcResponse::err(Some(req.id), JsonRpcError::invalid_request(err.to_string()));
+    }
+
+    let id = req.id.clone();
+    let params_val = req.params.clone().unwrap_or_else(|| json!({}));
+
+    match req.method.as_str() {
+        names::MEMORY_ASK => match parse_params::<MemoryAskParams>(params_val) {
+            Ok(params) => match runtime.memory_ask(&params).await {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_VOICE_INGEST => match parse_params::<MemoryVoiceIngestParams>(params_val) {
+            Ok(params) => match runtime.memory_voice_ingest(params).await {
+                Ok(result) => ok_response(id, &result),
+                Err(HarnessError::Memory(agent_core::MemoryError::SttNotConfigured(msg))) => {
+                    JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::with_data(
+                            error_codes::STT_NOT_CONFIGURED,
+                            msg.clone(),
+                            json!({
+                                "error_kind": "stt_not_configured",
+                                "setup_guidance": msg,
+                            }),
+                        ),
+                    )
+                }
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        _ => dispatch_request(runtime, req),
+    }
+}
 
 #[allow(clippy::too_many_lines)]
 pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> JsonRpcResponse {
@@ -370,6 +418,55 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::MEMORY_GRAPH => match parse_params::<MemoryGraphParams>(params_val) {
+            Ok(params) => match runtime.memory_graph(&params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_ASK | names::MEMORY_VOICE_INGEST => JsonRpcResponse::err(
+            Some(id),
+            JsonRpcError::internal_error(format!(
+                "method `{}` requires async dispatch",
+                req.method
+            )),
+        ),
+        names::MEMORY_ORGANIZE => match parse_params::<MemoryOrganizeParams>(params_val) {
+            Ok(params) => match runtime.memory_organize(&params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_COMMITMENTS_LIST => {
+            match parse_params::<MemoryCommitmentsListParams>(params_val) {
+                Ok(params) => match runtime.memory_commitments_list(&params) {
+                    Ok(result) => ok_response(id, &result),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::internal_error(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
+        names::MEMORY_COMMITMENTS_UPDATE => {
+            match parse_params::<MemoryCommitmentsUpdateParams>(params_val) {
+                Ok(params) => match runtime.memory_commitments_update(&params) {
+                    Ok(result) => ok_response(id, &result),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
         names::PLUGIN_REGISTRY_SYNC => match parse_params::<PluginRegistrySyncParams>(params_val) {
             Ok(params) => match runtime.sync_plugin_registry(&params) {
                 Ok(result) => ok_response(id, &result),
@@ -518,7 +615,7 @@ impl StdioServer {
                 incoming = agent_core::codec::read_message_async::<_, RpcMessage>(&self.codec, &mut reader) => {
                     match incoming {
                         Ok(Some(RpcMessage::Request(req))) => {
-                            let resp = dispatch_request(&runtime, req);
+                            let resp = dispatch_request_async(&runtime, req).await;
                             agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
                         }
                         Ok(Some(_)) => {}
@@ -597,7 +694,7 @@ async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
                 match ws_msg {
                     Some(Ok(Message::Text(text))) => {
                         let resp = match serde_json::from_str::<RpcMessage>(text.as_str()) {
-                            Ok(RpcMessage::Request(req)) => dispatch_request(&runtime, req),
+                            Ok(RpcMessage::Request(req)) => dispatch_request_async(&runtime, req).await,
                             Ok(_) => continue,
                             Err(err) => JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string())),
                         };

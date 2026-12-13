@@ -4,13 +4,21 @@ import type {
   BrowserTab,
   BrowserTabList,
   BrowserViewportBounds,
+  Commitment,
+  CommitmentAction,
+  CommitmentStatus,
   DesktopConfig,
+  GraphSnapshot,
   HealthResponse,
   JsonRpcError,
   JsonRpcResponse,
+  MemoryAskResult,
   MemoryEntry,
+  MemoryKind,
+  MemoryOrganizeResult,
   MemoryScope,
   MemorySearchHit,
+  MemoryVoiceIngestResult,
   PluginInstallResult,
   PluginKind,
   PluginListAvailableResult,
@@ -473,6 +481,11 @@ export async function memorySave(params: {
   content: string;
   tags: string[];
   pinned: boolean;
+  kind?: MemoryKind;
+  topic?: string | null;
+  links?: string[];
+  supersedes?: string | null;
+  source_thread_id?: string | null;
 }): Promise<MemoryEntry | null> {
   if (!isTauriRuntime()) {
     throw new Error("Harness Offline / Disconnected: cannot save memory in browser preview mode.");
@@ -530,6 +543,114 @@ export async function memoryPin(
   if (res && typeof res === "object" && "error" in res && res.error) {
     throw new Error(res.error.message || `RPC error (${res.error.code})`);
   }
+}
+
+export async function memoryGraph(projectId?: string | null): Promise<GraphSnapshot> {
+  if (!isTauriRuntime()) {
+    return { nodes: [], edges: [], projects: [] };
+  }
+  const args = { project_id: projectId ?? null };
+  const res = await invoke<JsonRpcResponse>("memory_graph", args);
+  const result = unwrapRpcResult<{ snapshot?: GraphSnapshot } | undefined>(res);
+  return result?.snapshot ?? { nodes: [], edges: [], projects: [] };
+}
+
+export async function memoryAsk(
+  question: string,
+  projectId?: string | null,
+  limit?: number,
+): Promise<MemoryAskResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Harness Offline / Disconnected: cannot ask Second Brain in browser preview.");
+  }
+  const res = await invoke<JsonRpcResponse>("memory_ask", {
+    question,
+    project_id: projectId ?? null,
+    limit: limit ?? null,
+  });
+  const result = unwrapRpcResult<MemoryAskResult | undefined>(res);
+  return result ?? { answer: "", citations: [] };
+}
+
+export async function memoryOrganize(params: {
+  apply?: boolean;
+  use_llm?: boolean;
+  undo_snapshot_id?: string | null;
+  project_id?: string | null;
+}): Promise<MemoryOrganizeResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Harness Offline / Disconnected: cannot organize memory in browser preview.");
+  }
+  const res = await invoke<JsonRpcResponse>("memory_organize", {
+    apply: params.apply ?? false,
+    use_llm: params.use_llm ?? false,
+    undo_snapshot_id: params.undo_snapshot_id ?? null,
+    project_id: params.project_id ?? null,
+  });
+  const result = unwrapRpcResult<MemoryOrganizeResult | undefined>(res);
+  return result ?? { applied: false, suggestions: [], rollback_snapshot_id: null, undone_notes: 0 };
+}
+
+export async function memoryCommitmentsList(params?: {
+  project_id?: string | null;
+  status?: CommitmentStatus | null;
+  include_snoozed?: boolean;
+}): Promise<Commitment[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  const res = await invoke<JsonRpcResponse>("memory_commitments_list", {
+    project_id: params?.project_id ?? null,
+    status: params?.status ?? null,
+    include_snoozed: params?.include_snoozed ?? false,
+  });
+  const result = unwrapRpcResult<{ commitments?: Commitment[] } | undefined>(res);
+  return result?.commitments ?? [];
+}
+
+export async function memoryCommitmentsUpdate(params: {
+  id: string;
+  action: CommitmentAction;
+  snooze_days?: number;
+  project_id?: string | null;
+}): Promise<Commitment | null> {
+  if (!isTauriRuntime()) {
+    throw new Error("Harness Offline / Disconnected: cannot update commitment in browser preview.");
+  }
+  const res = await invoke<JsonRpcResponse>("memory_commitments_update", {
+    id: params.id,
+    action: params.action,
+    snooze_days: params.snooze_days ?? null,
+    project_id: params.project_id ?? null,
+  });
+  const result = unwrapRpcResult<{ commitment?: Commitment } | undefined>(res);
+  return result?.commitment ?? null;
+}
+
+export async function memoryVoiceIngest(params: {
+  audio_path?: string | null;
+  audio_base64?: string | null;
+  mime_type?: string | null;
+  project_id?: string | null;
+  title?: string | null;
+  source_thread_id?: string | null;
+}): Promise<MemoryVoiceIngestResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Harness Offline / Disconnected: cannot ingest voice note in browser preview.");
+  }
+  const res = await invoke<JsonRpcResponse>("memory_voice_ingest", {
+    audio_path: params.audio_path ?? null,
+    audio_base64: params.audio_base64 ?? null,
+    mime_type: params.mime_type ?? null,
+    project_id: params.project_id ?? null,
+    title: params.title ?? null,
+    source_thread_id: params.source_thread_id ?? null,
+  });
+  const result = unwrapRpcResult<MemoryVoiceIngestResult | undefined>(res);
+  if (!result) {
+    throw new Error("Voice ingest returned empty response");
+  }
+  return result;
 }
 
 function assertTauriForPlugin(command: string): void {
