@@ -565,21 +565,17 @@ pub fn open_webview_at(
         return Ok(());
     }
     let parsed = validate_http_url(&tab.url)?;
-    let (width, height) = bounds
-        .filter(|b| b.width > 0.0 && b.height > 0.0)
-        .map_or((1100.0, 760.0), |b| (b.width, b.height));
-    let (x, y) = bounds
-        .filter(|b| b.width > 0.0 && b.height > 0.0)
-        .map_or((0.0, 0.0), |b| (b.x, b.y));
-    let main_window =
-        app.get_webview_window("main")
-            .ok_or_else(|| BrowserError::WebviewUnavailable {
-                tab_id: tab.id.clone(),
-                label: label.clone(),
-            })?;
-    main_window
-        .as_ref()
-        .window()
+    let valid_bounds = bounds.filter(|b| b.width > 0.0 && b.height > 0.0);
+    let (x, y, width, height) =
+        valid_bounds.map_or((0.0, 0.0, 1.0, 1.0), |b| (b.x, b.y, b.width, b.height));
+    let main_window = app
+        .get_window("main")
+        .or_else(|| app.windows().into_values().next())
+        .ok_or_else(|| BrowserError::WebviewUnavailable {
+            tab_id: tab.id.clone(),
+            label: label.clone(),
+        })?;
+    let child = main_window
         .add_child(
             WebviewBuilder::new(&label, WebviewUrl::External(parsed))
                 .initialization_script(MEDIA_HOOK_INIT_SCRIPT),
@@ -591,10 +587,13 @@ pub fn open_webview_at(
             reason: err.to_string(),
         })?;
 
+    if valid_bounds.is_none() {
+        let _ = child.hide();
+    }
     if tab.is_muted {
         apply_webview_mute(app, &tab.id, true)?;
     }
-    if let Some(bounds) = bounds {
+    if let Some(bounds) = valid_bounds {
         dock_webview(app, &tab.id, bounds)?;
     }
     Ok(())

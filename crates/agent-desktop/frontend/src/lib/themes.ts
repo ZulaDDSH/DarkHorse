@@ -178,6 +178,10 @@ export function applyThemeToDocument(prefs: AppearancePrefs): void {
   });
   root.dataset.theme = theme.id;
   root.dataset.wallpaper = clean.wallpaperId;
+  const wallpaperActive =
+    clean.wallpaperId !== "none" &&
+    (clean.wallpaperId !== "custom" || isValidCustomWallpaperUrl(clean.customWallpaperUrl));
+  root.dataset.wallpaperActive = wallpaperActive ? "true" : "false";
   root.style.colorScheme = "dark";
 }
 

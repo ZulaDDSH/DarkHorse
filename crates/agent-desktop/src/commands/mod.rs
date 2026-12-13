@@ -170,8 +170,8 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
     }
 
     #[cfg(target_os = "windows")]
-    let status = tokio::process::Command::new("cmd")
-        .args(["/C", "start", "", trimmed])
+    let status = tokio::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", trimmed])
         .status()
         .await
         .map_err(|err| format!("failed to launch browser: {err}"))?;
@@ -209,6 +209,7 @@ pub async fn browser_open_tab(
         .open_tab(&url, title.as_deref())
         .await
         .map_err(|err| err.to_string())?;
+    browser::hide_all_webviews(&app);
     if let Err(err) = browser::open_webview(&app, &tab) {
         warn!(tab_id = %tab.id, error = %err, "unable to attach native child webview for browser tab");
     }
@@ -241,6 +242,7 @@ pub async fn browser_focus_tab(
         .focus_tab(&id)
         .await
         .map_err(|err| err.to_string())?;
+    browser::hide_all_webviews(&app);
     if let Err(err) = browser::ensure_webview(&app, &tab) {
         warn!(tab_id = %tab.id, error = %err, "unable to attach native child webview on focus");
     }
