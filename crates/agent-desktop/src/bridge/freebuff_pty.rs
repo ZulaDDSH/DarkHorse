@@ -13,7 +13,7 @@ const STARTUP_MAX_WAIT: Duration = Duration::from_secs(6);
 const STARTUP_QUIET_SETTLE: Duration = Duration::from_millis(700);
 const RESPONSE_IDLE_SETTLE: Duration = Duration::from_millis(2_500);
 const RESPONSE_DONE_SETTLE: Duration = Duration::from_millis(600);
-const RESPONSE_NO_OUTPUT_TIMEOUT: Duration = Duration::from_secs(90);
+const RESPONSE_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub(super) fn is_freebuff_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
@@ -21,6 +21,14 @@ pub(super) fn is_freebuff_model(model: &str) -> bool {
         || lower.contains("flint")
         || lower.contains("codebuff")
         || lower.starts_with("fbc/")
+}
+
+fn sanitize_pty_prompt(prompt: &str) -> String {
+    prompt
+        .replace(['\r', '\n', '\t'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[derive(Debug, Clone)]
@@ -456,30 +464,73 @@ fn screen_has_response_footer(lines: &[String]) -> bool {
         .any(|l| l.contains('⎘') && (l.contains('△') || l.contains('▽')))
 }
 
-fn screen_is_busy(lines: &[String]) -> bool {
+fn screen_is_thinking(lines: &[String]) -> bool {
     lines.iter().any(|l| {
         let lower = l.to_ascii_lowercase();
-        lower.contains("thinking...")
-            || lower.contains("working...")
-            || lower.contains("starting your model session")
-            || l.contains("■ Esc")
+        lower.contains("thinking...") || lower.contains("starting your model session")
     })
 }
 
-fn extract_response_from_screen(lines: &[String], submitted_prompt: &str) -> String {
-    let prompt_single = submitted_prompt
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let prompt_needle: String = prompt_single.chars().take(40).collect();
+fn screen_is_busy(lines: &[String]) -> bool {
+    screen_is_thinking(lines)
+        || lines
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains("working...") || l.contains("■ Esc"))
+}
 
-    let start_idx = if prompt_needle.is_empty() {
-        0
-    } else {
-        match lines.iter().rposition(|l| l.contains(&prompt_needle)) {
-            Some(idx) => idx + 1,
-            None => return String::new(),
+fn detect_blocking_screen_notice(lines: &[String]) -> Option<String> {
+    let markers = [
+        "login required",
+        "please log in",
+        "run `freebuff login`",
+        "not logged in",
+        "no active session",
+        "waiting room",
+        "in queue",
+        "position in queue",
+        "rate limit",
+        "sign in",
+    ];
+    for line in lines {
+        let cleaned = strip_box_edges(line);
+        let lower = cleaned.to_ascii_lowercase();
+        if markers.iter().any(|m| lower.contains(m)) {
+            return Some(cleaned.to_owned());
         }
+    }
+    None
+}
+
+fn prompt_anchor_index(lines: &[String], prompt_single: &str) -> Option<usize> {
+    if prompt_single.is_empty() {
+        return Some(0);
+    }
+    let short_needle: String = prompt_single.chars().take(32).collect();
+    if let Some(idx) = lines.iter().rposition(|l| l.contains(&short_needle)) {
+        let mut next = idx + 1;
+        while next < lines.len() {
+            let candidate = strip_box_edges(&lines[next]).trim_end_matches('⎘').trim();
+            if candidate.len() >= 6 && prompt_single.contains(candidate) {
+                next += 1;
+            } else {
+                break;
+            }
+        }
+        return Some(next);
+    }
+    None
+}
+
+fn extract_response_from_screen(
+    lines: &[String],
+    submitted_prompt: &str,
+    allow_scrolled_fallback: bool,
+) -> String {
+    let prompt_single = sanitize_pty_prompt(submitted_prompt);
+    let start_idx = match prompt_anchor_index(lines, &prompt_single) {
+        Some(idx) => idx,
+        None if allow_scrolled_fallback => 0,
+        None => return String::new(),
     };
 
     let mut out_lines: Vec<String> = Vec::new();
@@ -518,7 +569,10 @@ fn extract_response_from_screen(lines: &[String], submitted_prompt: &str) -> Str
         if is_tui_chrome_line(cleaned) {
             continue;
         }
-        let without_prompt_prefix = cleaned.trim_start_matches(['>', '❯', '›']).trim();
+        let without_prompt_prefix = cleaned
+            .trim_start_matches(['>', '❯', '›'])
+            .trim_end_matches('⎘')
+            .trim();
         if !prompt_single.is_empty()
             && (without_prompt_prefix == prompt_single || cleaned == prompt_single)
         {
@@ -540,10 +594,7 @@ pub(super) fn strip_ansi_and_tui_chrome(raw: &str, submitted_prompt: &str) -> St
     let lines: Vec<String> = stripped.lines().map(str::to_owned).collect();
     let mut out_lines: Vec<String> = Vec::new();
     let mut last_blank = true;
-    let prompt_single = submitted_prompt
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let prompt_single = sanitize_pty_prompt(submitted_prompt);
 
     for raw_line in &lines {
         let trimmed = strip_box_edges(raw_line);
@@ -614,7 +665,7 @@ fn build_freebuff_command(cwd: &Path) -> CommandBuilder {
     cmd
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 pub(super) fn stream_freebuff_pty(
     prompt: String,
     cwd: &Path,
@@ -676,12 +727,7 @@ pub(super) fn stream_freebuff_pty(
     });
 
     let (tx, rx) = mpsc::channel::<Result<StreamEvent, CoreError>>(64);
-    let single_line_prompt = prompt
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let single_line_prompt = sanitize_pty_prompt(&prompt);
 
     tokio::spawn(async move {
         let _keep_master = master;
@@ -725,6 +771,19 @@ pub(super) fn stream_freebuff_pty(
             }
         }
 
+        let startup_lines = screen.lines();
+        if let Some(notice) = detect_blocking_screen_notice(&startup_lines)
+            && !screen_has_idle_composer(&startup_lines)
+        {
+            let _ = child.kill();
+            let _ = tx
+                .send(Err(CoreError::InvalidConfig(format!(
+                    "Freebuff CLI: {notice}"
+                ))))
+                .await;
+            return;
+        }
+
         let payload = format!("{single_line_prompt}\r");
         if write_tx.send(payload.into_bytes()).await.is_err() {
             let _ = child.kill();
@@ -737,18 +796,22 @@ pub(super) fn stream_freebuff_pty(
         }
 
         let mut last_emitted = String::new();
+        let mut last_extracted_snapshot = String::new();
         let mut emitted_any = false;
+        let mut saw_prompt_anchor = false;
         let mut saw_done_footer = false;
         let mut busy = true;
+        let mut last_meaningful_change = tokio::time::Instant::now();
 
         loop {
-            let idle_dur = if saw_done_footer {
+            let stall_dur = if saw_done_footer {
                 RESPONSE_DONE_SETTLE
             } else if emitted_any && !busy {
                 RESPONSE_IDLE_SETTLE
             } else {
-                RESPONSE_NO_OUTPUT_TIMEOUT
+                RESPONSE_STALL_TIMEOUT
             };
+            let deadline = last_meaningful_change + stall_dur;
 
             tokio::select! {
                 biased;
@@ -762,30 +825,45 @@ pub(super) fn stream_freebuff_pty(
                             let text = String::from_utf8_lossy(&bytes);
                             screen.feed(&text);
                             let lines = screen.lines();
-                            busy = screen_is_busy(&lines);
-                            if screen_has_response_footer(&lines) && !busy {
-                                saw_done_footer = true;
+                            if prompt_anchor_index(&lines, &single_line_prompt).is_some() {
+                                saw_prompt_anchor = true;
                             }
-                            if !busy {
-                                let extracted = extract_response_from_screen(&lines, &prompt);
-                                if !extracted.is_empty() && extracted != last_emitted {
-                                    if let Some(delta) = extracted.strip_prefix(&last_emitted)
-                                        && !delta.is_empty()
-                                    {
-                                        let delta_owned = delta.to_owned();
-                                        last_emitted = extracted;
-                                        emitted_any = true;
-                                        if tx.send(Ok(StreamEvent::TextDelta(delta_owned))).await.is_err() {
-                                            let _ = child.kill();
-                                            return;
-                                        }
-                                    } else if !emitted_any {
-                                        last_emitted = extracted.clone();
-                                        emitted_any = true;
-                                        if tx.send(Ok(StreamEvent::TextDelta(extracted))).await.is_err() {
-                                            let _ = child.kill();
-                                            return;
-                                        }
+                            let thinking = screen_is_thinking(&lines);
+                            busy = screen_is_busy(&lines);
+                            let done_footer = screen_has_response_footer(&lines) && !busy;
+                            if done_footer && !saw_done_footer {
+                                saw_done_footer = true;
+                                last_meaningful_change = tokio::time::Instant::now();
+                            }
+                            let extracted = extract_response_from_screen(
+                                &lines,
+                                &single_line_prompt,
+                                saw_prompt_anchor || saw_done_footer,
+                            );
+                            if extracted != last_extracted_snapshot {
+                                last_extracted_snapshot.clone_from(&extracted);
+                                last_meaningful_change = tokio::time::Instant::now();
+                            }
+                            if (!thinking || saw_done_footer)
+                                && !extracted.is_empty()
+                                && extracted != last_emitted
+                            {
+                                if let Some(delta) = extracted.strip_prefix(&last_emitted)
+                                    && !delta.is_empty()
+                                {
+                                    let delta_owned = delta.to_owned();
+                                    last_emitted = extracted;
+                                    emitted_any = true;
+                                    if tx.send(Ok(StreamEvent::TextDelta(delta_owned))).await.is_err() {
+                                        let _ = child.kill();
+                                        return;
+                                    }
+                                } else if !emitted_any {
+                                    last_emitted = extracted.clone();
+                                    emitted_any = true;
+                                    if tx.send(Ok(StreamEvent::TextDelta(extracted))).await.is_err() {
+                                        let _ = child.kill();
+                                        return;
                                     }
                                 }
                             }
@@ -793,14 +871,18 @@ pub(super) fn stream_freebuff_pty(
                         None => break,
                     }
                 }
-                () = tokio::time::sleep(idle_dur) => {
+                () = tokio::time::sleep_until(deadline) => {
                     break;
                 }
             }
         }
 
         let final_lines = screen.lines();
-        let final_extracted = extract_response_from_screen(&final_lines, &prompt);
+        let final_extracted = extract_response_from_screen(
+            &final_lines,
+            &single_line_prompt,
+            saw_prompt_anchor || saw_done_footer,
+        );
         if !emitted_any && !final_extracted.is_empty() {
             emitted_any = true;
             let _ = tx.send(Ok(StreamEvent::TextDelta(final_extracted))).await;
@@ -816,6 +898,12 @@ pub(super) fn stream_freebuff_pty(
                 .send(Ok(StreamEvent::Finished {
                     stop_reason: Some("end_turn".to_owned()),
                 }))
+                .await;
+        } else if let Some(notice) = detect_blocking_screen_notice(&final_lines) {
+            let _ = tx
+                .send(Err(CoreError::InvalidConfig(format!(
+                    "Freebuff CLI: {notice}"
+                ))))
                 .await;
         } else {
             let status_hint = final_lines
@@ -843,8 +931,8 @@ pub(super) fn stream_freebuff_pty(
 #[cfg(test)]
 mod tests {
     use super::{
-        VtScreen, extract_response_from_screen, is_freebuff_model, strip_ansi_and_tui_chrome,
-        strip_ansi_sequences,
+        VtScreen, detect_blocking_screen_notice, extract_response_from_screen, is_freebuff_model,
+        sanitize_pty_prompt, strip_ansi_and_tui_chrome, strip_ansi_sequences,
     };
 
     #[test]
@@ -857,6 +945,14 @@ mod tests {
         assert!(!is_freebuff_model("claude-sonnet-4-5"));
         assert!(!is_freebuff_model("gpt-4.1"));
         assert!(!is_freebuff_model("deepseek-chat"));
+    }
+
+    #[test]
+    fn sanitizes_multiline_prompt_for_single_enter_submission() {
+        assert_eq!(
+            sanitize_pty_prompt("Line one\r\nLine two\n\tLine three  "),
+            "Line one Line two Line three"
+        );
     }
 
     #[test]
@@ -902,8 +998,43 @@ mod tests {
         screen.feed("\x1b[7;1H14.2K (1%) ✕ End session");
         screen.feed("\x1b[8;1HEnter a coding task or / for commands");
 
-        let extracted = extract_response_from_screen(&screen.lines(), "Reply with just: OK");
+        let extracted = extract_response_from_screen(&screen.lines(), "Reply with just: OK", false);
         assert_eq!(extracted, "OK");
+    }
+
+    #[test]
+    fn extracts_wrapped_and_scrolled_off_prompt_responses() {
+        let long_prompt = "First sentence explaining a long task that wraps across lines.\nSecond sentence asking for a concise summary.";
+        let mut wrapped = VtScreen::new(10, 80);
+        wrapped.feed(
+            "\x1b[1;1H[03:30 AM] First sentence explaining a long task that wraps across lines.",
+        );
+        wrapped.feed("\x1b[2;1HSecond sentence asking for a concise summary. ⎘");
+        wrapped.feed("\x1b[3;1HHere is the concise summary.");
+        wrapped.feed("\x1b[4;1H⎘ • 3s • △ ▽");
+        assert_eq!(
+            extract_response_from_screen(&wrapped.lines(), long_prompt, false),
+            "Here is the concise summary."
+        );
+
+        let mut scrolled = VtScreen::new(8, 80);
+        scrolled.feed("\x1b[1;1HParagraph two of a long answer.");
+        scrolled.feed("\x1b[2;1HParagraph three of a long answer.");
+        scrolled.feed("\x1b[3;1H⎘ • 5s • △ ▽");
+        assert_eq!(
+            extract_response_from_screen(&scrolled.lines(), long_prompt, true),
+            "Paragraph two of a long answer.\nParagraph three of a long answer."
+        );
+    }
+
+    #[test]
+    fn detects_blocking_session_notices() {
+        let lines = vec![
+            "Freebuff".to_owned(),
+            "│ You are in queue (waiting room) │".to_owned(),
+        ];
+        let notice = detect_blocking_screen_notice(&lines);
+        assert_eq!(notice.as_deref(), Some("You are in queue (waiting room)"));
     }
 
     #[tokio::test]
@@ -912,8 +1043,8 @@ mod tests {
         use futures_util::StreamExt as _;
         use std::path::Path;
 
-        let mut stream =
-            super::stream_freebuff_pty("Reply with just: OK".to_owned(), Path::new("."))?;
+        let prompt = "Line one: ignore this filler.\nLine two: reply with just the word READY.";
+        let mut stream = super::stream_freebuff_pty(prompt.to_owned(), Path::new("."))?;
         let mut collected = String::new();
         while let Some(ev) = stream.next().await {
             match ev? {
@@ -923,7 +1054,10 @@ mod tests {
             }
         }
         println!("LIVE FREEBUFF OUTPUT: {collected:?}");
-        assert!(collected.contains("OK"), "expected OK in {collected:?}");
+        assert!(
+            collected.contains("READY"),
+            "expected READY in {collected:?}"
+        );
         Ok(())
     }
 }

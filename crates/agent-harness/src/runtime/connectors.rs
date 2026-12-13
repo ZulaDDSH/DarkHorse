@@ -114,8 +114,23 @@ fn normalize_opencode_model_id(id: &str) -> String {
     }
 }
 
+const OPENAI_DEFAULT_MODELS: &[&str] = &[
+    "gpt-5.3-codex",
+    "gpt-5.2-codex",
+    "gpt-5.1-codex",
+    "gpt-5",
+    "gpt-4.1",
+    "gpt-4o",
+    "o4-mini",
+    "o3",
+];
+
 fn default_models_for_provider(provider: &ProviderKind) -> Vec<String> {
     match provider {
+        ProviderKind::OpenAi => OPENAI_DEFAULT_MODELS
+            .iter()
+            .map(|m| (*m).to_owned())
+            .collect(),
         ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("opencode") => {
             OPENCODE_DEFAULT_MODELS
                 .iter()
@@ -1655,33 +1670,49 @@ async fn fetch_provider_models_async(
         }
         ProviderKind::OpenAi => {
             let bearer = token
+                .filter(|t| {
+                    let tt = t.token_type.trim();
+                    let val = t.access_token.trim();
+                    !tt.eq_ignore_ascii_case("cli")
+                        && !val.is_empty()
+                        && !val.eq_ignore_ascii_case("cli")
+                        && !val.eq_ignore_ascii_case("cli-authenticated")
+                        && !val.starts_with("cli:")
+                })
                 .map(|t| t.access_token.trim().to_owned())
-                .filter(|v| !v.is_empty())
                 .or_else(|| env_key.map(str::to_owned));
-            let Some(bearer) = bearer else {
-                return Vec::new();
-            };
-            let Ok(client) = reqwest::Client::builder()
-                .timeout(Duration::from_secs(3))
-                .build()
-            else {
-                return Vec::new();
-            };
-            let body = fetch_json_with_timeout(
-                client
-                    .get("https://api.openai.com/v1/models")
-                    .bearer_auth(bearer),
-            )
-            .await;
-            let Some(body) = body else {
-                return Vec::new();
-            };
-            dedup_models(
-                extract_model_ids(&body, &["data", "models"], &["id", "name"])
-                    .into_iter()
-                    .filter(|id| is_openai_chat_model(id))
-                    .collect(),
-            )
+            if let Some(bearer) = bearer
+                && let Ok(client) = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                && let Some(body) = fetch_json_with_timeout(
+                    client
+                        .get("https://api.openai.com/v1/models")
+                        .bearer_auth(bearer),
+                )
+                .await
+            {
+                let live = dedup_models(
+                    extract_model_ids(&body, &["data", "models"], &["id", "name"])
+                        .into_iter()
+                        .filter(|id| is_openai_chat_model(id))
+                        .collect(),
+                );
+                if !live.is_empty() {
+                    return live;
+                }
+            }
+            let mut fallback = default_models_for_provider(&ProviderKind::OpenAi);
+            if let Some(existing) = status_model.filter(|m| !m.trim().is_empty()) {
+                fallback.insert(0, existing.to_owned());
+            }
+            if let Some(existing) = token
+                .and_then(|t| t.model.as_deref())
+                .filter(|m| !m.trim().is_empty())
+            {
+                fallback.insert(0, existing.to_owned());
+            }
+            dedup_models(fallback)
         }
         ProviderKind::OpenAiCompatible => {
             let Some(base_url) = token.and_then(|t| compat_base_url(Some(t), status_model)) else {
@@ -2728,5 +2759,9 @@ mod tests {
         let defaults = default_models_for_provider(&ProviderKind::Custom("opencode".to_owned()));
         assert_ne!(defaults, Vec::<String>::new());
         assert!(defaults.iter().all(|m| m.starts_with("opencode/")));
+
+        let openai_defaults = default_models_for_provider(&ProviderKind::OpenAi);
+        assert_ne!(openai_defaults, Vec::<String>::new());
+        assert!(openai_defaults.iter().any(|m| m.starts_with("gpt-")));
     }
 }

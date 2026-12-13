@@ -28,6 +28,83 @@ type OpenCodeSessionMap = Arc<Mutex<HashMap<String, (String, usize)>>>;
 type OpenCodeSessionSlot = (OpenCodeSessionMap, String, usize);
 type ClaudeStepUsage = (u64, u64, u64, u64);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelRoute {
+    OpenCode,
+    Anthropic,
+    OpenAi,
+    OpenRouter,
+    DeepSeek,
+    Meta,
+    Gemini,
+    Xai,
+    Freebuff,
+    GenericCompat,
+}
+
+fn classify_model_route(model: &str, has_openrouter: bool) -> ModelRoute {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.starts_with("opencode/") || lower.starts_with("opencode-go/") {
+        return ModelRoute::OpenCode;
+    }
+    if lower.starts_with("claude") {
+        return ModelRoute::Anthropic;
+    }
+    if lower.starts_with("gpt")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("codex")
+        || lower.starts_with("chatgpt")
+    {
+        return ModelRoute::OpenAi;
+    }
+    if lower.starts_with("openrouter/")
+        || (lower.contains('/') && !lower.starts_with("freebuff/") && has_openrouter)
+    {
+        return ModelRoute::OpenRouter;
+    }
+    if lower.starts_with("deepseek") {
+        return ModelRoute::DeepSeek;
+    }
+    if lower.starts_with("llama") || lower.starts_with("meta") {
+        return ModelRoute::Meta;
+    }
+    if lower.starts_with("gemini") {
+        return ModelRoute::Gemini;
+    }
+    if lower.starts_with("grok") || lower.starts_with("xai") {
+        return ModelRoute::Xai;
+    }
+    if super::freebuff_pty::is_freebuff_model(&lower) {
+        return ModelRoute::Freebuff;
+    }
+    ModelRoute::GenericCompat
+}
+
+fn normalize_openai_compat_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.len() >= 3 && trimmed[trimmed.len() - 3..].eq_ignore_ascii_case("/v1") {
+        trimmed[..trimmed.len() - 3]
+            .trim_end_matches('/')
+            .to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn strip_opencode_model_prefix(model: &str) -> String {
+    let trimmed = model.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("opencode/") {
+        trimmed["opencode/".len()..].to_owned()
+    } else if lower.starts_with("opencode-go/") {
+        trimmed["opencode-go/".len()..].to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct DynamicEmbeddedProvider {
     cred_store: CredentialStore,
@@ -621,227 +698,217 @@ impl LlmProvider for DynamicEmbeddedProvider {
         request: CompletionRequest,
     ) -> Result<ProviderEventStream, CoreError> {
         let model = request.model.trim().to_owned();
-        let lower = model.to_ascii_lowercase();
+        let openrouter_endpoint = self.stored_custom_compat_endpoint(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            Some("OPENROUTER_API_KEY"),
+        );
 
-        if lower.starts_with("opencode/") || lower.starts_with("opencode-go/") {
-            if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
-                "opencode",
-                "https://opencode.ai/zen/v1",
-                Some("OPENCODE_API_KEY"),
-            ) {
-                return OpenAiCompatibleProvider::new(base_url, secret)
-                    .stream_completion(request)
-                    .await;
+        match classify_model_route(&model, openrouter_endpoint.is_some()) {
+            ModelRoute::OpenCode => {
+                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                    "opencode",
+                    "https://opencode.ai/zen/v1",
+                    Some("OPENCODE_API_KEY"),
+                ) {
+                    let mut api_request = request;
+                    api_request.model = strip_opencode_model_prefix(&model);
+                    let normalized_base = normalize_openai_compat_base_url(&base_url);
+                    return OpenAiCompatibleProvider::new(normalized_base, secret)
+                        .stream_completion(api_request)
+                        .await;
+                }
+                let session_key = Self::opencode_session_key(&model, &request);
+                let msg_count = request.messages.len();
+                let reuse_session = self.opencode_sessions.lock().ok().and_then(|guard| {
+                    guard
+                        .get(&session_key)
+                        .filter(|(_, prev_count)| msg_count == prev_count.saturating_add(2))
+                        .map(|(sid, _)| sid.clone())
+                });
+                let (args, prompt) =
+                    if let (Some(sid), Some(last_user)) =
+                        (
+                            reuse_session,
+                            request.messages.iter().rev().find(|m| {
+                                m.role == MessageRole::User && !m.content.trim().is_empty()
+                            }),
+                        )
+                    {
+                        (
+                            vec![
+                                "run".to_owned(),
+                                "--pure".to_owned(),
+                                "--format".to_owned(),
+                                "json".to_owned(),
+                                "--session".to_owned(),
+                                sid,
+                                "-m".to_owned(),
+                                model,
+                            ],
+                            last_user.content.trim().to_owned(),
+                        )
+                    } else {
+                        (
+                            vec![
+                                "run".to_owned(),
+                                "--pure".to_owned(),
+                                "--format".to_owned(),
+                                "json".to_owned(),
+                                "-m".to_owned(),
+                                model,
+                            ],
+                            Self::extract_cli_prompt(&request),
+                        )
+                    };
+                let cwd = self.resolve_request_cwd(&request);
+                return Self::stream_cli_command(
+                    "opencode",
+                    &args,
+                    prompt,
+                    &cwd,
+                    "opencode",
+                    CliStreamFormat::OpenCodeJson,
+                    Some((Arc::clone(&self.opencode_sessions), session_key, msg_count)),
+                );
             }
-            let session_key = Self::opencode_session_key(&model, &request);
-            let msg_count = request.messages.len();
-            let reuse_session = self.opencode_sessions.lock().ok().and_then(|guard| {
-                guard
-                    .get(&session_key)
-                    .filter(|(_, prev_count)| msg_count == prev_count.saturating_add(2))
-                    .map(|(sid, _)| sid.clone())
-            });
-            let (args, prompt) = if let (Some(sid), Some(last_user)) = (
-                reuse_session,
-                request
+            ModelRoute::Anthropic => {
+                if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
+                    && !key.trim().is_empty()
+                {
+                    return AnthropicProvider::new(key, AuthMode::ApiKey)
+                        .stream_completion(request)
+                        .await;
+                }
+                if let Some((secret, token_type)) = self.stored_api_secret(&ProviderKind::Anthropic)
+                {
+                    let mode = if token_type.eq_ignore_ascii_case("bearer")
+                        && !secret.starts_with("sk-ant-api")
+                    {
+                        AuthMode::OAuth
+                    } else {
+                        AuthMode::ApiKey
+                    };
+                    return AnthropicProvider::new(secret, mode)
+                        .stream_completion(request)
+                        .await;
+                }
+                let cwd = self.resolve_request_cwd(&request);
+                let prompt = Self::extract_cli_prompt(&request);
+                return Self::stream_cli_command(
+                    "claude",
+                    &[
+                        "-p".to_owned(),
+                        "--output-format".to_owned(),
+                        "stream-json".to_owned(),
+                        "--verbose".to_owned(),
+                        "--include-partial-messages".to_owned(),
+                        "--model".to_owned(),
+                        model,
+                    ],
+                    prompt,
+                    &cwd,
+                    "claude",
+                    CliStreamFormat::ClaudeStreamJson,
+                    None,
+                );
+            }
+            ModelRoute::OpenAi => {
+                if let Ok(key) = std::env::var("OPENAI_API_KEY")
+                    && !key.trim().is_empty()
+                {
+                    return OpenAiProvider::new(key).stream_completion(request).await;
+                }
+                if let Some((secret, _)) = self.stored_api_secret(&ProviderKind::OpenAi) {
+                    return OpenAiProvider::new(secret).stream_completion(request).await;
+                }
+                let cwd = self.resolve_request_cwd(&request);
+                let prompt = Self::extract_cli_prompt(&request);
+                return Self::stream_cli_command(
+                    "codex",
+                    &["exec".to_owned(), "--model".to_owned(), model],
+                    prompt,
+                    &cwd,
+                    "codex",
+                    CliStreamFormat::PlainText,
+                    None,
+                );
+            }
+            ModelRoute::OpenRouter => {
+                if let Some((base_url, secret)) = openrouter_endpoint {
+                    let normalized_base = normalize_openai_compat_base_url(&base_url);
+                    return OpenAiCompatibleProvider::new(normalized_base, secret)
+                        .stream_completion(request)
+                        .await;
+                }
+            }
+            ModelRoute::DeepSeek => {
+                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                    "deepseek",
+                    "https://api.deepseek.com/v1",
+                    Some("DEEPSEEK_API_KEY"),
+                ) {
+                    let normalized_base = normalize_openai_compat_base_url(&base_url);
+                    return OpenAiCompatibleProvider::new(normalized_base, secret)
+                        .stream_completion(request)
+                        .await;
+                }
+            }
+            ModelRoute::Meta => {
+                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                    "meta",
+                    "https://api.llama.com/compat/v1",
+                    Some("LLAMA_API_KEY"),
+                ) {
+                    let normalized_base = normalize_openai_compat_base_url(&base_url);
+                    return OpenAiCompatibleProvider::new(normalized_base, secret)
+                        .stream_completion(request)
+                        .await;
+                }
+            }
+            ModelRoute::Gemini => {
+                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                    "gemini",
+                    "https://generativelanguage.googleapis.com/v1beta/openai",
+                    Some("GEMINI_API_KEY"),
+                ) {
+                    let normalized_base = normalize_openai_compat_base_url(&base_url);
+                    return OpenAiCompatibleProvider::new(normalized_base, secret)
+                        .stream_completion(request)
+                        .await;
+                }
+            }
+            ModelRoute::Xai => {
+                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                    "xai",
+                    "https://api.x.ai/v1",
+                    Some("XAI_API_KEY"),
+                ) {
+                    let normalized_base = normalize_openai_compat_base_url(&base_url);
+                    return OpenAiCompatibleProvider::new(normalized_base, secret)
+                        .stream_completion(request)
+                        .await;
+                }
+            }
+            ModelRoute::Freebuff => {
+                let cwd = self.resolve_request_cwd(&request);
+                let prompt = request
                     .messages
                     .iter()
                     .rev()
-                    .find(|m| m.role == MessageRole::User && !m.content.trim().is_empty()),
-            ) {
-                (
-                    vec![
-                        "run".to_owned(),
-                        "--pure".to_owned(),
-                        "--format".to_owned(),
-                        "json".to_owned(),
-                        "--session".to_owned(),
-                        sid,
-                        "-m".to_owned(),
-                        model,
-                    ],
-                    last_user.content.trim().to_owned(),
-                )
-            } else {
-                (
-                    vec![
-                        "run".to_owned(),
-                        "--pure".to_owned(),
-                        "--format".to_owned(),
-                        "json".to_owned(),
-                        "-m".to_owned(),
-                        model,
-                    ],
-                    Self::extract_cli_prompt(&request),
-                )
-            };
-            let cwd = self.resolve_request_cwd(&request);
-            return Self::stream_cli_command(
-                "opencode",
-                &args,
-                prompt,
-                &cwd,
-                "opencode",
-                CliStreamFormat::OpenCodeJson,
-                Some((Arc::clone(&self.opencode_sessions), session_key, msg_count)),
-            );
-        }
-
-        if lower.starts_with("claude") {
-            if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
-                && !key.trim().is_empty()
-            {
-                return AnthropicProvider::new(key, AuthMode::ApiKey)
-                    .stream_completion(request)
-                    .await;
+                    .find(|m| m.role == MessageRole::User && !m.content.trim().is_empty())
+                    .map_or_else(
+                        || Self::extract_cli_prompt(&request),
+                        |m| m.content.trim().to_owned(),
+                    );
+                return super::freebuff_pty::stream_freebuff_pty(prompt, &cwd);
             }
-            if let Some((secret, token_type)) = self.stored_api_secret(&ProviderKind::Anthropic) {
-                let mode = if token_type.eq_ignore_ascii_case("bearer")
-                    && !secret.starts_with("sk-ant-api")
-                {
-                    AuthMode::OAuth
-                } else {
-                    AuthMode::ApiKey
-                };
-                return AnthropicProvider::new(secret, mode)
-                    .stream_completion(request)
-                    .await;
-            }
-            let cwd = self.resolve_request_cwd(&request);
-            let prompt = Self::extract_cli_prompt(&request);
-            return Self::stream_cli_command(
-                "claude",
-                &[
-                    "-p".to_owned(),
-                    "--output-format".to_owned(),
-                    "stream-json".to_owned(),
-                    "--verbose".to_owned(),
-                    "--include-partial-messages".to_owned(),
-                    "--model".to_owned(),
-                    model,
-                ],
-                prompt,
-                &cwd,
-                "claude",
-                CliStreamFormat::ClaudeStreamJson,
-                None,
-            );
-        }
-
-        if lower.starts_with("gpt")
-            || lower.starts_with("o1")
-            || lower.starts_with("o3")
-            || lower.starts_with("o4")
-            || lower.starts_with("codex")
-            || lower.starts_with("chatgpt")
-        {
-            if let Ok(key) = std::env::var("OPENAI_API_KEY")
-                && !key.trim().is_empty()
-            {
-                return OpenAiProvider::new(key).stream_completion(request).await;
-            }
-            if let Some((secret, _)) = self.stored_api_secret(&ProviderKind::OpenAi) {
-                return OpenAiProvider::new(secret).stream_completion(request).await;
-            }
-            let cwd = self.resolve_request_cwd(&request);
-            let prompt = Self::extract_cli_prompt(&request);
-            return Self::stream_cli_command(
-                "codex",
-                &["exec".to_owned(), "--model".to_owned(), model],
-                prompt,
-                &cwd,
-                "codex",
-                CliStreamFormat::PlainText,
-                None,
-            );
-        }
-
-        if lower.starts_with("openrouter/")
-            || (lower.contains('/')
-                && !lower.starts_with("freebuff/")
-                && self
-                    .stored_custom_compat_endpoint(
-                        "openrouter",
-                        "https://openrouter.ai/api/v1",
-                        Some("OPENROUTER_API_KEY"),
-                    )
-                    .is_some())
-        {
-            if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
-                "openrouter",
-                "https://openrouter.ai/api/v1",
-                Some("OPENROUTER_API_KEY"),
-            ) {
-                return OpenAiCompatibleProvider::new(base_url, secret)
-                    .stream_completion(request)
-                    .await;
-            }
-        }
-
-        if lower.starts_with("deepseek")
-            && let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
-                "deepseek",
-                "https://api.deepseek.com/v1",
-                Some("DEEPSEEK_API_KEY"),
-            )
-        {
-            return OpenAiCompatibleProvider::new(base_url, secret)
-                .stream_completion(request)
-                .await;
-        }
-
-        if (lower.starts_with("llama") || lower.starts_with("meta"))
-            && let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
-                "meta",
-                "https://api.llama.com/compat/v1",
-                Some("LLAMA_API_KEY"),
-            )
-        {
-            return OpenAiCompatibleProvider::new(base_url, secret)
-                .stream_completion(request)
-                .await;
-        }
-
-        if lower.starts_with("gemini")
-            && let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
-                "gemini",
-                "https://generativelanguage.googleapis.com/v1beta/openai",
-                Some("GEMINI_API_KEY"),
-            )
-        {
-            return OpenAiCompatibleProvider::new(base_url, secret)
-                .stream_completion(request)
-                .await;
-        }
-
-        if (lower.starts_with("grok") || lower.starts_with("xai"))
-            && let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
-                "xai",
-                "https://api.x.ai/v1",
-                Some("XAI_API_KEY"),
-            )
-        {
-            return OpenAiCompatibleProvider::new(base_url, secret)
-                .stream_completion(request)
-                .await;
-        }
-
-        if super::freebuff_pty::is_freebuff_model(&lower) {
-            let cwd = self.resolve_request_cwd(&request);
-            let prompt = request
-                .messages
-                .iter()
-                .rev()
-                .find(|m| m.role == MessageRole::User && !m.content.trim().is_empty())
-                .map_or_else(
-                    || Self::extract_cli_prompt(&request),
-                    |m| m.content.trim().to_owned(),
-                );
-            return super::freebuff_pty::stream_freebuff_pty(prompt, &cwd);
+            ModelRoute::GenericCompat => {}
         }
 
         if let Some((base_url, secret)) = self.stored_compat_endpoint() {
-            return OpenAiCompatibleProvider::new(base_url, secret)
+            let normalized_base = normalize_openai_compat_base_url(&base_url);
+            return OpenAiCompatibleProvider::new(normalized_base, secret)
                 .stream_completion(request)
                 .await;
         }
@@ -919,6 +986,56 @@ mod tests {
                 "https://opencode.ai/zen/v1"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn opencode_models_route_to_opencode_and_strip_prefix_and_v1_base_url() {
+        assert_eq!(
+            classify_model_route("opencode/gpt-5.1-codex", true),
+            ModelRoute::OpenCode
+        );
+        assert_eq!(
+            classify_model_route("opencode/claude-sonnet-4-5", true),
+            ModelRoute::OpenCode
+        );
+        assert_eq!(
+            classify_model_route("opencode-go/big-pickle", false),
+            ModelRoute::OpenCode
+        );
+        assert_eq!(
+            classify_model_route("gpt-5.1-codex", true),
+            ModelRoute::OpenAi
+        );
+        assert_eq!(
+            classify_model_route("claude-sonnet-4-5", true),
+            ModelRoute::Anthropic
+        );
+
+        assert_eq!(
+            strip_opencode_model_prefix("opencode/gpt-5.1-codex"),
+            "gpt-5.1-codex"
+        );
+        assert_eq!(
+            strip_opencode_model_prefix("opencode/claude-sonnet-4-5"),
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(
+            strip_opencode_model_prefix("opencode-go/big-pickle"),
+            "big-pickle"
+        );
+
+        assert_eq!(
+            normalize_openai_compat_base_url("https://opencode.ai/zen/v1"),
+            "https://opencode.ai/zen"
+        );
+        assert_eq!(
+            normalize_openai_compat_base_url("https://api.deepseek.com/v1/"),
+            "https://api.deepseek.com"
+        );
+        assert_eq!(
+            normalize_openai_compat_base_url("https://openrouter.ai/api/v1"),
+            "https://openrouter.ai/api"
         );
     }
 }
