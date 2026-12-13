@@ -69,6 +69,7 @@ import {
 import type {
   AccessMode,
   AutoContextLevel,
+  Commitment,
   ConnectorStatus,
   HookConfig,
   McpServerConfig,
@@ -77,6 +78,8 @@ import type {
   ThreadItem,
   ThreadView,
 } from "../lib/types";
+import { parseMemoryCitations } from "./memory/citations";
+import { OpenLoopsStrip } from "./memory/OpenLoopsStrip";
 
 interface ChatViewProps {
   thread: ThreadView | null;
@@ -138,6 +141,12 @@ interface ChatViewProps {
   onRefreshMcp?: () => Promise<void>;
   swarmPanel?: ReactNode;
   swarmCounts?: { active: number; total: number };
+  openCommitments?: Commitment[];
+  onStartCommitmentThread?: (commitment: Commitment) => void;
+  onMarkCommitmentDone?: (commitment: Commitment) => void;
+  onSnoozeCommitment?: (commitment: Commitment) => void;
+  onOpenMemoryNote?: (noteId: string) => void;
+  onOpenMemoryView?: () => void;
 }
 
 const STARTER_PROMPTS = [
@@ -889,6 +898,12 @@ export function ChatView({
   onRefreshMcp,
   swarmPanel,
   swarmCounts,
+  openCommitments = [],
+  onStartCommitmentThread,
+  onMarkCommitmentDone,
+  onSnoozeCommitment,
+  onOpenMemoryNote,
+  onOpenMemoryView,
 }: ChatViewProps) {
   const [chatSubtab, setChatSubtab] = useState<"chat" | "tools">("chat");
   const [swarmOpen, setSwarmOpen] = useState(false);
@@ -1595,6 +1610,26 @@ export function ChatView({
               </div>
             </div>
             <MarkdownBlock text={item.text} />
+            {onOpenMemoryNote && (() => {
+              const citations = parseMemoryCitations(item.text);
+              if (citations.length === 0) return null;
+              return (
+                <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-white/[0.06] pt-2">
+                  {citations.map((cit, idx) => (
+                    <button
+                      key={`${cit.noteId}-${idx}`}
+                      type="button"
+                      onClick={() => onOpenMemoryNote(cit.noteId)}
+                      className="inline-flex items-center gap-1 rounded-full border border-indigo-400/30 bg-indigo-500/15 px-2.5 py-0.5 font-mono text-[10px] text-indigo-200 transition hover:bg-indigo-500/25"
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-indigo-400" />
+                      <span>{cit.title}</span>
+                      {cit.date && <span className="text-indigo-300/70">· {cit.date}</span>}
+                    </button>
+                  ))}
+                </div>
+              );
+            })()}
           </div>
         );
       }
@@ -1638,7 +1673,7 @@ export function ChatView({
         </div>
       );
     },
-    [activeThread?.summary.thread_id, onForkThread, onRewindThread],
+    [activeThread?.summary.thread_id, onForkThread, onOpenMemoryNote, onRewindThread],
   );
 
   const recovery = activeThread?.recovery;
@@ -1807,6 +1842,18 @@ export function ChatView({
               </button>
             ))}
           </div>
+          {openCommitments.length > 0 &&
+            onStartCommitmentThread &&
+            onMarkCommitmentDone &&
+            onSnoozeCommitment && (
+              <OpenLoopsStrip
+                commitments={openCommitments}
+                onStartThread={onStartCommitmentThread}
+                onMarkDone={onMarkCommitmentDone}
+                onSnooze={onSnoozeCommitment}
+                onOpenMemory={onOpenMemoryView}
+              />
+            )}
         </div>
       </div>
     );
@@ -1890,6 +1937,19 @@ export function ChatView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {openCommitments.length > 0 &&
+            onStartCommitmentThread &&
+            onMarkCommitmentDone &&
+            onSnoozeCommitment && (
+              <OpenLoopsStrip
+                commitments={openCommitments}
+                compactPill
+                onStartThread={onStartCommitmentThread}
+                onMarkDone={onMarkCommitmentDone}
+                onSnooze={onSnoozeCommitment}
+                onOpenMemory={onOpenMemoryView}
+              />
+            )}
           {activeThread && (
             <div
               role="tablist"

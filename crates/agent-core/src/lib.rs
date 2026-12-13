@@ -27,7 +27,8 @@ pub use hierarchy::{HierarchyStore, MAX_LIST_LIMIT, ThreadRecord};
 pub use memory::{
     DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_LIST_LIMIT, DEFAULT_MAX_PINNED_BLOCK_BYTES,
     DEFAULT_MAX_SEARCH_RESULTS, DEFAULT_MAX_SNIPPET_BYTES, MAX_MEMORY_FILES, MemoryError,
-    MemoryStore, SaveMemoryRequest, default_global_memory_dir, project_memory_dir,
+    MemoryReadRecord, MemoryStore, SaveMemoryRequest, default_global_memory_dir,
+    extract_commitments, project_memory_dir,
 };
 pub use plugins::{
     DEFAULT_REGISTRY_URL, DiscoveredPlugin, GitRegistry, PluginError, PluginStore,

@@ -1,42 +1,70 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::str::FromStr;
 
+use agent_protocol::{MemoryKind, ProjectId, ThreadId};
 use chrono::{DateTime, Utc};
-
 use tracing::warn;
 
 use crate::memory::error::MemoryError;
 
-/// Maximum size of a single Markdown memory file read from disk (128 KiB).
 pub const MAX_MEMORY_FILE_BYTES: usize = 128 * 1024;
 
-/// Parsed representation of a Markdown memory file on disk (scope-independent).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedMemoryFile {
     pub id: String,
     pub title: String,
+    pub kind: MemoryKind,
+    pub project_id: Option<ProjectId>,
+    pub topic: Option<String>,
     pub tags: Vec<String>,
+    pub links: Vec<String>,
+    pub supersedes: Option<String>,
+    pub source_thread_id: Option<ThreadId>,
     pub pinned: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub content: String,
 }
 
-/// Render a memory entry into human-readable Markdown with YAML-like frontmatter.
 pub fn render_markdown(entry: &ParsedMemoryFile) -> Result<String, MemoryError> {
     let mut out = String::new();
     out.push_str("---\n");
     let _ = writeln!(out, "id: {}", serialize_yaml_scalar(&entry.id)?);
     let _ = writeln!(out, "title: {}", serialize_yaml_scalar(&entry.title)?);
-    if entry.tags.is_empty() {
-        out.push_str("tags: []\n");
-    } else {
-        out.push_str("tags:\n");
-        for tag in &entry.tags {
-            let _ = writeln!(out, "  - {}", serialize_yaml_scalar(tag)?);
-        }
+    let _ = writeln!(out, "kind: {}", serialize_yaml_scalar(entry.kind.as_str())?);
+    if let Some(pid) = &entry.project_id {
+        let _ = writeln!(out, "project_id: {}", serialize_yaml_scalar(pid.as_str())?);
+    }
+    if let Some(topic) = entry
+        .topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(out, "topic: {}", serialize_yaml_scalar(topic)?);
+    }
+    write_yaml_list(&mut out, "tags", &entry.tags)?;
+    if !entry.links.is_empty() {
+        write_yaml_list(&mut out, "links", &entry.links)?;
+    }
+    if let Some(sup) = entry
+        .supersedes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(out, "supersedes: {}", serialize_yaml_scalar(sup)?);
+    }
+    if let Some(tid) = &entry.source_thread_id {
+        let _ = writeln!(
+            out,
+            "source_thread_id: {}",
+            serialize_yaml_scalar(tid.as_str())?
+        );
     }
     let _ = writeln!(out, "pinned: {}", entry.pinned);
     let _ = writeln!(out, "created_at: {}", entry.created_at.to_rfc3339());
@@ -47,7 +75,18 @@ pub fn render_markdown(entry: &ParsedMemoryFile) -> Result<String, MemoryError> 
     Ok(out)
 }
 
-/// Read and parse a Markdown memory file from disk with explicit byte bounds.
+fn write_yaml_list(out: &mut String, key: &str, items: &[String]) -> Result<(), MemoryError> {
+    if items.is_empty() {
+        let _ = writeln!(out, "{key}: []");
+    } else {
+        let _ = writeln!(out, "{key}:");
+        for item in items {
+            let _ = writeln!(out, "  - {}", serialize_yaml_scalar(item)?);
+        }
+    }
+    Ok(())
+}
+
 pub fn read_markdown_file(path: &Path) -> Result<ParsedMemoryFile, MemoryError> {
     let file = File::open(path)?;
     let mut buf = Vec::new();
@@ -69,21 +108,19 @@ pub fn read_markdown_file(path: &Path) -> Result<ParsedMemoryFile, MemoryError> 
         .and_then(|name| name.to_str())
         .map(str::trim)
         .filter(|stem| !stem.is_empty())
+        && parsed.id != stem
     {
-        if parsed.id != stem {
-            warn!(
-                path = %path.display(),
-                frontmatter_id = %parsed.id,
-                filename_stem = stem,
-                "memory frontmatter id does not match filename stem; using filename stem"
-            );
-            stem.clone_into(&mut parsed.id);
-        }
+        warn!(
+            path = %path.display(),
+            frontmatter_id = %parsed.id,
+            filename_stem = stem,
+            "memory frontmatter id does not match filename stem; using filename stem"
+        );
+        stem.clone_into(&mut parsed.id);
     }
     Ok(parsed)
 }
 
-/// Write a Markdown memory file atomically via a sibling temporary file + rename.
 pub fn write_markdown_atomic(path: &Path, entry: &ParsedMemoryFile) -> Result<(), MemoryError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -103,7 +140,14 @@ pub fn write_markdown_atomic(path: &Path, entry: &ParsedMemoryFile) -> Result<()
     Ok(())
 }
 
-/// Parse a Markdown document with YAML-like frontmatter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveList {
+    None,
+    Tags,
+    Links,
+}
+
+#[allow(clippy::too_many_lines)]
 pub fn parse_markdown(raw: &str, path: &Path) -> Result<ParsedMemoryFile, MemoryError> {
     let normalized = raw.replace("\r\n", "\n");
     let rest = normalized
@@ -120,11 +164,17 @@ pub fn parse_markdown(raw: &str, path: &Path) -> Result<ParsedMemoryFile, Memory
 
     let mut id: Option<String> = None;
     let mut title: Option<String> = None;
+    let mut kind = MemoryKind::Note;
+    let mut project_id: Option<ProjectId> = None;
+    let mut topic: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
+    let mut links: Vec<String> = Vec::new();
+    let mut supersedes: Option<String> = None;
+    let mut source_thread_id: Option<ThreadId> = None;
     let mut pinned: Option<bool> = None;
     let mut created_at: Option<DateTime<Utc>> = None;
     let mut updated_at: Option<DateTime<Utc>> = None;
-    let mut in_tags_list = false;
+    let mut active_list = ActiveList::None;
 
     for line in frontmatter.lines() {
         let trimmed = line.trim();
@@ -132,15 +182,19 @@ pub fn parse_markdown(raw: &str, path: &Path) -> Result<ParsedMemoryFile, Memory
             continue;
         }
 
-        if in_tags_list {
+        if active_list != ActiveList::None {
             if let Some(item) = trimmed.strip_prefix('-') {
                 let value = parse_yaml_scalar(item.trim())?;
                 if !value.is_empty() {
-                    tags.push(value);
+                    match active_list {
+                        ActiveList::Tags => tags.push(value),
+                        ActiveList::Links => links.push(value),
+                        ActiveList::None => {}
+                    }
                 }
                 continue;
             }
-            in_tags_list = false;
+            active_list = ActiveList::None;
         }
 
         let Some((raw_key, raw_value)) = trimmed.split_once(':') else {
@@ -156,11 +210,52 @@ pub fn parse_markdown(raw: &str, path: &Path) -> Result<ParsedMemoryFile, Memory
         match key {
             "id" => id = Some(parse_yaml_scalar(value)?),
             "title" => title = Some(parse_yaml_scalar(value)?),
+            "kind" => {
+                let parsed = parse_yaml_scalar(value)?;
+                if let Some(parsed_kind) = MemoryKind::parse_str(&parsed) {
+                    kind = parsed_kind;
+                }
+            }
+            "project_id" => {
+                let raw_pid = parse_yaml_scalar(value)?;
+                if !raw_pid.is_empty()
+                    && let Ok(pid) = ProjectId::from_str(&raw_pid)
+                {
+                    project_id = Some(pid);
+                }
+            }
+            "topic" => {
+                let parsed = parse_yaml_scalar(value)?;
+                if !parsed.is_empty() {
+                    topic = Some(parsed);
+                }
+            }
             "tags" => {
                 if value.is_empty() {
-                    in_tags_list = true;
+                    active_list = ActiveList::Tags;
                 } else {
-                    tags = parse_inline_tags(value)?;
+                    tags = parse_inline_list(value)?;
+                }
+            }
+            "links" => {
+                if value.is_empty() {
+                    active_list = ActiveList::Links;
+                } else {
+                    links = parse_inline_list(value)?;
+                }
+            }
+            "supersedes" => {
+                let parsed = parse_yaml_scalar(value)?;
+                if !parsed.is_empty() {
+                    supersedes = Some(parsed);
+                }
+            }
+            "source_thread_id" => {
+                let raw_tid = parse_yaml_scalar(value)?;
+                if !raw_tid.is_empty()
+                    && let Ok(tid) = ThreadId::from_str(&raw_tid)
+                {
+                    source_thread_id = Some(tid);
                 }
             }
             "pinned" => pinned = Some(parse_yaml_bool(value, path)?),
@@ -196,15 +291,59 @@ pub fn parse_markdown(raw: &str, path: &Path) -> Result<ParsedMemoryFile, Memory
         .trim_end_matches('\n')
         .to_owned();
 
+    let mut merged_links = BTreeSet::new();
+    for link in links {
+        let trimmed = link.trim();
+        if !trimmed.is_empty() && trimmed != id {
+            merged_links.insert(trimmed.to_owned());
+        }
+    }
+    for link in extract_wiki_links(&content) {
+        if link != id {
+            merged_links.insert(link);
+        }
+    }
+
     Ok(ParsedMemoryFile {
         id,
         title,
+        kind,
+        project_id,
+        topic,
         tags,
+        links: merged_links.into_iter().collect(),
+        supersedes,
+        source_thread_id,
         pinned: pinned.unwrap_or(false),
         created_at,
         updated_at,
         content,
     })
+}
+
+pub fn extract_wiki_links(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = content;
+    while let Some(start) = rest.find("[[") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("]]") else {
+            break;
+        };
+        let raw_target = after[..end].trim();
+        let target = raw_target
+            .split_once('|')
+            .map_or(raw_target, |(left, _)| left.trim());
+        if !target.is_empty()
+            && target.len() <= 128
+            && target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            out.push(target.to_owned());
+        }
+        rest = &after[end + 2..];
+    }
+    out
 }
 
 fn parse_yaml_bool(value: &str, path: &Path) -> Result<bool, MemoryError> {
@@ -256,7 +395,7 @@ fn parse_yaml_scalar(raw: &str) -> Result<String, MemoryError> {
     Ok(trimmed.to_owned())
 }
 
-fn parse_inline_tags(raw: &str) -> Result<Vec<String>, MemoryError> {
+fn parse_inline_list(raw: &str) -> Result<Vec<String>, MemoryError> {
     let trimmed = raw.trim();
     if trimmed == "[]" {
         return Ok(Vec::new());
@@ -291,7 +430,6 @@ fn parse_timestamp(raw: &str, path: &Path, field: &str) -> Result<DateTime<Utc>,
         })
 }
 
-/// Truncate a UTF-8 string cleanly at or before `max_bytes` on a valid char boundary.
 pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();

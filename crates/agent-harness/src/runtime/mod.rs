@@ -8,6 +8,7 @@ mod plugins;
 mod recovery;
 
 pub use fork_model::ThreadModelState;
+pub use memory::SttConfig;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -41,6 +42,8 @@ pub struct HarnessConfig {
     pub max_output_bytes: usize,
     pub max_output_lines: usize,
     pub workspace_dir: PathBuf,
+    pub distill_on_compaction: bool,
+    pub stt: Option<SttConfig>,
 }
 
 impl HarnessConfig {
@@ -51,7 +54,19 @@ impl HarnessConfig {
             max_output_bytes: 32 * 1024,
             max_output_lines: 400,
             workspace_dir,
+            distill_on_compaction: false,
+            stt: None,
         }
+    }
+
+    pub const fn with_distill_on_compaction(mut self, enabled: bool) -> Self {
+        self.distill_on_compaction = enabled;
+        self
+    }
+
+    pub fn with_stt_config(mut self, stt: SttConfig) -> Self {
+        self.stt = Some(stt);
+        self
     }
 }
 
@@ -919,6 +934,9 @@ impl HarnessRuntime {
             let compaction = turn_compactor.compact(system_prompt.as_deref(), &messages);
             if compaction.compacted {
                 messages = compaction.messages;
+                if let Some(summary) = compaction.summary.as_deref() {
+                    self.distill_compaction_to_memory(thread_id, summary);
+                }
                 let event = HarnessEvent::ContextCompacted {
                     thread_id: thread_id.clone(),
                     turn_id: turn_id.clone(),
@@ -1031,7 +1049,9 @@ impl HarnessRuntime {
         access_mode: AccessMode,
     ) -> PolicyDecision {
         match tool_name {
-            "memory_search" => return self.policy.evaluate_memory_read(),
+            "memory_search" | "memory_read" | "memory_commitments" => {
+                return self.policy.evaluate_memory_read();
+            }
             "memory_save" | "memory_delete" | "memory_pin" => {
                 if access_mode == AccessMode::ReadOnly {
                     return PolicyDecision::Deny {

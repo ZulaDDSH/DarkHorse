@@ -1,21 +1,28 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use agent_protocol::{MemoryEntry, MemoryScope, MemorySearchHit};
+use agent_protocol::{
+    Commitment, CommitmentAction, CommitmentStatus, GraphSnapshot, MemoryEntry, MemoryKind,
+    MemoryNote, MemoryScope, MemorySearchHit, OrganizeRollbackSnapshot, OrganizeSuggestion,
+    ProjectId, ThreadId,
+};
 use chrono::Utc;
 use directories::BaseDirs;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::hierarchy::HierarchyStore;
 use crate::memory::error::MemoryError;
+use crate::memory::graph;
 use crate::memory::index::{
     self, DEFAULT_MAX_SNIPPET_BYTES, MAX_MEMORY_FILES, is_memory_markdown_file,
 };
 use crate::memory::markdown::{
-    ParsedMemoryFile, read_markdown_file, truncate_utf8, write_markdown_atomic,
+    ParsedMemoryFile, extract_wiki_links, read_markdown_file, truncate_utf8, write_markdown_atomic,
 };
+use crate::memory::organize;
 
 /// Maximum content size for a single saved memory entry (32 KiB).
 pub const DEFAULT_MAX_CONTENT_BYTES: usize = 32 * 1024;
@@ -30,7 +37,12 @@ pub const DEFAULT_MAX_PINNED_BLOCK_BYTES: usize = 8 * 1024;
 /// Maximum list limit when listing entries.
 pub const DEFAULT_MAX_LIST_LIMIT: usize = 200;
 
-/// Request payload for creating or updating a memory entry in [`MemoryStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryReadRecord {
+    pub note: MemoryNote,
+    pub linked_neighbors: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveMemoryRequest {
     pub id: Option<String>,
@@ -39,6 +51,12 @@ pub struct SaveMemoryRequest {
     pub content: String,
     pub tags: Vec<String>,
     pub pinned: bool,
+    pub kind: MemoryKind,
+    pub project_id: Option<ProjectId>,
+    pub topic: Option<String>,
+    pub links: Vec<String>,
+    pub supersedes: Option<String>,
+    pub source_thread_id: Option<ThreadId>,
 }
 
 impl SaveMemoryRequest {
@@ -50,6 +68,12 @@ impl SaveMemoryRequest {
             content: content.into(),
             tags: Vec::new(),
             pinned: false,
+            kind: MemoryKind::Note,
+            project_id: None,
+            topic: None,
+            links: Vec::new(),
+            supersedes: None,
+            source_thread_id: None,
         }
     }
 
@@ -65,6 +89,36 @@ impl SaveMemoryRequest {
 
     pub const fn with_pinned(mut self, pinned: bool) -> Self {
         self.pinned = pinned;
+        self
+    }
+
+    pub const fn with_kind(mut self, kind: MemoryKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn with_project_id(mut self, project_id: Option<ProjectId>) -> Self {
+        self.project_id = project_id;
+        self
+    }
+
+    pub fn with_topic(mut self, topic: Option<String>) -> Self {
+        self.topic = topic;
+        self
+    }
+
+    pub fn with_links(mut self, links: Vec<String>) -> Self {
+        self.links = links;
+        self
+    }
+
+    pub fn with_supersedes(mut self, supersedes: Option<String>) -> Self {
+        self.supersedes = supersedes;
+        self
+    }
+
+    pub fn with_source_thread_id(mut self, source_thread_id: Option<ThreadId>) -> Self {
+        self.source_thread_id = source_thread_id;
         self
     }
 }
@@ -290,10 +344,35 @@ impl MemoryStore {
             now
         };
 
+        let mut merged_links: BTreeSet<String> = BTreeSet::new();
+        for link in req.links {
+            let trimmed = link.trim();
+            if !trimmed.is_empty() && trimmed != id {
+                merged_links.insert(trimmed.to_owned());
+            }
+        }
+        for link in extract_wiki_links(&req.content) {
+            if link != id {
+                merged_links.insert(link);
+            }
+        }
+
         let parsed = ParsedMemoryFile {
             id: id.clone(),
             title,
+            kind: req.kind,
+            project_id: req.project_id,
+            topic: req
+                .topic
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty()),
             tags,
+            links: merged_links.into_iter().collect(),
+            supersedes: req
+                .supersedes
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty() && s != &id),
+            source_thread_id: req.source_thread_id,
             pinned: req.pinned,
             created_at,
             updated_at: now,
@@ -302,7 +381,7 @@ impl MemoryStore {
 
         write_markdown_atomic(&path, &parsed)?;
         let file_name = format!("{id}.md");
-        index::upsert_single(&dir, &file_name, &parsed)?;
+        let _ = index::upsert_single(&dir, &file_name, &parsed)?;
 
         Ok(into_protocol_entry(req.scope, parsed))
     }
@@ -408,7 +487,128 @@ impl MemoryStore {
         Ok(block)
     }
 
-    /// Explicitly rebuild the SQLite FTS5 index from Markdown files on disk.
+    pub fn search_filtered(
+        &self,
+        query: &str,
+        scope: Option<MemoryScope>,
+        project_id: Option<&ProjectId>,
+        kind: Option<MemoryKind>,
+        limit: usize,
+    ) -> Result<Vec<MemorySearchHit>, MemoryError> {
+        let mut hits = self.search(query, scope, DEFAULT_MAX_SEARCH_RESULTS)?;
+        if let Some(pid) = project_id {
+            hits.retain(|hit| hit.entry.project_id.as_ref() == Some(pid));
+        }
+        if let Some(target_kind) = kind {
+            hits.retain(|hit| hit.entry.kind == target_kind);
+        }
+        hits.truncate(limit.clamp(1, DEFAULT_MAX_SEARCH_RESULTS));
+        Ok(hits)
+    }
+
+    pub fn read_by_ids(&self, ids: &[String]) -> Result<Vec<MemoryReadRecord>, MemoryError> {
+        let mut all_by_id: HashMap<String, MemoryEntry> = HashMap::new();
+        for (sc, dir) in self.resolve_lookup_order(None)? {
+            for entry in read_scope_entries(sc, &dir)? {
+                all_by_id.entry(entry.id.clone()).or_insert(entry);
+            }
+        }
+
+        let mut records = Vec::new();
+        let mut seen = BTreeSet::new();
+        for raw_id in ids {
+            let trimmed = raw_id.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+                continue;
+            }
+            if let Some(entry) = all_by_id.get(trimmed) {
+                let mut neighbor_ids: BTreeSet<String> = entry.links.iter().cloned().collect();
+                if let Some(sup) = &entry.supersedes {
+                    neighbor_ids.insert(sup.clone());
+                }
+                for other in all_by_id.values() {
+                    if other.id != entry.id
+                        && (other.links.iter().any(|l| l == &entry.id)
+                            || other.supersedes.as_deref() == Some(entry.id.as_str()))
+                    {
+                        neighbor_ids.insert(other.id.clone());
+                    }
+                }
+                let linked_neighbors = neighbor_ids
+                    .into_iter()
+                    .filter_map(|nid| {
+                        all_by_id
+                            .get(&nid)
+                            .map(|neighbor| (nid, neighbor.title.clone()))
+                    })
+                    .collect();
+                records.push(MemoryReadRecord {
+                    note: entry.clone().into_note(),
+                    linked_neighbors,
+                });
+            }
+        }
+        Ok(records)
+    }
+
+    pub fn commitments_list(
+        &self,
+        project_id: Option<&ProjectId>,
+        status: Option<CommitmentStatus>,
+        include_snoozed: bool,
+    ) -> Result<Vec<Commitment>, MemoryError> {
+        let mut by_id: BTreeMap<String, Commitment> = BTreeMap::new();
+        for (_sc, dir) in self.resolve_lookup_order(None)? {
+            for item in index::list_commitments(&dir, project_id, status, include_snoozed)? {
+                by_id.entry(item.id.clone()).or_insert(item);
+            }
+        }
+        let mut out: Vec<Commitment> = by_id.into_values().collect();
+        out.sort_by(|a, b| a.due_at.cmp(&b.due_at).then_with(|| a.id.cmp(&b.id)));
+        Ok(out)
+    }
+
+    pub fn commitments_update(
+        &self,
+        id: &str,
+        action: CommitmentAction,
+        snooze_days: u32,
+    ) -> Result<Commitment, MemoryError> {
+        for (_sc, dir) in self.resolve_lookup_order(None)? {
+            if let Some(updated) = index::update_commitment(&dir, id, action, snooze_days)? {
+                return Ok(updated);
+            }
+        }
+        Err(MemoryError::CommitmentNotFound(id.to_owned()))
+    }
+
+    pub fn build_graph(
+        &self,
+        hierarchy: Option<&HierarchyStore>,
+        project_filter: Option<&ProjectId>,
+    ) -> Result<GraphSnapshot, MemoryError> {
+        graph::build_graph_snapshot(self, hierarchy, project_filter)
+    }
+
+    pub fn organize_plan(
+        &self,
+        hierarchy: Option<&HierarchyStore>,
+        project_filter: Option<&ProjectId>,
+    ) -> Result<Vec<OrganizeSuggestion>, MemoryError> {
+        organize::plan_organization(self, hierarchy, project_filter)
+    }
+
+    pub fn organize_apply(
+        &self,
+        suggestions: &[OrganizeSuggestion],
+    ) -> Result<OrganizeRollbackSnapshot, MemoryError> {
+        organize::apply_suggestions(self, suggestions)
+    }
+
+    pub fn organize_undo(&self, snapshot_id: &str) -> Result<usize, MemoryError> {
+        organize::undo_snapshot(self, snapshot_id)
+    }
+
     pub fn rebuild_index(&self, scope: Option<MemoryScope>) -> Result<usize, MemoryError> {
         let mut total = 0;
         for (_sc, dir) in self.resolve_scopes(scope)? {
@@ -506,6 +706,12 @@ fn into_protocol_entry(scope: MemoryScope, parsed: ParsedMemoryFile) -> MemoryEn
         content: parsed.content,
         tags: parsed.tags,
         pinned: parsed.pinned,
+        kind: parsed.kind,
+        project_id: parsed.project_id,
+        topic: parsed.topic,
+        links: parsed.links,
+        supersedes: parsed.supersedes,
+        source_thread_id: parsed.source_thread_id,
         created_at: parsed.created_at,
         updated_at: parsed.updated_at,
     }

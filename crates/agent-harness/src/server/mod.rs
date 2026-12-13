@@ -9,11 +9,13 @@ use agent_protocol::{
     ControlPlanParams, ControlRunParams, ControlStatusParams, GoalStartParams, GoalStopParams,
     GoalStopResult, HierarchySnapshotParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
     JsonRpcResponse, McpAddParams, McpAddResult, McpListParams, McpListResult, McpRemoveParams,
-    McpRemoveResult, McpToggleParams, McpToggleResult, MemoryDeleteParams, MemoryListParams,
-    MemoryPinParams, MemorySaveParams, MemorySearchParams, PluginInstallParams,
-    PluginInstallResult, PluginListAvailableParams, PluginListAvailableResult,
-    PluginListInstalledParams, PluginListInstalledResult, PluginRegistrySyncParams,
-    PluginSetEnabledParams, PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
+    McpRemoveResult, McpToggleParams, McpToggleResult, MemoryAskParams,
+    MemoryCommitmentsListParams, MemoryCommitmentsUpdateParams, MemoryDeleteParams,
+    MemoryGraphParams, MemoryListParams, MemoryOrganizeParams, MemoryPinParams, MemorySaveParams,
+    MemorySearchParams, MemoryVoiceIngestParams, PluginInstallParams, PluginInstallResult,
+    PluginListAvailableParams, PluginListAvailableResult, PluginListInstalledParams,
+    PluginListInstalledResult, PluginRegistrySyncParams, PluginSetEnabledParams,
+    PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
     PolicySetAccessModeParams, PolicySetAccessModeResult, ProjectCreateParams, ProjectCreateResult,
     ProjectListParams, ProjectListResult, PromptEnhanceParams, PromptEnhanceResult, RpcMessage,
     SessionCreateParams, SessionCreateResult, SessionListParams, SessionListResult, StdioCodec,
@@ -40,6 +42,110 @@ use tracing::warn;
 
 use crate::error::HarnessError;
 use crate::runtime::HarnessRuntime;
+
+#[allow(clippy::too_many_lines)]
+pub async fn dispatch_request_async(
+    runtime: &Arc<HarnessRuntime>,
+    req: JsonRpcRequest,
+) -> JsonRpcResponse {
+    if let Err(err) = req.validate() {
+        return JsonRpcResponse::err(Some(req.id), JsonRpcError::invalid_request(err.to_string()));
+    }
+
+    let id = req.id.clone();
+    let params_val = req.params.clone().unwrap_or_else(|| json!({}));
+
+    match req.method.as_str() {
+        names::CONNECTOR_STATUS => match parse_params::<ConnectorStatusParams>(params_val) {
+            Ok(params) => {
+                let mut connectors = runtime.connector_statuses_async().await;
+                if let Some(filter) = params.provider {
+                    connectors.retain(|c| c.provider == filter);
+                }
+                ok_response(id, &ConnectorStatusResult { connectors })
+            }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::CONNECTOR_UPDATE_CLI => match parse_params::<ConnectorUpdateCliParams>(params_val) {
+            Ok(params) => match runtime.update_connector_cli_async(&params.provider).await {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::PROMPT_ENHANCE => match parse_params::<PromptEnhanceParams>(params_val) {
+            Ok(params) => match runtime
+                .enhance_prompt(&params.prompt, params.model.as_deref())
+                .await
+            {
+                Ok(enhanced_prompt) => ok_response(id, &PromptEnhanceResult { enhanced_prompt }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::PLUGIN_LIST_AVAILABLE => {
+            match parse_params::<PluginListAvailableParams>(params_val) {
+                Ok(params) => match runtime.list_available_plugins_async(&params).await {
+                    Ok(plugins) => ok_response(id, &PluginListAvailableResult { plugins }),
+                    Err(err) => plugin_error_response(id, &err),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
+        names::PLUGIN_INSTALL => match parse_params::<PluginInstallParams>(params_val) {
+            Ok(params) => match runtime.install_plugin_async(&params.plugin_id).await {
+                Ok(plugin) => ok_response(id, &PluginInstallResult { plugin }),
+                Err(err) => plugin_error_response(id, &err),
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_ASK => match parse_params::<MemoryAskParams>(params_val) {
+            Ok(params) => match runtime.memory_ask(&params).await {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_ORGANIZE => match parse_params::<MemoryOrganizeParams>(params_val) {
+            Ok(params) => match runtime.memory_organize(&params).await {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_VOICE_INGEST => match parse_params::<MemoryVoiceIngestParams>(params_val) {
+            Ok(params) => match runtime.memory_voice_ingest(params).await {
+                Ok(result) => ok_response(id, &result),
+                Err(HarnessError::Memory(agent_core::MemoryError::SttNotConfigured(msg))) => {
+                    JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::with_data(
+                            error_codes::STT_NOT_CONFIGURED,
+                            msg.clone(),
+                            json!({
+                                "error_kind": "stt_not_configured",
+                                "setup_guidance": msg,
+                            }),
+                        ),
+                    )
+                }
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        _ => dispatch_request(runtime, req),
+    }
+}
 
 #[allow(clippy::too_many_lines)]
 pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> JsonRpcResponse {
@@ -467,6 +573,48 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::MEMORY_GRAPH => match parse_params::<MemoryGraphParams>(params_val) {
+            Ok(params) => match runtime.memory_graph(&params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::MEMORY_ASK | names::MEMORY_ORGANIZE | names::MEMORY_VOICE_INGEST => {
+            JsonRpcResponse::err(
+                Some(id),
+                JsonRpcError::internal_error(format!(
+                    "method `{}` requires async dispatch",
+                    req.method
+                )),
+            )
+        }
+        names::MEMORY_COMMITMENTS_LIST => {
+            match parse_params::<MemoryCommitmentsListParams>(params_val) {
+                Ok(params) => match runtime.memory_commitments_list(&params) {
+                    Ok(result) => ok_response(id, &result),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::internal_error(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
+        names::MEMORY_COMMITMENTS_UPDATE => {
+            match parse_params::<MemoryCommitmentsUpdateParams>(params_val) {
+                Ok(params) => match runtime.memory_commitments_update(&params) {
+                    Ok(result) => ok_response(id, &result),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
         names::PLUGIN_REGISTRY_SYNC => match parse_params::<PluginRegistrySyncParams>(params_val) {
             Ok(params) => match runtime.sync_plugin_registry(&params) {
                 Ok(result) => ok_response(id, &result),
@@ -532,64 +680,6 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             ),
         ),
         other => JsonRpcResponse::err(Some(id), JsonRpcError::method_not_found(other)),
-    }
-}
-
-pub async fn dispatch_request_async(
-    runtime: &Arc<HarnessRuntime>,
-    req: JsonRpcRequest,
-) -> JsonRpcResponse {
-    let id = req.id.clone();
-    let params_val = req.params.clone().unwrap_or(Value::Null);
-    match req.method.as_str() {
-        names::CONNECTOR_STATUS => match parse_params::<ConnectorStatusParams>(params_val) {
-            Ok(params) => {
-                let mut connectors = runtime.connector_statuses_async().await;
-                if let Some(filter) = params.provider {
-                    connectors.retain(|c| c.provider == filter);
-                }
-                ok_response(id, &ConnectorStatusResult { connectors })
-            }
-            Err(err) => JsonRpcResponse::err(Some(id), err),
-        },
-        names::CONNECTOR_UPDATE_CLI => match parse_params::<ConnectorUpdateCliParams>(params_val) {
-            Ok(params) => match runtime.update_connector_cli_async(&params.provider).await {
-                Ok(result) => ok_response(id, &result),
-                Err(err) => {
-                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
-                }
-            },
-            Err(err) => JsonRpcResponse::err(Some(id), err),
-        },
-        names::PROMPT_ENHANCE => match parse_params::<PromptEnhanceParams>(params_val) {
-            Ok(params) => match runtime
-                .enhance_prompt(&params.prompt, params.model.as_deref())
-                .await
-            {
-                Ok(enhanced_prompt) => ok_response(id, &PromptEnhanceResult { enhanced_prompt }),
-                Err(err) => {
-                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
-                }
-            },
-            Err(err) => JsonRpcResponse::err(Some(id), err),
-        },
-        names::PLUGIN_LIST_AVAILABLE => {
-            match parse_params::<PluginListAvailableParams>(params_val) {
-                Ok(params) => match runtime.list_available_plugins_async(&params).await {
-                    Ok(plugins) => ok_response(id, &PluginListAvailableResult { plugins }),
-                    Err(err) => plugin_error_response(id, &err),
-                },
-                Err(err) => JsonRpcResponse::err(Some(id), err),
-            }
-        }
-        names::PLUGIN_INSTALL => match parse_params::<PluginInstallParams>(params_val) {
-            Ok(params) => match runtime.install_plugin_async(&params.plugin_id).await {
-                Ok(plugin) => ok_response(id, &PluginInstallResult { plugin }),
-                Err(err) => plugin_error_response(id, &err),
-            },
-            Err(err) => JsonRpcResponse::err(Some(id), err),
-        },
-        _ => dispatch_request(runtime, req),
     }
 }
 

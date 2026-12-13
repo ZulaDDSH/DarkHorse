@@ -56,6 +56,8 @@ fn register_builtin_tools_populates_registry() {
         "git_diff",
         "shell_exec",
         "memory_search",
+        "memory_read",
+        "memory_commitments",
         "memory_save",
         "memory_delete",
         "memory_pin",
@@ -65,7 +67,7 @@ fn register_builtin_tools_populates_registry() {
             "missing built-in tool: {expected}"
         );
     }
-    assert_eq!(registry.len(), 12);
+    assert_eq!(registry.len(), 14);
 }
 
 #[tokio::test]

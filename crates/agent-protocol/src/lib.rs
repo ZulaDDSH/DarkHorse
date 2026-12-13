@@ -29,7 +29,11 @@ pub use hierarchy::{
 pub use ids::{
     ApprovalId, ItemId, ProjectId, RequestId, SessionId, SubAgentId, TaskNodeId, ThreadId, TurnId,
 };
-pub use memory::{MemoryEntry, MemoryScope, MemorySearchHit};
+pub use memory::{
+    Commitment, CommitmentAction, CommitmentStatus, GraphNode, GraphProject, GraphSnapshot,
+    MemoryCitation, MemoryEdge, MemoryEdgeKind, MemoryEntry, MemoryKind, MemoryNote, MemoryScope,
+    MemorySearchHit, OrganizeRollbackSnapshot, OrganizeSuggestion,
+};
 pub use plugins::{
     InstalledPluginInfo, McpBundleSpec, PLUGIN_SCHEMA_VERSION_V1, PluginCapabilities, PluginKind,
     PluginManifest, PluginMcpTransport, RegistryPluginEntry, SkillPackSpec,
@@ -48,16 +52,19 @@ pub use rpc::methods::{
     GoalStartResult, GoalStopParams, GoalStopResult, HierarchySnapshotParams,
     HierarchySnapshotResult, ImportedChatMessage, McpAddParams, McpAddResult, McpListParams,
     McpListResult, McpRemoveParams, McpRemoveResult, McpToggleParams, McpToggleResult,
-    MemoryDeleteParams, MemoryDeleteResult, MemoryListParams, MemoryListResult, MemoryPinParams,
-    MemoryPinResult, MemorySaveParams, MemorySaveResult, MemorySearchParams, MemorySearchResult,
-    PluginInstallParams, PluginInstallResult, PluginListAvailableParams, PluginListAvailableResult,
-    PluginListInstalledParams, PluginListInstalledResult, PluginRegistrySyncParams,
-    PluginRegistrySyncResult, PluginSetEnabledParams, PluginSetEnabledResult,
-    PluginUninstallParams, PluginUninstallResult, PolicySetAccessModeParams,
-    PolicySetAccessModeResult, ProjectCreateParams, ProjectCreateResult, ProjectListParams,
-    ProjectListResult, ProjectView, PromptEnhanceParams, PromptEnhanceResult, SessionCreateParams,
-    SessionCreateResult, SessionListParams, SessionListResult, SessionView, SwarmRunParams,
-    SwarmRunResult, ThreadCompactParams, ThreadCompactResult, ThreadCreateParams,
+    MemoryAskParams, MemoryAskResult, MemoryCommitmentsListParams, MemoryCommitmentsListResult,
+    MemoryCommitmentsUpdateParams, MemoryCommitmentsUpdateResult, MemoryDeleteParams,
+    MemoryDeleteResult, MemoryGraphParams, MemoryGraphResult, MemoryListParams, MemoryListResult,
+    MemoryOrganizeParams, MemoryOrganizeResult, MemoryPinParams, MemoryPinResult, MemorySaveParams,
+    MemorySaveResult, MemorySearchParams, MemorySearchResult, MemoryVoiceIngestParams,
+    MemoryVoiceIngestResult, PluginInstallParams, PluginInstallResult, PluginListAvailableParams,
+    PluginListAvailableResult, PluginListInstalledParams, PluginListInstalledResult,
+    PluginRegistrySyncParams, PluginRegistrySyncResult, PluginSetEnabledParams,
+    PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
+    PolicySetAccessModeParams, PolicySetAccessModeResult, ProjectCreateParams, ProjectCreateResult,
+    ProjectListParams, ProjectListResult, ProjectView, PromptEnhanceParams, PromptEnhanceResult,
+    SessionCreateParams, SessionCreateResult, SessionListParams, SessionListResult, SessionView,
+    SwarmRunParams, SwarmRunResult, ThreadCompactParams, ThreadCompactResult, ThreadCreateParams,
     ThreadCreateResult, ThreadForkParams, ThreadForkResult, ThreadImportMessagesParams,
     ThreadImportMessagesResult, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
     ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
