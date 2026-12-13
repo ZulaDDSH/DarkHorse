@@ -71,3 +71,9 @@
 - `crates/agent-core/src/provider/clients.rs:AnthropicProvider::with_header` / `OpenAiProvider::with_header`: Providers accept extra request headers, which is how the OpenCode session and request ids reach the wire without a provider-specific client.
 - `crates/agent-harness/src/runtime/connectors.rs:connector_statuses_async`: Adds the first-class API-key providers (deepseek, meta, gemini, xai, openrouter) to `connector/status` when they are not already listed, and fills a default model list when a connected provider reports none, so a fresh connector still offers models.
 - `crates/agent-desktop/src/bridge/mod.rs:DesktopApp::note_harness_failure`: Called from `spawn_upstream_bridge` when `boot_embedded_harness` fails. It sets `Disconnected` with the reason and broadcasts the status, so the studio stops showing `connecting` for a harness that will never answer.
+
+### Bug fixes on top of PR 26 (branch `feat/desktop-model-prefs-and-connector-status`)
+- `crates/agent-desktop/src/bridge/provider.rs:normalize_openai_compat_base_url`: The `/v1` suffix is now read with `str::get` on the byte offset, so a base URL that ends with a multi-byte character returns unchanged instead of panicking on a split character boundary.
+- `crates/agent-tools/src/shell/mod.rs:ShellExecTool::execute`: An explicit `timeout_ms` is capped by the tool-context timeout (`ctx.timeout`), the same bound the default timeout already used. Before, a caller-supplied `timeout_ms` could run past the policy timeout.
+- `crates/agent-desktop/frontend/src/components/ModelPicker.tsx:ModelPicker`: The search input no longer binds its own key handler. The handler lives on the panel, so the input's keys bubbled into it a second time and one key press moved the highlight by two rows, or selected a model twice.
+- `crates/agent-harness/src/approval/mod.rs:approval_scope_key`: A half-comment left by an earlier edit is replaced by one full sentence about the per-action approval scope.

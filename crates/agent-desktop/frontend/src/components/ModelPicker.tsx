@@ -372,7 +372,6 @@ export function ModelPicker({
                   setQuery(event.target.value);
                   setHighlighted(-1);
                 }}
-                onKeyDown={handleListKeyDown}
                 placeholder={manageMode ? "Filter models to show or hide..." : "Search any model..."}
                 aria-label="Search models"
                 className="w-full rounded-xl border border-[#2D313A] bg-[#101217] py-2 pl-9 pr-8 text-[13.5px] text-[#F1F3F7] outline-none placeholder:text-[#6E7787] focus:border-indigo-400/50"

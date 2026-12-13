@@ -99,8 +99,11 @@ fn classify_model_route(model: &str, has_openrouter: bool) -> ModelRoute {
 
 fn normalize_openai_compat_base_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.len() >= 3 && trimmed[trimmed.len() - 3..].eq_ignore_ascii_case("/v1") {
-        trimmed[..trimmed.len() - 3]
+    let tail = trimmed.get(trimmed.len().saturating_sub(3)..);
+    if matches!(tail, Some(tail) if tail.eq_ignore_ascii_case("/v1")) {
+        trimmed
+            .get(..trimmed.len() - 3)
+            .unwrap_or(trimmed)
             .trim_end_matches('/')
             .to_owned()
     } else {
@@ -1292,5 +1295,19 @@ mod tests {
             classify_model_route("deepseek-chat", true),
             ModelRoute::DeepSeek
         );
+    }
+
+    #[test]
+    fn base_url_normalization_keeps_non_ascii_suffixes_intact() {
+        assert_eq!(
+            normalize_openai_compat_base_url("https://proxy.example.com/éé"),
+            "https://proxy.example.com/éé"
+        );
+        assert_eq!(
+            normalize_openai_compat_base_url("https://proxy.example.com/é/v1"),
+            "https://proxy.example.com/é"
+        );
+        assert_eq!(normalize_openai_compat_base_url("/v1"), "");
+        assert_eq!(normalize_openai_compat_base_url("é"), "é");
     }
 }

@@ -175,9 +175,11 @@ impl Tool for ShellExecTool {
         };
 
         let ctx_timeout_ms = u64::try_from(ctx.timeout.as_millis()).unwrap_or(u64::MAX);
+        // The tool timeout must never exceed the policy timeout of the tool context.
         let timeout_ms = params
             .timeout_ms
-            .unwrap_or_else(|| self.default_timeout_ms.min(ctx_timeout_ms))
+            .unwrap_or(self.default_timeout_ms)
+            .min(ctx_timeout_ms)
             .max(1);
         let deadline = Duration::from_millis(timeout_ms);
 
