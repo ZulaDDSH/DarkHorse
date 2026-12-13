@@ -74,10 +74,25 @@ import type {
   StudioViewId,
 } from "./lib/types";
 import {
+  applyThemeToDocument,
+  getWallpaperStyle,
+  loadAppearancePrefs,
+  saveAppearancePrefs,
+  type AppearancePrefs,
+} from "./lib/themes";
+import {
   DEFAULT_APP_SETTINGS,
   loadWorkspaceState,
   saveWorkspaceState,
 } from "./lib/workspaceState";
+import {
+  displayNameFor,
+  getEntityColorDef,
+  getEntityIconDef,
+  loadEntityMetaStore as loadEntityMeta,
+  saveEntityMetaStore as saveEntityMeta,
+  type EntityMetaStore,
+} from "./lib/entityMeta";
 import { ApprovalsView } from "./views/ApprovalsView";
 import { BrowserView } from "./views/BrowserView";
 import { ChatView } from "./views/ChatView";
@@ -140,7 +155,9 @@ export function App() {
     initialWorkspace.draftsByThread,
   );
   const [openTabs, setOpenTabs] = useState<string[]>(initialWorkspace.openTabs);
+  const [entityMetaStore, setEntityMetaStore] = useState<EntityMetaStore>(() => loadEntityMeta());
   const [appSettings, setAppSettings] = useState<AppSettingsState>(initialWorkspace.settings);
+  const [appearancePrefs, setAppearancePrefs] = useState<AppearancePrefs>(() => loadAppearancePrefs());
   const [selectedModel, setSelectedModel] = useState("claude-sonnet-4-5");
   const [pendingModel, setPendingModel] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
@@ -154,6 +171,18 @@ export function App() {
   const [splashMounted, setSplashMounted] = useState(true);
 
   const inTauri = isTauriRuntime();
+  useEffect(() => {
+    applyThemeToDocument(appearancePrefs);
+    saveAppearancePrefs(appearancePrefs);
+  }, [appearancePrefs]);
+  const handleAppearanceChange = (next: AppearancePrefs) => {
+    setAppearancePrefs(next);
+    saveAppearancePrefs(next);
+    applyThemeToDocument(next);
+  };
+  useEffect(() => {
+    saveEntityMeta(entityMetaStore);
+  }, [entityMetaStore]);
   useEffect(() => {
     saveWorkspaceState({
       version: 1,
@@ -796,11 +825,13 @@ export function App() {
   }, [activeSession, runRpcAction, showToast]);
 
   const handleRunSwarm = useCallback(
-    async (objective: string) => {
-      const threadId = selectedThreadId ?? snapshot.threads[0]?.summary.thread_id ?? "default";
-      await runRpcAction("swarm/run", { thread_id: threadId, objective }, "Swarm run started");
+    async (objective: string, sessionId?: string | null) => {
+      const targetSessionId = sessionId ?? activeSession?.session.id ?? null;
+      const sessionThreads = targetSessionId ? activeSession?.session.id === targetSessionId ? activeSession.threads : uniqueProjects.flatMap((p) => p.sessions).find((s) => s.session.id === targetSessionId)?.threads ?? [] : [];
+      const threadId = sessionThreads[0]?.id ?? (targetSessionId && targetSessionId === activeSession?.session.id ? selectedThreadId : null) ?? selectedThreadId ?? snapshot.threads[0]?.summary.thread_id ?? "default";
+      await runRpcAction("swarm/run", { session_id: targetSessionId ?? undefined, thread_id: threadId, objective }, "Swarm run started");
     },
-    [runRpcAction, selectedThreadId, snapshot.threads],
+    [activeSession, runRpcAction, selectedThreadId, snapshot.threads, uniqueProjects],
   );
 
   const handleApprovalRespond = useCallback(
@@ -843,15 +874,17 @@ export function App() {
       scopes: string[];
     }) => {
       const res = await runRpcAction("connector/oauth_start", params);
-      const authUrl = (res?.result as { auth_url?: string } | undefined)?.auth_url;
-      if (authUrl) {
+      const result = res?.result as { authorize_url?: string; auth_url?: string } | undefined;
+      const authorizeUrl = result?.authorize_url ?? result?.auth_url;
+      if (authorizeUrl) {
         try {
-          await openExternalUrl(authUrl);
+          await openExternalUrl(authorizeUrl);
           showToast("Opened sign-in in browser");
         } catch (err) {
           showToast(err instanceof Error ? err.message : String(err), true);
         }
       }
+      return authorizeUrl ? { authorize_url: authorizeUrl, auth_url: authorizeUrl } : undefined;
     },
     [runRpcAction, showToast],
   );
@@ -941,10 +974,33 @@ export function App() {
     if (inTauri) void getCurrentWindow().close();
   };
 
+  const activeThreadEntityMeta = activeThread
+    ? entityMetaStore.threads[activeThread.summary.thread_id]
+    : undefined;
+  const ActiveThreadIcon = getEntityIconDef(activeThreadEntityMeta?.icon)?.Icon;
+  const activeThreadColorDef = getEntityColorDef(activeThreadEntityMeta?.color);
+  const activeProjectEntityMeta = activeProject
+    ? entityMetaStore.projects[activeProject.project.id]
+    : undefined;
+  const activeProjectColorDef = getEntityColorDef(activeProjectEntityMeta?.color);
+  const activeProjectDisplayName = activeProject
+    ? displayNameFor(
+        entityMetaStore,
+        "project",
+        activeProject.project.id,
+        folderBasename(activeProject.project.workspace_root || activeProject.project.name),
+      )
+    : null;
+
   const headerTitle =
     activeView === "chat"
       ? activeThread
-        ? deriveThreadTitle(activeThread)
+        ? displayNameFor(
+            entityMetaStore,
+            "thread",
+            activeThread.summary.thread_id,
+            deriveThreadTitle(activeThread),
+          )
         : "New Thread"
       : VIEW_LABELS[activeView];
 
@@ -1098,7 +1154,15 @@ export function App() {
   void navTabs;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#141518] text-[#ECEEF2]">
+    <div className="relative h-screen w-screen overflow-hidden bg-[#141518] text-[#ECEEF2]">
+      {getWallpaperStyle(appearancePrefs) && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-0"
+          style={getWallpaperStyle(appearancePrefs) ?? undefined}
+        />
+      )}
+      <div className="relative z-10 flex h-full w-full">
       <Sidebar
         snapshot={snapshot}
         collapsed={sidebarCollapsed}
@@ -1131,6 +1195,8 @@ export function App() {
         onNewConversationInProject={(pid) => void handleNewConversationInProject(pid)}
         onNavigateView={navigateView}
         onSearchThreads={() => setPaletteOpen(true)}
+        entityMetaStore={entityMetaStore}
+        onEntityMetaChange={setEntityMetaStore}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -1149,7 +1215,24 @@ export function App() {
                 <PanelLeftOpen className="h-4 w-4" />
               </button>
             )}
+            {ActiveThreadIcon && activeView === "chat" && (
+              <span className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[#2D313A] bg-[#191B1F] ${activeThreadColorDef.textClass}`}>
+                <ActiveThreadIcon className="h-3.5 w-3.5" />
+              </span>
+            )}
+            {activeProjectDisplayName && (
+              <>
+                <span className="shrink-0 text-[12px] text-[#687080]">/</span>
+                <span style={activeProjectEntityMeta?.color && activeProjectEntityMeta.color !== "default" ? { color: activeProjectColorDef.hex } : undefined} className="max-w-[180px] shrink-0 truncate text-[13px] font-medium text-[#9AA2B1]">
+                  {activeProjectDisplayName}
+                </span>
+                <span className="shrink-0 text-[12px] text-[#687080]">/</span>
+              </>
+            )}
             <span className="truncate text-[14px] font-medium text-[#ECEEF2]">{headerTitle}</span>
+            {activeThreadEntityMeta?.color && activeThreadEntityMeta.color !== "default" && activeView === "chat" && (
+              <span className={`h-2 w-2 shrink-0 rounded-full ${activeThreadColorDef.dotClass}`} title={activeThreadColorDef.label} />
+            )}
             <button
               type="button"
               onClick={() => {
@@ -1314,13 +1397,20 @@ export function App() {
               onSetThreadModel={handleSetThreadModel}
               onPlanDag={handlePlanDag}
               onRunControl={handleRunControl}
+              swarmPanel={
+                <SwarmBoardView snapshot={snapshot} activeSession={activeSession} onRunSwarm={(objective) => handleRunSwarm(objective, activeSession?.session.id ?? null)} />
+              }
+              swarmCounts={{
+                active: snapshot.tasks.filter((t) => t.status === "running" && (!activeSession || activeSession.threads.some((th) => th.id === t.thread_id) || t.thread_id === selectedThreadId)).length,
+                total: snapshot.tasks.filter((t) => !activeSession || activeSession.threads.some((th) => th.id === t.thread_id) || t.thread_id === selectedThreadId).length,
+              }}
             />
           )}
           {activeView === "swarm" && (
             <SwarmBoardView
               snapshot={snapshot}
               activeSession={activeSession}
-              onRunSwarm={handleRunSwarm}
+              onRunSwarm={(objective) => handleRunSwarm(objective, activeSession?.session.id ?? null)}
             />
           )}
           {activeView === "diffs" && (
@@ -1361,6 +1451,36 @@ export function App() {
               settings={appSettings}
               onUpdateSetting={handleUpdateSetting}
               onResetSettings={handleResetSettings}
+              appearancePrefs={appearancePrefs}
+              onAppearanceChange={handleAppearanceChange}
+              sections={{
+                connectors: (
+                  <ConnectorsView
+                    connectors={snapshot.connectors}
+                    mcpServers={snapshot.mcp_servers}
+                    onRefreshConnectors={() => runRpcAction("connector/status", {}, "Connectors refreshed").then(() => {})}
+                    onRefreshMcp={() => runRpcAction("mcp/list", { include_disabled: true }, "MCP servers refreshed").then(() => {})}
+                    onConfigureConnector={handleConfigureConnector}
+                    onLogoutConnector={handleLogoutConnector}
+                    onStartOAuth={handleStartOAuth}
+                    onAddMcp={handleAddMcp}
+                    onRemoveMcp={handleRemoveMcp}
+                    onToggleMcp={handleToggleMcp}
+                  />
+                ),
+                memory: (
+                  <MemoryView workspacePath={snapshot.workspace} projectId={selectedProjectId} onListMemory={handleListMemory} onSearchMemory={handleSearchMemory} onSaveMemory={handleSaveMemory} onDeleteMemory={handleDeleteMemory} onPinMemory={handlePinMemory} onNotify={showToast} />
+                ),
+                plugins: (
+                  <PluginsView harnessConnected={snapshot.harness_connected} onSyncRegistry={handleSyncPluginRegistry} onListAvailable={handleListAvailablePlugins} onListInstalled={handleListInstalledPlugins} onInstallPlugin={handleInstallPlugin} onUninstallPlugin={handleUninstallPlugin} onSetPluginEnabled={handleSetPluginEnabled} />
+                ),
+                diffs: (
+                  <div className="flex h-full w-full flex-col">
+                    <DiffsView diffs={snapshot.diffs} planMarkdown={snapshot.plan_markdown} activeSession={activeSession} />
+                    <ApprovalsView approvals={snapshot.pending_approvals} onRespond={handleApprovalRespond} />
+                  </div>
+                ),
+              }}
             />
           )}
           {activeView === "memory" && (
@@ -1616,6 +1736,7 @@ export function App() {
           {toast.message}
         </div>
       )}
+      </div>
     </div>
   );
 }

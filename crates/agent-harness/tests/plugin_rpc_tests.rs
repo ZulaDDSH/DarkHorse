@@ -134,7 +134,12 @@ fn harness_plugin_rpc_lifecycle_and_deterministic_prompt_prefix()
     );
     let avail: PluginListAvailableResult =
         serde_json::from_value(avail_resp.result.ok_or("missing available result")?)?;
-    assert_eq!(avail.plugins.len(), 2);
+    let avail_ids: Vec<&str> = avail
+        .plugins
+        .iter()
+        .map(|p| p.manifest.id.as_str())
+        .collect();
+    assert!(avail_ids.contains(&"example.wasm-tool") && avail_ids.contains(&"darkhorse.rust-pack"));
 
     let wasm_resp = dispatch_request(
         &runtime,

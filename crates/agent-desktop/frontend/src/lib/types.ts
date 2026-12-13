@@ -24,8 +24,12 @@ export interface ThreadRecoveryState {
   summary?: string | null;
 }
 
+export type AutoContextLevel = "compact" | "balanced" | "deep" | "max";
+
 export interface AppSettingsState {
   default_model: string;
+  auto_context_level: AutoContextLevel;
+  auto_compact_threshold_pct: number;
   allow_mid_turn_model_switch: boolean;
   prompt_cache_static_pinned_only: boolean;
   auto_resume_mid_stream_turns: boolean;

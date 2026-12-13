@@ -13,11 +13,12 @@ use agent_harness::{
 use agent_protocol::methods::names;
 use agent_protocol::{
     ConnectorStatusParams, ConnectorStatusResult, HarnessEvent, HierarchySnapshotParams,
-    HierarchySnapshotResult, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpAddResult,
-    McpListParams, McpListResult, McpRemoveResult, McpToggleResult, RequestId, RpcMessage,
-    ThreadCreateResult, ThreadForkResult, ThreadListParams, ThreadListResult, ThreadRewindResult,
-    ThreadSetModelResult,
+    HierarchySnapshotResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    McpAddResult, McpListParams, McpListResult, McpRemoveResult, McpToggleResult, RequestId,
+    RpcMessage, ThreadCreateResult, ThreadForkResult, ThreadId, ThreadListParams, ThreadListResult,
+    ThreadRewindResult, ThreadSetModelResult, TurnId,
 };
+use agent_swarm::{AgentRole, AgentScope, SubAgentTask, SwarmBudget, SwarmCoordinator, SwarmPlan};
 use agent_tools::register_builtin_tools;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -32,6 +33,8 @@ use crate::state::{
     StudioStore,
 };
 
+pub const SWARM_PROGRESS_METHOD: &str = "swarm/progress";
+
 pub const HARNESS_DISCONNECTED_CODE: i32 = -32001;
 
 pub const UPSTREAM_TIMEOUT_CODE: i32 = -32002;
@@ -43,6 +46,17 @@ const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
 type PendingMap = HashMap<String, oneshot::Sender<JsonRpcResponse>>;
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct SwarmRunRequest {
+    goal: Option<String>,
+    objective: Option<String>,
+    thread_id: Option<String>,
+    session_id: Option<String>,
+    workspace: Option<String>,
+    max_explorers: Option<usize>,
+    max_agents: Option<usize>,
+}
 
 #[derive(Debug)]
 pub struct EmbeddedHarness {
@@ -185,16 +199,21 @@ impl DesktopApp {
             tokio::spawn(async move {
                 while let Some(req) = rx.recv().await {
                     let method = req.method.clone();
-                    let resp = dispatch_request(&dispatch_runtime, req);
+                    let resp = if method == names::SWARM_RUN {
+                        dispatch_app.handle_swarm_run(&dispatch_runtime, &req)
+                    } else {
+                        dispatch_request(&dispatch_runtime, req)
+                    };
                     dispatch_app.apply_rpc_response(&method, &resp).await;
                     let _ = dispatch_app.handle_rpc_message(resp).await;
                 }
             });
             loop {
                 match events.recv().await {
-                    Ok(event) => {
+                    Ok(event) if !matches!(event, HarnessEvent::SwarmProgress { .. }) => {
                         app.apply_harness_event_direct(event).await;
                     }
+                    Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         debug!(skipped = n, "embedded harness events lagged");
                     }
@@ -203,6 +222,201 @@ impl DesktopApp {
             }
         });
         Ok(embedded)
+    }
+
+    async fn apply_swarm_progress(&self, event: &HarnessEvent) {
+        if let HarnessEvent::SwarmProgress {
+            thread_id,
+            turn_id,
+            sub_agent_id,
+            role,
+            status,
+            message,
+        } = event
+        {
+            self.broadcast_notification(
+                SWARM_PROGRESS_METHOD,
+                json!({
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
+                    "sub_agent_id": sub_agent_id,
+                    "role": role,
+                    "status": status,
+                    "message": message,
+                }),
+            );
+        }
+        self.apply_harness_event_direct(event.clone()).await;
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_swarm_run(
+        &self,
+        runtime: &Arc<HarnessRuntime>,
+        req: &JsonRpcRequest,
+    ) -> JsonRpcResponse {
+        let request_id = req.id.clone();
+        let params = req.params.clone().unwrap_or_else(|| json!({}));
+        let parsed = match serde_json::from_value::<SwarmRunRequest>(params) {
+            Ok(value) => value,
+            Err(err) => {
+                return JsonRpcResponse::err(
+                    Some(request_id),
+                    JsonRpcError::invalid_params(err.to_string()),
+                );
+            }
+        };
+        let goal = parsed
+            .goal
+            .as_deref()
+            .or(parsed.objective.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let Some(goal) = goal else {
+            return JsonRpcResponse::err(
+                Some(request_id),
+                JsonRpcError::invalid_params(
+                    "swarm/run requires a non-empty `goal` (or `objective`)".to_owned(),
+                ),
+            );
+        };
+        let goal = goal.to_owned();
+
+        let thread_id = parsed
+            .thread_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .map_or_else(ThreadId::new_v4, |value| ThreadId::new(value.to_owned()));
+        let turn_id = TurnId::new_v4();
+
+        let workspace_dir = parsed
+            .workspace
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.config.workspace.clone())
+            .unwrap_or_else(|| runtime.config().workspace_dir.clone());
+
+        let explorers = parsed
+            .max_explorers
+            .or(parsed.max_agents)
+            .unwrap_or(1)
+            .clamp(1, 8);
+        let mut explorer_tasks = Vec::new();
+        for _ in 0..explorers {
+            explorer_tasks.push(SubAgentTask::new(
+                AgentRole::Explorer,
+                format!("Explore codebase for goal: {goal}"),
+                AgentScope::ReadOnlySlice {
+                    allowed_paths: vec![workspace_dir.clone()],
+                },
+            ));
+        }
+
+        let coordinator = SwarmCoordinator::new(
+            Arc::clone(runtime.provider()),
+            Arc::clone(runtime.tools()),
+            Arc::clone(runtime.policy()),
+            Arc::clone(runtime.approvals()),
+            runtime.event_sender().clone(),
+            runtime.config().default_model.clone(),
+        );
+
+        let session_id = parsed
+            .session_id
+            .clone()
+            .unwrap_or_else(|| thread_id.as_str().to_owned());
+        let plan = SwarmPlan {
+            objective: goal.clone(),
+            explorers: explorer_tasks,
+            implementer: Some(SubAgentTask::new(
+                AgentRole::Implementer,
+                format!("Implement goal: {goal}"),
+                AgentScope::WorkspaceScoped {
+                    root: workspace_dir.clone(),
+                },
+            )),
+            verifier: Some(SubAgentTask::new(
+                AgentRole::Verifier,
+                format!("Verify goal: {goal}"),
+                AgentScope::WorkspaceScoped {
+                    root: workspace_dir,
+                },
+            )),
+            budget: SwarmBudget {
+                max_concurrency: explorers.min(4),
+                ..SwarmBudget::default()
+            },
+        };
+
+        let app = self.clone();
+        let app_for_run = self.clone();
+        let runtime_for_task = Arc::clone(runtime);
+        let run_thread = thread_id.clone();
+        let run_turn = turn_id.clone();
+        let progress_thread = thread_id.clone();
+        let progress_turn = turn_id.clone();
+        let progress_session = session_id.clone();
+        tokio::spawn(async move {
+            let mut events = runtime_for_task.subscribe();
+            let mut spawned = tokio::spawn(async move {
+                match coordinator.run_plan(&run_thread, &run_turn, plan).await {
+                    Ok(report) => {
+                        app_for_run.broadcast_notification(
+                            SWARM_PROGRESS_METHOD,
+                            json!({
+                                "thread_id": progress_thread,
+                                "session_id": progress_session,
+                                "turn_id": progress_turn,
+                                "status": if report.succeeded { "completed" } else { "failed" },
+                                "message": format!("swarm finished: {} explorer(s), total_tokens={}", report.explorer_results.len(), report.total_tokens),
+                                "succeeded": report.succeeded,
+                                "total_tokens": report.total_tokens,
+                            }),
+                        );
+                    }
+                    Err(err) => {
+                        app_for_run.broadcast_notification(
+                            SWARM_PROGRESS_METHOD,
+                            json!({
+                                "thread_id": progress_thread,
+                                "session_id": progress_session,
+                                "turn_id": progress_turn,
+                                "status": "failed",
+                                "message": err.to_string(),
+                            }),
+                        );
+                        warn!(error = %err, "in-process swarm run failed");
+                    }
+                }
+            });
+            loop {
+                let outcome = tokio::select! {
+                    _ = &mut spawned => break,
+                    event = events.recv() => event,
+                };
+                match outcome {
+                    Ok(event) => {
+                        if let HarnessEvent::SwarmProgress { .. } = &event {
+                            app.apply_swarm_progress(&event).await;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
+        JsonRpcResponse::ok(
+            request_id,
+            json!({
+                "status": "started",
+                "goal": goal,
+                "session_id": session_id,
+                "thread_id": thread_id,
+                "turn_id": turn_id,
+            }),
+        )
     }
 
     async fn handle_rpc_message(&self, resp: JsonRpcResponse) -> Result<(), DesktopError> {

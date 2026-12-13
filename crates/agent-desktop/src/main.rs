@@ -89,6 +89,7 @@ fn main() -> anyhow::Result<()> {
             commands::browser_navigate_tab,
             commands::browser_reload_tab,
             commands::browser_dock_active_tab,
+            commands::browser_hide_all_tabs,
             commands::browser_set_muted,
             commands::browser_list_tabs,
             commands::memory_list,

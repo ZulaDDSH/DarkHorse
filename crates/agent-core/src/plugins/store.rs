@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::plugins::manifest::{validate_plugin_id, validate_supported_kind};
-use crate::plugins::registry::{DiscoveredPlugin, GitRegistry};
+use crate::plugins::registry::{DiscoveredPlugin, GitRegistry, default_curated_plugins};
 use crate::plugins::{DEFAULT_REGISTRY_URL, PluginError, default_darkhorse_dir};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -98,11 +98,7 @@ impl PluginStore {
         kind: Option<PluginKind>,
         query: Option<&str>,
     ) -> Result<Vec<RegistryPluginEntry>, PluginError> {
-        let discovered = match self.registry.scan() {
-            Ok(items) => items,
-            Err(PluginError::RegistryNotSynced) => return Ok(Vec::new()),
-            Err(err) => return Err(err),
-        };
+        let discovered = self.available_discovered()?;
 
         let state = self.load_state()?;
         let normalized_query = query
@@ -149,8 +145,8 @@ impl PluginStore {
 
     pub fn install(&self, plugin_id: &str) -> Result<InstalledPluginInfo, PluginError> {
         validate_plugin_id(plugin_id)?;
-        let discovered = self.registry.scan()?;
-        let target = discovered
+        let target = self
+            .available_discovered()?
             .into_iter()
             .find(|item| item.manifest.id == plugin_id)
             .ok_or_else(|| PluginError::PluginNotFound(plugin_id.to_string()))?;
@@ -162,20 +158,46 @@ impl PluginStore {
         if install_dir.exists() {
             fs::remove_dir_all(&install_dir)?;
         }
-        copy_dir_recursive(&target.source_dir, &install_dir)?;
+        if target.source_dir.is_dir() {
+            copy_dir_recursive(&target.source_dir, &install_dir)?;
+        } else {
+            materialize_curated_plugin(&target, &install_dir)?;
+        }
 
         let mut state = self.load_state()?;
+        let source_registry = if target.registry_name.is_empty() {
+            state.registry_url.clone()
+        } else {
+            Some(target.registry_name.clone())
+        };
         let info = InstalledPluginInfo {
             manifest: target.manifest.clone(),
             enabled: true,
             install_dir: install_dir.to_string_lossy().into_owned(),
             installed_at: Utc::now(),
-            source_registry: state.registry_url.clone(),
+            source_registry,
         };
         state.plugins.insert(target.manifest.id, info.clone());
         self.save_state(&state)?;
 
         Ok(info)
+    }
+
+    fn available_discovered(&self) -> Result<Vec<DiscoveredPlugin>, PluginError> {
+        let mut merged: BTreeMap<String, DiscoveredPlugin> = BTreeMap::new();
+        for plugin in default_curated_plugins() {
+            merged.insert(plugin.manifest.id.clone(), plugin);
+        }
+        match self.registry.scan() {
+            Ok(items) => {
+                for plugin in items {
+                    merged.insert(plugin.manifest.id.clone(), plugin);
+                }
+            }
+            Err(PluginError::RegistryNotSynced) => {}
+            Err(err) => return Err(err),
+        }
+        Ok(merged.into_values().collect())
     }
 
     pub fn uninstall(&self, plugin_id: &str) -> Result<bool, PluginError> {
@@ -268,6 +290,32 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), PluginError> {
         } else if metadata.is_file() {
             fs::copy(&path, &dest_path)?;
         }
+    }
+    Ok(())
+}
+
+fn materialize_curated_plugin(
+    target: &DiscoveredPlugin,
+    install_dir: &Path,
+) -> Result<(), PluginError> {
+    fs::create_dir_all(install_dir)?;
+    let manifest_toml = target.manifest_toml.as_deref().ok_or_else(|| {
+        PluginError::InvalidManifest(format!(
+            "curated plugin `{}` is missing its manifest payload",
+            target.manifest.id
+        ))
+    })?;
+    fs::write(install_dir.join("plugin.toml"), manifest_toml)?;
+    for (relative_path, content) in &target.extra_files {
+        let safe = crate::plugins::manifest::validate_relative_plugin_path(
+            &target.manifest.id,
+            relative_path,
+        )?;
+        let dest = install_dir.join(safe);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, content)?;
     }
     Ok(())
 }

@@ -1,5 +1,7 @@
 import { useState } from "react";
 import {
+  Check,
+  Copy,
   ExternalLink,
   KeyRound,
   LogOut,
@@ -10,6 +12,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { openExternalUrl } from "../lib/tauri";
 import type {
   AuthMode,
   ConnectorStatus,
@@ -36,7 +39,7 @@ interface ConnectorsViewProps {
     auth_url?: string;
     token_url?: string;
     scopes: string[];
-  }) => Promise<void>;
+  }) => Promise<{ authorize_url?: string; auth_url?: string } | void>;
   onAddMcp: (config: McpServerConfig) => Promise<void>;
   onRemoveMcp: (name: string) => Promise<void>;
   onToggleMcp: (name: string, enabled: boolean) => Promise<void>;
@@ -120,11 +123,11 @@ export function ConnectorsView({
   const [cliBinaryInput, setCliBinaryInput] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  const [oauthTarget, setOauthTarget] = useState<ProviderKind | null>(null);
-  const [clientIdInput, setClientIdInput] = useState("");
-  const [authUrlInput, setAuthUrlInput] = useState("");
-  const [tokenUrlInput, setTokenUrlInput] = useState("");
-  const [scopesInput, setScopesInput] = useState("openid profile");
+  const [oauthPendingKey, setOauthPendingKey] = useState<string | null>(null);
+  const [oauthWaitingUrl, setOauthWaitingUrl] = useState<string | null>(null);
+  const [oauthError, setOauthError] = useState<string | null>(null);
+  const [oauthErrorKey, setOauthErrorKey] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
 
   const [addMcpOpen, setAddMcpOpen] = useState(false);
   const [mcpTransport, setMcpTransport] = useState<"stdio" | "streamable_http">("stdio");
@@ -168,24 +171,27 @@ export function ConnectorsView({
     }
   };
 
-  const handleOAuthSubmit = async () => {
-    if (!oauthTarget) return;
-    setSubmitting(true);
+  const handleDirectOAuth = async (provider: ProviderKind) => {
+    const key = providerKey(provider);
+    setOauthPendingKey(key);
+    setOauthError(null);
+    setOauthErrorKey(null);
+    setOauthWaitingUrl(null);
+    setCopied(false);
     try {
-      const scopes = scopesInput
-        .split(/[\s,]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      await onStartOAuth({
-        provider: oauthTarget,
-        client_id: clientIdInput.trim() || undefined,
-        auth_url: authUrlInput.trim() || undefined,
-        token_url: tokenUrlInput.trim() || undefined,
-        scopes,
-      });
-      setOauthTarget(null);
-    } finally {
-      setSubmitting(false);
+      const res = await onStartOAuth({ provider, scopes: ["openid", "profile"] });
+      const authorizeUrl = (res as { authorize_url?: string; auth_url?: string } | undefined)?.authorize_url ?? (res as { auth_url?: string } | undefined)?.auth_url ?? null;
+      if (authorizeUrl) {
+        setOauthWaitingUrl(authorizeUrl);
+        try { await openExternalUrl(authorizeUrl); } catch { }
+      } else {
+        setOauthWaitingUrl(null);
+        setOauthPendingKey(null);
+      }
+    } catch (err) {
+      setOauthPendingKey(null);
+      setOauthErrorKey(key);
+      setOauthError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -290,19 +296,25 @@ export function ConnectorsView({
                   )}
                 </div>
 
+                {oauthPendingKey === providerKey(c.provider) && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300">
+                      <span className="spinner-ring h-3 w-3" /> Waiting for browser sign-in…
+                    </span>
+                    {oauthWaitingUrl && <button type="button" onClick={() => { void navigator.clipboard?.writeText(oauthWaitingUrl).then(() => setCopied(true)).catch(() => {}); }} className="inline-flex items-center gap-1 rounded-full border border-[#2D313A] bg-[#191B1F] px-2 py-1 text-[11px] text-[#9AA2B1] hover:text-[#ECEEF2]">{copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />} {copied ? "Copied" : "Copy URL"}</button>}
+                    {oauthWaitingUrl && <button type="button" onClick={() => void openExternalUrl(oauthWaitingUrl).catch(() => {})} className="inline-flex items-center gap-1 rounded-full border border-[#2D313A] bg-[#191B1F] px-2 py-1 text-[11px] text-[#9AA2B1] hover:text-[#ECEEF2]"><ExternalLink className="h-3 w-3" /> Reopen</button>}
+                  </div>
+                )}
+                {oauthError && oauthErrorKey === providerKey(c.provider) && <div className="mt-2 text-[12px] text-rose-300">{oauthError}</div>}
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={() => {
-                      setOauthTarget(c.provider);
-                      setClientIdInput("");
-                      setAuthUrlInput("");
-                      setTokenUrlInput("");
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3 py-1.5 text-[13px] font-semibold text-[#141518] transition hover:bg-white"
+                    disabled={oauthPendingKey === providerKey(c.provider)}
+                    onClick={() => void handleDirectOAuth(c.provider)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3 py-1.5 text-[13px] font-semibold text-[#141518] transition hover:bg-white disabled:opacity-50"
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
-                    OAuth
+                    {oauthPendingKey === providerKey(c.provider) ? "Opening…" : "Connect with Browser"}
                   </button>
                   <button
                     type="button"
@@ -520,96 +532,6 @@ export function ConnectorsView({
                 className="rounded-lg bg-[#ECEEF2] px-3.5 py-1.5 text-[13px] font-semibold text-[#141518] hover:bg-white disabled:opacity-50"
               >
                 Save Connector
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {oauthTarget && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
-          onClick={() => setOauthTarget(null)}
-        >
-          <div
-            className="w-full max-w-md overflow-hidden rounded-xl border border-[#2D313A] bg-[#202329]"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-[#2D313A] px-4 py-3">
-              <strong className="text-[14px] text-[#ECEEF2]">
-                OAuth 2.0 Sign-In — {providerName(oauthTarget)}
-              </strong>
-              <button
-                type="button"
-                onClick={() => setOauthTarget(null)}
-                className="rounded p-1 text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="space-y-3 p-4 text-[13px]">
-              <p className="text-[#9AA2B1]">
-                Leave fields blank to use provider defaults, or enter custom OAuth 2.0 endpoints.
-              </p>
-              <div>
-                <label className="mb-1 block text-[#9AA2B1]">Client ID (optional)</label>
-                <input
-                  type="text"
-                  value={clientIdInput}
-                  onChange={(e) => setClientIdInput(e.target.value)}
-                  placeholder="client_id"
-                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-[#9AA2B1]">Authorize URL (optional)</label>
-                <input
-                  type="text"
-                  value={authUrlInput}
-                  onChange={(e) => setAuthUrlInput(e.target.value)}
-                  placeholder="https://.../oauth/authorize"
-                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-[#9AA2B1]">Token URL (optional)</label>
-                <input
-                  type="text"
-                  value={tokenUrlInput}
-                  onChange={(e) => setTokenUrlInput(e.target.value)}
-                  placeholder="https://.../oauth/token"
-                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-[#9AA2B1]">Scopes</label>
-                <input
-                  type="text"
-                  value={scopesInput}
-                  onChange={(e) => setScopesInput(e.target.value)}
-                  placeholder="openid profile"
-                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
-                />
-              </div>
-            </div>
-
-            <div className="flex justify-end gap-2 border-t border-[#2D313A] bg-[#191B1F] px-4 py-3">
-              <button
-                type="button"
-                onClick={() => setOauthTarget(null)}
-                className="rounded-lg border border-[#2D313A] px-3 py-1.5 text-[13px] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => void handleOAuthSubmit()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3.5 py-1.5 text-[13px] font-semibold text-[#141518] hover:bg-white disabled:opacity-50"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                Launch Sign-In
               </button>
             </div>
           </div>

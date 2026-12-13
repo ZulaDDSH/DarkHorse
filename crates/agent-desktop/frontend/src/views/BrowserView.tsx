@@ -12,6 +12,7 @@ import {
   browserCloseTab,
   browserDockActiveTab,
   browserFocusTab,
+  browserHideAllTabs,
   browserListTabs,
   browserNavigateTab,
   browserOpenTab,
@@ -104,7 +105,8 @@ export function BrowserView({
     if (!isTauriRuntime()) return;
     const el = viewportRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
+    const { left, top, width, height } = el.getBoundingClientRect();
+    const rect = { left, top, width, height };
     if (rect.width <= 0 || rect.height <= 0) return;
     const bounds: BrowserViewportBounds = {
       x: rect.left,
@@ -151,6 +153,12 @@ export function BrowserView({
       window.removeEventListener("resize", syncViewportBounds);
     };
   }, [isTauri, activeTab?.id, syncViewportBounds]);
+
+  useEffect(() => {
+    return () => {
+      if (isTauriRuntime()) void browserHideAllTabs().catch(() => {});
+    };
+  }, []);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -514,8 +522,7 @@ export function BrowserView({
                   />
                 </div>
                 <p className="border-t border-white/[0.05] bg-[#101218] px-4 py-1.5 text-[11px] text-slate-500">
-                  Browser preview only — launch darkhorse-desktop for the native
-                  WebView with per-tab mute ({MUTE_SHORTCUT_LABEL}).
+                  Inline preview — launch darkhorse-desktop for inline child WebViews ({MUTE_SHORTCUT_LABEL}).
                 </p>
               </>
             )}

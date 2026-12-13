@@ -1,19 +1,40 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use agent_protocol::PluginManifest;
+use agent_protocol::{
+    McpBundleSpec, PLUGIN_SCHEMA_VERSION_V1, PluginCapabilities, PluginKind, PluginManifest,
+    PluginMcpTransport, SkillPackSpec,
+};
+use futures_util::StreamExt as _;
+use serde_json::Value;
 
 use crate::plugins::PluginError;
-use crate::plugins::manifest::parse_manifest_catalog;
+use crate::plugins::manifest::{
+    parse_manifest_catalog, validate_manifest_catalog, validate_plugin_id,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredPlugin {
     pub manifest: PluginManifest,
     pub relative_path: String,
     pub source_dir: PathBuf,
+    pub registry_name: String,
+    pub manifest_toml: Option<String>,
+    pub extra_files: Vec<(String, String)>,
 }
+
+pub const CURATED_REGISTRY_NAME: &str = "darkhorse-curated";
+pub const LIVE_REGISTRY_NAME: &str = "mcp-registry-live";
+pub const MCP_REGISTRY_URL: &str = "https://registry.modelcontextprotocol.io/v0/servers?limit=30";
+pub const MCP_REGISTRY_OFFLINE_ENV: &str = "DARKHORSE_OFFLINE_REGISTRY";
+const LIVE_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+const LIVE_BODY_CAP: usize = 512 * 1024;
+const LIVE_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitRegistry {
@@ -106,6 +127,9 @@ pub fn scan_registry_dir(registry_dir: &Path) -> Result<Vec<DiscoveredPlugin>, P
             manifest,
             relative_path,
             source_dir: plugin_dir,
+            registry_name: String::new(),
+            manifest_toml: None,
+            extra_files: Vec::new(),
         });
     }
 
@@ -149,4 +173,780 @@ fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<(), PluginError> {
         command: format!("git {}", args.join(" ")),
         stderr,
     })
+}
+
+pub fn default_curated_plugins() -> Vec<DiscoveredPlugin> {
+    let mut plugins = curated_mcp_plugins();
+    plugins.extend(curated_skill_plugins());
+    plugins
+}
+
+fn curated_mcp_plugins() -> Vec<DiscoveredPlugin> {
+    vec![
+        curated_mcp(CuratedMcp {
+            id: "github-mcp",
+            name: "GitHub MCP Server",
+            version: "1.0.0",
+            description: "Access GitHub repositories, issues, pull requests, and code search via the official GitHub MCP server.",
+            homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/github",
+            tags: &["mcp", "github", "git", "curated"],
+            env_vars: &["GITHUB_PERSONAL_ACCESS_TOKEN"],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-github"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "filesystem-mcp",
+            name: "Filesystem MCP Server",
+            version: "1.0.0",
+            description: "Read, write, and manage local files through the official Filesystem MCP server.",
+            homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem",
+            tags: &["mcp", "filesystem", "files", "curated"],
+            env_vars: &[],
+            fs_read: &["."],
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-filesystem", "."],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "playwright-mcp",
+            name: "Playwright Browser Automation MCP",
+            version: "1.0.0",
+            description: "Drive a real browser for web automation, screenshots, and page interaction via Playwright MCP.",
+            homepage: "https://github.com/microsoft/playwright-mcp",
+            tags: &["mcp", "browser", "playwright", "automation", "curated"],
+            env_vars: &[],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "@playwright/mcp@latest"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "postgres-mcp",
+            name: "PostgreSQL MCP Server",
+            version: "1.0.0",
+            description: "Inspect PostgreSQL schemas, run read-only queries, and analyze query plans.",
+            homepage: "https://github.com/modelcontextprotocol/servers/tree/main/src/postgres",
+            tags: &["mcp", "postgres", "database", "sql", "curated"],
+            env_vars: &["DATABASE_URL"],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "@modelcontextprotocol/server-postgres"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "context7-mcp",
+            name: "Context7 Up-to-Date Docs MCP",
+            version: "1.0.0",
+            description: "Fetch current library and framework documentation so generated code uses up-to-date APIs.",
+            homepage: "https://github.com/upstash/context7",
+            tags: &["mcp", "docs", "documentation", "context7", "curated"],
+            env_vars: &["CONTEXT7_API_KEY"],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "@upstash/context7-mcp"],
+        }),
+        curated_mcp(CuratedMcp {
+            id: "linear-mcp",
+            name: "Linear Issue Tracker MCP",
+            version: "1.0.0",
+            description: "Create, read, and update Linear issues directly from DarkHorse via the Linear MCP server.",
+            homepage: "https://linear.app/docs/mcp",
+            tags: &["mcp", "linear", "issues", "tracker", "curated"],
+            env_vars: &["LINEAR_API_KEY"],
+            fs_read: &[],
+            command: "npx",
+            args: &["-y", "mcp-remote", "https://mcp.linear.app/sse"],
+        }),
+    ]
+}
+
+fn curated_skill_plugins() -> Vec<DiscoveredPlugin> {
+    vec![
+        curated_skill(
+            "rust-hygiene-pack",
+            "DarkHorse Rust Hygiene Skill Pack",
+            "1.0.0",
+            "Rust hygiene rules: forbid unsafe_code, clippy pedantic clean, and zero panics outside tests.",
+            &["rust", "clippy", "safety", "skill-pack", "curated"],
+            "\
+# Rust Hygiene\n\
+\n\
+- Every crate declares `#![forbid(unsafe_code)]` and inherits workspace lints.\n\
+- Zero unwrap/expect/panic outside `#[cfg(test)]`; return structured errors.\n\
+- Run `cargo clippy --workspace --all-targets -- -D warnings` and fix pedantic lints.\n\
+- Run `cargo fmt --all -- --check` before finishing.\n\
+- Never hold a `std::sync::MutexGuard` across an `.await` point.\n\
+- Bound all I/O: explicit byte and line limits on wire codecs and tool output.\n",
+        ),
+        curated_skill(
+            "code-review-pack",
+            "DarkHorse Senior Code Review Skill Pack",
+            "1.0.0",
+            "Senior code review checklist covering bugs, safety, scale, and lean design.",
+            &["review", "quality", "checklist", "skill-pack", "curated"],
+            "\
+# Senior Code Review\n\
+\n\
+## Bugs\n\
+- Trace error paths and empty/partial-input cases; check off-by-one and overflow.\n\
+- Verify async cancellation, timeouts, and lock-poisoning handling.\n\
+\n\
+## Safety\n\
+- Reject path traversal, shell injection, and unbounded I/O.\n\
+- Require approval for network, shell, and filesystem writes outside scope.\n\
+\n\
+## Scale\n\
+- Flag unbounded collections, N+1 queries, and work without budgets or limits.\n\
+\n\
+## Lean\n\
+- Prefer deleting code over adding it; every line must earn its place.\n\
+- No catch-all helper modules; keep domains cohesive and acyclic.\n",
+        ),
+        curated_skill(
+            "security-audit-pack",
+            "DarkHorse Security & Hardening Skill Pack",
+            "1.0.0",
+            "Security audit checklist based on OWASP guidance and strict input validation.",
+            &["security", "owasp", "hardening", "skill-pack", "curated"],
+            "\
+# Security & Hardening Audit\n\
+\n\
+- Validate all external input at the boundary; never trust wire data.\n\
+- Apply least privilege: scoped tokens, narrow capabilities, explicit network hosts.\n\
+- OWASP checks: injection, broken access control, cryptographic failures, SSRF.\n\
+- Secrets stay in the credential store; never log tokens or keys.\n\
+- Symlinks and `../` traversal in plugin/file payloads are rejected.\n\
+- Auth flows use PKCE S256, unpredictable state, and loopback-only redirects.\n",
+        ),
+    ]
+}
+
+#[derive(Clone, Copy)]
+struct CuratedMcp<'a> {
+    id: &'a str,
+    name: &'a str,
+    version: &'a str,
+    description: &'a str,
+    homepage: &'a str,
+    tags: &'a [&'a str],
+    env_vars: &'a [&'a str],
+    fs_read: &'a [&'a str],
+    command: &'a str,
+    args: &'a [&'a str],
+}
+
+fn to_strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|v| (*v).to_string()).collect()
+}
+
+fn curated_mcp(cfg: CuratedMcp<'_>) -> DiscoveredPlugin {
+    let manifest = PluginManifest {
+        schema_version: PLUGIN_SCHEMA_VERSION_V1,
+        id: cfg.id.to_string(),
+        name: cfg.name.to_string(),
+        version: cfg.version.to_string(),
+        kind: PluginKind::McpBundle,
+        description: cfg.description.to_string(),
+        author: "DarkHorse".to_string(),
+        license: "MIT".to_string(),
+        homepage: Some(cfg.homepage.to_string()),
+        min_darkhorse_version: "0.1.0".to_string(),
+        tags: to_strings(cfg.tags),
+        capabilities: PluginCapabilities {
+            fs_read: to_strings(cfg.fs_read),
+            fs_write: Vec::new(),
+            network_hosts: Vec::new(),
+            shell: false,
+            env_vars: to_strings(cfg.env_vars),
+        },
+        skill_pack: None,
+        mcp_bundle: Some(McpBundleSpec {
+            command: cfg.command.to_string(),
+            args: to_strings(cfg.args),
+            transport: PluginMcpTransport::Stdio,
+        }),
+    };
+    let manifest_toml = render_manifest_toml(&manifest);
+    DiscoveredPlugin {
+        relative_path: format!("plugins/{}", manifest.id),
+        manifest,
+        source_dir: PathBuf::new(),
+        registry_name: CURATED_REGISTRY_NAME.to_string(),
+        manifest_toml: Some(manifest_toml),
+        extra_files: Vec::new(),
+    }
+}
+
+fn curated_skill(
+    id: &str,
+    name: &str,
+    version: &str,
+    description: &str,
+    tags: &[&str],
+    instructions: &str,
+) -> DiscoveredPlugin {
+    let manifest = PluginManifest {
+        schema_version: PLUGIN_SCHEMA_VERSION_V1,
+        id: id.to_string(),
+        name: name.to_string(),
+        version: version.to_string(),
+        kind: PluginKind::SkillPack,
+        description: description.to_string(),
+        author: "DarkHorse".to_string(),
+        license: "MIT".to_string(),
+        homepage: None,
+        min_darkhorse_version: "0.1.0".to_string(),
+        tags: tags.iter().map(|t| (*t).to_string()).collect(),
+        capabilities: PluginCapabilities::default(),
+        skill_pack: Some(SkillPackSpec {
+            instructions: vec!["instructions/skill.md".to_string()],
+            templates: Vec::new(),
+        }),
+        mcp_bundle: None,
+    };
+    let manifest_toml = render_manifest_toml(&manifest);
+    DiscoveredPlugin {
+        manifest,
+        relative_path: format!("plugins/{id}"),
+        source_dir: PathBuf::new(),
+        registry_name: CURATED_REGISTRY_NAME.to_string(),
+        manifest_toml: Some(manifest_toml),
+        extra_files: vec![(
+            "instructions/skill.md".to_string(),
+            instructions.to_string(),
+        )],
+    }
+}
+
+fn render_manifest_toml(manifest: &PluginManifest) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "schema_version = {}", manifest.schema_version);
+    let _ = writeln!(out, "id = {}", toml_string(&manifest.id));
+    let _ = writeln!(out, "name = {}", toml_string(&manifest.name));
+    let _ = writeln!(out, "version = {}", toml_string(&manifest.version));
+    let _ = writeln!(out, "kind = {}", toml_string(kind_str(manifest.kind)));
+    let _ = writeln!(out, "description = {}", toml_string(&manifest.description));
+    let _ = writeln!(out, "author = {}", toml_string(&manifest.author));
+    let _ = writeln!(out, "license = {}", toml_string(&manifest.license));
+    if let Some(homepage) = &manifest.homepage {
+        let _ = writeln!(out, "homepage = {}", toml_string(homepage));
+    }
+    let _ = writeln!(
+        out,
+        "min_darkhorse_version = {}",
+        toml_string(&manifest.min_darkhorse_version)
+    );
+    let _ = writeln!(out, "tags = {}", toml_array(&manifest.tags));
+    let _ = writeln!(out, "\n[capabilities]");
+    let _ = writeln!(
+        out,
+        "fs_read = {}",
+        toml_array(&manifest.capabilities.fs_read)
+    );
+    let _ = writeln!(
+        out,
+        "fs_write = {}",
+        toml_array(&manifest.capabilities.fs_write)
+    );
+    let _ = writeln!(
+        out,
+        "network_hosts = {}",
+        toml_array(&manifest.capabilities.network_hosts)
+    );
+    let _ = writeln!(out, "shell = {}", manifest.capabilities.shell);
+    let _ = writeln!(
+        out,
+        "env_vars = {}",
+        toml_array(&manifest.capabilities.env_vars)
+    );
+    if let Some(spec) = &manifest.skill_pack {
+        let _ = writeln!(out, "\n[skill_pack]");
+        let _ = writeln!(out, "instructions = {}", toml_array(&spec.instructions));
+        let _ = writeln!(out, "templates = {}", toml_array(&spec.templates));
+    }
+    if let Some(spec) = &manifest.mcp_bundle {
+        let _ = writeln!(out, "\n[mcp_bundle]");
+        let _ = writeln!(out, "command = {}", toml_string(&spec.command));
+        let _ = writeln!(out, "args = {}", toml_array(&spec.args));
+        let _ = writeln!(
+            out,
+            "transport = {}",
+            toml_string(transport_str(spec.transport))
+        );
+    }
+    out
+}
+
+fn kind_str(kind: PluginKind) -> &'static str {
+    match kind {
+        PluginKind::SkillPack => "skill_pack",
+        PluginKind::McpBundle => "mcp_bundle",
+        _ => "wasm_tool",
+    }
+}
+
+fn transport_str(transport: PluginMcpTransport) -> &'static str {
+    match transport {
+        PluginMcpTransport::Http => "http",
+        _ => "stdio",
+    }
+}
+
+fn toml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_array(values: &[String]) -> String {
+    let items: Vec<String> = values.iter().map(|v| toml_string(v)).collect();
+    format!("[{}]", items.join(", "))
+}
+
+#[derive(Debug)]
+struct LiveCache {
+    fetched_at: Option<Instant>,
+    plugins: Vec<DiscoveredPlugin>,
+}
+
+fn live_cache() -> &'static Mutex<LiveCache> {
+    static CACHE: OnceLock<Mutex<LiveCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(LiveCache {
+            fetched_at: None,
+            plugins: Vec::new(),
+        })
+    })
+}
+
+pub fn is_offline_registry() -> bool {
+    std::env::var(MCP_REGISTRY_OFFLINE_ENV).is_ok_and(|v| v.trim() == "1")
+}
+
+fn cached_live_plugins(now: Instant) -> Option<Vec<DiscoveredPlugin>> {
+    let guard = live_cache().lock().ok()?;
+    let fetched_at = guard.fetched_at?;
+    if now.duration_since(fetched_at) < LIVE_CACHE_TTL {
+        Some(guard.plugins.clone())
+    } else {
+        None
+    }
+}
+
+fn store_live_cache(now: Instant, plugins: &[DiscoveredPlugin]) {
+    if let Ok(mut guard) = live_cache().lock() {
+        guard.fetched_at = Some(now);
+        guard.plugins = plugins.to_vec();
+    }
+}
+
+pub fn parse_live_registry_json(raw: &str) -> Result<Vec<DiscoveredPlugin>, PluginError> {
+    let root: Value = serde_json::from_str(raw)?;
+    let Some(entries) = root.get("servers").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut discovered = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for entry in entries {
+        let server = entry.get("server").unwrap_or(entry);
+        let Some(plugin) = live_server_to_plugin(server) else {
+            continue;
+        };
+        if seen_ids.insert(plugin.manifest.id.clone()) {
+            discovered.push(plugin);
+        }
+    }
+    discovered.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+    Ok(discovered)
+}
+
+fn non_empty_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn live_server_to_plugin(server: &Value) -> Option<DiscoveredPlugin> {
+    let raw_name = server.get("name").and_then(Value::as_str)?.trim();
+    if raw_name.is_empty() {
+        return None;
+    }
+    let id = sanitize_live_id(raw_name);
+    validate_plugin_id(&id).ok()?;
+    let name = non_empty_str(server, "title")
+        .unwrap_or(raw_name)
+        .to_string();
+    let description = non_empty_str(server, "description")
+        .unwrap_or("MCP server from the official MCP Registry.")
+        .to_string();
+    let version = match server.get("version") {
+        Some(Value::String(v)) if !v.trim().is_empty() => v.trim().to_string(),
+        Some(Value::Number(v)) => v.to_string(),
+        _ => "0.0.0".to_string(),
+    };
+    let bundle = live_bundle(server)?;
+    let mut capabilities = PluginCapabilities {
+        env_vars: live_env_vars(server),
+        ..Default::default()
+    };
+    if bundle.transport == PluginMcpTransport::Http {
+        capabilities.network_hosts.extend(url_host(&bundle.command));
+    }
+    let mut tags = vec![
+        "mcp".to_string(),
+        "live".to_string(),
+        "registry".to_string(),
+    ];
+    if let Some(raw_tags) = server.get("tags").and_then(Value::as_array) {
+        for tag in raw_tags {
+            if let Some(tag) = tag.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                tags.push(tag.to_ascii_lowercase());
+            }
+        }
+    }
+    tags.sort();
+    tags.dedup();
+    let manifest = PluginManifest {
+        schema_version: PLUGIN_SCHEMA_VERSION_V1,
+        id,
+        name,
+        version,
+        kind: PluginKind::McpBundle,
+        description,
+        author: "MCP Registry".to_string(),
+        license: "MIT".to_string(),
+        homepage: None,
+        min_darkhorse_version: "0.1.0".to_string(),
+        tags,
+        capabilities,
+        skill_pack: None,
+        mcp_bundle: Some(bundle),
+    };
+    validate_manifest_catalog(&manifest).ok()?;
+    let manifest_toml = render_manifest_toml(&manifest);
+    parse_manifest_catalog(&manifest_toml).ok()?;
+    Some(DiscoveredPlugin {
+        relative_path: format!("plugins/{}", manifest.id),
+        manifest,
+        source_dir: PathBuf::new(),
+        registry_name: LIVE_REGISTRY_NAME.to_string(),
+        manifest_toml: Some(manifest_toml),
+        extra_files: Vec::new(),
+    })
+}
+
+fn live_bundle(server: &Value) -> Option<McpBundleSpec> {
+    if let Some(pkg) = first_package_identifier(server) {
+        return Some(McpBundleSpec {
+            command: "npx".to_string(),
+            args: vec!["-y".to_string(), pkg],
+            transport: PluginMcpTransport::Stdio,
+        });
+    }
+    let remote_url = first_remote_url(server)?;
+    Some(McpBundleSpec {
+        command: remote_url,
+        args: Vec::new(),
+        transport: PluginMcpTransport::Http,
+    })
+}
+
+fn first_package_identifier(server: &Value) -> Option<String> {
+    let packages = server.get("packages").and_then(Value::as_array)?;
+    let mut fallback: Option<String> = None;
+    for package in packages {
+        let Some(identifier) = non_empty_str(package, "identifier") else {
+            continue;
+        };
+        if fallback.is_none() {
+            fallback = Some(identifier.to_string());
+        }
+        if non_empty_str(package, "registryType") == Some("npm") {
+            return Some(identifier.to_string());
+        }
+    }
+    fallback
+}
+
+fn first_remote_url(server: &Value) -> Option<String> {
+    let remotes = server.get("remotes").and_then(Value::as_array)?;
+    for remote in remotes {
+        let Some(url) = non_empty_str(remote, "url") else {
+            continue;
+        };
+        if url.starts_with("https://") || url.starts_with("http://") {
+            return Some(url.to_string());
+        }
+    }
+    None
+}
+
+fn live_env_vars(server: &Value) -> Vec<String> {
+    let mut vars = Vec::new();
+    if let Some(packages) = server.get("packages").and_then(Value::as_array) {
+        for package in packages {
+            let entries = package
+                .get("environmentVariables")
+                .and_then(Value::as_array);
+            if let Some(entries) = entries {
+                for entry in entries {
+                    let env_name = non_empty_str(entry, "name").filter(|name| {
+                        name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    });
+                    if let Some(name) = env_name {
+                        vars.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    vars.sort();
+    vars.dedup();
+    vars
+}
+
+fn sanitize_live_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev: Option<char> = None;
+    for ch in raw.trim().chars() {
+        let lowered = ch.to_ascii_lowercase();
+        if lowered.is_ascii_alphanumeric() {
+            out.push(lowered);
+            prev = Some(lowered);
+        } else if !out.is_empty() && !matches!(prev, Some('.' | '-')) {
+            let sep = if matches!(lowered, '.' | '_') {
+                lowered
+            } else {
+                '-'
+            };
+            out.push(sep);
+            prev = Some(sep);
+        }
+    }
+    let cleaned = out.trim_matches(['-', '.']);
+    if cleaned.is_empty() {
+        "mcp-server".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn url_host(raw_url: &str) -> Option<String> {
+    let (_, rest) = raw_url.split_once("://")?;
+    let host = rest.split(['/', '?', '#', ':']).next()?.trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+async fn fetch_live_registry_body(url: &str) -> Result<String, PluginError> {
+    let client = reqwest::Client::builder()
+        .timeout(LIVE_FETCH_TIMEOUT)
+        .user_agent("darkhorse-agent-core")
+        .build()
+        .map_err(|e| PluginError::InvalidManifest(format!("live registry client: {e}")))?;
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|e| PluginError::InvalidManifest(format!("live registry fetch: {e}")))?;
+    if !response.status().is_success() {
+        return Err(PluginError::InvalidManifest(format!(
+            "live registry returned HTTP {}",
+            response.status().as_u16()
+        )));
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|e| PluginError::InvalidManifest(format!("live registry read: {e}")))?;
+        if body.len().saturating_add(chunk.len()) > LIVE_BODY_CAP {
+            return Err(PluginError::InvalidManifest(format!(
+                "live registry body exceeds {LIVE_BODY_CAP} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+pub async fn fetch_live_mcp_plugins_from(url: &str) -> Result<Vec<DiscoveredPlugin>, PluginError> {
+    if is_offline_registry() {
+        return Ok(Vec::new());
+    }
+    let now = Instant::now();
+    if let Some(cached) = cached_live_plugins(now) {
+        return Ok(cached);
+    }
+    let body = fetch_live_registry_body(url).await?;
+    let plugins = parse_live_registry_json(&body)?;
+    store_live_cache(now, &plugins);
+    Ok(plugins)
+}
+
+pub async fn fetch_live_mcp_plugins() -> Result<Vec<DiscoveredPlugin>, PluginError> {
+    fetch_live_mcp_plugins_from(MCP_REGISTRY_URL).await
+}
+
+pub fn merge_curated_and_live(
+    curated: Vec<DiscoveredPlugin>,
+    live: Vec<DiscoveredPlugin>,
+) -> Vec<DiscoveredPlugin> {
+    let mut merged: BTreeMap<String, DiscoveredPlugin> = BTreeMap::new();
+    for plugin in curated {
+        merged.entry(plugin.manifest.id.clone()).or_insert(plugin);
+    }
+    for plugin in live {
+        merged.insert(plugin.manifest.id.clone(), plugin);
+    }
+    merged.into_values().collect()
+}
+
+pub async fn fetch_live_mcp_registry() -> Vec<DiscoveredPlugin> {
+    let curated = default_curated_plugins();
+    if is_offline_registry() {
+        return curated;
+    }
+    let live: Vec<DiscoveredPlugin> = fetch_live_mcp_plugins().await.unwrap_or_default();
+    merge_curated_and_live(curated, live)
+}
+
+pub fn fetch_live_mcp_registry_blocking() -> Vec<DiscoveredPlugin> {
+    let curated = default_curated_plugins();
+    if is_offline_registry() {
+        return curated;
+    }
+    if let Some(cached) = cached_live_plugins(Instant::now()) {
+        return merge_curated_and_live(curated, cached);
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return curated;
+    }
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return curated;
+    };
+    let live = runtime
+        .block_on(fetch_live_mcp_plugins())
+        .unwrap_or_default();
+    merge_curated_and_live(curated, live)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use agent_protocol::PluginMcpTransport;
+
+    use super::{
+        LIVE_REGISTRY_NAME, fetch_live_mcp_plugins_from, is_offline_registry,
+        merge_curated_and_live, parse_live_registry_json,
+    };
+    use crate::plugins::manifest::{parse_manifest, validate_manifest_catalog};
+    use crate::plugins::registry::{CURATED_REGISTRY_NAME, default_curated_plugins};
+
+    #[test]
+    fn curated_catalog_has_expected_shape() {
+        let plugins = default_curated_plugins();
+        assert!((8..=10).contains(&plugins.len()));
+        let mut ids = BTreeSet::new();
+        for plugin in &plugins {
+            assert_eq!(plugin.registry_name, CURATED_REGISTRY_NAME);
+            assert!(ids.insert(plugin.manifest.id.clone()));
+            assert!(validate_manifest_catalog(&plugin.manifest).is_ok());
+            assert!(plugin.manifest_toml.is_some());
+            if let Some(raw) = &plugin.manifest_toml {
+                assert!(parse_manifest(raw).is_ok());
+            }
+        }
+        for expected in [
+            "github-mcp",
+            "filesystem-mcp",
+            "playwright-mcp",
+            "postgres-mcp",
+            "context7-mcp",
+            "linear-mcp",
+            "rust-hygiene-pack",
+            "code-review-pack",
+            "security-audit-pack",
+        ] {
+            assert!(ids.contains(expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn parses_live_servers_array_with_packages() -> Result<(), crate::plugins::PluginError> {
+        let raw = r#"{"servers":[{"server":{"name":"io.github.example/filesystem","title":"Filesystem","description":"Files","version":"1.2.3","packages":[{"registryType":"npm","identifier":"@example/fs-mcp","environmentVariables":[{"name":"FS_ROOT"}]}],"remotes":[{"type":"streamable-http","url":"https://example.com/mcp"}]}}]}"#;
+        let plugins = parse_live_registry_json(raw)?;
+        assert_eq!(plugins.len(), 1);
+        let plugin = &plugins[0];
+        assert_eq!(plugin.registry_name, LIVE_REGISTRY_NAME);
+        assert_eq!(plugin.manifest.id, "io.github.example-filesystem");
+        assert_eq!(plugin.manifest.version, "1.2.3");
+        assert_eq!(plugin.manifest.capabilities.env_vars, vec!["FS_ROOT"]);
+        let bundle =
+            plugin.manifest.mcp_bundle.as_ref().ok_or_else(|| {
+                crate::plugins::PluginError::InvalidManifest("missing bundle".into())
+            })?;
+        assert_eq!(bundle.command, "npx");
+        assert_eq!(bundle.args, vec!["-y", "@example/fs-mcp"]);
+        assert_eq!(bundle.transport, PluginMcpTransport::Stdio);
+        assert!(plugin.manifest_toml.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_live_bare_servers_with_remote_only() -> Result<(), crate::plugins::PluginError> {
+        let raw = r#"{"servers":[{"name":"Example Remote MCP","description":"Remote only","version":"0.1.0","remotes":[{"url":"https://example.com/mcp"}]}]}"#;
+        let plugins = parse_live_registry_json(raw)?;
+        assert_eq!(plugins.len(), 1);
+        let bundle =
+            plugins[0].manifest.mcp_bundle.as_ref().ok_or_else(|| {
+                crate::plugins::PluginError::InvalidManifest("missing bundle".into())
+            })?;
+        assert_eq!(bundle.command, "https://example.com/mcp");
+        assert_eq!(bundle.transport, PluginMcpTransport::Http);
+        assert_eq!(
+            plugins[0].manifest.capabilities.network_hosts,
+            vec!["example.com"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_prefers_live_and_dedupes_by_id() {
+        let mut live = default_curated_plugins();
+        for plugin in &mut live {
+            plugin.registry_name = LIVE_REGISTRY_NAME.to_string();
+        }
+        let merged = merge_curated_and_live(default_curated_plugins(), live);
+        assert_eq!(merged.len(), 9);
+        assert!(merged.iter().all(|p| p.registry_name == LIVE_REGISTRY_NAME));
+    }
+
+    #[tokio::test]
+    async fn offline_gate_skips_network_fetch() {
+        if !is_offline_registry() {
+            return;
+        }
+        let plugins = fetch_live_mcp_plugins_from("https://invalid.invalid/servers").await;
+        assert!(matches!(plugins, Ok(ref v) if v.is_empty()));
+    }
 }

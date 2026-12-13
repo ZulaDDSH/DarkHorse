@@ -598,10 +598,29 @@ async fn connector_and_mcp_management_rpcs_persist_and_validate() -> TestResult 
     let oauth_missing = JsonRpcRequest::new(
         RequestId::new("c3"),
         names::CONNECTOR_OAUTH_START,
-        Some(json!({ "provider": { "kind": "open_ai" } })),
+        Some(json!({ "provider": { "kind": "open_ai_compatible", "name": "custom-gw" } })),
     );
     let oauth_err = agent_harness::dispatch_request(&runtime, oauth_missing);
     assert!(oauth_err.is_error());
+
+    let oauth_default = JsonRpcRequest::new(
+        RequestId::new("c3b"),
+        names::CONNECTOR_OAUTH_START,
+        Some(json!({ "provider": { "kind": "open_ai" } })),
+    );
+    let oauth_default_resp = agent_harness::dispatch_request(&runtime, oauth_default);
+    assert!(!oauth_default_resp.is_error());
+    let oauth_default_res: agent_protocol::ConnectorOAuthStartResult = serde_json::from_value(
+        oauth_default_resp
+            .result
+            .ok_or("missing default oauth result")?,
+    )?;
+    assert!(
+        oauth_default_res
+            .auth_url
+            .contains("code_challenge_method=S256")
+    );
+    assert_ne!(oauth_default_res.state, "");
 
     let oauth_ok = JsonRpcRequest::new(
         RequestId::new("c4"),

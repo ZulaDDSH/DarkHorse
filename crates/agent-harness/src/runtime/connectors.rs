@@ -150,44 +150,44 @@ impl HarnessRuntime {
         &self,
         params: ConnectorOAuthStartParams,
     ) -> Result<ConnectorOAuthStartResult, HarnessError> {
-        let client_id = params
-            .client_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                HarnessError::InvalidState(
-                    "OAuth client_id is not configured for this provider; supply client_id, auth_url, and token_url".to_owned(),
-                )
-            })?
-            .to_owned();
-        let auth_url = params
-            .auth_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                HarnessError::InvalidState(
-                    "OAuth auth_url is not configured for this provider; supply client_id, auth_url, and token_url".to_owned(),
-                )
-            })?
-            .to_owned();
-        let token_url = params
-            .token_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                HarnessError::InvalidState(
-                    "OAuth token_url is not configured for this provider; supply client_id, auth_url, and token_url".to_owned(),
-                )
-            })?
-            .to_owned();
+        let defaults = default_oauth_for(&params.provider);
+        let pick = |value: &Option<String>, fallback: Option<&str>| -> Option<String> {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| fallback.map(str::to_owned))
+        };
+        let missing = || {
+            HarnessError::InvalidState(
+                "OAuth client_id, auth_url, and token_url are required for this provider; supply them explicitly or configure a known provider (anthropic, open_ai, google, github)"
+                    .to_owned(),
+            )
+        };
+        let client_id = pick(
+            &params.client_id,
+            defaults.as_ref().map(|d| d.client_id.as_str()),
+        )
+        .ok_or_else(missing)?;
+        let auth_url =
+            pick(&params.auth_url, defaults.as_ref().map(|d| d.auth_url)).ok_or_else(missing)?;
+        let token_url =
+            pick(&params.token_url, defaults.as_ref().map(|d| d.token_url)).ok_or_else(missing)?;
 
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         std_listener.set_nonblocking(true)?;
         let port = std_listener.local_addr()?.port();
         let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+
+        let scopes = if params.scopes.is_empty() {
+            defaults
+                .as_ref()
+                .map_or_else(Vec::new, |d| d.scopes.clone())
+        } else {
+            params.scopes.clone()
+        };
+        let extra_params = defaults.map_or_else(BTreeMap::new, |d| d.extra_params);
 
         let config = OAuthConfig {
             client_id,
@@ -195,8 +195,8 @@ impl HarnessRuntime {
             token_url,
             device_auth_url: None,
             redirect_uri,
-            scopes: params.scopes,
-            extra_params: BTreeMap::new(),
+            scopes,
+            extra_params,
         };
         let flow = OAuthFlow::new(config);
         let pkce = OAuthFlow::generate_pkce();
@@ -280,6 +280,118 @@ impl HarnessRuntime {
     }
 }
 
+#[derive(Debug, Clone)]
+struct OAuthDefaults {
+    client_id: String,
+    auth_url: &'static str,
+    token_url: &'static str,
+    scopes: Vec<String>,
+    extra_params: BTreeMap<String, String>,
+}
+
+fn default_oauth_for(provider: &ProviderKind) -> Option<OAuthDefaults> {
+    let known = match provider {
+        ProviderKind::Anthropic => Some((
+            "anthropic",
+            "https://console.anthropic.com/oauth/authorize",
+            "https://console.anthropic.com/oauth/token",
+            vec!["user:inference"],
+            Vec::new(),
+        )),
+        ProviderKind::OpenAi => Some((
+            "openai",
+            "https://auth.openai.com/oauth/authorize",
+            "https://auth.openai.com/oauth/token",
+            vec!["openid", "profile", "email", "offline_access"],
+            vec![("id_token_add_organizations", "true")],
+        )),
+        ProviderKind::Custom(name) => {
+            let normalized = name
+                .trim()
+                .trim_start_matches("custom:")
+                .to_ascii_lowercase();
+            custom_oauth_defaults(&normalized).or_else(|| known_provider_by_name(&normalized))
+        }
+        _ => None,
+    };
+    let (id, auth_url, token_url, scopes, extra) = known?;
+    let client_id = env_value(&format!(
+        "DARKHORSE_{}_OAUTH_CLIENT_ID",
+        id.to_ascii_uppercase()
+    ))
+    .or_else(|| env_value(&format!("{}_OAUTH_CLIENT_ID", id.to_ascii_uppercase())))
+    .filter(|v| !v.is_empty())
+    .unwrap_or_else(|| id.to_owned());
+    let mut extra_params = BTreeMap::new();
+    for (key, value) in extra {
+        extra_params.insert(key.to_owned(), value.to_owned());
+    }
+    Some(OAuthDefaults {
+        client_id,
+        auth_url,
+        token_url,
+        scopes: scopes.into_iter().map(str::to_owned).collect(),
+        extra_params,
+    })
+}
+
+type KnownOAuthSpec = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Vec<&'static str>,
+    Vec<(&'static str, &'static str)>,
+);
+
+fn known_provider_by_name(name: &str) -> Option<KnownOAuthSpec> {
+    match name {
+        "anthropic" | "claude" => Some((
+            "anthropic",
+            "https://console.anthropic.com/oauth/authorize",
+            "https://console.anthropic.com/oauth/token",
+            vec!["user:inference"],
+            Vec::new(),
+        )),
+        "openai" | "open_ai" | "chatgpt" => Some((
+            "openai",
+            "https://auth.openai.com/oauth/authorize",
+            "https://auth.openai.com/oauth/token",
+            vec!["openid", "profile", "email", "offline_access"],
+            vec![("id_token_add_organizations", "true")],
+        )),
+        "google" | "gemini" => Some((
+            "google",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "https://oauth2.googleapis.com/token",
+            vec![
+                "openid",
+                "https://www.googleapis.com/auth/cloud-platform",
+                "https://www.googleapis.com/auth/generative-language.retriever",
+            ],
+            vec![("access_type", "offline"), ("prompt", "consent")],
+        )),
+        "github" => Some((
+            "github",
+            "https://github.com/login/oauth/authorize",
+            "https://github.com/login/oauth/access_token",
+            vec!["repo", "read:user", "user:email"],
+            Vec::new(),
+        )),
+        _ => None,
+    }
+}
+
+fn custom_oauth_defaults(name: &str) -> Option<KnownOAuthSpec> {
+    known_provider_by_name(name)
+}
+
+fn env_value(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
 async fn await_loopback_code(
     listener: TcpListener,
     port: u16,
@@ -340,4 +452,41 @@ async fn await_loopback_code(
     let _ = stream.write_all(resp.as_bytes()).await;
     let _ = stream.flush().await;
     Ok(auth_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_protocol::ProviderKind;
+
+    use super::default_oauth_for;
+
+    #[test]
+    fn anthropic_and_openai_have_defaults() {
+        let Some(a) = default_oauth_for(&ProviderKind::Anthropic) else {
+            assert!(default_oauth_for(&ProviderKind::Anthropic).is_some());
+            return;
+        };
+        assert!(a.auth_url.starts_with("https://"));
+        assert!(a.token_url.starts_with("https://"));
+        assert_ne!(a.client_id, "");
+        assert_ne!(a.scopes, [] as [String; 0]);
+
+        let Some(o) = default_oauth_for(&ProviderKind::OpenAi) else {
+            assert!(default_oauth_for(&ProviderKind::OpenAi).is_some());
+            return;
+        };
+        assert!(o.auth_url.starts_with("https://"));
+        assert!(o.token_url.starts_with("https://"));
+        assert_ne!(o.client_id, "");
+    }
+
+    #[test]
+    fn google_and_github_custom_names_have_defaults() {
+        for name in ["google", "github", "gemini", "chatgpt"] {
+            let provider = ProviderKind::Custom(name.to_owned());
+            assert!(default_oauth_for(&provider).is_some(), "missing {name}");
+        }
+        assert!(default_oauth_for(&ProviderKind::OpenAiCompatible).is_none());
+        assert!(default_oauth_for(&ProviderKind::Custom("unknown-xyz".to_owned())).is_none());
+    }
 }

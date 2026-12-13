@@ -80,6 +80,7 @@ dependencies = [
  "agent-core",
  "agent-harness",
  "agent-protocol",
+ "agent-swarm",
  "agent-tools",
  "anyhow",
  "chrono",

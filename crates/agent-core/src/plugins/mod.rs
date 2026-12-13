@@ -12,7 +12,7 @@ pub use manifest::{
     parse_manifest, parse_manifest_catalog, validate_manifest_catalog,
     validate_relative_plugin_path, validate_supported_kind,
 };
-pub use registry::{DiscoveredPlugin, GitRegistry};
+pub use registry::{CURATED_REGISTRY_NAME, DiscoveredPlugin, GitRegistry, default_curated_plugins};
 pub use store::PluginStore;
 
 pub const DEFAULT_REGISTRY_URL: &str = "https://github.com/ZulaDDSH/darkhorse-plugins.git";

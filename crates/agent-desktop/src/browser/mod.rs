@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, LogicalPosition, LogicalSize, Manager, Url, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewBuilder, WebviewUrl,
 };
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -558,7 +558,7 @@ pub fn open_webview_at(
     bounds: Option<BrowserViewportBounds>,
 ) -> Result<(), BrowserError> {
     let label = BrowserTabManager::webview_label(&tab.id);
-    if app.get_webview_window(&label).is_some() {
+    if app.get_webview(&label).is_some() {
         if let Some(bounds) = bounds {
             dock_webview(app, &tab.id, bounds)?;
         }
@@ -568,16 +568,24 @@ pub fn open_webview_at(
     let (width, height) = bounds
         .filter(|b| b.width > 0.0 && b.height > 0.0)
         .map_or((1100.0, 760.0), |b| (b.width, b.height));
-    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(parsed))
-        .title(&tab.title)
-        .inner_size(width, height)
-        .initialization_script(MEDIA_HOOK_INIT_SCRIPT)
-        .visible(false);
-    if let Some(b) = bounds.filter(|b| b.width > 0.0 && b.height > 0.0) {
-        builder = builder.position(b.x, b.y);
-    }
-    builder
-        .build()
+    let (x, y) = bounds
+        .filter(|b| b.width > 0.0 && b.height > 0.0)
+        .map_or((0.0, 0.0), |b| (b.x, b.y));
+    let main_window =
+        app.get_webview_window("main")
+            .ok_or_else(|| BrowserError::WebviewUnavailable {
+                tab_id: tab.id.clone(),
+                label: label.clone(),
+            })?;
+    main_window
+        .as_ref()
+        .window()
+        .add_child(
+            WebviewBuilder::new(&label, WebviewUrl::External(parsed))
+                .initialization_script(MEDIA_HOOK_INIT_SCRIPT),
+            LogicalPosition::new(x, y),
+            LogicalSize::new(width, height),
+        )
         .map_err(|err| BrowserError::WebviewCreationFailed {
             label: label.clone(),
             reason: err.to_string(),
@@ -590,6 +598,17 @@ pub fn open_webview_at(
         dock_webview(app, &tab.id, bounds)?;
     }
     Ok(())
+}
+
+fn child_webview(app: &AppHandle, label: &str) -> Result<Webview, BrowserError> {
+    app.get_webview(label)
+        .ok_or_else(|| BrowserError::WebviewUnavailable {
+            tab_id: label
+                .strip_prefix(WEBVIEW_LABEL_PREFIX)
+                .unwrap_or(label)
+                .to_owned(),
+            label: label.to_owned(),
+        })
 }
 
 pub fn ensure_webview(app: &AppHandle, tab: &BrowserTab) -> Result<(), BrowserError> {
@@ -610,30 +629,14 @@ pub fn dock_webview(
     bounds: BrowserViewportBounds,
 ) -> Result<(), BrowserError> {
     let label = BrowserTabManager::webview_label(tab_id);
-    let Some(win) = app.get_webview_window(&label) else {
-        return Err(BrowserError::WebviewUnavailable {
-            tab_id: tab_id.to_owned(),
-            label,
-        });
-    };
+    let win = child_webview(app, &label)?;
     if bounds.width <= 0.0 || bounds.height <= 0.0 {
         return Err(BrowserError::WebviewCreationFailed {
             label,
             reason: "viewport bounds must have positive width/height".to_owned(),
         });
     }
-    let (ox, oy) = app
-        .get_webview_window("main")
-        .and_then(|main| main.outer_position().ok())
-        .map_or((0.0, 0.0), |p| (f64::from(p.x), f64::from(p.y)));
-    let scale = app
-        .get_webview_window("main")
-        .and_then(|main| main.scale_factor().ok())
-        .unwrap_or(1.0);
-    let _ = win.set_position(LogicalPosition::new(
-        bounds.x + ox / scale.max(f64::EPSILON),
-        bounds.y + oy / scale.max(f64::EPSILON),
-    ));
+    let _ = win.set_position(LogicalPosition::new(bounds.x, bounds.y));
     let _ = win.set_size(LogicalSize::new(bounds.width, bounds.height));
     if let Err(err) = win.show() {
         warn!(label = %label, error = %err, "failed to show docked browser webview");
@@ -643,21 +646,26 @@ pub fn dock_webview(
 
 pub fn hide_webview(app: &AppHandle, tab_id: &str) {
     let label = BrowserTabManager::webview_label(tab_id);
-    if let Some(win) = app.get_webview_window(&label)
+    if let Some(win) = app.get_webview(&label)
         && let Err(err) = win.hide()
     {
         warn!(label = %label, error = %err, "failed to hide browser webview");
     }
 }
 
+pub fn hide_all_webviews(app: &AppHandle) {
+    for (label, win) in app.webviews() {
+        if label.starts_with(WEBVIEW_LABEL_PREFIX)
+            && let Err(err) = win.hide()
+        {
+            warn!(label = %label, error = %err, "failed to hide browser webview");
+        }
+    }
+}
+
 pub fn reload_webview(app: &AppHandle, tab_id: &str) -> Result<(), BrowserError> {
     let label = BrowserTabManager::webview_label(tab_id);
-    let Some(win) = app.get_webview_window(&label) else {
-        return Err(BrowserError::WebviewUnavailable {
-            tab_id: tab_id.to_owned(),
-            label,
-        });
-    };
+    let win = child_webview(app, &label)?;
     win.reload()
         .map_err(|err| BrowserError::WebviewNavigationFailed {
             label: label.clone(),
@@ -667,7 +675,7 @@ pub fn reload_webview(app: &AppHandle, tab_id: &str) -> Result<(), BrowserError>
 
 pub fn close_webview(app: &AppHandle, tab_id: &str) {
     let label = BrowserTabManager::webview_label(tab_id);
-    if let Some(win) = app.get_webview_window(&label)
+    if let Some(win) = app.get_webview(&label)
         && let Err(err) = win.close()
     {
         warn!(label = %label, error = %err, "failed to close browser webview");
@@ -676,7 +684,7 @@ pub fn close_webview(app: &AppHandle, tab_id: &str) {
 
 pub fn focus_webview(app: &AppHandle, tab_id: &str) {
     let label = BrowserTabManager::webview_label(tab_id);
-    if let Some(win) = app.get_webview_window(&label) {
+    if let Some(win) = app.get_webview(&label) {
         if let Err(err) = win.show() {
             warn!(label = %label, error = %err, "failed to show browser webview");
         }
@@ -688,12 +696,7 @@ pub fn focus_webview(app: &AppHandle, tab_id: &str) {
 
 pub fn navigate_webview(app: &AppHandle, tab: &BrowserTab) -> Result<(), BrowserError> {
     let label = BrowserTabManager::webview_label(&tab.id);
-    let Some(win) = app.get_webview_window(&label) else {
-        return Err(BrowserError::WebviewUnavailable {
-            tab_id: tab.id.clone(),
-            label,
-        });
-    };
+    let win = child_webview(app, &label)?;
     let parsed = validate_http_url(&tab.url)?;
     win.navigate(parsed)
         .map_err(|err| BrowserError::WebviewNavigationFailed {
@@ -708,12 +711,7 @@ pub fn navigate_webview(app: &AppHandle, tab: &BrowserTab) -> Result<(), Browser
 
 pub fn apply_webview_mute(app: &AppHandle, tab_id: &str, muted: bool) -> Result<(), BrowserError> {
     let label = BrowserTabManager::webview_label(tab_id);
-    let Some(win) = app.get_webview_window(&label) else {
-        return Err(BrowserError::WebviewUnavailable {
-            tab_id: tab_id.to_owned(),
-            label,
-        });
-    };
+    let win = child_webview(app, &label)?;
 
     #[cfg(target_os = "linux")]
     {

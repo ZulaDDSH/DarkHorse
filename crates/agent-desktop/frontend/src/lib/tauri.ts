@@ -382,6 +382,11 @@ export async function browserDockActiveTab(
 
 export const browserSetBounds = browserDockActiveTab;
 
+export async function browserHideAllTabs(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("browser_hide_all_tabs");
+}
+
 export async function browserSetMuted(
   id: string,
   muted: boolean,

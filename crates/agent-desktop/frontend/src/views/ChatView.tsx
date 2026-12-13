@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useState, type ReactNode } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -11,18 +11,25 @@ import {
   GitBranch,
   GitFork,
   History,
+  Network,
   Play,
   Plus,
   RotateCcw,
   Send,
   Square,
   Terminal,
+  X,
 } from "lucide-react";
 import { ComposerCard, type ComposerMode } from "../components/ComposerCard";
 import { MarkdownBlock } from "../components/MarkdownBlock";
 import { VirtualMessageList } from "../components/VirtualMessageList";
+import {
+  getEntityColorDef,
+  getEntityIconDef,
+  type EntityMetaStore,
+} from "../lib/entityMeta";
 import { MODEL_OPTIONS } from "../lib/settingsRegistry";
-import type { SessionView, ThreadItem, ThreadView } from "../lib/types";
+import type { AutoContextLevel, SessionView, ThreadItem, ThreadView } from "../lib/types";
 
 interface ChatViewProps {
   thread: ThreadView | null;
@@ -34,6 +41,10 @@ interface ChatViewProps {
   defaultModel: string;
   availableModels: string[];
   allowMidTurnModelSwitch: boolean;
+  autoContextLevel?: AutoContextLevel;
+  autoContextTokens?: number;
+  autoCompactThresholdPct?: number;
+  entityMetaStore?: EntityMetaStore;
   virtualizeThreshold: number;
   showJumpPills: boolean;
   draftText: string;
@@ -50,6 +61,8 @@ interface ChatViewProps {
   onSetThreadModel: (threadId: string, model: string) => Promise<void>;
   onPlanDag: (prompt: string) => Promise<void>;
   onRunControl: () => Promise<void>;
+  swarmPanel?: ReactNode;
+  swarmCounts?: { active: number; total: number };
 }
 
 const STARTER_PROMPTS = [
@@ -264,6 +277,10 @@ export function ChatView({
   defaultModel,
   availableModels,
   allowMidTurnModelSwitch,
+  autoContextLevel,
+  autoContextTokens,
+  autoCompactThresholdPct,
+  entityMetaStore,
   virtualizeThreshold,
   showJumpPills,
   draftText,
@@ -280,7 +297,10 @@ export function ChatView({
   onSetThreadModel,
   onPlanDag,
   onRunControl,
+  swarmPanel,
+  swarmCounts,
 }: ChatViewProps) {
+  const [swarmOpen, setSwarmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState<ComposerMode>("chat");
   const activeThread = thread;
@@ -522,7 +542,18 @@ export function ChatView({
   const turnCount = activeThread?.summary.turn_count ?? 0;
   const budget = activeSession?.session.budget ?? null;
   const contextTokens = telemetry?.context_tokens || budget?.tokens_used || 0;
-  const maxContextTokens = telemetry?.max_context_tokens || budget?.max_total_tokens || 0;
+  const configuredContextTokens = autoContextTokens ?? (autoContextLevel ? { compact: 32_000, balanced: 100_000, deep: 160_000, max: 200_000 }[autoContextLevel] : 0);
+  const maxContextTokens = configuredContextTokens > 0 ? configuredContextTokens : telemetry?.max_context_tokens || budget?.max_total_tokens || 0;
+  const compactThresholdPct = autoCompactThresholdPct ?? 80;
+  const activeThreadMeta = activeThread && entityMetaStore ? entityMetaStore.threads[activeThread.summary.thread_id] : undefined;
+  const activeThreadIconDef = getEntityIconDef(activeThreadMeta?.icon);
+  const ActiveThreadIcon = activeThreadIconDef?.Icon;
+  const activeThreadColorDef = getEntityColorDef(activeThreadMeta?.color);
+  const activeThreadDisplayName = activeThreadMeta?.customName?.trim()
+    ? activeThreadMeta.customName.trim()
+    : activeThread
+      ? activeThread.summary.title || activeThread.summary.thread_id
+      : "No Thread Selected";
   const hasTelemetryActivity = turnCount > 0 || contextTokens > 0;
   const contextPct =
     hasTelemetryActivity && maxContextTokens > 0
@@ -604,15 +635,43 @@ export function ChatView({
     );
   }
 
-  return (
-    <div className="flex h-full w-full flex-col">
+  const chatAndSwarm = (main: ReactNode) => (
+    <div className="flex h-full w-full min-w-0">
+      <div className="flex min-w-0 flex-1 flex-col">
+        {main}
+      </div>
+      {swarmPanel && swarmOpen && (
+        <aside key={activeSession?.session.id ?? "no-session"} className="flex w-[46%] min-w-[340px] max-w-[640px] shrink-0 flex-col overflow-hidden border-l border-[#2D313A] bg-[#141518]">
+          <div className="flex shrink-0 items-center justify-between border-b border-[#2D313A] px-4 py-2.5">
+            <span className="inline-flex items-center gap-2 text-[13px] font-semibold text-[#ECEEF2]">
+              <Network className="h-4 w-4 text-violet-300" /> Swarm
+              <span className="font-mono text-[11px] font-normal text-[#687080]">
+                {activeSession ? activeSession.session.title : "No session"}
+              </span>
+            </span>
+            <button type="button" onClick={() => setSwarmOpen(false)} title="Close swarm pane" className="rounded-md p-1.5 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="min-h-0 flex-1 overflow-hidden">{swarmPanel}</div>
+        </aside>
+      )}
+    </div>
+  );
+
+  return chatAndSwarm(
+    <>
       <div className="flex w-full flex-wrap items-center justify-between gap-3 border-b border-[#2D313A] bg-[#141518] px-6 py-3">
         <div className="flex min-w-0 items-center gap-3">
-          <h2 className="truncate text-sm font-semibold text-[#ECEEF2]">
-            {activeThread
-              ? activeThread.summary.title || activeThread.summary.thread_id
-              : "No Thread Selected"}
-          </h2>
+          {ActiveThreadIcon && (
+            <span className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[#2D313A] bg-[#191B1F] ${activeThreadColorDef.textClass}`}>
+              <ActiveThreadIcon className="h-3.5 w-3.5" />
+            </span>
+          )}
+          <h2 className="truncate text-sm font-semibold text-[#ECEEF2]">{activeThreadDisplayName}</h2>
+          {activeThreadMeta?.color && activeThreadMeta.color !== "default" && (
+            <span className={`h-2 w-2 shrink-0 rounded-full ${activeThreadColorDef.dotClass}`} title={activeThreadColorDef.label} />
+          )}
           {activeThread && (
             <span className="rounded-full border border-[#2D313A] bg-[#191B1F] px-2.5 py-0.5 text-[11px] text-[#9AA2B1]">
               {activeThread.status_label}
@@ -654,6 +713,17 @@ export function ChatView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {swarmPanel && (
+            <button type="button" aria-pressed={swarmOpen} onClick={() => setSwarmOpen((v) => !v)} title={activeSession ? `Swarm for ${activeSession.session.title}` : "Swarm"} className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${swarmOpen ? "border-violet-500/40 bg-violet-500/15 text-violet-200" : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"}`}>
+              <Network className="h-3.5 w-3.5" />
+              <span>Swarm</span>
+              {swarmCounts && swarmCounts.total > 0 && (
+                <span className="rounded-full bg-[#262A32] px-1.5 py-0.5 font-mono text-[10px] text-[#ECEEF2]">
+                  {swarmCounts.active > 0 ? `${swarmCounts.active} active · ` : ""}{swarmCounts.total}
+                </span>
+              )}
+            </button>
+          )}
           {activeThread && (
             <div
               title={pendingTooltip}
@@ -816,7 +886,7 @@ export function ChatView({
               className="inline-flex items-center gap-2"
               title={
                 maxContextTokens > 0
-                  ? `Context window: ${contextTokens.toLocaleString()} / ${maxContextTokens.toLocaleString()} tokens`
+                  ? `Context window: ${contextTokens.toLocaleString()} / ${maxContextTokens.toLocaleString()} tokens · auto-compacts at ${compactThresholdPct}% (${autoContextLevel ?? "balanced"})`
                   : "Context window usage"
               }
             >
@@ -923,6 +993,6 @@ export function ChatView({
           </div>
         </div>
       </div>
-    </div>
+    </>,
   );
 }

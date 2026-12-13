@@ -1,33 +1,38 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  Boxes,
-  Brain,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ChevronsUpDown,
   CornerDownRight,
-  FileDiff,
   Folder,
   FolderOpen,
   FolderPlus,
   Globe,
-  KeyRound,
   MessageSquare,
-  Network,
   PanelLeftClose,
+  Pencil,
   Plus,
+  RotateCcw,
   Search,
   Settings,
-  ShieldAlert,
+  X,
 } from "lucide-react";
+import {
+  ENTITY_COLORS,
+  ENTITY_ICONS,
+  getEntityColorDef,
+  getEntityIconDef,
+  loadEntityMetaStore,
+  setEntityMeta,
+  type EntityColor,
+  type EntityIcon,
+  type EntityMeta,
+  type EntityMetaKind,
+  type EntityMetaStore,
+} from "../lib/entityMeta";
 import { deduplicateProjects, folderBasename } from "./NewThreadModal";
-import type {
-  ConnectorStatus,
-  StudioSnapshot,
-  StudioViewId,
-  ThreadView,
-} from "../lib/types";
+import type { StudioSnapshot, StudioViewId, ThreadView } from "../lib/types";
 
 interface SidebarProps {
   snapshot: StudioSnapshot;
@@ -52,6 +57,8 @@ interface SidebarProps {
   onNewConversationInProject: (projectId: string) => void;
   onNavigateView: (view: StudioViewId) => void;
   onSearchThreads?: () => void;
+  entityMetaStore?: EntityMetaStore;
+  onEntityMetaChange?: (store: EntityMetaStore) => void;
 }
 
 export function deriveThreadTitle(thread: ThreadView): string {
@@ -133,6 +140,178 @@ function flattenThreadTree<T>(
   return out;
 }
 
+interface CustomizeTarget {
+  kind: EntityMetaKind;
+  id: string;
+  fallbackName: string;
+}
+
+function EntityMetaPopover({
+  target,
+  store,
+  onApply,
+  onClose,
+}: {
+  target: CustomizeTarget;
+  store: EntityMetaStore;
+  onApply: (store: EntityMetaStore) => void;
+  onClose: () => void;
+}) {
+  const existing = target.kind === "project" ? store.projects[target.id] : store.threads[target.id];
+  const [draftName, setDraftName] = useState(existing?.customName?.trim() ?? "");
+  const [draftColor, setDraftColor] = useState<EntityColor>(existing?.color ?? "default");
+  const [draftIcon, setDraftIcon] = useState<EntityIcon | undefined>(existing?.icon);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, []);
+
+  useEffect(() => {
+    const onPointerDown = (event: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) onClose();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [onClose]);
+
+  const applyMeta = (meta: EntityMeta) => {
+    const next = setEntityMeta(target.kind, target.id, meta);
+    onApply(next);
+  };
+
+  const commitName = () => {
+    const trimmed = draftName.trim();
+    applyMeta({
+      ...(trimmed ? { customName: trimmed } : {}),
+      ...(draftColor ? { color: draftColor } : {}),
+      ...(draftIcon ? { icon: draftIcon } : {}),
+    });
+  };
+
+  const pickColor = (color: EntityColor) => {
+    setDraftColor(color);
+    applyMeta({
+      ...(draftName.trim() ? { customName: draftName.trim() } : {}),
+      color,
+      ...(draftIcon ? { icon: draftIcon } : {}),
+    });
+  };
+
+  const pickIcon = (icon: EntityIcon) => {
+    const nextIcon = draftIcon === icon ? undefined : icon;
+    setDraftIcon(nextIcon);
+    applyMeta({
+      ...(draftName.trim() ? { customName: draftName.trim() } : {}),
+      ...(draftColor ? { color: draftColor } : {}),
+      ...(nextIcon ? { icon: nextIcon } : {}),
+    });
+  };
+
+  const resetAll = () => {
+    setDraftName("");
+    setDraftColor("default");
+    setDraftIcon(undefined);
+    applyMeta({});
+    onClose();
+  };
+
+  return (
+    <div
+      ref={rootRef}
+      role="dialog"
+      aria-label={`Customize ${target.kind === "project" ? "project" : "thread"}`}
+      className="absolute right-0 top-full z-30 mt-1 w-[228px] rounded-xl border border-[#2D313A] bg-[#202329] p-2.5 shadow-2xl shadow-black/50"
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <div className="mb-2 flex items-center justify-between">
+        <span className="truncate text-[11px] font-semibold tracking-wide text-[#9AA2B1] uppercase">
+          {target.kind === "project" ? "Project" : "Thread"}
+        </span>
+        <button type="button" onClick={onClose} title="Close" className="rounded p-0.5 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]">
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      <input
+        ref={inputRef}
+        type="text"
+        value={draftName}
+        onChange={(e) => setDraftName(e.target.value)}
+        onBlur={commitName}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            commitName();
+            onClose();
+          }
+          if (e.key === "Escape") {
+            e.preventDefault();
+            setDraftName(existing?.customName?.trim() ?? "");
+            onClose();
+          }
+        }}
+        placeholder={target.fallbackName}
+        aria-label={target.kind === "project" ? "Project name" : "Thread name"}
+        className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-2.5 py-1.5 text-[13px] text-[#ECEEF2] outline-none placeholder:text-[#687080] focus:border-[#4B5565]"
+      />
+      <div className="mt-2.5">
+        <div className="mb-1.5 text-[11px] text-[#687080]">Color</div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {ENTITY_COLORS.map((color) => (
+            <button
+              key={color.id}
+              type="button"
+              title={color.label}
+              aria-label={`Color ${color.label}`}
+              aria-pressed={draftColor === color.id}
+              onClick={() => pickColor(color.id)}
+              className={`flex h-5 w-5 items-center justify-center rounded-full border transition ${draftColor === color.id ? "border-white/80 ring-2 ring-white/25" : "border-white/10 hover:border-white/40"}`}
+              style={{ backgroundColor: color.hex }}
+            >
+              {draftColor === color.id && <Check className="h-3 w-3 text-white drop-shadow" />}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="mt-2.5">
+        <div className="mb-1.5 text-[11px] text-[#687080]">Icon</div>
+        <div className="grid grid-cols-6 gap-1">
+          {ENTITY_ICONS.map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              type="button"
+              title={label}
+              aria-label={`Icon ${label}`}
+              aria-pressed={draftIcon === id}
+              onClick={() => pickIcon(id)}
+              className={`flex h-7 items-center justify-center rounded-lg border transition ${draftIcon === id ? "border-indigo-400/60 bg-indigo-500/15 text-indigo-200" : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"}`}
+            >
+              <Icon className="h-4 w-4" />
+            </button>
+          ))}
+        </div>
+      </div>
+      <button
+        type="button"
+        onClick={resetAll}
+        className="mt-2.5 inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#191B1F] px-2.5 py-1.5 text-[12px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+      >
+        <RotateCcw className="h-3.5 w-3.5" />
+        <span>Reset to default</span>
+      </button>
+    </div>
+  );
+}
+
 function formatRelativeTime(iso: string): string {
   const diffMs = Math.max(0, Date.now() - new Date(iso).getTime());
   const mins = Math.floor(diffMs / 60_000);
@@ -141,39 +320,6 @@ function formatRelativeTime(iso: string): string {
   const hrs = Math.floor(mins / 60);
   if (hrs < 24) return `${hrs}h`;
   return `${Math.floor(hrs / 24)}d`;
-}
-
-function primaryAuthSummary(
-  connectors: ConnectorStatus[],
-  harnessConnected: boolean,
-): { badge: string; label: string; subtitle: string } {
-  const active = connectors.find((c) => c.connected);
-  if (active) {
-    const badge =
-      active.auth_mode === "o_auth"
-        ? "OAuth"
-        : active.auth_mode === "api_key"
-          ? "API Key"
-          : "CLI";
-    const provider =
-      active.provider.kind === "anthropic"
-        ? "Anthropic"
-        : active.provider.kind === "open_ai"
-          ? "OpenAI"
-          : active.provider.kind === "open_ai_compatible"
-            ? "OpenAI-Compat"
-            : active.provider.name || "Custom";
-    return {
-      badge,
-      label: active.account_label || provider,
-      subtitle: active.model ? `${provider} · ${active.model}` : `${provider} connected`,
-    };
-  }
-  return {
-    badge: harnessConnected ? "Setup" : "Offline",
-    label: "DarkHorse",
-    subtitle: harnessConnected ? "Connect a provider" : "Harness offline",
-  };
 }
 
 export function Sidebar({
@@ -199,8 +345,19 @@ export function Sidebar({
   onNewConversationInProject,
   onNavigateView,
   onSearchThreads,
+  entityMetaStore,
+  onEntityMetaChange,
 }: SidebarProps) {
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [customizeTarget, setCustomizeTarget] = useState<CustomizeTarget | null>(null);
+  const [internalMetaStore, setInternalMetaStore] = useState<EntityMetaStore>(
+    () => entityMetaStore ?? loadEntityMetaStore(),
+  );
+  const metaStore = entityMetaStore ?? internalMetaStore;
+  const applyMetaStore = (store: EntityMetaStore) => {
+    if (!entityMetaStore) setInternalMetaStore(store);
+    onEntityMetaChange?.(store);
+  };
 
   if (collapsed) {
     return null;
@@ -222,10 +379,7 @@ export function Sidebar({
     (t) => !projectThreadIds.has(t.summary.thread_id),
   );
 
-  const runningCount = snapshot.tasks.filter((t) => t.status === "running").length;
   const approvalCount = snapshot.pending_approvals.length;
-  const diffCount = snapshot.diffs.length;
-  const auth = primaryAuthSummary(snapshot.connectors, snapshot.harness_connected);
 
   const dotClass =
     snapshot.harness_status === "connected"
@@ -233,61 +387,6 @@ export function Sidebar({
       : snapshot.harness_status === "connecting"
         ? "bg-amber-400"
         : "bg-rose-400";
-
-  const navItems: {
-    id: StudioViewId;
-    label: string;
-    icon: JSX.Element;
-    badge?: number;
-    amber?: boolean;
-  }[] = [
-    { id: "chat", label: "Chat", icon: <MessageSquare className="h-4 w-4" /> },
-    {
-      id: "swarm",
-      label: "Swarm Board",
-      icon: <Network className="h-4 w-4" />,
-      badge: runningCount,
-    },
-    {
-      id: "diffs",
-      label: "Diffs",
-      icon: <FileDiff className="h-4 w-4" />,
-      badge: diffCount,
-    },
-    {
-      id: "approvals",
-      label: "Approvals",
-      icon: <ShieldAlert className="h-4 w-4" />,
-      badge: approvalCount,
-      amber: approvalCount > 0,
-    },
-    {
-      id: "connectors",
-      label: "Connectors & MCP",
-      icon: <KeyRound className="h-4 w-4" />,
-    },
-    {
-      id: "settings",
-      label: "Settings",
-      icon: <Settings className="h-4 w-4" />,
-    },
-    {
-      id: "memory",
-      label: "Memory",
-      icon: <Brain className="h-4 w-4" />,
-    },
-    {
-      id: "browser",
-      label: "Browser",
-      icon: <Globe className="h-4 w-4" />,
-      badge: browserTabCount,
-    },
-    {
-      id: "plugins",
-      label: "Plugins",
-      icon: <Boxes className="h-4 w-4" />,
-    },
-  ];
 
   return (
     <aside className="flex h-full w-[260px] shrink-0 flex-col border-r border-[#2D313A] bg-[#191B1F]">
@@ -365,41 +464,7 @@ export function Sidebar({
         </button>
       </div>
 
-      <nav className="space-y-0.5 px-2 pb-3" aria-label="Primary navigation">
-        {navItems.map((item) => {
-          const active = activeView === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onNavigateView(item.id)}
-              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[14px] transition ${
-                active
-                  ? "bg-[#262A32] font-medium text-[#ECEEF2]"
-                  : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
-              }`}
-            >
-              <span className="flex items-center gap-2.5">
-                {item.icon}
-                <span>{item.label}</span>
-              </span>
-              {typeof item.badge === "number" && item.badge > 0 && (
-                <span
-                  className={`rounded-full px-1.5 py-0.5 font-mono text-[11px] font-medium ${
-                    item.amber
-                      ? "bg-amber-500/20 text-amber-300"
-                      : "bg-[#202329] text-[#9AA2B1]"
-                  }`}
-                >
-                  {item.badge}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </nav>
-
-      <div className="flex-1 overflow-y-auto border-t border-[#2D313A] px-2 py-2.5">
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
         <div className="mb-1 flex items-center justify-between px-2">
           <span className="text-[12px] font-medium text-[#687080]">Projects</span>
           <button
@@ -425,7 +490,13 @@ export function Sidebar({
           <div className="mb-4 space-y-0.5">
             {projects.map((pv) => {
               const open = isProjectOpen(pv.project.id);
-              const displayName = folderBasename(pv.project.workspace_root || pv.project.name);
+              const fallbackName = folderBasename(pv.project.workspace_root || pv.project.name);
+              const projMeta = metaStore.projects[pv.project.id];
+              const displayName = projMeta?.customName?.trim() ? projMeta.customName.trim() : fallbackName;
+              const ProjIcon = getEntityIconDef(projMeta?.icon)?.Icon;
+              const projColorDef = getEntityColorDef(projMeta?.color);
+              const projCustomizing =
+                customizeTarget?.kind === "project" && customizeTarget.id === pv.project.id;
               const projThreads = pv.sessions.flatMap((sv) =>
                 sv.threads.map((th) => ({ thread: th, sessionId: sv.session.id })),
               );
@@ -434,7 +505,7 @@ export function Sidebar({
               return (
                 <div key={pv.project.id}>
                   <div
-                    className={`group flex w-full items-center justify-between gap-1 rounded-lg px-2 py-1.5 text-[13px] transition ${
+                    className={`relative group flex w-full items-center justify-between gap-1 rounded-lg px-2 py-1.5 text-[13px] transition ${
                       projSelected
                         ? "text-[#ECEEF2] hover:bg-[#202329]"
                         : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
@@ -459,13 +530,35 @@ export function Sidebar({
                       ) : (
                         <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#687080]" />
                       )}
-                      {open ? (
+                      {ProjIcon ? (
+                        <ProjIcon className={`h-3.5 w-3.5 shrink-0 ${projColorDef.textClass}`} />
+                      ) : open ? (
                         <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[#9AA2B1]" />
                       ) : (
                         <Folder className="h-3.5 w-3.5 shrink-0 text-[#9AA2B1]" />
                       )}
-                      <span className="truncate font-medium">{displayName}</span>
+                      {projMeta?.color && projMeta.color !== "default" && (
+                        <span className={`h-2 w-2 shrink-0 rounded-full ${projColorDef.dotClass}`} title={projColorDef.label} />
+                      )}
+                      <span style={projMeta?.color && projMeta.color !== "default" ? { color: projColorDef.hex } : undefined} className="truncate font-medium">{displayName}</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setCustomizeTarget(projCustomizing ? null : { kind: "project", id: pv.project.id, fallbackName })}
+                      title={`Customize project ${displayName}`}
+                      aria-label={`Customize project ${displayName}`}
+                      className="rounded p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-[#ECEEF2] group-hover:opacity-100"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    {projCustomizing && (
+                      <EntityMetaPopover
+                        target={{ kind: "project", id: pv.project.id, fallbackName }}
+                        store={metaStore}
+                        onApply={applyMetaStore}
+                        onClose={() => setCustomizeTarget(null)}
+                      />
+                    )}
                     <button
                       type="button"
                       onClick={() => onNewThreadInProject(pv.project.id)}
@@ -498,31 +591,67 @@ export function Sidebar({
                           ? deriveThreadTitle(fullView)
                           : thread.title || "Untitled";
                         return (
-                          <button
-                            key={thread.id}
-                            type="button"
-                            style={{ paddingLeft: `${10 + depth * 14}px` }}
-                            onClick={() => {
-                              onSelectSession(pv.project.id, sessionId);
-                              onSelectThread(thread.id);
-                              onNavigateView("chat");
-                            }}
-                            className={`flex w-full items-center justify-between gap-2 rounded-lg py-1.5 pr-2.5 text-left text-[13px] transition ${
-                              active
-                                ? "bg-[#262A32] font-medium text-[#ECEEF2]"
-                                : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
-                            }`}
-                          >
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              {depth > 0 && (
-                                <CornerDownRight className="h-3 w-3 shrink-0 text-indigo-400/75" />
-                              )}
-                              <span className="truncate">{label}</span>
-                            </span>
-                            <span className="shrink-0 font-mono text-[11px] text-[#687080]">
-                              {formatRelativeTime(thread.updated_at)}
-                            </span>
-                          </button>
+                          <div key={thread.id} className="group relative flex w-full items-center gap-1">
+                            <button
+                              type="button"
+                              style={{ paddingLeft: `${10 + depth * 14}px` }}
+                              onClick={() => {
+                                onSelectSession(pv.project.id, sessionId);
+                                onSelectThread(thread.id);
+                                onNavigateView("chat");
+                              }}
+                              className={`flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg py-1.5 pr-2.5 text-left text-[13px] transition ${
+                                active
+                                  ? "bg-[#262A32] font-medium text-[#ECEEF2]"
+                                  : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
+                              }`}
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                {depth > 0 && (
+                                  <CornerDownRight className="h-3 w-3 shrink-0 text-indigo-400/75" />
+                                )}
+                                {(() => {
+                                  const thMeta = metaStore.threads[thread.id];
+                                  const ThIcon = getEntityIconDef(thMeta?.icon)?.Icon;
+                                  const thColor = getEntityColorDef(thMeta?.color);
+                                  const thName = thMeta?.customName?.trim() ? thMeta.customName.trim() : label;
+                                  return (
+                                    <>
+                                      {ThIcon ? (
+                                        <ThIcon className={`h-3 w-3 shrink-0 ${thColor.textClass}`} />
+                                      ) : (
+                                        <MessageSquare className="h-3 w-3 shrink-0 text-[#687080]" />
+                                      )}
+                                      {thMeta?.color && thMeta.color !== "default" && (
+                                        <span className={`h-2 w-2 shrink-0 rounded-full ${thColor.dotClass}`} title={thColor.label} />
+                                      )}
+                                      <span style={thMeta?.color && thMeta.color !== "default" ? { color: thColor.hex } : undefined} className="truncate">{thName}</span>
+                                    </>
+                                  );
+                                })()}
+                              </span>
+                              <span className="shrink-0 font-mono text-[11px] text-[#687080]">
+                                {formatRelativeTime(thread.updated_at)}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setCustomizeTarget(customizeTarget?.kind === "thread" && customizeTarget.id === thread.id ? null : { kind: "thread", id: thread.id, fallbackName: label })}
+                              title={`Customize thread ${label}`}
+                              aria-label={`Customize thread ${label}`}
+                              className="shrink-0 rounded p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-[#ECEEF2] group-hover:opacity-100"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            {customizeTarget?.kind === "thread" && customizeTarget.id === thread.id && (
+                              <EntityMetaPopover
+                                target={{ kind: "thread", id: thread.id, fallbackName: label }}
+                                store={metaStore}
+                                onApply={applyMetaStore}
+                                onClose={() => setCustomizeTarget(null)}
+                              />
+                            )}
+                          </div>
                         );
                       })}
                     </div>
@@ -549,60 +678,79 @@ export function Sidebar({
             ).map(({ item: th, depth }) => {
               const id = th.summary.thread_id;
               const active = selectedThreadId === id;
+              const fallbackName = deriveThreadTitle(th);
+              const thMeta = metaStore.threads[id];
+              const ThIcon = getEntityIconDef(thMeta?.icon)?.Icon;
+              const thColorDef = getEntityColorDef(thMeta?.color);
+              const thDisplayName = thMeta?.customName?.trim() ? thMeta.customName.trim() : fallbackName;
+              const thCustomizing = customizeTarget?.kind === "thread" && customizeTarget.id === id;
               return (
-                <button
-                  key={id}
-                  type="button"
-                  style={{ paddingLeft: `${10 + depth * 14}px` }}
-                  onClick={() => {
-                    onSelectThread(id);
-                    onNavigateView("chat");
-                  }}
-                  className={`flex w-full items-center justify-between gap-2 rounded-lg py-1.5 pr-2.5 text-left text-[13px] transition ${
-                    active
-                      ? "bg-[#262A32] font-medium text-[#ECEEF2]"
-                      : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
-                  }`}
-                >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    {depth > 0 && (
-                      <CornerDownRight className="h-3 w-3 shrink-0 text-indigo-400/75" />
-                    )}
-                    <span className="truncate">{deriveThreadTitle(th)}</span>
-                  </span>
-                  <span className="shrink-0 font-mono text-[11px] text-[#687080]">
-                    {formatRelativeTime(th.summary.updated_at)}
-                  </span>
-                </button>
+                <div key={id} className="group relative flex w-full items-center gap-1">
+                  <button
+                    type="button"
+                    style={{ paddingLeft: `${10 + depth * 14}px` }}
+                    onClick={() => {
+                      onSelectThread(id);
+                      onNavigateView("chat");
+                    }}
+                    className={`flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg py-1.5 pr-2.5 text-left text-[13px] transition ${
+                      active
+                        ? "bg-[#262A32] font-medium text-[#ECEEF2]"
+                        : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      {depth > 0 && (
+                        <CornerDownRight className="h-3 w-3 shrink-0 text-indigo-400/75" />
+                      )}
+                      {ThIcon ? (
+                        <ThIcon className={`h-3 w-3 shrink-0 ${thColorDef.textClass}`} />
+                      ) : (
+                        <MessageSquare className="h-3 w-3 shrink-0 text-[#687080]" />
+                      )}
+                      {thMeta?.color && thMeta.color !== "default" && (
+                        <span className={`h-2 w-2 shrink-0 rounded-full ${thColorDef.dotClass}`} title={thColorDef.label} />
+                      )}
+                      <span style={thMeta?.color && thMeta.color !== "default" ? { color: thColorDef.hex } : undefined} className="truncate">{thDisplayName}</span>
+                    </span>
+                    <span className="shrink-0 font-mono text-[11px] text-[#687080]">
+                      {formatRelativeTime(th.summary.updated_at)}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCustomizeTarget(thCustomizing ? null : { kind: "thread", id, fallbackName })}
+                    title={`Customize thread ${thDisplayName}`}
+                    aria-label={`Customize thread ${thDisplayName}`}
+                    className="shrink-0 rounded p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-[#ECEEF2] group-hover:opacity-100"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  {thCustomizing && (
+                    <EntityMetaPopover
+                      target={{ kind: "thread", id, fallbackName }}
+                      store={metaStore}
+                      onApply={applyMetaStore}
+                      onClose={() => setCustomizeTarget(null)}
+                    />
+                  )}
+                </div>
               );
             })
           )}
         </div>
       </div>
 
-      <div className="border-t border-[#2D313A] p-2.5">
-        <button
-          type="button"
-          onClick={() => onNavigateView("connectors")}
-          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition hover:bg-[#202329]"
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[#2D313A] bg-[#202329] text-[12px] font-semibold text-[#ECEEF2]">
-              {auth.label.slice(0, 1).toUpperCase()}
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <span className="truncate text-[13px] font-medium text-[#ECEEF2]">
-                  {auth.label}
-                </span>
-                <span className="shrink-0 rounded bg-[#262A32] px-1.5 py-0.5 text-[11px] font-medium text-[#9AA2B1]">
-                  {auth.badge}
-                </span>
-              </div>
-              <div className="truncate text-[12px] text-[#687080]">{auth.subtitle}</div>
-            </div>
-          </div>
-          <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-[#687080]" />
+      <div className="flex shrink-0 items-center gap-1 border-t border-[#2D313A] px-2 py-1.5">
+        <button type="button" onClick={() => onNavigateView("browser")} title="Browser" className={`flex flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-[13px] transition ${activeView === "browser" ? "bg-[#262A32] font-medium text-[#ECEEF2]" : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"}`}>
+          <Globe className="h-4 w-4 shrink-0" />
+          <span>Browser</span>
+          {browserTabCount > 0 && <span className="ml-auto rounded-full bg-[#262A32] px-1.5 py-0.5 font-mono text-[11px] text-[#9AA2B1]">{browserTabCount}</span>}
+        </button>
+        <button type="button" onClick={() => onNavigateView("settings")} title="Settings" className={`relative flex flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-[13px] transition ${activeView === "settings" ? "bg-[#262A32] font-medium text-[#ECEEF2]" : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"}`}>
+          <Settings className="h-4 w-4 shrink-0" />
+          <span>Settings</span>
+          {approvalCount > 0 && <span title={`${approvalCount} pending approvals`} className="ml-auto h-2 w-2 shrink-0 rounded-full bg-amber-400" />}
         </button>
       </div>
     </aside>

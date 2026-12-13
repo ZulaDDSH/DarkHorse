@@ -330,6 +330,12 @@ pub async fn browser_set_muted(
 }
 
 #[tauri::command]
+pub async fn browser_hide_all_tabs(app: AppHandle) -> Result<(), String> {
+    browser::hide_all_webviews(&app);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn browser_list_tabs(state: State<'_, TauriState>) -> Result<BrowserTabList, String> {
     Ok(state.browser.list_tab_state().await)
 }

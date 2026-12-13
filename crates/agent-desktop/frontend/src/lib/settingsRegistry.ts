@@ -48,6 +48,13 @@ export const SETTINGS_SECTIONS: SettingSection[] = [
   "Transcript & Navigation",
 ];
 
+export const AUTO_CONTEXT_OPTIONS: { value: string; label: string }[] = [
+  { value: "compact", label: "Compact · 32k" },
+  { value: "balanced", label: "Balanced · 100k" },
+  { value: "deep", label: "Deep · 160k" },
+  { value: "max", label: "Max · 200k" },
+];
+
 export const MODEL_OPTIONS: { value: string; label: string }[] = [
   { value: "claude-sonnet-4-20250514", label: "Claude Sonnet 4" },
   { value: "claude-opus-4-20250514", label: "Claude Opus 4" },
@@ -69,6 +76,35 @@ export const SETTINGS_REGISTRY: SettingSchemaItem[] = [
       type: "select",
       key: "default_model",
       options: MODEL_OPTIONS,
+    },
+  },
+  {
+    id: "auto-context-level",
+    section: "Models & Cache",
+    title: "Auto Context Level",
+    description:
+      "Context window budget for automatic compaction. Compact 32k, Balanced 100k, Deep 160k, or Max 200k — the composer telemetry bar updates immediately.",
+    keywords: ["context", "compaction", "auto", "memory", "tokens", "window", "compact", "compacto", "level", "budget", "32k", "100k", "160k", "200k"],
+    control: {
+      type: "select",
+      key: "auto_context_level",
+      options: AUTO_CONTEXT_OPTIONS,
+    },
+  },
+  {
+    id: "auto-compact-threshold",
+    section: "Models & Cache",
+    title: "Auto-Compact Threshold",
+    description:
+      "Compact automatically when context reaches this percentage of the chosen level window. Lower values compact earlier and keep prompts leaner.",
+    keywords: ["context", "compaction", "auto", "memory", "tokens", "window", "compact", "threshold", "percent", "pct"],
+    control: {
+      type: "number",
+      key: "auto_compact_threshold_pct",
+      min: 50,
+      max: 95,
+      step: 5,
+      unit: "%",
     },
   },
   {
