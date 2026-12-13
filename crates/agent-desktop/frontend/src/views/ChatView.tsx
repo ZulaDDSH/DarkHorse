@@ -145,6 +145,8 @@ interface ChatViewProps {
   onRefreshMcp?: () => Promise<void>;
   swarmPanel?: ReactNode;
   swarmCounts?: { active: number; total: number };
+  browserPanel?: ReactNode;
+  browserTabCount?: number;
   openCommitments?: Commitment[];
   onStartCommitmentThread?: (commitment: Commitment) => void;
   onMarkCommitmentDone?: (commitment: Commitment) => void;
@@ -902,6 +904,8 @@ export function ChatView({
   onRefreshMcp,
   swarmPanel,
   swarmCounts,
+  browserPanel,
+  browserTabCount = 0,
   openCommitments = [],
   onStartCommitmentThread,
   onMarkCommitmentDone,
@@ -927,6 +931,7 @@ export function ChatView({
     }
   }, []);
   const [swarmOpen, setSwarmOpen] = useState(false);
+  const [browserOpen, setBrowserOpen] = useState(false);
   const [compactPopoverOpen, setCompactPopoverOpen] = useState(false);
   const compactPopoverRef = useRef<HTMLDivElement | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1978,6 +1983,29 @@ export function ChatView({
 
   const chatAndSwarm = (main: ReactNode) => (
     <div className="flex h-full w-full min-w-0">
+      {browserPanel && browserOpen && (
+        <aside className="flex w-[46%] min-w-[360px] max-w-[720px] shrink-0 flex-col overflow-hidden border-r border-[#2D313A] bg-[#141518] transition-all duration-200">
+          <div className="flex shrink-0 items-center justify-between border-b border-[#2D313A] px-4 py-2">
+            <span className="inline-flex items-center gap-2 text-[13px] font-semibold text-[#ECEEF2]">
+              <Globe className="h-4 w-4 text-sky-400" /> Internal Browser
+              {browserTabCount > 0 && (
+                <span className="rounded-full bg-[#262A32] px-1.5 py-0.5 font-mono text-[10px] text-[#9AA2B1]">
+                  {browserTabCount}
+                </span>
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => setBrowserOpen(false)}
+              title="Close internal browser pane"
+              className="rounded-md p-1.5 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="min-h-0 flex-1 overflow-hidden">{browserPanel}</div>
+        </aside>
+      )}
       <div className="flex min-w-0 flex-1 flex-col">
         {main}
       </div>
@@ -2122,6 +2150,27 @@ export function ChatView({
               />
               <span>Follow chat</span>
             </label>
+          )}
+          {browserPanel && (
+            <button
+              type="button"
+              aria-pressed={browserOpen}
+              onClick={() => setBrowserOpen((v) => !v)}
+              title="Slide open the internal browser on the left"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                browserOpen
+                  ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
+                  : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+              }`}
+            >
+              <Globe className="h-3.5 w-3.5 text-sky-400" />
+              <span>Browser</span>
+              {browserTabCount > 0 && (
+                <span className="rounded-full bg-[#262A32] px-1.5 py-0.5 font-mono text-[10px] text-[#ECEEF2]">
+                  {browserTabCount}
+                </span>
+              )}
+            </button>
           )}
           {swarmPanel && (
             <button type="button" aria-pressed={swarmOpen} onClick={() => setSwarmOpen((v) => !v)} title={activeSession ? `Swarm for ${activeSession.session.title}` : "Swarm"} className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${swarmOpen ? "border-violet-500/40 bg-violet-500/15 text-violet-200" : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"}`}>

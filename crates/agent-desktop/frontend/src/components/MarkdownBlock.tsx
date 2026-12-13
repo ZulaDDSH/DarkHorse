@@ -22,6 +22,7 @@ import {
   type RichTranscriptBlock,
   type TodoEntry,
 } from "../lib/cliTranscriptParser";
+import { openExternalUrl } from "../lib/tauri";
 
 interface MarkdownBlockProps {
   text: string;
@@ -136,13 +137,18 @@ function renderInline(line: string): ReactNode[] {
     } else if (token.startsWith("[")) {
       const linkMatch = token.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/);
       if (linkMatch) {
+        const href = linkMatch[2];
         nodes.push(
           <a
             key={key++}
-            href={linkMatch[2]}
+            href={href}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-0.5 text-sky-400 underline decoration-sky-400/40 underline-offset-2 transition hover:text-sky-300 hover:decoration-sky-300"
+            onClick={(e) => {
+              e.preventDefault();
+              void openExternalUrl(href);
+            }}
+            className="inline-flex cursor-pointer items-center gap-0.5 text-sky-400 underline decoration-sky-400/40 underline-offset-2 transition hover:text-sky-300 hover:decoration-sky-300"
           >
             <span>{linkMatch[1]}</span>
             <ArrowUpRight className="inline h-3 w-3 shrink-0 opacity-75" />
@@ -160,7 +166,11 @@ function renderInline(line: string): ReactNode[] {
           href={cleaned}
           target="_blank"
           rel="noreferrer"
-          className="inline-flex items-center gap-0.5 break-all text-sky-400 underline decoration-sky-400/40 underline-offset-2 transition hover:text-sky-300 hover:decoration-sky-300"
+          onClick={(e) => {
+            e.preventDefault();
+            void openExternalUrl(cleaned);
+          }}
+          className="inline-flex cursor-pointer items-center gap-0.5 break-all text-sky-400 underline decoration-sky-400/40 underline-offset-2 transition hover:text-sky-300 hover:decoration-sky-300"
         >
           <span>{cleaned}</span>
           <ArrowUpRight className="inline h-3 w-3 shrink-0 opacity-75" />

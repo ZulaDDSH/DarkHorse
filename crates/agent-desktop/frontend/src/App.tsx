@@ -2513,6 +2513,17 @@ export function App() {
               diffRefreshSignal={snapshot.diffs.length}
               onOpenFileDiff={handleOpenFileDiff}
               onDiffCountChange={setLiveDiffCount}
+              browserTabCount={browserTabs.length}
+              browserPanel={
+                <BrowserView
+                  tabs={browserTabs}
+                  activeTabId={activeBrowserTabId}
+                  muteNewTabsByDefault={false}
+                  muteShortcutEnabled={activeView === "chat"}
+                  onChangeTabs={handleChangeBrowserTabs}
+                  onNotify={showToast}
+                />
+              }
               onOpenBtw={handleOpenBtw}
               onStartGoal={handleStartGoal}
               onStopGoal={handleStopGoal}
