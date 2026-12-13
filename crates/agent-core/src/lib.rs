@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod board;
+pub mod budget;
 pub mod codec;
 pub mod compaction;
 pub mod error;
@@ -17,6 +19,8 @@ pub use auth::{
     AuthOverrides, AuthResolver, CredentialFile, CredentialStore, DeviceCodeResponse, OAuthConfig,
     OAuthFlow, PkceChallenge, ResolvedCredential, StoredAccount, StoredToken,
 };
+pub use board::{BoardStore, DEFAULT_BOARD_PROJECT_ID};
+pub use budget::{BudgetRecordOutcome, ProviderBudgetStore, normalize_provider_key};
 pub use codec::{read_message_async, write_message_async};
 pub use compaction::{
     CompactionResult, ContextCompactor, clamp_compact_tokens, default_compact_tokens,

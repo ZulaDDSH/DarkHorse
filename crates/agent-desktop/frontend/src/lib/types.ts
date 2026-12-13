@@ -708,3 +708,68 @@ export interface HookConfig {
   source_path?: string | null;
   description?: string | null;
 }
+
+export type BoardColumn = "pending" | "auto" | "in_progress" | "in_testing" | "completed";
+
+export interface VerificationGateResult {
+  label: string;
+  passed: boolean;
+  exit_code?: number | null;
+  duration_ms: number;
+  output?: string | null;
+}
+
+export interface ImplementationSummary {
+  summary: string;
+  files_touched: string[];
+  verification_results: VerificationGateResult[];
+}
+
+export interface BoardCard {
+  id: string;
+  project_id: string;
+  parent_card_id?: string | null;
+  title: string;
+  description: string;
+  column: BoardColumn;
+  plan?: string | null;
+  implementation_summary?: ImplementationSummary | null;
+  assigned_thread_id?: string | null;
+  worktree_branch?: string | null;
+  worktree_diff?: string | null;
+  rejection_reason?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type BudgetEnforcementMode = "notify" | "pause" | "stop";
+
+export interface ProviderBudgetLimit {
+  provider: string;
+  max_tokens?: number | null;
+  max_usd?: number | null;
+  warn_pct: number;
+  mode: BudgetEnforcementMode;
+}
+
+export interface ProviderQuotaSnapshot {
+  provider: string;
+  date_utc: string;
+  used_tokens: number;
+  used_micro_usd: number;
+  max_tokens?: number | null;
+  max_usd?: number | null;
+  warn_pct: number;
+  mode: BudgetEnforcementMode;
+  pct_used: number;
+  warning_emitted: boolean;
+  paused: boolean;
+  paused_acknowledged: boolean;
+}
+
+export interface NotificationPreferences {
+  enabled: boolean;
+  on_approval_needed: boolean;
+  on_card_in_testing: boolean;
+  on_quota_or_stall: boolean;
+}

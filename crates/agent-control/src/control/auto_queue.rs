@@ -1,0 +1,317 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_core::{BoardStore, ProviderBudgetStore};
+use agent_protocol::{
+    BoardCard, BoardColumn, HarnessEvent, ImplementationSummary, ProjectId, TaskNodeId, ThreadId,
+    VerificationGateResult,
+};
+use chrono::Utc;
+use tokio::process::Command;
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinSet;
+use tracing::warn;
+
+use crate::control::MasterController;
+use crate::error::ControlError;
+use crate::verification::GateReport;
+use crate::worktree::WorktreeManager;
+
+const MAX_DIFF_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct AutoQueueConfig {
+    pub max_concurrency: usize,
+    pub poll_interval_ms: u64,
+    pub provider_name: Option<String>,
+}
+
+impl Default for AutoQueueConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrency: 2,
+            poll_interval_ms: 2_000,
+            provider_name: None,
+        }
+    }
+}
+
+pub struct AutoQueueWorker {
+    controller: Arc<MasterController>,
+    board: Arc<BoardStore>,
+    budgets: Option<Arc<ProviderBudgetStore>>,
+    event_tx: broadcast::Sender<HarnessEvent>,
+    config: AutoQueueConfig,
+}
+
+impl std::fmt::Debug for AutoQueueWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutoQueueWorker")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AutoQueueWorker {
+    pub fn new(
+        controller: Arc<MasterController>,
+        board: Arc<BoardStore>,
+        event_tx: broadcast::Sender<HarnessEvent>,
+        config: AutoQueueConfig,
+    ) -> Self {
+        Self {
+            controller,
+            board,
+            budgets: None,
+            event_tx,
+            config,
+        }
+    }
+
+    pub fn with_budget_store(mut self, budgets: Arc<ProviderBudgetStore>) -> Self {
+        self.budgets = Some(budgets);
+        self
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.budgets
+            .as_ref()
+            .is_some_and(|store| store.is_dispatch_paused(self.config.provider_name.as_deref()))
+    }
+
+    pub async fn process_once(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Vec<BoardCard>, ControlError> {
+        if self.is_paused() {
+            return Ok(Vec::new());
+        }
+
+        let candidates = self
+            .board
+            .list_cards(Some(project_id), Some(BoardColumn::Auto))?;
+        let limit = self.config.max_concurrency.max(1);
+        let batch: Vec<BoardCard> = candidates.into_iter().take(limit).collect();
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut set = JoinSet::new();
+        for card in batch {
+            let controller = Arc::clone(&self.controller);
+            let board = Arc::clone(&self.board);
+            let event_tx = self.event_tx.clone();
+            set.spawn(async move { execute_auto_card(controller, board, event_tx, card).await });
+        }
+
+        let mut finished = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(Ok(card)) => finished.push(card),
+                Ok(Err(err)) => warn!(error = %err, "auto queue card failed"),
+                Err(err) => warn!(error = %err, "auto queue worker task panicked"),
+            }
+        }
+        Ok(finished)
+    }
+
+    pub async fn run_loop(&self, project_id: ProjectId, mut cancel: watch::Receiver<bool>) {
+        let interval = Duration::from_millis(self.config.poll_interval_ms.max(100));
+        loop {
+            if *cancel.borrow() {
+                break;
+            }
+            if let Err(err) = self.process_once(&project_id).await {
+                warn!(error = %err, project_id = %project_id, "auto queue poll failed");
+            }
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {}
+                _ = cancel.changed() => {
+                    if *cancel.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn execute_auto_card(
+    controller: Arc<MasterController>,
+    board: Arc<BoardStore>,
+    event_tx: broadcast::Sender<HarnessEvent>,
+    card: BoardCard,
+) -> Result<BoardCard, ControlError> {
+    let thread_id = ThreadId::new_v4();
+    let claimed = board.claim_card(Some(&card.project_id), &card.id, thread_id)?;
+    emit_board_event(&event_tx, &claimed);
+
+    let workspace_root = controller.workspace_root().to_path_buf();
+    let is_git_repo = workspace_root.join(".git").exists();
+    let (exec_dir, worktree_branch) = if is_git_repo {
+        let manager = WorktreeManager::new(
+            workspace_root.clone(),
+            controller.config().worktree_root.clone(),
+        );
+        let task_node = TaskNodeId::new(format!("card-{}", card.id.as_str()));
+        match manager.create(&task_node).await {
+            Ok(mapping) => (PathBuf::from(&mapping.path), Some(mapping.branch)),
+            Err(err) => {
+                warn!(error = %err, card_id = %card.id, "failed to create card worktree; falling back to workspace");
+                (workspace_root.clone(), None)
+            }
+        }
+    } else {
+        (workspace_root.clone(), None)
+    };
+
+    let prompt = build_card_prompt(&claimed);
+    let session = match controller.create_session(&claimed.project_id, &claimed.title) {
+        Ok(session) => session,
+        Err(ControlError::ProjectNotFound(_)) => {
+            let project =
+                controller.ensure_project(claimed.project_id.as_str(), &workspace_root)?;
+            controller.create_session(&project.id, &claimed.title)?
+        }
+        Err(err) => return Err(err),
+    };
+
+    let outcome = controller.run(session, Some(&prompt), None).await?;
+    let gate_report = if let Some(report) = outcome.gate {
+        report
+    } else if !controller.config().gate.is_empty() {
+        controller.config().gate.run(&exec_dir).await
+    } else {
+        GateReport {
+            checks: Vec::new(),
+            passed: true,
+        }
+    };
+
+    let (files_touched, worktree_diff) = if is_git_repo {
+        capture_git_changes(&exec_dir).await
+    } else {
+        (Vec::new(), None)
+    };
+
+    if worktree_branch.is_some() || worktree_diff.is_some() {
+        let _ = board.set_worktree_info(
+            &claimed.project_id,
+            &claimed.id,
+            worktree_branch,
+            worktree_diff,
+        );
+    }
+
+    let verification_results = gate_report_to_protocol(&gate_report);
+    let summary_text = format!(
+        "Executed card `{}` ({:?}, {} tokens, verification: {}).",
+        claimed.title,
+        outcome.status,
+        outcome.tokens_used,
+        if gate_report.passed {
+            "passed"
+        } else {
+            "failed"
+        }
+    );
+    let summary = ImplementationSummary {
+        summary: summary_text,
+        files_touched,
+        verification_results,
+    };
+
+    let finished = board.submit_for_review(Some(&claimed.project_id), &claimed.id, summary)?;
+    emit_board_event(&event_tx, &finished);
+    Ok(finished)
+}
+
+fn build_card_prompt(card: &BoardCard) -> String {
+    let mut prompt = format!("Task: {}", card.title);
+    if !card.description.trim().is_empty() {
+        prompt.push_str("\n\nDescription:\n");
+        prompt.push_str(card.description.trim());
+    }
+    if let Some(plan) = &card.plan {
+        if !plan.trim().is_empty() {
+            prompt.push_str("\n\nPlan:\n");
+            prompt.push_str(plan.trim());
+        }
+    }
+    prompt
+}
+
+fn gate_report_to_protocol(report: &GateReport) -> Vec<VerificationGateResult> {
+    report
+        .checks
+        .iter()
+        .map(|check| VerificationGateResult {
+            label: check.label.clone(),
+            passed: check.success,
+            exit_code: check.exit_code,
+            duration_ms: check.duration_ms,
+            output: if check.output.trim().is_empty() {
+                None
+            } else {
+                Some(check.output.clone())
+            },
+        })
+        .collect()
+}
+
+async fn capture_git_changes(dir: &Path) -> (Vec<String>, Option<String>) {
+    let status_out = Command::new("git")
+        .current_dir(dir)
+        .args(["status", "--porcelain"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await;
+    let files = match status_out {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.get(3..).map(|p| p.trim().to_owned()))
+            .filter(|p| !p.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    let diff_out = Command::new("git")
+        .current_dir(dir)
+        .args(["diff", "HEAD"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await;
+    let diff = match diff_out {
+        Ok(out) if out.status.success() => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if text.len() > MAX_DIFF_BYTES {
+                let mut end = MAX_DIFF_BYTES;
+                while !text.is_char_boundary(end) && end > 0 {
+                    end -= 1;
+                }
+                text.truncate(end);
+                text.push_str("\n... [diff truncated]");
+            }
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+        _ => None,
+    };
+
+    (files, diff)
+}
+
+fn emit_board_event(event_tx: &broadcast::Sender<HarnessEvent>, card: &BoardCard) {
+    let _ = event_tx.send(HarnessEvent::BoardUpdated {
+        project_id: card.project_id.clone(),
+        card: Box::new(card.clone()),
+        updated_at: Utc::now(),
+    });
+}

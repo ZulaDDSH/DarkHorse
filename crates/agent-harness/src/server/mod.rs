@@ -4,9 +4,13 @@ use std::sync::Arc;
 
 use agent_protocol::{AccessMode, error_codes, methods::names};
 use agent_protocol::{
-    ApprovalRespondParams, ApprovalRespondResult, ConnectorConfigureParams,
-    ConnectorConfigureResult, ConnectorLogoutParams, ConnectorLogoutResult,
-    ConnectorOAuthStartParams, ConnectorStatusParams, ConnectorStatusResult,
+    ApprovalRespondParams, ApprovalRespondResult, BoardCardApproveMergeParams,
+    BoardCardCreateParams, BoardCardCreateResult, BoardCardMoveParams, BoardCardMoveResult,
+    BoardCardRejectParams, BoardCardRejectResult, BoardListParams, BoardListResult,
+    BudgetAcknowledgeParams, BudgetAcknowledgeResult, BudgetResetParams, BudgetResetResult,
+    BudgetSetLimitParams, BudgetSetLimitResult, BudgetStatusParams, BudgetStatusResult,
+    ConnectorConfigureParams, ConnectorConfigureResult, ConnectorLogoutParams,
+    ConnectorLogoutResult, ConnectorOAuthStartParams, ConnectorStatusParams, ConnectorStatusResult,
     ConnectorSwitchAccountParams, ConnectorSwitchAccountResult, ConnectorUpdateCliParams,
     ControlPlanParams, ControlRunParams, ControlStatusParams, GoalStartParams, GoalStopParams,
     GoalStopResult, HierarchySnapshotParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
@@ -675,6 +679,88 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             Ok(params) => match runtime.set_plugin_enabled(&params.plugin_id, params.enabled) {
                 Ok(plugin) => ok_response(id, &PluginSetEnabledResult { plugin }),
                 Err(err) => plugin_error_response(id, &err),
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::BOARD_LIST => match parse_params::<BoardListParams>(params_val) {
+            Ok(params) => match runtime.board_list(&params) {
+                Ok(cards) => ok_response(id, &BoardListResult { cards }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::BOARD_CARD_CREATE => match parse_params::<BoardCardCreateParams>(params_val) {
+            Ok(params) => match runtime.board_card_create(params) {
+                Ok(card) => ok_response(id, &BoardCardCreateResult { card }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::BOARD_CARD_MOVE => match parse_params::<BoardCardMoveParams>(params_val) {
+            Ok(params) => match runtime.board_card_move(&params) {
+                Ok(card) => ok_response(id, &BoardCardMoveResult { card }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::BOARD_CARD_APPROVE_MERGE => {
+            match parse_params::<BoardCardApproveMergeParams>(params_val) {
+                Ok(params) => match runtime.board_card_approve_merge(&params) {
+                    Ok(result) => ok_response(id, &result),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
+        names::BOARD_CARD_REJECT => match parse_params::<BoardCardRejectParams>(params_val) {
+            Ok(params) => match runtime.board_card_reject(&params) {
+                Ok(card) => ok_response(id, &BoardCardRejectResult { card }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::BUDGET_STATUS => match parse_params::<BudgetStatusParams>(params_val) {
+            Ok(params) => {
+                let quotas = runtime.budget_status(&params);
+                ok_response(id, &BudgetStatusResult { quotas })
+            }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::BUDGET_SET_LIMIT => match parse_params::<BudgetSetLimitParams>(params_val) {
+            Ok(params) => match runtime.budget_set_limit(params) {
+                Ok(quota) => ok_response(id, &BudgetSetLimitResult { quota }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::BUDGET_ACKNOWLEDGE => match parse_params::<BudgetAcknowledgeParams>(params_val) {
+            Ok(params) => match runtime.budget_acknowledge(&params) {
+                Ok(quota) => ok_response(id, &BudgetAcknowledgeResult { quota }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::BUDGET_RESET => match parse_params::<BudgetResetParams>(params_val) {
+            Ok(params) => match runtime.budget_reset(&params) {
+                Ok(quotas) => ok_response(id, &BudgetResetResult { quotas }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },

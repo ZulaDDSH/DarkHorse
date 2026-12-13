@@ -6,7 +6,9 @@ pub mod plan;
 pub mod verification;
 pub mod worktree;
 
-pub use control::{ControlConfig, ControlOutcome, MasterController};
+pub use control::{
+    AutoQueueConfig, AutoQueueWorker, ControlConfig, ControlOutcome, MasterController,
+};
 pub use error::ControlError;
 pub use plan::{DEFAULT_MAX_TASKS, HeuristicPlanner, TaskPlanner};
 pub use verification::{GateCheck, GateCommand, GateReport, VerificationGate};

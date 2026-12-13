@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod board;
 pub mod error;
 pub mod fs;
 pub mod git;
@@ -10,6 +11,7 @@ pub mod process;
 pub mod registry;
 pub mod shell;
 
+pub use board::{TaskClaimTool, TaskCreateSubtaskTool, TaskSetPlanTool, TaskSubmitForReviewTool};
 pub use error::ToolsError;
 pub use fs::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, DEFAULT_MAX_RESULTS, EditFileTool, GlobFilesTool,
@@ -33,5 +35,5 @@ pub use plugins::{
 pub use process::{
     MAX_CONCURRENT_WORKERS, ProcessTreeGuard, acquire_worker_permit, kill_process_tree,
 };
-pub use registry::register_builtin_tools;
+pub use registry::{register_board_tools, register_builtin_tools};
 pub use shell::{DEFAULT_SHELL_TIMEOUT_MS, ShellExecTool};

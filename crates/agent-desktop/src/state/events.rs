@@ -484,6 +484,28 @@ impl StudioStore {
                     *stopped_at,
                 );
             }
+            HarnessEvent::BoardUpdated { card, .. } => {
+                self.push_board_message(
+                    "board",
+                    "kanban",
+                    format!("Card `{}` is now in `{}`", card.title, card.column),
+                );
+            }
+            HarnessEvent::BudgetWarning {
+                provider,
+                pct_used,
+                paused,
+                ..
+            } => {
+                self.push_board_message(
+                    "budget",
+                    "quota",
+                    format!(
+                        "Provider `{provider}` reached {pct_used}% daily quota{}",
+                        if *paused { " (paused)" } else { "" }
+                    ),
+                );
+            }
             _ => {}
         }
     }

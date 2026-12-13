@@ -17,6 +17,7 @@ import {
   type SparkyMood,
   type SparkyVariant,
 } from "../components/SparkyAvatar";
+import { KanbanBoard } from "./swarm/KanbanBoard";
 import type {
   BoardMessage,
   SessionView,
@@ -32,7 +33,7 @@ interface SwarmBoardViewProps {
   onRunSwarm: (objective: string) => Promise<void>;
 }
 
-type SwarmSubTab = "overview" | "board" | "members" | "graph";
+type SwarmSubTab = "kanban" | "overview" | "board" | "members" | "graph";
 type GraphMode = "hive" | "mentions";
 
 interface WorkstreamGroup {
@@ -146,7 +147,7 @@ export function SwarmBoardView({
   activeSession,
   onRunSwarm,
 }: SwarmBoardViewProps) {
-  const [subTab, setSubTab] = useState<SwarmSubTab>("overview");
+  const [subTab, setSubTab] = useState<SwarmSubTab>("kanban");
   const [objective, setObjective] = useState("");
   const [agentFilter, setAgentFilter] = useState("");
   const [boardQuery, setBoardQuery] = useState("");
@@ -501,8 +502,9 @@ export function SwarmBoardView({
         <div className="mt-3 flex items-center gap-6" role="tablist" aria-label="Swarm views">
           {(
             [
+              ["kanban", "Kanban", null],
               ["overview", "Overview", null],
-              ["board", "Board", boardMessages.length],
+              ["board", "Feed", boardMessages.length],
               ["members", "Members", members.length],
               ["graph", "Graph", null],
             ] as [SwarmSubTab, string, number | null][]
@@ -534,6 +536,9 @@ export function SwarmBoardView({
 
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
         <div className="w-full space-y-5">
+          {subTab === "kanban" && (
+            <KanbanBoard projectId={activeSession?.session.project_id} />
+          )}
           {subTab === "overview" && (
             <>
               <section className="rounded-xl border border-white/[0.08] bg-[#14161c] p-5">

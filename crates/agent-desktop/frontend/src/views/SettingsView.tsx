@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import AppearanceSettingsPanel from "../components/AppearanceSettingsPanel";
 import { LogsSettingsPanel } from "../components/LogsSettingsPanel";
+import { QuotasAndNotificationsPanel } from "../components/QuotasAndNotificationsPanel";
 import {
   SETTINGS_REGISTRY,
   SETTINGS_SECTIONS,
@@ -459,6 +460,7 @@ export function SettingsView({
                 </div>
               </div>
             ))}
+            <QuotasAndNotificationsPanel />
           </div>
         ) : category === "appearance" ? (
           <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">

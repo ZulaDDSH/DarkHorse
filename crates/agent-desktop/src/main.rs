@@ -90,6 +90,7 @@ fn main() -> anyhow::Result<()> {
     let browser_manager = BrowserTabManager::with_default_storage();
     let setup_browser = browser_manager.clone();
     let result = tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .manage(TauriState {
             bridge,
             browser: browser_manager,
@@ -147,7 +148,19 @@ fn main() -> anyhow::Result<()> {
             commands::hooks_save,
             commands::hooks_import,
             commands::hooks_toggle,
-            commands::hooks_delete
+            commands::hooks_delete,
+            commands::board_list,
+            commands::board_card_create,
+            commands::board_card_move,
+            commands::board_card_approve_merge,
+            commands::board_card_reject,
+            commands::budget_status,
+            commands::budget_set_limit,
+            commands::budget_acknowledge,
+            commands::budget_reset,
+            commands::get_notification_prefs,
+            commands::set_notification_prefs,
+            commands::send_native_notification
         ])
         .setup(move |app| {
             let labels: Vec<String> = app.webview_windows().keys().cloned().collect();

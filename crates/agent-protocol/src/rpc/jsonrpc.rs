@@ -15,6 +15,7 @@ pub mod error_codes {
     pub const INTERNAL_ERROR: i32 = -32603;
     pub const DIRTY_WORKSPACE_CONFLICT: i32 = -32010;
     pub const STT_NOT_CONFIGURED: i32 = -32020;
+    pub const PROVIDER_QUOTA_EXCEEDED: i32 = -32042;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

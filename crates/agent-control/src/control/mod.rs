@@ -1,3 +1,7 @@
+pub mod auto_queue;
+
+pub use auto_queue::{AutoQueueConfig, AutoQueueWorker};
+
 use std::path::{Path, PathBuf};
 
 use agent_core::{ChatMessage, HierarchyStore, ThreadRecord, truncate_head_tail};
