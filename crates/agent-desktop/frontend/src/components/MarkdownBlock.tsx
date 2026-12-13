@@ -894,63 +894,94 @@ function renderSingleBlock(
   );
 }
 
+function summarizeWorkActions(tools: ExtractedCliTool[], editCount: number): string {
+  const actions: string[] = [];
+  if (tools.some((t) => /^(?:Shell|Run|Terminal)$/i.test(t.toolName))) {
+    actions.push("Ran commands");
+  }
+  if (tools.some((t) => /^(?:Read|Glob|List|List Directories|Search|Code Search|Find|Find Files|Grep)$/i.test(t.toolName))) {
+    actions.push(actions.length > 0 ? "read files" : "Read files");
+  }
+  if (editCount > 0 || tools.some((t) => /^(?:Edit|Write|Patch|Str Replace|Replace|Create)$/i.test(t.toolName))) {
+    actions.push(actions.length > 0 ? "edited files" : "Edited files");
+  }
+  if (actions.length === 0) {
+    return "Analyzed workspace";
+  }
+  return actions.join(", ");
+}
+
 function ActivityTraceDrawer({
   steps,
-  toolCount,
+  tools,
   editCount,
+  totalAdded,
+  totalRemoved,
   onOpenToolsTab,
 }: {
   steps: RichTranscriptBlock[];
-  toolCount: number;
+  tools: ExtractedCliTool[];
   editCount: number;
+  totalAdded: number;
+  totalRemoved: number;
   onOpenToolsTab?: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const actionSummary = useMemo(() => summarizeWorkActions(tools, editCount), [tools, editCount]);
 
   return (
-    <div className="mb-2.5 overflow-hidden rounded-xl border border-[#2A303E] bg-[#141720]">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+    <div className="mb-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 py-1">
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left text-[12px] text-[#C4CCE0] transition hover:text-white"
+          className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[#9DA7BC] transition hover:text-[#ECEEF2]"
         >
-          {open ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
-          )}
-          <Wrench className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-          <span className="font-medium text-[#EEF1F8]">
+          <span>
             Worked through {steps.length} step{steps.length === 1 ? "" : "s"}
           </span>
-          <span className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-[#8E98AE]">
-            {toolCount > 0 && (
-              <span className="rounded bg-[#1D2230] px-1.5 py-[1px] text-sky-300">
-                {toolCount} tool{toolCount === 1 ? "" : "s"}
-              </span>
-            )}
-            {editCount > 0 && (
-              <span className="rounded bg-emerald-500/15 px-1.5 py-[1px] text-emerald-300">
-                {editCount} edit{editCount === 1 ? "" : "s"}
-              </span>
-            )}
-          </span>
-          <span className="text-[11px] text-[#7D869B]">{open ? "Hide" : "Show steps"}</span>
+          {open ? (
+            <ChevronDown className="h-3.5 w-3.5 text-[#7E879A]" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 text-[#7E879A]" />
+          )}
         </button>
-        {onOpenToolsTab && toolCount > 0 && (
-          <button
-            type="button"
-            onClick={onOpenToolsTab}
-            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-400/25 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-300 transition hover:bg-sky-500/20 hover:text-sky-200"
-          >
-            <span>Tools ({toolCount})</span>
-            <ArrowUpRight className="h-3 w-3" />
-          </button>
-        )}
+        <div className="flex items-center gap-2">
+          {editCount > 0 && (
+            <span className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#161922] px-2 py-0.5 font-mono text-[11px] text-[#B8C0D0]">
+              <span>
+                {editCount} file{editCount === 1 ? "" : "s"}
+              </span>
+              {totalAdded > 0 && <span className="text-emerald-400">+{totalAdded}</span>}
+              {totalRemoved > 0 && <span className="text-rose-400">-{totalRemoved}</span>}
+            </span>
+          )}
+          {onOpenToolsTab && tools.length > 0 && (
+            <button
+              type="button"
+              onClick={onOpenToolsTab}
+              className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#161922] px-2 py-0.5 text-[11px] font-medium text-[#9DA7BC] transition hover:border-sky-400/35 hover:text-sky-200"
+            >
+              <span>Tools ({tools.length})</span>
+              <ArrowUpRight className="h-3 w-3" />
+            </button>
+          )}
+        </div>
       </div>
+
+      {!open && (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          className="mt-0.5 flex items-center gap-2 text-left text-[12px] text-[#7D869B] transition hover:text-[#B8C0D0]"
+        >
+          <Terminal className="h-3.5 w-3.5 shrink-0 text-[#687185]" />
+          <span>{actionSummary}</span>
+        </button>
+      )}
+
       {open && (
-        <div className="space-y-1.5 border-t border-white/[0.06] bg-[#101219] px-3 py-2.5">
+        <div className="mt-2 space-y-1.5 rounded-xl border border-white/[0.07] bg-[#101219] px-3 py-2.5">
           {steps.map((step, idx) => renderSingleBlock(step, `trace-${idx}`, "", onOpenToolsTab))}
         </div>
       )}
@@ -966,48 +997,51 @@ export function MarkdownBlock({
 }: MarkdownBlockProps) {
   const { blocks, tools } = useMemo(() => parseRichTranscript(text, sourceId), [sourceId, text]);
 
-  const { workSteps, visibleBlocks, answerContext, editCount } = useMemo(() => {
-    let lastWorkIdx = -1;
-    let edits = 0;
-    for (let i = 0; i < blocks.length; i += 1) {
-      const t = blocks[i].type;
-      if (t === "tool_group" || t === "file_edit" || t === "thinking") {
-        lastWorkIdx = i;
+  const { workSteps, visibleBlocks, answerContext, editCount, totalAdded, totalRemoved } =
+    useMemo(() => {
+      let lastWorkIdx = -1;
+      let edits = 0;
+      let added = 0;
+      let removed = 0;
+      for (let i = 0; i < blocks.length; i += 1) {
+        const b = blocks[i];
+        if (b.type === "tool_group" || b.type === "file_edit" || b.type === "thinking") {
+          lastWorkIdx = i;
+        }
+        if (b.type === "file_edit") {
+          edits += 1;
+          added += b.edit.added;
+          removed += b.edit.removed;
+        }
       }
-      if (t === "file_edit") edits += 1;
-    }
 
-    const hasFinalAnswerAfterWork =
-      lastWorkIdx >= 0 &&
-      blocks
-        .slice(lastWorkIdx + 1)
-        .some((b) => b.type === "markdown" || b.type === "todo_list" || b.type === "followups");
+      const collapseTrace = lastWorkIdx >= 1;
+      const trace = collapseTrace ? blocks.slice(0, lastWorkIdx + 1) : [];
+      const rest = collapseTrace ? blocks.slice(lastWorkIdx + 1) : blocks;
+      const answerText = rest
+        .filter((b): b is Extract<RichTranscriptBlock, { type: "markdown" }> => b.type === "markdown")
+        .map((b) => b.content)
+        .join("\n");
 
-    const collapseTrace =
-      (lastWorkIdx >= 2 && hasFinalAnswerAfterWork) ||
-      (lastWorkIdx >= 3 && !hasFinalAnswerAfterWork);
-    const trace = collapseTrace ? blocks.slice(0, lastWorkIdx + 1) : [];
-    const rest = collapseTrace ? blocks.slice(lastWorkIdx + 1) : blocks;
-    const answerText = rest
-      .filter((b): b is Extract<RichTranscriptBlock, { type: "markdown" }> => b.type === "markdown")
-      .map((b) => b.content)
-      .join("\n");
-
-    return {
-      workSteps: trace,
-      visibleBlocks: rest,
-      answerContext: answerText,
-      editCount: edits,
-    };
-  }, [blocks]);
+      return {
+        workSteps: trace,
+        visibleBlocks: rest,
+        answerContext: answerText,
+        editCount: edits,
+        totalAdded: added,
+        totalRemoved: removed,
+      };
+    }, [blocks]);
 
   return (
     <div className="space-y-1.5 text-[14px] leading-[1.55] text-[#E6EAF2]">
       {workSteps.length > 0 && (
         <ActivityTraceDrawer
           steps={workSteps}
-          toolCount={tools.length}
+          tools={tools}
           editCount={editCount}
+          totalAdded={totalAdded}
+          totalRemoved={totalRemoved}
           onOpenToolsTab={onOpenToolsTab}
         />
       )}

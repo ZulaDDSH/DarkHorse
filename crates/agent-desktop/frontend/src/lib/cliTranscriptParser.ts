@@ -74,22 +74,44 @@ function isStandaloneCodeDiffLine(rawLine: string): boolean {
   return false;
 }
 
+function looksLikeRawCodeDump(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length < 120) return false;
+  const codeTokens =
+    trimmed.match(
+      /(?:\bfn\s+[a-z_]+|\blet\s+(?:mut\s+)?[a-z_]+|\bpub(?:\(crate\))?\s+|\bimpl\b|::[a-zA-Z_]+|\bResult<|\bOption<|\bOk\(|\bErr\(|\bStatusCode::|\bSome\(|\bNone\b|=>|;\s*\}|\.\w+\([^)]*\))/g,
+    )?.length ?? 0;
+  if (codeTokens >= 4) return true;
+  if ((trimmed.match(/[{}();]/g)?.length ?? 0) >= 12 && codeTokens >= 2) return true;
+  return false;
+}
+
 function looksLikeInternalThinkingParagraph(text: string): boolean {
-  if (text.length < 160) return false;
+  if (text.length < 80) return false;
+  if (looksLikeRawCodeDump(text)) return true;
   const markers = [
-    /\bLet me (?:check|search|read|verify|inspect|batch|run|do both|find|look)\b/i,
+    /\bLet me (?:check|search|read|verify|inspect|batch|run|do both|find|look|apply|write|update|add|fix)\b/i,
     /\bWait\s*[—-]/i,
     /\bActually\b/i,
     /\bCould I avoid\b/i,
     /\bNot necessary:/i,
     /\bRisk of timeout\b/i,
     /\bThat's enough:/i,
+    /\bGood[:.]\s+(?:Where|Also|Now|[a-z_]+ is\b)/i,
+    /\bNeed to know\b/i,
+    /\bNow read\b/i,
+    /\bNow the\b/i,
+    /\bNow let me\b/i,
+    /\bSimpler:/i,
+    /\bPriorities for edits:/i,
+    /\bClippy denies\b/i,
+    /\bCheck\s+[A-Z]\w+/i,
   ];
   let hits = 0;
   for (const re of markers) {
     if (re.test(text)) hits += 1;
   }
-  return hits >= 2;
+  return hits >= 1 && (text.length >= 160 || hits >= 2);
 }
 
 function stripLeakedPromptHeader(text: string): string {
@@ -266,12 +288,9 @@ export function parseRichTranscript(
     if (mdBuffer.length === 0) return;
     const rawContent = mdBuffer.join("\n");
     mdBuffer = [];
-    if (rawContent.includes("```")) {
-      blocks.push({ type: "markdown", content: rawContent });
-      return;
-    }
     const paragraphs = rawContent.split(/\n{2,}/);
     let mdGroup: string[] = [];
+    let fenceOpen = false;
     const flushGroup = () => {
       if (mdGroup.length > 0) {
         blocks.push({ type: "markdown", content: mdGroup.join("\n\n") });
@@ -279,7 +298,10 @@ export function parseRichTranscript(
       }
     };
     for (const para of paragraphs) {
-      if (looksLikeInternalThinkingParagraph(para)) {
+      const fenceTicks = (para.match(/```/g) ?? []).length;
+      const startsInFence = fenceOpen;
+      if (fenceTicks % 2 === 1) fenceOpen = !fenceOpen;
+      if (!startsInFence && looksLikeInternalThinkingParagraph(para)) {
         flushGroup();
         blocks.push({ type: "thinking", content: para.trim() });
       } else {
