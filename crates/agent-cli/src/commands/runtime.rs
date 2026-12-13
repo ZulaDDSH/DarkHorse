@@ -177,6 +177,7 @@ pub async fn execute_run<W: Write>(
                     .into_owned(),
             ),
             model: args.common.model.clone(),
+            session_id: None,
         })?;
         summary.thread_id
     };
@@ -205,6 +206,7 @@ pub async fn execute_run<W: Write>(
     Ok(response)
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn execute_chat(args: &ChatArgs, paths: &CliPaths) -> Result<()> {
     let runtime = build_runtime(&args.common, paths, 64).await?;
     let mut current_thread = if let Some(ref existing) = args.thread {
@@ -223,6 +225,7 @@ pub async fn execute_chat(args: &ChatArgs, paths: &CliPaths) -> Result<()> {
                         .into_owned(),
                 ),
                 model: args.common.model.clone(),
+                session_id: None,
             })?
             .thread_id
     };

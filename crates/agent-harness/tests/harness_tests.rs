@@ -237,6 +237,7 @@ async fn approval_broker_pause_resume_session_cache_deny_and_timeout() -> TestRe
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn runtime_turn_tool_loop_approval_and_jsonl_persistence() -> TestResult {
     let dir = tempdir()?;
     let workspace = dir.path().join("ws");
@@ -292,6 +293,7 @@ async fn runtime_turn_tool_loop_approval_and_jsonl_persistence() -> TestResult {
         title: Some("Integration".to_owned()),
         workspace_dir: None,
         model: None,
+        session_id: None,
     })?;
     assert_eq!(runtime.list_threads(&ThreadListParams::default())?.len(), 1);
 
@@ -402,6 +404,7 @@ async fn websocket_and_stdio_servers_round_trip_jsonrpc() -> TestResult {
             title: Some("WS Thread".to_owned()),
             workspace_dir: None,
             model: None,
+            session_id: None,
         },
     )?;
     ws.send(WsMessage::Text(
@@ -931,6 +934,7 @@ async fn pinned_only_static_prefix_injection_is_deterministic_and_budget_capped(
         title: Some("Pinned Prefix".to_owned()),
         workspace_dir: None,
         model: None,
+        session_id: None,
     })?;
 
     runtime

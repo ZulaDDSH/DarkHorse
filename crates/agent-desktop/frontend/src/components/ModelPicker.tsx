@@ -82,15 +82,15 @@ export function ModelPicker({
   const mergedModels = useMemo(() => {
     const seen = new Set<string>();
     const out: string[] = [];
-    for (const entry of [...availableModels, model, pendingModel ?? ""]) {
+    for (const entry of availableModels) {
       const trimmed = entry?.trim();
-      if (trimmed && !seen.has(trimmed)) {
+      if (trimmed && !/^m-[0-9a-f]{6,}$/i.test(trimmed) && !seen.has(trimmed)) {
         seen.add(trimmed);
         out.push(trimmed);
       }
     }
     return out;
-  }, [availableModels, model, pendingModel]);
+  }, [availableModels]);
 
   const cleanedModels = useMemo(() => {
     if (mergedModels.length <= 1) return mergedModels;

@@ -265,6 +265,7 @@ async fn mid_turn_model_switch_defers_until_next_turn_without_cancelling_stream(
         title: Some("Model Switch Test".to_owned()),
         workspace_dir: None,
         model: None,
+        session_id: None,
     })?;
 
     let idle_req = JsonRpcRequest::typed(

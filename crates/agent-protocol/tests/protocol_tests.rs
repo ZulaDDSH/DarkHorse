@@ -373,6 +373,7 @@ fn rpc_method_payloads_round_trip() -> TestResult {
             title: Some("DarkHorse".to_owned()),
             workspace_dir: Some("e:/AI APP".to_owned()),
             model: None,
+            session_id: None,
         },
     )?;
     assert_eq!(req.method, "thread/create");

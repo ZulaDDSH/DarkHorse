@@ -372,13 +372,37 @@ export function Sidebar({
   const projects = deduplicateProjects(snapshot.hierarchy?.projects ?? []);
   const isProjectOpen = (id: string) => expandedProjects[id] ?? true;
 
+  const normalizePath = (p?: string | null) =>
+    (p ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+
   const threadById = new Map(snapshot.threads.map((t) => [t.summary.thread_id, t]));
   const projectThreadIds = new Set<string>();
+  const extraThreadsByProject = new Map<string, Array<{ thread: { id: string; title: string; parent_thread_id?: string | null; updated_at: string }; sessionId: string }>>();
   for (const pv of projects) {
     for (const sv of pv.sessions) {
       for (const th of sv.threads) {
         projectThreadIds.add(th.id);
       }
+    }
+  }
+  for (const th of snapshot.threads) {
+    if (projectThreadIds.has(th.summary.thread_id)) continue;
+    const thWs = normalizePath(th.summary.workspace_dir);
+    if (!thWs) continue;
+    const matched = projects.find((pv) => normalizePath(pv.project.workspace_root) === thWs);
+    if (matched) {
+      projectThreadIds.add(th.summary.thread_id);
+      const list = extraThreadsByProject.get(matched.project.id) ?? [];
+      list.push({
+        thread: {
+          id: th.summary.thread_id,
+          title: th.summary.title || "Untitled",
+          parent_thread_id: th.summary.parent_thread_id ?? null,
+          updated_at: th.summary.updated_at,
+        },
+        sessionId: matched.sessions[0]?.session.id ?? "",
+      });
+      extraThreadsByProject.set(matched.project.id, list);
     }
   }
   const standaloneThreads = snapshot.threads.filter(
@@ -503,9 +527,12 @@ export function Sidebar({
               const projColorDef = getEntityColorDef(projMeta?.color);
               const projCustomizing =
                 customizeTarget?.kind === "project" && customizeTarget.id === pv.project.id;
-              const projThreads = pv.sessions.flatMap((sv) =>
-                sv.threads.map((th) => ({ thread: th, sessionId: sv.session.id })),
-              );
+              const projThreads = [
+                ...pv.sessions.flatMap((sv) =>
+                  sv.threads.map((th) => ({ thread: th, sessionId: sv.session.id })),
+                ),
+                ...(extraThreadsByProject.get(pv.project.id) ?? []),
+              ];
               const projSelected = selectedProjectId === pv.project.id;
 
               return (

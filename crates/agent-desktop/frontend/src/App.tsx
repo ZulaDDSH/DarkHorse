@@ -374,17 +374,21 @@ export function App() {
     const out: string[] = [];
     for (const connector of snapshot.connectors) {
       if (!connector.connected) continue;
-      for (const model of connector.available_models ?? []) {
-        const trimmed = model?.trim();
-        if (trimmed && !/^m-[0-9a-f]{6,}$/i.test(trimmed) && !seen.has(trimmed)) {
+      const liveModels = (connector.available_models ?? [])
+        .map((m) => m?.trim())
+        .filter((m): m is string => Boolean(m && !/^m-[0-9a-f]{6,}$/i.test(m)));
+      for (const trimmed of liveModels) {
+        if (!seen.has(trimmed)) {
           seen.add(trimmed);
           out.push(trimmed);
         }
       }
-      const current = connector.model?.trim();
-      if (current && !/^m-[0-9a-f]{6,}$/i.test(current) && !seen.has(current)) {
-        seen.add(current);
-        out.push(current);
+      if (liveModels.length === 0) {
+        const current = connector.model?.trim();
+        if (current && !/^m-[0-9a-f]{6,}$/i.test(current) && !seen.has(current)) {
+          seen.add(current);
+          out.push(current);
+        }
       }
     }
     return out;
@@ -483,10 +487,12 @@ export function App() {
         title,
         workspace_dir: pv.project.workspace_root,
         model: selectedModel,
+        session_id: sessionId,
       });
       const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)?.thread
         ?.thread_id;
       if (!threadId) throw new Error("Thread creation failed");
+      void sendRpc("hierarchy/snapshot", {}).catch(() => {});
       setSelectedThreadId(threadId);
       navigateView("chat");
     },
@@ -506,23 +512,30 @@ export function App() {
         );
         const projectId = (projRes?.result as { project?: { id?: string } } | undefined)?.project
           ?.id;
+        let createdSessionId: string | undefined;
         if (projectId) {
           setSelectedProjectId(projectId);
           const sessRes = await runRpcAction("session/create", {
             project_id: projectId,
             title: `${name} Session`,
           });
-          const sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
+          createdSessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
             ?.id;
-          if (sessionId) {
-            setSelectedSessionId(sessionId);
+          if (createdSessionId) {
+            setSelectedSessionId(createdSessionId);
           }
         }
         const thRes = await runRpcAction(
           "thread/create",
-          { title: `${name} Chat`, workspace_dir: trimmed, model: selectedModel },
+          {
+            title: `${name} Chat`,
+            workspace_dir: trimmed,
+            model: selectedModel,
+            ...(createdSessionId ? { session_id: createdSessionId } : {}),
+          },
           `Started "${name} Chat"`,
         );
+        void sendRpc("hierarchy/snapshot", {}).catch(() => {});
         const createdThreadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)
           ?.thread?.thread_id;
         if (createdThreadId) {
@@ -566,9 +579,15 @@ export function App() {
       const title = customTitle?.trim() || `${pv.project.name} Chat`;
       const thRes = await runRpcActionOrThrow(
         "thread/create",
-        { title, workspace_dir: pv.project.workspace_root },
+        {
+          title,
+          workspace_dir: pv.project.workspace_root,
+          model: selectedModel,
+          session_id: sessionId,
+        },
         `Started "${title}" in ${pv.project.name}`,
       );
+      void sendRpc("hierarchy/snapshot", {}).catch(() => {});
       const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)?.thread
         ?.thread_id;
       if (!threadId) throw new Error("Thread creation failed");
@@ -606,9 +625,15 @@ export function App() {
         setSelectedSessionId(sessionId);
         const thRes = await runRpcActionOrThrow(
           "thread/create",
-          { title: selection.title, workspace_dir: trimmed },
+          {
+            title: selection.title,
+            workspace_dir: trimmed,
+            model: selectedModel,
+            session_id: sessionId,
+          },
           `Started "${selection.title}"`,
         );
+        void sendRpc("hierarchy/snapshot", {}).catch(() => {});
         const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)?.thread
           ?.thread_id;
         if (!threadId) throw new Error("Thread creation failed");
@@ -674,7 +699,9 @@ export function App() {
           title: selection.title,
           workspace_dir: trimmed,
           model: selectedModel,
+          session_id: sessionId,
         });
+        void sendRpc("hierarchy/snapshot", {}).catch(() => {});
         const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)?.thread
           ?.thread_id;
         if (!threadId) throw new Error("Thread creation failed");
@@ -728,7 +755,9 @@ export function App() {
           title: autoTitle,
           workspace_dir: activeWorkspacePath ?? undefined,
           model: effectiveModel,
+          ...(activeSession?.session.id ? { session_id: activeSession.session.id } : {}),
         });
+        void sendRpc("hierarchy/snapshot", {}).catch(() => {});
         threadId = (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread
           ?.thread_id;
         if (!threadId) return;

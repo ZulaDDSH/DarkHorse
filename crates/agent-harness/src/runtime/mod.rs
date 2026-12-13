@@ -191,6 +191,61 @@ impl HarnessRuntime {
         };
         self.sessions.create_thread(summary.clone())?;
 
+        let clean_model = params
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+        if let Some(ref model_name) = clean_model
+            && let Ok(mut guard) = self.thread_models.lock()
+        {
+            guard.entry(thread_id.clone()).or_default().active_model = Some(model_name.clone());
+        }
+
+        if let Some(hierarchy) = self.hierarchy()
+            && let Ok(snap) = hierarchy.snapshot(None)
+        {
+            let target_ids = if let Some(ref wanted_sid) = params.session_id {
+                snap.projects.iter().find_map(|pv| {
+                    pv.sessions
+                        .iter()
+                        .find(|sv| &sv.session.id == wanted_sid)
+                        .map(|sv| (pv.project.id.clone(), sv.session.id.clone()))
+                })
+            } else {
+                let norm = |p: &str| {
+                    p.trim()
+                        .replace('\\', "/")
+                        .trim_end_matches('/')
+                        .to_ascii_lowercase()
+                };
+                summary.workspace_dir.as_deref().and_then(|ws| {
+                    let wanted_ws = norm(ws);
+                    snap.projects.iter().find_map(|pv| {
+                        if norm(&pv.project.workspace_root) == wanted_ws {
+                            pv.sessions
+                                .first()
+                                .map(|sv| (pv.project.id.clone(), sv.session.id.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                })
+            };
+            if let Some((project_id, session_id)) = target_ids {
+                let mut info = agent_protocol::ThreadInfo::new(
+                    project_id,
+                    session_id,
+                    agent_protocol::ThreadRole::Master,
+                    params.title.as_deref().unwrap_or("Untitled"),
+                );
+                info.id = thread_id.clone();
+                info.active_model = clean_model;
+                let _ = hierarchy.store().create_thread(&info);
+            }
+        }
+
         let event = HarnessEvent::ThreadCreated {
             thread_id,
             title: params.title,

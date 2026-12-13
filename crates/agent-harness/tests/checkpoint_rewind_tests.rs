@@ -163,6 +163,7 @@ async fn checkpoint_captured_before_mutating_turn_and_rewind_enforces_dirty_conf
         title: Some("rewind-test".to_owned()),
         workspace_dir: Some(ws.to_string_lossy().into_owned()),
         model: None,
+        session_id: None,
     })?;
 
     let turn_id = TurnId::new_v4();
@@ -295,6 +296,7 @@ async fn ws_server_boot_automatically_recovers_incomplete_turns() -> TestResult 
         title: Some("startup-recovery".to_owned()),
         workspace_dir: Some(ws.to_string_lossy().into_owned()),
         model: None,
+        session_id: None,
     })?;
     let crashed_turn = TurnId::new_v4();
     sessions.append(

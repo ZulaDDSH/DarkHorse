@@ -198,6 +198,7 @@ async fn harness_ws_and_studio_bridge_stream_turns_approvals_and_hierarchy() {
                 title: Some("e2e thread".to_owned()),
                 workspace_dir: None,
                 model: None,
+                session_id: None,
             },
         ))
         .await

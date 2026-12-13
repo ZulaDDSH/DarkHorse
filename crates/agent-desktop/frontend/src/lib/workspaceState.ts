@@ -118,6 +118,18 @@ export function loadWorkspaceState(): PersistedWorkspaceState {
       ...DEFAULT_APP_SETTINGS,
       ...(parsed.settings && typeof parsed.settings === "object" ? parsed.settings : {}),
     };
+    const legacyPlaceholders = new Set([
+      "claude-sonnet-4-20250514",
+      "claude-sonnet-4",
+      "gpt-4o",
+      "gpt-5",
+    ]);
+    if (
+      legacyPlaceholders.has(mergedSettings.default_model.trim()) ||
+      /^m-[0-9a-f]{6,}$/i.test(mergedSettings.default_model.trim())
+    ) {
+      mergedSettings.default_model = "";
+    }
     mergedSettings.auto_context_level = sanitizeAutoContextLevel(mergedSettings.auto_context_level);
     mergedSettings.auto_compact_threshold_pct = sanitizeAutoCompactThreshold(mergedSettings.auto_compact_threshold_pct);
     if (!mergedSettings.restore_workspace_on_launch) {
