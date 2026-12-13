@@ -37,6 +37,9 @@ export function VirtualMessageList<T>({
 }: VirtualMessageListProps<T>) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const heightsRef = useRef<Map<string, number>>(new Map());
+  const rowNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const nodeKeyMapRef = useRef<WeakMap<Element, string>>(new WeakMap());
+  const rowObserverRef = useRef<ResizeObserver | null>(null);
   const isAtBottomRef = useRef(true);
 
   const [measureVersion, setMeasureVersion] = useState(0);
@@ -46,7 +49,34 @@ export function VirtualMessageList<T>({
 
   const shouldVirtualize = items.length >= virtualizeThreshold;
 
-  // Reset scroll state when switching threads
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      let changed = false;
+      for (const entry of entries) {
+        const key = nodeKeyMapRef.current.get(entry.target);
+        if (!key) continue;
+        const measured = Math.ceil(entry.target.getBoundingClientRect().height);
+        if (measured > 0 && heightsRef.current.get(key) !== measured) {
+          heightsRef.current.set(key, measured);
+          changed = true;
+        }
+      }
+      if (changed) {
+        setMeasureVersion((v) => v + 1);
+      }
+    });
+    rowObserverRef.current = observer;
+    for (const [key, node] of rowNodesRef.current.entries()) {
+      nodeKeyMapRef.current.set(node, key);
+      observer.observe(node);
+    }
+    return () => {
+      observer.disconnect();
+      rowObserverRef.current = null;
+    };
+  }, []);
+
   useEffect(() => {
     heightsRef.current.clear();
     isAtBottomRef.current = true;
@@ -58,7 +88,6 @@ export function VirtualMessageList<T>({
     }
   }, [threadKey]);
 
-  // Observe viewport resize
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -87,7 +116,6 @@ export function VirtualMessageList<T>({
     }
     const totalHeight = items.length > 0 ? Math.max(0, y - GAP_PX) : 0;
     return { offsets, heights, totalHeight };
-    // measureVersion forces recomputation when measured heights update
   }, [items, getKey, estimateHeight, measureVersion]);
 
   const handleScroll = useCallback(() => {
@@ -100,8 +128,6 @@ export function VirtualMessageList<T>({
     isAtBottomRef.current = dist <= BOTTOM_STICKY_THRESHOLD_PX;
   }, []);
 
-  // Only auto-scroll on new items / streaming deltas if user is already at the bottom.
-  // Never fight manual user scrolling!
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el || !isAtBottomRef.current) return;
@@ -111,7 +137,17 @@ export function VirtualMessageList<T>({
   }, [items.length, layout.totalHeight, isStreaming]);
 
   const measureRow = useCallback((key: string, node: HTMLDivElement | null) => {
+    const prev = rowNodesRef.current.get(key);
+    if (prev && prev !== node) {
+      rowObserverRef.current?.unobserve(prev);
+      rowNodesRef.current.delete(key);
+    }
     if (!node) return;
+    if (prev !== node) {
+      rowNodesRef.current.set(key, node);
+      nodeKeyMapRef.current.set(node, key);
+      rowObserverRef.current?.observe(node);
+    }
     const measured = Math.ceil(node.getBoundingClientRect().height);
     if (measured > 0 && heightsRef.current.get(key) !== measured) {
       heightsRef.current.set(key, measured);
@@ -119,7 +155,6 @@ export function VirtualMessageList<T>({
     }
   }, []);
 
-  // Binary search visible window when virtualized
   const { startIndex, endIndex } = useMemo(() => {
     if (!shouldVirtualize || items.length === 0) {
       return { startIndex: 0, endIndex: Math.max(0, items.length - 1) };

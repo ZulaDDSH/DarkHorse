@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Boxes,
@@ -24,11 +24,26 @@ import {
 } from "lucide-react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { ArchiveSettingsPanel } from "./components/ArchiveSettingsPanel";
+import { RepoTrustBanner } from "./components/RepoTrustBanner";
+import { resolveLocalSlashPrompt } from "./lib/slashCommands";
 import { HooksSettingsPanel } from "./components/HooksSettingsPanel";
 import {
   BtwSideChatDrawer,
   buildMainChatContextSnapshot,
 } from "./components/BtwSideChatDrawer";
+import {
+  SparkyCompanion,
+  type SparkySpeechBubble,
+} from "./components/SparkyCompanion";
+import { SparkyDrawer } from "./components/SparkyDrawer";
+import {
+  SPARKY_THREAD_PREFIX,
+  buildAllChatsContextSnapshot,
+  buildSimpleSparkyContext,
+  computeSparkyRadar,
+  isInternalHelperThread,
+  shouldAttachAllChatsContext,
+} from "./lib/sparkyMonitor";
 import { clampCompactTokens } from "./lib/modelLimits";
 import type { ExternalChatMessage } from "./lib/tauri";
 import { CommandPalette } from "./components/CommandPalette";
@@ -118,6 +133,7 @@ import { DiffsView } from "./views/DiffsView";
 import { MemoryView } from "./views/MemoryView";
 import { PluginsView } from "./views/PluginsView";
 import { SettingsView, type SettingsCategory } from "./views/SettingsView";
+import { SparkyControlCenterView } from "./views/SparkyControlCenterView";
 import { SwarmBoardView } from "./views/SwarmBoardView";
 
 interface ToastState {
@@ -127,6 +143,7 @@ interface ToastState {
 
 const VIEW_LABELS: Record<StudioViewId, string> = {
   chat: "Chat",
+  sparky: "Sparky Master Control",
   swarm: "Swarm Board",
   diffs: "Diffs",
   approvals: "Approvals",
@@ -207,6 +224,30 @@ export function App() {
   const [isMaximized, setIsMaximized] = useState(false);
   const [splashFading, setSplashFading] = useState(false);
   const [splashMounted, setSplashMounted] = useState(true);
+  const [sparkyDrawerOpen, setSparkyDrawerOpen] = useState(false);
+  const [sparkyFloatingVisible, setSparkyFloatingVisible] = useState<boolean>(() => {
+    if (typeof window === "undefined" || !window.localStorage) return true;
+    try {
+      const saved = window.localStorage.getItem("darkhorse.sparky.visible.v1");
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
+  const [sparkyResetSignal, setSparkyResetSignal] = useState(0);
+  const [sparkyThreadId, setSparkyThreadId] = useState<string | null>(null);
+  const [sparkyModelPref, setSparkyModelPref] = useState<string>(() => {
+    if (typeof window === "undefined" || !window.localStorage) return "";
+    try {
+      return window.localStorage.getItem("darkhorse.sparky.model.v1") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [sparkyRecentlyFinishedIds, setSparkyRecentlyFinishedIds] = useState<string[]>([]);
+  const [sparkySpeechBubble, setSparkySpeechBubble] = useState<SparkySpeechBubble | null>(null);
+  const prevRunningThreadsRef = useRef<Set<string>>(new Set());
+  const prevApprovalIdsRef = useRef<Set<string>>(new Set());
 
   const inTauri = isTauriRuntime();
   useEffect(() => {
@@ -870,21 +911,30 @@ export function App() {
 
   const handleSendPrompt = useCallback(
     async (threadId: string, prompt: string, model?: string) => {
+      const slashResolved = resolveLocalSlashPrompt(prompt);
+      if (slashResolved?.error) {
+        showToast(slashResolved.error, true);
+        return;
+      }
       const resolvedModel =
         model?.trim() || selectedModel.trim() || availableModels[0]?.trim() || undefined;
       const customCompact =
         compactAtTokensByThread[threadId] ?? compactAtTokensByThread.__default__ ?? null;
-      await runRpcAction("turn/start", {
-        thread_id: threadId,
-        input: prompt,
-        access_mode: accessMode,
-        ...(resolvedModel ? { model: resolvedModel } : {}),
-        ...(customCompact != null
-          ? { compact_at_tokens: clampCompactTokens(resolvedModel, customCompact) }
-          : {}),
-      });
+      await runRpcAction(
+        "turn/start",
+        {
+          thread_id: threadId,
+          input: slashResolved ? slashResolved.prompt : prompt,
+          access_mode: slashResolved?.accessModeOverride ?? accessMode,
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(customCompact != null
+            ? { compact_at_tokens: clampCompactTokens(resolvedModel, customCompact) }
+            : {}),
+        },
+        slashResolved?.toastMessage,
+      );
     },
-    [accessMode, availableModels, compactAtTokensByThread, runRpcAction, selectedModel],
+    [accessMode, availableModels, compactAtTokensByThread, runRpcAction, selectedModel, showToast],
   );
 
   const handleModalSubmit = useCallback(
@@ -944,6 +994,11 @@ export function App() {
 
   const handleSendMessage = useCallback(
     async (prompt: string, mode: ComposerMode) => {
+      const slashResolved = resolveLocalSlashPrompt(prompt);
+      if (slashResolved?.error) {
+        showToast(slashResolved.error, true);
+        return;
+      }
       const effectiveModel =
         (pendingModel || selectedModel || activeThread?.active_model || availableModels[0] || "").trim();
       if (mode === "plan" || mode === "auto") {
@@ -982,19 +1037,24 @@ export function App() {
 
       const customCompact =
         compactAtTokensByThread[threadId] ?? compactAtTokensByThread.__default__ ?? null;
-      const finalInput =
-        mode === "plan"
+      const finalInput = slashResolved
+        ? slashResolved.prompt
+        : mode === "plan"
           ? `[PLAN MODE — READ-ONLY]\nAnalyze the request below and produce a clear, numbered step-by-step implementation plan listing exact files to inspect or change, key risks, and verification steps. Do not modify files or run destructive commands yet.\n\nRequest:\n${prompt}`
           : prompt;
-      await runRpcAction("turn/start", {
-        thread_id: threadId,
-        input: finalInput,
-        model: effectiveModel,
-        access_mode: mode === "plan" ? "read_only" : accessMode,
-        ...(customCompact != null
-          ? { compact_at_tokens: clampCompactTokens(effectiveModel, customCompact) }
-          : {}),
-      });
+      await runRpcAction(
+        "turn/start",
+        {
+          thread_id: threadId,
+          input: finalInput,
+          model: effectiveModel,
+          access_mode: slashResolved?.accessModeOverride ?? (mode === "plan" ? "read_only" : accessMode),
+          ...(customCompact != null
+            ? { compact_at_tokens: clampCompactTokens(effectiveModel, customCompact) }
+            : {}),
+        },
+        slashResolved?.toastMessage,
+      );
     },
     [
       accessMode,
@@ -1007,6 +1067,7 @@ export function App() {
       pendingModel,
       runRpcAction,
       selectedModel,
+      showToast,
     ],
   );
 
@@ -1228,6 +1289,7 @@ export function App() {
   const handleOpenBtw = useCallback(
     async (initialPrompt?: string) => {
       setInspectorOpen(false);
+      setSparkyDrawerOpen(false);
       setBtwOpen(true);
       if (initialPrompt && initialPrompt.trim()) {
         await handleSendBtwPrompt(initialPrompt.trim());
@@ -1246,6 +1308,196 @@ export function App() {
       showToast("Sent note to main chat");
     },
     [activeThread, handleSendPrompt, showToast],
+  );
+
+  const sparkyRecentlyFinishedSet = useMemo(
+    () => new Set(sparkyRecentlyFinishedIds),
+    [sparkyRecentlyFinishedIds],
+  );
+  const sparkyRadar = useMemo(
+    () => computeSparkyRadar(snapshot, sparkyRecentlyFinishedSet),
+    [snapshot, sparkyRecentlyFinishedSet],
+  );
+  const sparkyThread = useMemo(() => {
+    if (sparkyThreadId) {
+      const found = snapshot.threads.find((t) => t.summary.thread_id === sparkyThreadId);
+      if (found) return found;
+    }
+    return (
+      snapshot.threads.find((t) =>
+        (t.summary.title ?? "").trimStart().toLowerCase().startsWith(SPARKY_THREAD_PREFIX),
+      ) ?? null
+    );
+  }, [sparkyThreadId, snapshot.threads]);
+
+  useEffect(() => {
+    const currentRunning = new Set<string>();
+    for (const th of snapshot.threads) {
+      if (isInternalHelperThread(th.summary.title)) continue;
+      if (th.active_turn_id) currentRunning.add(th.summary.thread_id);
+    }
+
+    const newlyFinished: string[] = [];
+    for (const prevId of prevRunningThreadsRef.current) {
+      if (!currentRunning.has(prevId)) {
+        newlyFinished.push(prevId);
+      }
+    }
+    prevRunningThreadsRef.current = currentRunning;
+
+    if (newlyFinished.length > 0) {
+      const finishedBg = newlyFinished.filter((id) => id !== selectedThreadId);
+      if (finishedBg.length > 0) {
+        setSparkyRecentlyFinishedIds((prev) => Array.from(new Set([...prev, ...finishedBg])));
+        const firstId = finishedBg[0];
+        const finishedThread = snapshot.threads.find((t) => t.summary.thread_id === firstId);
+        const label = finishedThread ? deriveThreadTitle(finishedThread) : "A chat";
+        setSparkySpeechBubble({
+          id: `done-${firstId}-${Date.now()}`,
+          text: `"${label}" finished — click to view.`,
+          threadId: firstId,
+        });
+      }
+    }
+
+    const currentApprovalIds = new Set(snapshot.pending_approvals.map((a) => a.request.id));
+    for (const ap of snapshot.pending_approvals) {
+      if (!prevApprovalIdsRef.current.has(ap.request.id)) {
+        const th = snapshot.threads.find((t) => t.summary.thread_id === ap.thread_id);
+        const label = th ? deriveThreadTitle(th) : "A chat";
+        setSparkySpeechBubble({
+          id: `ap-${ap.request.id}`,
+          text: `"${label}" needs approval: ${ap.request.summary}`,
+          threadId: ap.thread_id,
+        });
+        break;
+      }
+    }
+    prevApprovalIdsRef.current = currentApprovalIds;
+  }, [selectedThreadId, snapshot.pending_approvals, snapshot.threads]);
+
+  useEffect(() => {
+    if (!sparkySpeechBubble) return;
+    const timer = window.setTimeout(() => setSparkySpeechBubble(null), 9000);
+    return () => window.clearTimeout(timer);
+  }, [sparkySpeechBubble]);
+
+  const handleToggleSparkyFloating = useCallback(() => {
+    setSparkyFloatingVisible((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("darkhorse.sparky.visible.v1", String(next));
+      } catch {
+        void 0;
+      }
+      return next;
+    });
+  }, []);
+
+  const handleResetSparkyPosition = useCallback(() => {
+    setSparkyFloatingVisible(true);
+    try {
+      window.localStorage.setItem("darkhorse.sparky.visible.v1", "true");
+    } catch {
+      void 0;
+    }
+    setSparkyResetSignal((prev) => prev + 1);
+  }, []);
+
+  const handleOpenSparkyDrawer = useCallback(() => {
+    setInspectorOpen(false);
+    setBtwOpen(false);
+    setSparkyDrawerOpen((prev) => !prev);
+    setSparkyRecentlyFinishedIds([]);
+    setSparkySpeechBubble(null);
+  }, []);
+
+  const handleOpenSparkyControlCenter = useCallback(() => {
+    setInspectorOpen(false);
+    setBtwOpen(false);
+    setSparkyDrawerOpen(false);
+    setSparkyRecentlyFinishedIds([]);
+    setSparkySpeechBubble(null);
+    navigateView("sparky");
+  }, [navigateView]);
+
+  const handleJumpFromSparky = useCallback(
+    (threadId: string) => {
+      setSelectedThreadId(threadId);
+      navigateView("chat");
+      setSparkyRecentlyFinishedIds((prev) => prev.filter((id) => id !== threadId));
+    },
+    [navigateView],
+  );
+
+  const resolvedSparkyModel = useMemo(() => {
+    if (sparkyModelPref && effectiveAvailableModels.includes(sparkyModelPref)) {
+      return sparkyModelPref;
+    }
+    const fastDefault = effectiveAvailableModels.find((m) =>
+      /haiku|flash|mini|sonnet/i.test(m),
+    );
+    return (
+      fastDefault ||
+      selectedModel ||
+      activeThread?.active_model ||
+      effectiveAvailableModels[0] ||
+      ""
+    ).trim();
+  }, [activeThread?.active_model, effectiveAvailableModels, selectedModel, sparkyModelPref]);
+
+  const handleChangeSparkyModel = useCallback((model: string) => {
+    setSparkyModelPref(model);
+    try {
+      window.localStorage.setItem("darkhorse.sparky.model.v1", model);
+    } catch {
+      void 0;
+    }
+  }, []);
+
+  const handleSendSparkyPrompt = useCallback(
+    async (prompt: string) => {
+      const effectiveModel = resolvedSparkyModel;
+      let tid = sparkyThread?.summary.thread_id ?? sparkyThreadId ?? "";
+      if (!tid || !snapshot.threads.some((t) => t.summary.thread_id === tid)) {
+        const created = await runRpcAction("thread/create", {
+          title: `${SPARKY_THREAD_PREFIX} Companion Monitor`,
+          workspace_dir: activeWorkspacePath ?? undefined,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(activeSession?.session.id ? { session_id: activeSession.session.id } : {}),
+        });
+        tid =
+          (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread?.thread_id ??
+          "";
+        if (!tid) {
+          showToast("Sparky couldn't start a session — check your model/connector in Settings.", true);
+          return;
+        }
+        setSparkyThreadId(tid);
+      }
+      const contextPrefix = shouldAttachAllChatsContext(prompt)
+        ? buildAllChatsContextSnapshot(snapshot, sparkyRadar, selectedThreadId)
+        : buildSimpleSparkyContext();
+      const wrappedInput = `${contextPrefix}\n\n${prompt}`;
+      await runRpcAction("turn/start", {
+        thread_id: tid,
+        input: wrappedInput,
+        access_mode: "read_only",
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+      });
+    },
+    [
+      activeSession?.session.id,
+      activeWorkspacePath,
+      resolvedSparkyModel,
+      runRpcAction,
+      selectedThreadId,
+      showToast,
+      snapshot,
+      sparkyRadar,
+      sparkyThread?.summary.thread_id,
+      sparkyThreadId,
+    ],
   );
 
   const handleDraftChange = useCallback((threadKey: string, text: string) => {
@@ -1747,6 +1999,17 @@ export function App() {
         }
         entityMetaStore={entityMetaStore}
         onEntityMetaChange={setEntityMetaStore}
+        sparkyRadar={sparkyRadar}
+        sparkyFloatingVisible={sparkyFloatingVisible}
+        onOpenSparkyControlCenter={handleOpenSparkyControlCenter}
+        onToggleSparkyFloating={handleToggleSparkyFloating}
+        onResetSparkyPosition={handleResetSparkyPosition}
+        onToggleForkTree={() =>
+          setAppSettings((prev) => ({
+            ...prev,
+            fork_show_tree_in_sidebar: !prev.fork_show_tree_in_sidebar,
+          }))
+        }
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -1939,6 +2202,20 @@ export function App() {
             </div>
           )}
 
+        <RepoTrustBanner
+          workspacePath={activeWorkspacePath}
+          onTrust={(_ws, info) => {
+            if (info.has_mcp) {
+              void sendRpc("mcp/list", { include_disabled: true }).catch(() => {});
+            }
+            void refreshSnapshot();
+            showToast("Trusted .agents/ workspace config");
+          }}
+          onIgnore={() => {
+            showToast("Ignored .agents/ workspace config");
+          }}
+        />
+
         <main className="min-h-0 flex-1 overflow-hidden">
           {activeView === "chat" && (
             <ChatView
@@ -2043,6 +2320,27 @@ export function App() {
                 active: snapshot.tasks.filter((t) => t.status === "running" && (!activeSession || activeSession.threads.some((th) => th.id === t.thread_id) || t.thread_id === selectedThreadId)).length,
                 total: snapshot.tasks.filter((t) => !activeSession || activeSession.threads.some((th) => th.id === t.thread_id) || t.thread_id === selectedThreadId).length,
               }}
+            />
+          )}
+          {activeView === "sparky" && (
+            <SparkyControlCenterView
+              snapshot={snapshot}
+              radar={sparkyRadar}
+              sparkyThread={sparkyThread}
+              activeThreadId={selectedThreadId}
+              sparkyModel={resolvedSparkyModel}
+              availableModels={effectiveAvailableModels}
+              onChangeSparkyModel={handleChangeSparkyModel}
+              hasRealModels={effectiveAvailableModels.length > 0}
+              floatingVisible={sparkyFloatingVisible}
+              onToggleFloating={handleToggleSparkyFloating}
+              onResetPosition={handleResetSparkyPosition}
+              onJumpToThread={handleJumpFromSparky}
+              onOpenSwarmBoard={() => navigateView("swarm")}
+              onResolveApproval={handleApprovalRespond}
+              onSendSparkyPrompt={handleSendSparkyPrompt}
+              onCancelSparkyTurn={handleCancelTurn}
+              onSendToActiveChat={handleSendBtwToMain}
             />
           )}
           {activeView === "swarm" && (
@@ -2240,6 +2538,37 @@ export function App() {
         onCancelBtwTurn={handleCancelTurn}
         onSendToMainChat={handleSendBtwToMain}
         onClose={() => setBtwOpen(false)}
+      />
+
+      <SparkyDrawer
+        open={sparkyDrawerOpen}
+        radar={sparkyRadar}
+        sparkyThread={sparkyThread}
+        activeThreadId={selectedThreadId}
+        sparkyModel={resolvedSparkyModel}
+        availableModels={effectiveAvailableModels}
+        onChangeSparkyModel={handleChangeSparkyModel}
+        hasRealModels={effectiveAvailableModels.length > 0}
+        floatingVisible={sparkyFloatingVisible}
+        onToggleFloating={handleToggleSparkyFloating}
+        onResetPosition={handleResetSparkyPosition}
+        onJumpToThread={handleJumpFromSparky}
+        onResolveApproval={handleApprovalRespond}
+        onSendSparkyPrompt={handleSendSparkyPrompt}
+        onCancelSparkyTurn={handleCancelTurn}
+        onSendToActiveChat={handleSendBtwToMain}
+        onClose={() => setSparkyDrawerOpen(false)}
+      />
+
+      <SparkyCompanion
+        visible={sparkyFloatingVisible}
+        resetSignal={sparkyResetSignal}
+        radar={sparkyRadar}
+        speechBubble={sparkySpeechBubble}
+        onDismissBubble={() => setSparkySpeechBubble(null)}
+        onClickBubble={handleJumpFromSparky}
+        onOpenDrawer={handleOpenSparkyDrawer}
+        onHide={handleToggleSparkyFloating}
       />
 
       {rewindConflict && (

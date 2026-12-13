@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "DarkHorse Studio",
+  "productName": "DarkHorse",
   "version": "0.1.0",
   "identifier": "dev.darkhorse.studio",
   "build": {
@@ -10,7 +10,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "DarkHorse Studio",
+        "title": "DarkHorse",
         "width": 1400,
         "height": 900,
         "minWidth": 960,

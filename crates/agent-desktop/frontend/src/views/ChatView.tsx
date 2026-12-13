@@ -7,20 +7,27 @@ import {
   Clock,
   Database,
   DollarSign,
+  FileEdit,
+  FileText,
   Folder,
   GitBranch,
   GitFork,
+  Globe,
   History,
+  Layers,
   Loader2,
+  MessageSquare,
   Network,
   Paperclip,
   Play,
   Plus,
   RotateCcw,
+  Search,
   Send,
   Square,
   Terminal,
   Wand2,
+  Wrench,
   X,
 } from "lucide-react";
 import { AccessControlPicker } from "../components/AccessControlPicker";
@@ -174,13 +181,291 @@ function RecoveryBadge({ status }: { status?: string | null }) {
   return null;
 }
 
+type ToolCallItem = Extract<ThreadItem, { kind: "tool_call" }>;
+type ToolFilterStatus = "all" | "running" | "done" | "failed";
+
+const TOOL_ARGS_INLINE_MAX = 60;
+const TOOL_ARGS_EXPANDED_MAX_CHARS = 1200;
+const TOOL_ARGS_EXPANDED_MAX_LINES = 24;
+const TOOL_OUTPUT_EXPANDED_MAX_CHARS = 1600;
+const TOOL_OUTPUT_EXPANDED_MAX_LINES = 28;
+
+function getToolStatus(item: ToolCallItem): Exclude<ToolFilterStatus, "all"> {
+  if (item.status === "interrupted_by_restart") return "failed";
+  if (!item.completed && item.status !== "interrupted") return "running";
+  if (item.is_error || item.status === "interrupted") return "failed";
+  return "done";
+}
+
+function formatToolDuration(ms?: number | null): string {
+  if (ms == null || !Number.isFinite(ms)) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function clampInlineText(raw: string, maxLen: number): string {
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxLen) return normalized;
+  return `${normalized.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+function formatToolArgsPreview(args: unknown, maxLen = TOOL_ARGS_INLINE_MAX): string {
+  if (args == null) return "";
+  if (typeof args === "string") {
+    return clampInlineText(args, maxLen);
+  }
+  if (typeof args === "object" && !Array.isArray(args)) {
+    const rec = args as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    if (keys.length === 0) return "";
+    if (Array.isArray(rec.invocations)) {
+      const names = rec.invocations
+        .map((inv) =>
+          inv && typeof inv === "object" && "tool_name" in inv
+            ? String((inv as { tool_name?: unknown }).tool_name ?? "")
+            : "",
+        )
+        .filter(Boolean);
+      const summary =
+        names.length > 0
+          ? `${rec.invocations.length} calls: ${names.join(", ")}`
+          : `${rec.invocations.length} calls`;
+      return clampInlineText(summary, maxLen);
+    }
+    const priorityKeys = [
+      "path",
+      "file_path",
+      "file",
+      "command",
+      "cmd",
+      "query",
+      "pattern",
+      "url",
+      "glob",
+      "directory",
+      "dir",
+      "target",
+    ];
+    for (const k of priorityKeys) {
+      const val = rec[k];
+      if (typeof val === "string" && val.trim().length > 0) {
+        return clampInlineText(val, maxLen);
+      }
+    }
+    const pairs: string[] = [];
+    for (const k of keys.slice(0, 3)) {
+      const val = rec[k];
+      const valStr =
+        typeof val === "string"
+          ? val
+          : typeof val === "number" || typeof val === "boolean"
+            ? String(val)
+            : Array.isArray(val)
+              ? `[${val.length}]`
+              : val && typeof val === "object"
+                ? "{…}"
+                : "";
+      if (valStr) pairs.push(`${k}=${valStr}`);
+    }
+    if (pairs.length > 0) {
+      return clampInlineText(pairs.join(", "), maxLen);
+    }
+  }
+  try {
+    return clampInlineText(JSON.stringify(args), maxLen);
+  } catch {
+    return "";
+  }
+}
+
+function truncateTextBlock(
+  text: string,
+  maxChars: number,
+  maxLines: number,
+): { display: string; isTruncated: boolean; totalLines: number; totalChars: number } {
+  const lines = text.split(/\r?\n/);
+  const totalLines = lines.length;
+  const totalChars = text.length;
+  if (totalChars <= maxChars && totalLines <= maxLines) {
+    return { display: text, isTruncated: false, totalLines, totalChars };
+  }
+  let sliced = totalLines > maxLines ? lines.slice(0, maxLines).join("\n") : text;
+  if (sliced.length > maxChars) {
+    sliced = sliced.slice(0, maxChars);
+  }
+  return { display: `${sliced}\n…`, isTruncated: true, totalLines, totalChars };
+}
+
+function renderToolIcon(toolName: string) {
+  const lower = toolName.toLowerCase();
+  if (lower.includes("batch")) return <Layers className="h-3.5 w-3.5 shrink-0 text-violet-400" />;
+  if (lower.includes("read") || lower.includes("cat") || lower.includes("view")) {
+    return <FileText className="h-3.5 w-3.5 shrink-0 text-sky-400" />;
+  }
+  if (
+    lower.includes("write") ||
+    lower.includes("edit") ||
+    lower.includes("patch") ||
+    lower.includes("replace")
+  ) {
+    return <FileEdit className="h-3.5 w-3.5 shrink-0 text-amber-400" />;
+  }
+  if (
+    lower.includes("search") ||
+    lower.includes("grep") ||
+    lower.includes("glob") ||
+    lower.includes("find")
+  ) {
+    return <Search className="h-3.5 w-3.5 shrink-0 text-indigo-400" />;
+  }
+  if (lower.includes("list") || lower.includes("dir") || lower.includes("tree")) {
+    return <Folder className="h-3.5 w-3.5 shrink-0 text-sky-300" />;
+  }
+  if (lower.includes("git")) {
+    return <GitBranch className="h-3.5 w-3.5 shrink-0 text-emerald-400" />;
+  }
+  if (lower.includes("http") || lower.includes("web") || lower.includes("fetch")) {
+    return <Globe className="h-3.5 w-3.5 shrink-0 text-cyan-400" />;
+  }
+  if (lower.includes("shell") || lower.includes("bash") || lower.includes("exec") || lower.includes("run")) {
+    return <Terminal className="h-3.5 w-3.5 shrink-0 text-sky-400" />;
+  }
+  return <Wrench className="h-3.5 w-3.5 shrink-0 text-sky-400" />;
+}
+
+function ToolBodyDetails({ item }: { item: ToolCallItem }) {
+  const [showFullArgs, setShowFullArgs] = useState(false);
+  const [showFullStdout, setShowFullStdout] = useState(false);
+  const [showFullStderr, setShowFullStderr] = useState(false);
+  const out = item.output;
+
+  const formattedArgs = useMemo(() => {
+    if (item.arguments == null) return "";
+    if (typeof item.arguments === "string") return item.arguments;
+    try {
+      return JSON.stringify(item.arguments, null, 2);
+    } catch {
+      return String(item.arguments);
+    }
+  }, [item.arguments]);
+
+  const argsTrunc = useMemo(
+    () => truncateTextBlock(formattedArgs, TOOL_ARGS_EXPANDED_MAX_CHARS, TOOL_ARGS_EXPANDED_MAX_LINES),
+    [formattedArgs],
+  );
+  const stdoutTrunc = useMemo(
+    () =>
+      out?.stdout
+        ? truncateTextBlock(out.stdout, TOOL_OUTPUT_EXPANDED_MAX_CHARS, TOOL_OUTPUT_EXPANDED_MAX_LINES)
+        : null,
+    [out?.stdout],
+  );
+  const stderrTrunc = useMemo(
+    () =>
+      out?.stderr
+        ? truncateTextBlock(out.stderr, TOOL_OUTPUT_EXPANDED_MAX_CHARS, TOOL_OUTPUT_EXPANDED_MAX_LINES)
+        : null,
+    [out?.stderr],
+  );
+
+  return (
+    <div className="space-y-2 border-t border-[#2D313A] bg-[#141518] p-3 font-mono text-[11.5px]">
+      {formattedArgs && (
+        <div>
+          <div className="mb-1 flex items-center justify-between text-[10.5px] uppercase tracking-wider text-[#687080]">
+            <span>Arguments</span>
+            {argsTrunc.isTruncated && (
+              <button
+                type="button"
+                onClick={() => setShowFullArgs((v) => !v)}
+                className="font-sans text-[10.5px] normal-case tracking-normal text-indigo-300 hover:text-indigo-200"
+              >
+                {showFullArgs ? "Show less" : `Show full (${argsTrunc.totalLines} lines)`}
+              </button>
+            )}
+          </div>
+          <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded border border-[#2D313A] bg-[#191B1F] p-2 text-[#ECEEF2]">
+            {showFullArgs || !argsTrunc.isTruncated ? formattedArgs : argsTrunc.display}
+          </pre>
+        </div>
+      )}
+
+      {out && (
+        <div className="flex flex-wrap items-center gap-2 text-[10.5px] text-[#7D8596]">
+          <span className="rounded border border-[#2D313A] bg-[#191B1F] px-1.5 py-0.5 text-[#C5CBD6]">
+            exit {out.exit_code ?? "n/a"}
+          </span>
+          <span>{formatToolDuration(out.duration_ms)}</span>
+          <span>
+            {out.total_lines} line{out.total_lines === 1 ? "" : "s"} · {out.total_bytes.toLocaleString()} B
+          </span>
+          {out.truncated && (
+            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300">
+              harness truncated
+            </span>
+          )}
+        </div>
+      )}
+
+      {out?.stdout && stdoutTrunc && (
+        <div>
+          <div className="mb-1 flex items-center justify-between text-[10.5px] uppercase tracking-wider text-[#687080]">
+            <span>stdout</span>
+            {stdoutTrunc.isTruncated && (
+              <button
+                type="button"
+                onClick={() => setShowFullStdout((v) => !v)}
+                className="font-sans text-[10.5px] normal-case tracking-normal text-indigo-300 hover:text-indigo-200"
+              >
+                {showFullStdout
+                  ? "Show less"
+                  : `Show full (${stdoutTrunc.totalLines} lines · ${(stdoutTrunc.totalChars / 1024).toFixed(1)} KB)`}
+              </button>
+            )}
+          </div>
+          <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded border border-[#2D313A] bg-[#191B1F] p-2 text-[#ECEEF2]">
+            {showFullStdout || !stdoutTrunc.isTruncated ? out.stdout : stdoutTrunc.display}
+          </pre>
+        </div>
+      )}
+
+      {out?.stderr && stderrTrunc && (
+        <div>
+          <div className="mb-1 flex items-center justify-between text-[10.5px] uppercase tracking-wider text-rose-400">
+            <span>stderr</span>
+            {stderrTrunc.isTruncated && (
+              <button
+                type="button"
+                onClick={() => setShowFullStderr((v) => !v)}
+                className="font-sans text-[10.5px] normal-case tracking-normal text-rose-300 hover:text-rose-200"
+              >
+                {showFullStderr ? "Show less" : `Show full (${stderrTrunc.totalLines} lines)`}
+              </button>
+            )}
+          </div>
+          <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded border border-rose-500/25 bg-rose-950/20 p-2 text-rose-200">
+            {showFullStderr || !stderrTrunc.isTruncated ? out.stderr : stderrTrunc.display}
+          </pre>
+        </div>
+      )}
+
+      {!out && !item.completed && (
+        <div className="flex items-center gap-2 text-[11px] text-indigo-300">
+          <span className="spinner-ring h-3 w-3" />
+          <span>Running tool…</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ToolExecutionCard({
   item,
   onFork,
   onRewind,
   canRewind,
 }: {
-  item: Extract<ThreadItem, { kind: "tool_call" }>;
+  item: ToolCallItem;
   onFork: () => void;
   onRewind: () => void;
   canRewind: boolean;
@@ -189,76 +474,86 @@ function ToolExecutionCard({
   const out = item.output;
   const isRestartInterrupted = item.status === "interrupted_by_restart";
   const isInterrupted = item.status === "interrupted";
-  const statusColor = isRestartInterrupted
-    ? "text-rose-200 border-rose-500/40 bg-rose-500/15"
-    : isInterrupted
-      ? "text-amber-200 border-amber-500/40 bg-amber-500/15"
-      : !item.completed
-        ? "text-indigo-300 border-indigo-500/30 bg-indigo-500/10"
-        : item.is_error
-          ? "text-rose-300 border-rose-500/30 bg-rose-500/10"
-          : "text-emerald-300 border-emerald-500/30 bg-emerald-500/10";
+  const status = getToolStatus(item);
+  const argsPreview = useMemo(() => formatToolArgsPreview(item.arguments, TOOL_ARGS_INLINE_MAX), [item.arguments]);
+  const durationLabel = formatToolDuration(out?.duration_ms);
+
+  const statusMeta =
+    status === "running"
+      ? {
+          label: "running",
+          dotClass: "bg-indigo-400 animate-pulse",
+          badgeClass: "text-indigo-200 border-indigo-500/30 bg-indigo-500/10",
+        }
+      : status === "failed"
+        ? {
+            label: isRestartInterrupted ? "halted" : "failed",
+            dotClass: "bg-rose-400",
+            badgeClass: "text-rose-200 border-rose-500/35 bg-rose-500/10",
+          }
+        : {
+            label: "done",
+            dotClass: "bg-emerald-400",
+            badgeClass: "text-emerald-200 border-emerald-500/30 bg-emerald-500/10",
+          };
 
   return (
     <div
-      className={`group overflow-hidden rounded-xl border bg-[#191B1F] ${
+      className={`group w-full overflow-hidden rounded-lg border bg-[#191B1F] transition-colors ${
         isRestartInterrupted
           ? "border-rose-500/40"
           : isInterrupted
             ? "border-amber-500/35"
-            : "border-[#2D313A]"
+            : open
+              ? "border-[#3B4252]"
+              : "border-[#2D313A] hover:border-[#3A404D]"
       }`}
     >
-      <div className="flex w-full items-center justify-between gap-2 pr-2">
+      <div className="flex w-full items-center gap-1 pr-1.5">
         <button
           type="button"
+          aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
-          className="flex min-w-0 flex-1 items-center justify-between gap-3 px-3.5 py-2.5 text-left transition hover:bg-[#202329]"
+          className="flex min-w-0 flex-1 items-center justify-between gap-3 px-3 py-1.5 text-left transition hover:bg-[#202329]"
         >
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+            {renderToolIcon(item.tool_name)}
+            <span className="shrink-0 font-mono text-[12px] font-medium text-[#ECEEF2]">
+              {item.tool_name}
+            </span>
+            {argsPreview && (
+              <span
+                className="min-w-0 truncate font-mono text-[11.5px] text-[#7D8596]"
+                title={argsPreview}
+              >
+                {argsPreview}
+              </span>
+            )}
+            <RecoveryBadge status={item.status} />
+          </div>
+          <div className="flex shrink-0 items-center gap-2 font-mono text-[11px]">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10.5px] ${statusMeta.badgeClass}`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${statusMeta.dotClass}`} />
+              <span>{statusMeta.label}</span>
+            </span>
+            {durationLabel && <span className="text-[#9AA2B1]">{durationLabel}</span>}
             {open ? (
               <ChevronDown className="h-3.5 w-3.5 text-[#9AA2B1]" />
             ) : (
               <ChevronRight className="h-3.5 w-3.5 text-[#9AA2B1]" />
             )}
-            <Terminal className="h-3.5 w-3.5 text-sky-400" />
-            <span className="truncate font-mono text-[13px] font-medium text-[#ECEEF2]">
-              {item.tool_name}
-            </span>
-            <RecoveryBadge status={item.status} />
-          </div>
-          <div className="flex shrink-0 items-center gap-2 font-mono text-[12px]">
-            {isRestartInterrupted ? (
-              <span className={`rounded-full border px-2 py-0.5 ${statusColor}`}>
-                halted on restart
-              </span>
-            ) : out ? (
-              <>
-                <span className={`rounded-full border px-2 py-0.5 ${statusColor}`}>
-                  exit {out.exit_code ?? "n/a"}
-                </span>
-                <span className="text-[#9AA2B1]">{out.duration_ms}ms</span>
-                {out.truncated && (
-                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300">
-                    truncated
-                  </span>
-                )}
-              </>
-            ) : (
-              <span className="flex items-center gap-1.5 text-indigo-300">
-                <span className="spinner-ring h-3 w-3" /> running
-              </span>
-            )}
           </div>
         </button>
-        <div className="flex items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-0.5">
           <button
             type="button"
             onClick={onFork}
             title="Fork conversation from this tool step"
-            className="rounded-md p-1.5 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-indigo-300 focus:opacity-100 group-hover:opacity-100"
+            className="rounded-md p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-indigo-300 focus:opacity-100 group-hover:opacity-100"
           >
-            <GitBranch className="h-3.5 w-3.5" />
+            <GitBranch className="h-3 w-3" />
           </button>
           <button
             type="button"
@@ -269,55 +564,260 @@ function ToolExecutionCard({
                 ? "Rewind workspace and transcript to this step"
                 : "No persisted frame for this item yet — rewind unavailable"
             }
-            className="rounded-md p-1.5 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-amber-300 focus:opacity-100 group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-30"
+            className="rounded-md p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-amber-300 focus:opacity-100 group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-30"
           >
-            <History className="h-3.5 w-3.5" />
+            <History className="h-3 w-3" />
           </button>
         </div>
       </div>
 
       {isRestartInterrupted && (
-        <div className="border-t border-rose-500/20 bg-rose-950/20 px-3.5 py-2 text-xs text-rose-200">
+        <div className="border-t border-rose-500/20 bg-rose-950/20 px-3 py-1.5 text-[11.5px] text-rose-200">
           In-flight tool execution was interrupted by restart and was not blindly re-run. Verify
           workspace state before retrying.
         </div>
       )}
 
-      {open && (
-        <div className="space-y-2 border-t border-[#2D313A] bg-[#141518] p-3 font-mono text-[12px]">
-          <div>
-            <div className="mb-1 text-[11px] uppercase tracking-wider text-[#687080]">
-              Arguments
-            </div>
-            <pre className="max-h-40 overflow-auto rounded border border-[#2D313A] bg-[#191B1F] p-2 text-[#ECEEF2]">
-              {JSON.stringify(item.arguments, null, 2)}
-            </pre>
-          </div>
-          {out?.stdout && (
-            <div>
-              <div className="mb-1 flex justify-between text-[11px] uppercase tracking-wider text-[#687080]">
-                <span>stdout</span>
-                <span>
-                  {out.total_lines} lines · {out.total_bytes} B
-                </span>
-              </div>
-              <pre className="max-h-60 overflow-auto rounded border border-[#2D313A] bg-[#191B1F] p-2 text-[#ECEEF2]">
-                {out.stdout}
-              </pre>
-            </div>
-          )}
-          {out?.stderr && (
-            <div>
-              <div className="mb-1 text-[11px] uppercase tracking-wider text-rose-400">
-                stderr
-              </div>
-              <pre className="max-h-48 overflow-auto rounded border border-rose-500/25 bg-rose-950/20 p-2 text-rose-200">
-                {out.stderr}
-              </pre>
-            </div>
+      {open && <ToolBodyDetails item={item} />}
+    </div>
+  );
+}
+
+function ThreadToolsPanel({ toolCalls }: { toolCalls: ToolCallItem[] }) {
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState<ToolFilterStatus>("all");
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+
+  const counts = useMemo(() => {
+    let running = 0;
+    let done = 0;
+    let failed = 0;
+    let totalDurationMs = 0;
+    for (const tc of toolCalls) {
+      const s = getToolStatus(tc);
+      if (s === "running") running += 1;
+      else if (s === "failed") failed += 1;
+      else done += 1;
+      if (tc.output?.duration_ms) totalDurationMs += tc.output.duration_ms;
+    }
+    return { all: toolCalls.length, running, done, failed, totalDurationMs };
+  }, [toolCalls]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return toolCalls
+      .map((item, idx) => ({ item, index: idx + 1 }))
+      .filter(({ item }) => {
+        if (filter !== "all" && getToolStatus(item) !== filter) return false;
+        if (!q) return true;
+        if (item.tool_name.toLowerCase().includes(q)) return true;
+        const preview = formatToolArgsPreview(item.arguments, 240).toLowerCase();
+        if (preview.includes(q)) return true;
+        if (item.output?.stdout?.toLowerCase().includes(q)) return true;
+        if (item.output?.stderr?.toLowerCase().includes(q)) return true;
+        return false;
+      });
+  }, [filter, search, toolCalls]);
+
+  const allExpanded =
+    filtered.length > 0 && filtered.every(({ item }) => Boolean(expandedIds[item.item_id]));
+
+  const toggleAll = () => {
+    if (allExpanded) {
+      setExpandedIds({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const { item } of filtered) {
+        next[item.item_id] = true;
+      }
+      setExpandedIds(next);
+    }
+  };
+
+  return (
+    <div className="flex min-h-0 w-full flex-1 flex-col overflow-hidden bg-[#141518]">
+      <div className="flex w-full flex-wrap items-center justify-between gap-2.5 border-b border-[#2D313A] bg-[#16181D] px-6 py-2.5">
+        <div className="relative min-w-[220px] flex-1 max-w-md">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#687080]" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search tool name, arguments, or output…"
+            className="w-full rounded-lg border border-[#2D313A] bg-[#101216] py-1.5 pl-8 pr-7 text-xs text-[#ECEEF2] outline-none placeholder:text-[#687080] focus:border-indigo-500/60"
+          />
+          {search && (
+            <button
+              type="button"
+              onClick={() => setSearch("")}
+              title="Clear search"
+              className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[#9AA2B1] hover:text-[#ECEEF2]"
+            >
+              <X className="h-3 w-3" />
+            </button>
           )}
         </div>
-      )}
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              { id: "all", label: "All", count: counts.all },
+              { id: "running", label: "Running", count: counts.running },
+              { id: "done", label: "Done", count: counts.done },
+              { id: "failed", label: "Failed", count: counts.failed },
+            ] as const
+          ).map((tab) => {
+            const active = filter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setFilter(tab.id)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition ${
+                  active
+                    ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-200"
+                    : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
+                }`}
+              >
+                <span>{tab.label}</span>
+                <span className="rounded bg-black/25 px-1 font-mono text-[10px]">{tab.count}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-2 text-[11px] font-mono text-[#7D8596]">
+          {counts.totalDurationMs > 0 && (
+            <span>Total {formatToolDuration(counts.totalDurationMs)}</span>
+          )}
+          {filtered.length > 0 && (
+            <button
+              type="button"
+              onClick={toggleAll}
+              className="rounded-md border border-[#2D313A] bg-[#191B1F] px-2 py-1 font-sans text-[11px] font-medium text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+            >
+              {allExpanded ? "Collapse all" : "Expand all"}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="min-h-0 w-full flex-1 overflow-y-auto px-6 py-4">
+        {toolCalls.length === 0 ? (
+          <div className="flex h-full min-h-[220px] w-full flex-col items-center justify-center rounded-xl border border-dashed border-[#2D313A] p-8 text-center">
+            <Wrench className="mb-2 h-6 w-6 text-[#687080]" />
+            <p className="text-sm font-medium text-[#ECEEF2]">No tool calls in this thread yet</p>
+            <p className="mt-1 text-xs text-[#9AA2B1]">
+              Tool executions will appear here with searchable arguments, stdout/stderr, exit codes, and timings.
+            </p>
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className="flex min-h-[180px] w-full flex-col items-center justify-center rounded-xl border border-dashed border-[#2D313A] p-8 text-center">
+            <p className="text-sm font-medium text-[#ECEEF2]">No matching tool calls</p>
+            <p className="mt-1 text-xs text-[#9AA2B1]">
+              Try clearing your search query or switching the status filter.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setSearch("");
+                setFilter("all");
+              }}
+              className="mt-3 rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 py-1.5 text-xs font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
+            >
+              Reset filters
+            </button>
+          </div>
+        ) : (
+          <div className="w-full space-y-2">
+            {filtered.map(({ item, index }) => {
+              const isOpen = Boolean(expandedIds[item.item_id]);
+              const status = getToolStatus(item);
+              const out = item.output;
+              const argsPreview = formatToolArgsPreview(item.arguments, TOOL_ARGS_INLINE_MAX);
+              const durationLabel = formatToolDuration(out?.duration_ms);
+              const statusMeta =
+                status === "running"
+                  ? {
+                      label: "running",
+                      dotClass: "bg-indigo-400 animate-pulse",
+                      badgeClass: "text-indigo-200 border-indigo-500/30 bg-indigo-500/10",
+                    }
+                  : status === "failed"
+                    ? {
+                        label: item.status === "interrupted_by_restart" ? "halted" : "failed",
+                        dotClass: "bg-rose-400",
+                        badgeClass: "text-rose-200 border-rose-500/35 bg-rose-500/10",
+                      }
+                    : {
+                        label: "done",
+                        dotClass: "bg-emerald-400",
+                        badgeClass: "text-emerald-200 border-emerald-500/30 bg-emerald-500/10",
+                      };
+
+              return (
+                <div
+                  key={item.item_id}
+                  className={`w-full overflow-hidden rounded-lg border bg-[#191B1F] transition-colors ${
+                    isOpen ? "border-[#3B4252]" : "border-[#2D313A] hover:border-[#3A404D]"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    onClick={() =>
+                      setExpandedIds((prev) => ({
+                        ...prev,
+                        [item.item_id]: !prev[item.item_id],
+                      }))
+                    }
+                    className="flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left transition hover:bg-[#202329]"
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden">
+                      <span className="shrink-0 font-mono text-[11px] text-[#687080]">
+                        #{index}
+                      </span>
+                      {renderToolIcon(item.tool_name)}
+                      <span className="shrink-0 font-mono text-[12.5px] font-medium text-[#ECEEF2]">
+                        {item.tool_name}
+                      </span>
+                      {argsPreview && (
+                        <span
+                          className="min-w-0 truncate font-mono text-[11.5px] text-[#7D8596]"
+                          title={argsPreview}
+                        >
+                          {argsPreview}
+                        </span>
+                      )}
+                      <RecoveryBadge status={item.status} />
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2 font-mono text-[11px]">
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10.5px] ${statusMeta.badgeClass}`}
+                      >
+                        <span className={`h-1.5 w-1.5 rounded-full ${statusMeta.dotClass}`} />
+                        <span>{statusMeta.label}</span>
+                      </span>
+                      {out && (
+                        <span className="rounded border border-[#2D313A] bg-[#141518] px-1.5 py-0.5 text-[10.5px] text-[#9AA2B1]">
+                          exit {out.exit_code ?? "n/a"}
+                        </span>
+                      )}
+                      {durationLabel && <span className="text-[#9AA2B1]">{durationLabel}</span>}
+                      {isOpen ? (
+                        <ChevronDown className="h-3.5 w-3.5 text-[#9AA2B1]" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 text-[#9AA2B1]" />
+                      )}
+                    </div>
+                  </button>
+                  {isOpen && <ToolBodyDetails item={item} />}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -330,7 +830,7 @@ function estimateThreadItemHeight(item: ThreadItem): number {
     return Math.min(480, 96 + Math.ceil(item.text.length / 95) * 22);
   }
   if (item.kind === "tool_call") {
-    return item.status === "interrupted_by_restart" ? 92 : 52;
+    return item.status === "interrupted_by_restart" ? 76 : 38;
   }
   return 34;
 }
@@ -390,6 +890,7 @@ export function ChatView({
   swarmPanel,
   swarmCounts,
 }: ChatViewProps) {
+  const [chatSubtab, setChatSubtab] = useState<"chat" | "tools">("chat");
   const [swarmOpen, setSwarmOpen] = useState(false);
   const [compactPopoverOpen, setCompactPopoverOpen] = useState(false);
   const compactPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -412,6 +913,14 @@ export function ChatView({
   const autoResponderStepsRef = useRef(0);
   const activeThread = thread;
   const items = activeThread?.items ?? [];
+  const threadToolCalls = useMemo(
+    () => items.filter((item): item is ToolCallItem => item.kind === "tool_call"),
+    [items],
+  );
+  const runningToolCount = useMemo(
+    () => threadToolCalls.filter((tc) => getToolStatus(tc) === "running").length,
+    [threadToolCalls],
+  );
   const draftKey = activeThread?.summary.thread_id ?? selectedThreadId ?? "__default__";
   const isStreaming = Boolean(activeThread?.active_turn_id);
 
@@ -1381,6 +1890,48 @@ export function ChatView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {activeThread && (
+            <div
+              role="tablist"
+              aria-label="Chat session views"
+              className="inline-flex items-center rounded-lg border border-[#2D313A] bg-[#191B1F] p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={chatSubtab === "chat"}
+                onClick={() => setChatSubtab("chat")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                  chatSubtab === "chat"
+                    ? "bg-[#262A32] text-[#ECEEF2] shadow-sm"
+                    : "text-[#9AA2B1] hover:text-[#ECEEF2]"
+                }`}
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                <span>Chat</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={chatSubtab === "tools"}
+                onClick={() => setChatSubtab("tools")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                  chatSubtab === "tools"
+                    ? "bg-[#262A32] text-[#ECEEF2] shadow-sm"
+                    : "text-[#9AA2B1] hover:text-[#ECEEF2]"
+                }`}
+              >
+                <Wrench className="h-3.5 w-3.5 text-sky-400" />
+                <span>Tools ({threadToolCalls.length})</span>
+                {runningToolCount > 0 && (
+                  <span
+                    className="h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-400"
+                    title={`${runningToolCount} running`}
+                  />
+                )}
+              </button>
+            </div>
+          )}
           {swarmPanel && (
             <button type="button" aria-pressed={swarmOpen} onClick={() => setSwarmOpen((v) => !v)} title={activeSession ? `Swarm for ${activeSession.session.title}` : "Swarm"} className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${swarmOpen ? "border-violet-500/40 bg-violet-500/15 text-violet-200" : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"}`}>
               <Network className="h-3.5 w-3.5" />
@@ -1517,6 +2068,8 @@ export function ChatView({
             </button>
           </div>
         </div>
+      ) : chatSubtab === "tools" ? (
+        <ThreadToolsPanel toolCalls={threadToolCalls} />
       ) : activeThread.items.length === 0 ? (
         <div className="flex min-h-0 w-full flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-10">
           <div className="flex w-full max-w-[780px] flex-col items-center">
@@ -1645,7 +2198,7 @@ export function ChatView({
         </div>
       )}
 
-      {items.length > 0 && (
+      {items.length > 0 && chatSubtab === "chat" && (
         <div className="w-full border-t border-[#2D313A] bg-[#141518] px-6 py-3.5">
         {onOpenFileDiff && (
           <FileEditsBubble

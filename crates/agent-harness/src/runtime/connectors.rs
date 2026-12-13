@@ -55,6 +55,70 @@ use tracing::{info, warn};
 use crate::error::HarnessError;
 use crate::runtime::HarnessRuntime;
 
+const FIRST_CLASS_API_KEY_PROVIDERS: &[(&str, &str, &[&str])] = &[
+    (
+        "deepseek",
+        "https://api.deepseek.com/v1",
+        &["deepseek-chat", "deepseek-reasoner"],
+    ),
+    (
+        "meta",
+        "https://api.llama.com/compat/v1",
+        &[
+            "Llama-4-Maverick-17B-128E-Instruct-FP8",
+            "Llama-4-Scout-17B-16E-Instruct-FP8",
+            "Llama-3.3-70B-Instruct",
+        ],
+    ),
+    (
+        "gemini",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        &[
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+        ],
+    ),
+    ("xai", "https://api.x.ai/v1", &["grok-3", "grok-3-mini"]),
+    (
+        "openrouter",
+        "https://openrouter.ai/api/v1",
+        &[
+            "openrouter/auto",
+            "anthropic/claude-sonnet-4",
+            "deepseek/deepseek-r1",
+        ],
+    ),
+];
+
+const OPENCODE_DEFAULT_API_BASE_URL: &str = "https://opencode.ai/zen/v1";
+
+fn first_class_api_key_spec(
+    name: &str,
+) -> Option<(&'static str, &'static str, &'static [&'static str])> {
+    let lowered = name.trim().to_ascii_lowercase();
+    match lowered.as_str() {
+        "deepseek" => FIRST_CLASS_API_KEY_PROVIDERS.first().copied(),
+        "meta" | "llama" => FIRST_CLASS_API_KEY_PROVIDERS.get(1).copied(),
+        "gemini" | "google" => FIRST_CLASS_API_KEY_PROVIDERS.get(2).copied(),
+        "xai" | "grok" => FIRST_CLASS_API_KEY_PROVIDERS.get(3).copied(),
+        "openrouter" => FIRST_CLASS_API_KEY_PROVIDERS.get(4).copied(),
+        _ => None,
+    }
+}
+
+fn default_api_base_url_for(provider: &ProviderKind) -> Option<&'static str> {
+    match provider {
+        ProviderKind::Custom(name) => {
+            if name.trim().eq_ignore_ascii_case("opencode") {
+                return Some(OPENCODE_DEFAULT_API_BASE_URL);
+            }
+            first_class_api_key_spec(name).map(|(_, base_url, _)| base_url)
+        }
+        _ => None,
+    }
+}
+
 fn stored_account_auth_mode(token_type: &str) -> AuthMode {
     match token_type.trim().to_ascii_lowercase().as_str() {
         "apikey" | "api_key" | "api-key" => AuthMode::ApiKey,
@@ -137,10 +201,31 @@ impl HarnessRuntime {
 
     pub async fn connector_statuses_async(&self) -> Vec<ConnectorStatus> {
         let mut statuses = self.connector_statuses();
+        for &(name, _, _) in FIRST_CLASS_API_KEY_PROVIDERS {
+            let already_present = statuses.iter().any(|s| {
+                matches!(&s.provider, ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case(name))
+            });
+            if !already_present {
+                let provider = ProviderKind::Custom(name.to_owned());
+                if let Ok(status) = self.status_from_store(&provider, AuthMode::ApiKey) {
+                    statuses.push(status);
+                }
+            }
+        }
         let has_freebuff = statuses.iter().any(
             |s| s.connected && matches!(&s.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("freebuff")),
         );
         if offline_registry_enabled() {
+            for status in &mut statuses {
+                if status.connected
+                    && status.available_models.is_empty()
+                    && let ProviderKind::Custom(name) = &status.provider
+                    && let Some((_, _, default_models)) = first_class_api_key_spec(name)
+                {
+                    status.available_models =
+                        default_models.iter().map(|m| (*m).to_owned()).collect();
+                }
+            }
             if has_freebuff && let Some(usage) = fetch_freebuff_usage_async().await {
                 for status in &mut statuses {
                     if matches!(&status.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("freebuff"))
@@ -278,6 +363,7 @@ impl HarnessRuntime {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn configure_connector(
         &self,
         params: &ConnectorConfigureParams,
@@ -330,11 +416,13 @@ impl HarnessRuntime {
                             "api_key is required when auth_mode is api_key".to_owned(),
                         )
                     })?;
+                    let effective_base_url = base_url
+                        .or_else(|| default_api_base_url_for(&params.provider).map(str::to_owned));
                     let label = requested_label
                         .clone()
-                        .or_else(|| base_url.clone())
+                        .or_else(|| effective_base_url.clone())
                         .or_else(|| Some("api-key".to_owned()));
-                    (key, "ApiKey".to_owned(), label, base_url)
+                    (key, "ApiKey".to_owned(), label, effective_base_url)
                 }
             }
             AuthMode::Cli => {
@@ -391,7 +479,16 @@ impl HarnessRuntime {
         params: &ConnectorSwitchAccountParams,
     ) -> Result<ConnectorStatus, HarnessError> {
         let store = self.credential_store()?;
+        if matches!(params.provider, ProviderKind::Anthropic) {
+            if let Ok((_, Some(prev_id))) = store.list_accounts(&params.provider) {
+                snapshot_claude_credentials(&prev_id);
+            }
+        }
         let account = store.switch_account(&params.provider, &params.account_id)?;
+        if matches!(params.provider, ProviderKind::Anthropic) {
+            restore_claude_credentials(&account.id);
+            invalidate_anthropic_usage_cache();
+        }
         let auth_mode = stored_account_auth_mode(&account.token.token_type);
         self.status_from_store(&params.provider, auth_mode)
     }
@@ -439,6 +536,9 @@ impl HarnessRuntime {
         }
         let default_mode = match provider {
             ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => AuthMode::ApiKey,
+            ProviderKind::Custom(name) if first_class_api_key_spec(name).is_some() => {
+                AuthMode::ApiKey
+            }
             ProviderKind::Custom(_) => AuthMode::Cli,
             _ => AuthMode::OAuth,
         };
@@ -677,7 +777,7 @@ impl HarnessRuntime {
         let store = self.credential_store()?;
         let already_connected = store.get(provider)?.is_some_and(|t| !t.is_expired());
         if !already_connected && let Ok(label) = probe_claude_cli_account() {
-            store.add_or_update_account(
+            let saved_id = store.add_or_update_account(
                 provider,
                 None,
                 Some(label.as_str()),
@@ -691,10 +791,15 @@ impl HarnessRuntime {
                     model: None,
                 },
             )?;
+            snapshot_claude_credentials(&saved_id);
+            invalidate_anthropic_usage_cache();
             return Ok(ConnectorOAuthStartResult {
                 auth_url: String::new(),
                 state: "connected".to_owned(),
             });
+        }
+        if let Ok((_, Some(current_id))) = store.list_accounts(provider) {
+            snapshot_claude_credentials(&current_id);
         }
         let provider_owned = provider.clone();
         tokio::spawn(async move {
@@ -703,8 +808,7 @@ impl HarnessRuntime {
                 .await;
             if matches!(status, Ok(s) if s.success())
                 && let Ok(label) = probe_claude_cli_account()
-            {
-                let _ = store.add_or_update_account(
+                && let Ok(new_id) = store.add_or_update_account(
                     &provider_owned,
                     None,
                     Some(label.as_str()),
@@ -717,7 +821,10 @@ impl HarnessRuntime {
                         account_label: Some(label.clone()),
                         model: None,
                     },
-                );
+                )
+            {
+                snapshot_claude_credentials(&new_id);
+                invalidate_anthropic_usage_cache();
             }
         });
         Ok(ConnectorOAuthStartResult {
@@ -1401,7 +1508,35 @@ async fn fetch_provider_models_async(
             )
         }
         ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("opencode") => {
+            if let Some(tok) = token
+                && stored_account_auth_mode(&tok.token_type) == AuthMode::ApiKey
+            {
+                let base_url = compat_split(tok)
+                    .0
+                    .unwrap_or_else(|| OPENCODE_DEFAULT_API_BASE_URL.to_owned());
+                let key = tok.access_token.trim().to_owned();
+                let live = fetch_openai_compat_models_async(&base_url, Some(&key)).await;
+                if !live.is_empty() {
+                    return live;
+                }
+            }
             fetch_opencode_models_async().await
+        }
+        ProviderKind::Custom(name) if first_class_api_key_spec(name).is_some() => {
+            let Some((_, default_base_url, default_models)) = first_class_api_key_spec(name) else {
+                return Vec::new();
+            };
+            let base_url = token
+                .and_then(|t| compat_split(t).0)
+                .unwrap_or_else(|| default_base_url.to_owned());
+            let key = token
+                .map(|t| t.access_token.trim().to_owned())
+                .filter(|v| !v.is_empty());
+            let mut combined: Vec<String> =
+                default_models.iter().map(|m| (*m).to_owned()).collect();
+            let live = fetch_openai_compat_models_async(&base_url, key.as_deref()).await;
+            combined.extend(live.into_iter().take(40));
+            dedup_models(combined)
         }
         ProviderKind::Anthropic => {
             let api_key = token
@@ -1506,28 +1641,32 @@ async fn fetch_provider_models_async(
                 return Vec::new();
             };
             let key = token.and_then(|t| compat_split(t).1);
-            let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
-            let Ok(client) = reqwest::Client::builder()
-                .timeout(Duration::from_secs(3))
-                .build()
-            else {
-                return Vec::new();
-            };
-            let mut request = client.get(url);
-            if let Some(key) = key.filter(|v| !v.trim().is_empty()) {
-                request = request.bearer_auth(key);
-            }
-            let Some(body) = fetch_json_with_timeout(request).await else {
-                return Vec::new();
-            };
-            dedup_models(extract_model_ids(
-                &body,
-                &["data", "models"],
-                &["id", "name"],
-            ))
+            fetch_openai_compat_models_async(&base_url, key.as_deref()).await
         }
         _ => Vec::new(),
     }
+}
+
+async fn fetch_openai_compat_models_async(base_url: &str, api_key: Option<&str>) -> Vec<String> {
+    let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
+        return Vec::new();
+    };
+    let mut request = client.get(url);
+    if let Some(key) = api_key.filter(|v| !v.trim().is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let Some(body) = fetch_json_with_timeout(request).await else {
+        return Vec::new();
+    };
+    dedup_models(extract_model_ids(
+        &body,
+        &["data", "models"],
+        &["id", "name"],
+    ))
 }
 
 fn is_opaque_model_digest(id: &str) -> bool {
@@ -1883,36 +2022,223 @@ async fn fetch_github_usage_async() -> Option<ConnectorUsageSummary> {
     })
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-async fn fetch_anthropic_usage_async() -> Option<ConnectorUsageSummary> {
-    let sub_type = directories::BaseDirs::new().and_then(|base| {
-        let raw =
-            fs::read_to_string(base.home_dir().join(".claude").join(".credentials.json")).ok()?;
-        let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        parsed
-            .pointer("/claudeAiOauth/subscriptionType")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const CLAUDE_USAGE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn claude_usage_cache() -> &'static Mutex<Option<(Instant, ConnectorUsageSummary)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, ConnectorUsageSummary)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn invalidate_anthropic_usage_cache() {
+    if let Ok(mut guard) = claude_usage_cache().lock() {
+        *guard = None;
+    }
+}
+
+fn claude_credentials_path() -> Option<PathBuf> {
+    directories::BaseDirs::new()
+        .map(|base| base.home_dir().join(".claude").join(".credentials.json"))
+}
+
+fn claude_account_snapshot_path(account_id: &str) -> Option<PathBuf> {
+    let base = directories::BaseDirs::new()?;
+    let safe_id: String = account_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe_id.is_empty() {
+        return None;
+    }
+    Some(
+        base.home_dir()
+            .join(".darkhorse")
+            .join("claude-accounts")
+            .join(format!("{safe_id}.credentials.json")),
+    )
+}
+
+fn snapshot_claude_credentials(account_id: &str) {
+    let (Some(src), Some(dst)) = (
+        claude_credentials_path(),
+        claude_account_snapshot_path(account_id),
+    ) else {
+        return;
+    };
+    if !src.exists() {
+        return;
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::copy(src, dst);
+}
+
+fn restore_claude_credentials(account_id: &str) {
+    let (Some(src), Some(dst)) = (
+        claude_account_snapshot_path(account_id),
+        claude_credentials_path(),
+    ) else {
+        return;
+    };
+    if !src.exists() {
+        return;
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::copy(src, dst);
+}
+
+async fn refresh_claude_cli_oauth_token(client: &reqwest::Client) -> Option<String> {
+    let path = claude_credentials_path()?;
+    let raw = fs::read_to_string(&path).ok()?;
+    let mut parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let refresh_token = parsed
+        .pointer("/claudeAiOauth/refreshToken")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+
+    let payload = serde_json::json!({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": CLAUDE_OAUTH_CLIENT_ID,
     });
 
-    let token = read_claude_cli_oauth_token();
-    if let Some(tok) = token {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .build()
+    let resp = client
+        .post("https://platform.claude.com/v1/oauth/token")
+        .header("accept", "application/json")
+        .header("user-agent", "claude-code/2.1.146")
+        .json(&payload)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let new_access = body
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let new_refresh = body
+        .get("refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let expires_in_secs = body
+        .get("expires_in")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(28_800);
+    let new_expires_ms = chrono::Utc::now()
+        .timestamp_millis()
+        .saturating_add(i64::try_from(expires_in_secs.saturating_mul(1000)).unwrap_or(28_800_000));
+
+    if let Some(oauth_obj) = parsed
+        .get_mut("claudeAiOauth")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        oauth_obj.insert(
+            "accessToken".to_owned(),
+            serde_json::Value::String(new_access.clone()),
+        );
+        oauth_obj.insert(
+            "expiresAt".to_owned(),
+            serde_json::Value::from(new_expires_ms),
+        );
+        if let Some(rt) = new_refresh {
+            oauth_obj.insert("refreshToken".to_owned(), serde_json::Value::String(rt));
+        }
+        if let Ok(serialized) = serde_json::to_string(&parsed) {
+            let _ = fs::write(&path, serialized);
+        }
+    }
+    Some(new_access)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_lines
+)]
+async fn fetch_anthropic_usage_async() -> Option<ConnectorUsageSummary> {
+    if let Ok(guard) = claude_usage_cache().lock()
+        && let Some((ts, cached)) = guard.as_ref()
+        && ts.elapsed() < CLAUDE_USAGE_CACHE_TTL
+    {
+        return Some(cached.clone());
+    }
+
+    let (sub_type, expires_at_ms) = claude_credentials_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .map_or((None, None), |parsed| {
+            let sub = parsed
+                .pointer("/claudeAiOauth/subscriptionType")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let exp = parsed
+                .pointer("/claudeAiOauth/expiresAt")
+                .and_then(serde_json::Value::as_i64);
+            (sub, exp)
+        });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .build()
+        .ok();
+
+    let mut token = read_claude_cli_oauth_token();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let is_expired = expires_at_ms.is_some_and(|exp| exp <= now_ms.saturating_add(60_000));
+    if is_expired
+        && let Some(ref c) = client
+        && let Some(refreshed) = refresh_claude_cli_oauth_token(c).await
+    {
+        token = Some(refreshed);
+    }
+
+    if let (Some(c), Some(tok)) = (client.as_ref(), token) {
+        let mut resp = c
+            .get("https://api.anthropic.com/api/oauth/usage")
+            .bearer_auth(&tok)
+            .header("anthropic-beta", "oauth-2025-04-20")
+            .header("accept", "application/json")
+            .header("user-agent", "claude-code/2.1.146")
+            .send()
+            .await
             .ok();
-        if let Some(client) = client
-            && let Ok(resp) = client
+
+        if resp.as_ref().is_some_and(|r| r.status().as_u16() == 401)
+            && let Some(refreshed) = refresh_claude_cli_oauth_token(c).await
+        {
+            resp = c
                 .get("https://api.anthropic.com/api/oauth/usage")
-                .bearer_auth(tok)
+                .bearer_auth(&refreshed)
                 .header("anthropic-beta", "oauth-2025-04-20")
                 .header("accept", "application/json")
+                .header("user-agent", "claude-code/2.1.146")
                 .send()
                 .await
-            && resp.status().is_success()
-            && let Ok(body) = resp.json::<serde_json::Value>().await
+                .ok();
+        }
+
+        if let Some(r) = resp
+            && r.status().is_success()
+            && let Ok(body) = r.json::<serde_json::Value>().await
         {
             let five_h_used = body
                 .pointer("/five_hour/utilization")
@@ -1942,7 +2268,7 @@ async fn fetch_anthropic_usage_async() -> Option<ConnectorUsageSummary> {
             }
 
             if !parts.is_empty() {
-                return Some(ConnectorUsageSummary {
+                let summary = ConnectorUsageSummary {
                     daily_left_label: five_h_used
                         .map(|u| format!("{}% / 100% left (5h)", 100u32.saturating_sub(u))),
                     daily_limit_hours: None,
@@ -1953,7 +2279,11 @@ async fn fetch_anthropic_usage_async() -> Option<ConnectorUsageSummary> {
                     active_mins_left: None,
                     plan_status: sub_type.or_else(|| Some("Claude OAuth".to_owned())),
                     summary_text: Some(parts.join(" · ")),
-                });
+                };
+                if let Ok(mut guard) = claude_usage_cache().lock() {
+                    *guard = Some((Instant::now(), summary.clone()));
+                }
+                return Some(summary);
             }
         }
     }
@@ -2288,5 +2618,47 @@ mod tests {
         }
         assert!(default_oauth_for(&ProviderKind::OpenAiCompatible).is_none());
         assert!(default_oauth_for(&ProviderKind::Custom("unknown-xyz".to_owned())).is_none());
+    }
+
+    #[test]
+    fn first_class_api_key_providers_have_base_urls_and_models() {
+        use super::{default_api_base_url_for, first_class_api_key_spec};
+
+        let cases = [
+            ("deepseek", "https://api.deepseek.com/v1", "deepseek-chat"),
+            (
+                "meta",
+                "https://api.llama.com/compat/v1",
+                "Llama-4-Maverick-17B-128E-Instruct-FP8",
+            ),
+            (
+                "gemini",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "gemini-2.5-pro",
+            ),
+            ("xai", "https://api.x.ai/v1", "grok-3"),
+            (
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                "openrouter/auto",
+            ),
+        ];
+
+        for (name, expected_url, expected_model) in cases {
+            let spec = first_class_api_key_spec(name);
+            assert!(spec.is_some(), "missing spec for {name}");
+            if let Some((_, url, models)) = spec {
+                assert_eq!(url, expected_url);
+                assert!(models.contains(&expected_model));
+            }
+            assert_eq!(
+                default_api_base_url_for(&ProviderKind::Custom(name.to_owned())),
+                Some(expected_url)
+            );
+        }
+        assert_eq!(
+            default_api_base_url_for(&ProviderKind::Custom("opencode".to_owned())),
+            Some("https://opencode.ai/zen/v1")
+        );
     }
 }

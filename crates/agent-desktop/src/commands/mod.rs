@@ -490,6 +490,75 @@ pub async fn git_revert_file(
     revert_workspace_file(&root, &path, untracked).await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RepoAgentsInspection {
+    pub has_skills: bool,
+    pub has_mcp: bool,
+    pub skill_count: usize,
+}
+
+const MAX_REPO_SKILL_SCAN_ENTRIES: usize = 512;
+
+pub fn inspect_repo_agents_dir_at(root: &std::path::Path) -> RepoAgentsInspection {
+    let agents_dir = root.join(".agents");
+    if !agents_dir.is_dir() {
+        return RepoAgentsInspection {
+            has_skills: false,
+            has_mcp: false,
+            skill_count: 0,
+        };
+    }
+
+    let skills_dir = agents_dir.join("skills");
+    let has_skills = skills_dir.is_dir();
+    let mut skill_count = 0usize;
+
+    if has_skills && let Ok(entries) = std::fs::read_dir(&skills_dir) {
+        for entry in entries.take(MAX_REPO_SKILL_SCAN_ENTRIES).flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') {
+                continue;
+            }
+            if let Ok(file_type) = entry.file_type()
+                && (file_type.is_dir()
+                    || (file_type.is_file()
+                        && std::path::Path::new(name_str.as_ref())
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))))
+            {
+                skill_count = skill_count.saturating_add(1);
+            }
+        }
+    }
+
+    let has_mcp = agents_dir.join("mcp.json").is_file();
+
+    RepoAgentsInspection {
+        has_skills,
+        has_mcp,
+        skill_count,
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn inspect_repo_agents_dir(
+    workspace: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<RepoAgentsInspection, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let Ok(root) = resolve_workspace_root(workspace.as_deref(), fallback.as_deref()) else {
+        return Ok(RepoAgentsInspection {
+            has_skills: false,
+            has_mcp: false,
+            skill_count: 0,
+        });
+    };
+    tokio::task::spawn_blocking(move || inspect_repo_agents_dir_at(&root))
+        .await
+        .map_err(|err| format!("repo .agents inspection failed: {err}"))
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn workspace_list_files(
     workspace: Option<String>,
@@ -702,4 +771,41 @@ pub fn spawn_tauri_event_bridge(bridge: DesktopApp, app_handle: AppHandle) -> Jo
     spawn_event_forwarder(bridge, move |snapshot| {
         let _ = app_handle.emit(HARNESS_EVENT_CHANNEL, &snapshot);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_repo_agents_dir_detects_skills_and_mcp() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let empty = inspect_repo_agents_dir_at(dir.path());
+        assert_eq!(
+            empty,
+            RepoAgentsInspection {
+                has_skills: false,
+                has_mcp: false,
+                skill_count: 0,
+            }
+        );
+
+        let skills = dir.path().join(".agents").join("skills");
+        std::fs::create_dir_all(skills.join("alpha"))?;
+        std::fs::create_dir_all(skills.join("beta"))?;
+        std::fs::write(skills.join("gamma.md"), "# gamma")?;
+        std::fs::write(skills.join(".hidden.md"), "ignored")?;
+        std::fs::write(dir.path().join(".agents").join("mcp.json"), "{}")?;
+
+        let found = inspect_repo_agents_dir_at(dir.path());
+        assert_eq!(
+            found,
+            RepoAgentsInspection {
+                has_skills: true,
+                has_mcp: true,
+                skill_count: 3,
+            }
+        );
+        Ok(())
+    }
 }

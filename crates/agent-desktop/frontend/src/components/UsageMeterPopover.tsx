@@ -21,8 +21,13 @@ function providerDisplayName(connector: ConnectorStatus): string {
     case "custom": {
       const n = connector.provider.name.trim().toLowerCase();
       if (n === "freebuff") return "Freebuff CLI";
-      if (n === "opencode") return "OpenCode CLI";
+      if (n === "opencode") return "OpenCode";
       if (n === "github" || n === "github-mcp") return "GitHub";
+      if (n === "deepseek") return "DeepSeek";
+      if (n === "meta") return "Meta (Llama)";
+      if (n === "gemini") return "Google Gemini";
+      if (n === "xai") return "xAI (Grok)";
+      if (n === "openrouter") return "OpenRouter";
       return connector.provider.name;
     }
   }
@@ -44,19 +49,143 @@ function formatCost(microUsd: number): string {
 function parseRatioFromLabel(raw?: string | null): number | null {
   if (!raw?.trim()) return null;
   const s = raw.trim();
-  const pct = /(\d+(?:\.\d+)?)\s*%\s*\/\s*100\s*%/i.exec(s);
-  if (pct) {
-    return Math.min(100, Math.max(0, Math.round(Number(pct[1]))));
+  const pctOf100 = /(\d+(?:\.\d+)?)\s*%\s*\/\s*100\s*%/i.exec(s);
+  if (pctOf100) {
+    return Math.min(100, Math.max(0, Math.round(Number(pctOf100[1]))));
   }
-  const frac = /^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/.exec(s);
+  const frac = /(\d+(?:,\d+)*(?:\.\d+)?)\s*\/\s*(\d+(?:,\d+)*(?:\.\d+)?)/.exec(s);
   if (frac) {
-    const num = Number(frac[1]);
-    const den = Number(frac[2]);
+    const num = Number(frac[1].replace(/,/g, ""));
+    const den = Number(frac[2].replace(/,/g, ""));
     if (den > 0 && Number.isFinite(num)) {
       return Math.min(100, Math.max(0, Math.round((num / den) * 100)));
     }
   }
+  const pctLeft = /(\d+(?:\.\d+)?)\s*%/i.exec(s);
+  if (pctLeft) {
+    return Math.min(100, Math.max(0, Math.round(Number(pctLeft[1]))));
+  }
   return null;
+}
+
+function parseGitHubGraphQlQuota(
+  summary?: string | null,
+): { remaining: number; limit: number; pct: number } | null {
+  if (!summary?.trim()) return null;
+  const match = /graphql[:\s]+(\d+(?:,\d+)*)\s*\/\s*(\d+(?:,\d+)*)/i.exec(summary);
+  if (!match) return null;
+  const remaining = Number(match[1].replace(/,/g, ""));
+  const limit = Number(match[2].replace(/,/g, ""));
+  if (!Number.isFinite(remaining) || !Number.isFinite(limit) || limit <= 0) return null;
+  const pct = Math.min(100, Math.max(0, Math.round((remaining / limit) * 100)));
+  return { remaining, limit, pct };
+}
+
+function quotaToneClasses(pct: number): { bar: string; text: string } {
+  if (pct >= 50) {
+    return { bar: "bg-emerald-400", text: "text-emerald-300" };
+  }
+  if (pct >= 20) {
+    return { bar: "bg-amber-400", text: "text-amber-300" };
+  }
+  return { bar: "bg-rose-400", text: "text-rose-300" };
+}
+
+interface QuotaBarItem {
+  id: string;
+  label: string;
+  pct: number | null;
+  metaRight?: string | null;
+}
+
+function extractProviderQuotaBars(conn: ConnectorStatus): QuotaBarItem[] {
+  const usage = conn.usage;
+  if (!usage) return [];
+
+  const bars: QuotaBarItem[] = [];
+  const resetStr = formatResetShort(usage.daily_reset_at);
+  const isGitHub =
+    conn.provider.kind === "custom" &&
+    (conn.provider.name.trim().toLowerCase() === "github" ||
+      conn.provider.name.trim().toLowerCase() === "github-mcp");
+
+  if (usage.daily_left_label?.trim()) {
+    const dailyLeft = parseHoursFromLabel(usage.daily_left_label);
+    const labelRatioPct = parseRatioFromLabel(usage.daily_left_label);
+    const dailyPct =
+      labelRatioPct !== null
+        ? labelRatioPct
+        : dailyLeft !== null && usage.daily_limit_hours != null && usage.daily_limit_hours > 0
+          ? Math.min(100, Math.max(0, Math.round((dailyLeft / usage.daily_limit_hours) * 100)))
+          : null;
+
+    const label =
+      usage.daily_limit_hours != null
+        ? `Daily: ${usage.daily_left_label} / ${usage.daily_limit_hours}h left`
+        : isGitHub && !usage.daily_left_label.toLowerCase().includes("rest")
+          ? `REST: ${usage.daily_left_label}`
+          : usage.daily_left_label;
+
+    bars.push({
+      id: "daily",
+      label,
+      pct: dailyPct,
+      metaRight: resetStr ? `Resets ${resetStr}` : null,
+    });
+  }
+
+  if (usage.monthly_left_hours != null) {
+    const isPercentWeekly =
+      (conn.provider.kind === "anthropic" && usage.monthly_limit_hours === 100) ||
+      (usage.monthly_limit_hours === 100 &&
+        (usage.summary_text?.toLowerCase().includes("7d") ||
+          usage.summary_text?.toLowerCase().includes("7-day") ||
+          usage.summary_text?.toLowerCase().includes("week")));
+
+    const monthlyPct =
+      usage.monthly_limit_hours != null && usage.monthly_limit_hours > 0
+        ? Math.min(
+            100,
+            Math.max(0, Math.round((usage.monthly_left_hours / usage.monthly_limit_hours) * 100)),
+          )
+        : isPercentWeekly
+          ? Math.min(100, Math.max(0, Math.round(usage.monthly_left_hours)))
+          : null;
+
+    const label = isPercentWeekly
+      ? `7d window: ${usage.monthly_left_hours}% left`
+      : `Monthly: ${usage.monthly_left_hours}h${
+          usage.monthly_limit_hours != null ? ` / ${usage.monthly_limit_hours}h` : ""
+        } left`;
+
+    const activeSessionsText =
+      usage.active_sessions != null && usage.active_sessions > 0
+        ? `${usage.active_sessions} active`
+        : !usage.daily_left_label && resetStr
+          ? `Resets ${resetStr}`
+          : null;
+
+    bars.push({
+      id: "monthly",
+      label,
+      pct: monthlyPct,
+      metaRight: activeSessionsText,
+    });
+  }
+
+  if (isGitHub) {
+    const gql = parseGitHubGraphQlQuota(usage.summary_text);
+    if (gql) {
+      bars.push({
+        id: "github-graphql",
+        label: `GraphQL: ${gql.remaining.toLocaleString()} / ${gql.limit.toLocaleString()}`,
+        pct: gql.pct,
+        metaRight: null,
+      });
+    }
+  }
+
+  return bars;
 }
 
 function parseHoursFromLabel(raw?: string | null): number | null {
@@ -128,6 +257,20 @@ export function UsageMeterPopover({
     () => connectors.filter((c) => c.connected),
     [connectors],
   );
+
+  const { liveQuotaProviders, tokenTrackedProviders } = useMemo(() => {
+    const live: Array<{ conn: ConnectorStatus; bars: QuotaBarItem[] }> = [];
+    const tracked: ConnectorStatus[] = [];
+    for (const conn of connectedProviders) {
+      const bars = extractProviderQuotaBars(conn);
+      if (bars.length > 0) {
+        live.push({ conn, bars });
+      } else {
+        tracked.push(conn);
+      }
+    }
+    return { liveQuotaProviders: live, tokenTrackedProviders: tracked };
+  }, [connectedProviders]);
 
   const activeModels = useMemo<ActiveModelRow[]>(() => {
     const map = new Map<string, ActiveModelRow>();
@@ -240,7 +383,7 @@ export function UsageMeterPopover({
           role="dialog"
           aria-label="Usage Meter"
           style={{ backgroundColor: "#14161c", backdropFilter: "none" }}
-          className="fixed bottom-12 left-3 z-50 flex max-h-[76vh] w-[370px] flex-col overflow-hidden rounded-xl border border-[#3a404d] shadow-2xl"
+          className="fixed bottom-12 left-3 z-50 flex max-h-[78vh] w-[420px] max-w-[92vw] flex-col overflow-hidden rounded-xl border border-[#3a404d] shadow-2xl"
         >
           <div className="flex items-center justify-between gap-2 border-b border-[#2D313A] px-3.5 py-2.5">
             <div className="flex items-center gap-2">
@@ -316,156 +459,153 @@ export function UsageMeterPopover({
                 )}
               </div>
             ) : (
-              <div className="space-y-1.5">
-                <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[#9AA2B1]">
-                  Connected Providers &amp; Quotas
-                </div>
-                <div className="divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#191B1F]">
-                  {connectedProviders.map((conn) => {
-                    const pKey =
-                      conn.provider.kind === "custom"
-                        ? `custom:${conn.provider.name}`
-                        : conn.provider.kind;
-                    const modelCount = new Set([
-                      ...(conn.model ? [conn.model] : []),
-                      ...(conn.available_models ?? []),
-                    ]).size;
-                    const dailyLeft = parseHoursFromLabel(conn.usage?.daily_left_label);
-                    const labelRatioPct = parseRatioFromLabel(conn.usage?.daily_left_label);
-                    const dailyPct =
-                      labelRatioPct !== null
-                        ? labelRatioPct
-                        : dailyLeft !== null &&
-                            conn.usage?.daily_limit_hours != null &&
-                            conn.usage.daily_limit_hours > 0
-                          ? Math.min(
-                              100,
-                              Math.max(
-                                0,
-                                Math.round((dailyLeft / conn.usage.daily_limit_hours) * 100),
-                              ),
-                            )
-                          : null;
-                    const isPercentWeekly =
-                      conn.provider.kind === "anthropic" &&
-                      conn.usage?.monthly_limit_hours === 100;
-                    const monthlyPct =
-                      conn.usage?.monthly_left_hours != null &&
-                      conn.usage?.monthly_limit_hours != null &&
-                      conn.usage.monthly_limit_hours > 0
-                        ? Math.min(
-                            100,
-                            Math.max(
-                              0,
-                              Math.round(
-                                (conn.usage.monthly_left_hours / conn.usage.monthly_limit_hours) *
-                                  100,
-                              ),
-                            ),
-                          )
-                        : null;
-                    const resetStr = formatResetShort(conn.usage?.daily_reset_at);
+              <div className="space-y-3">
+                {liveQuotaProviders.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-[#9AA2B1]">
+                      <span>Live Quotas ({liveQuotaProviders.length})</span>
+                      <span className="font-mono text-[9.5px] font-normal normal-case text-[#687080]">
+                        Remaining capacity
+                      </span>
+                    </div>
+                    <div className="divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#191B1F]">
+                      {liveQuotaProviders.map(({ conn, bars }) => {
+                        const pKey =
+                          conn.provider.kind === "custom"
+                            ? `custom:${conn.provider.name}`
+                            : conn.provider.kind;
+                        const modelCount = new Set([
+                          ...(conn.model ? [conn.model] : []),
+                          ...(conn.available_models ?? []),
+                        ]).size;
 
-                    return (
-                      <div key={pKey} className="space-y-1.5 px-3 py-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="flex min-w-0 items-center gap-1.5 font-medium text-[#ECEEF2]">
-                            <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
-                            <span className="truncate">{providerDisplayName(conn)}</span>
-                            {conn.usage?.plan_status && (
-                              <span className="shrink-0 rounded border border-indigo-400/30 bg-indigo-500/15 px-1.5 py-0.2 text-[9.5px] font-medium text-indigo-200">
-                                {conn.usage.plan_status}
-                              </span>
-                            )}
-                          </span>
-                          <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] text-[#9AA2B1]">
-                            {modelCount > 0 && (
-                              <span className="rounded bg-[#262A32] px-1.5 py-0.5">
-                                {modelCount} model{modelCount === 1 ? "" : "s"}
-                              </span>
-                            )}
-                            <span className="max-w-[110px] truncate">
-                              {conn.account_label || conn.auth_mode}
-                            </span>
-                          </span>
-                        </div>
-
-                        {conn.usage?.daily_left_label ? (
-                          <div className="space-y-1.5 pt-0.5">
-                            <div>
-                              <div className="flex items-center justify-between font-mono text-[10.5px]">
-                                <span className="inline-flex items-center gap-1 text-emerald-300">
-                                  <Clock className="h-3 w-3" />
-                                  {conn.usage.daily_limit_hours != null
-                                    ? `Daily: ${conn.usage.daily_left_label} / ${conn.usage.daily_limit_hours}h left`
-                                    : conn.usage.daily_left_label}
+                        return (
+                          <div key={pKey} className="space-y-2 px-3 py-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="flex min-w-0 items-center gap-1.5 font-medium text-[#ECEEF2]">
+                                <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
+                                <span className="whitespace-nowrap">
+                                  {providerDisplayName(conn)}
                                 </span>
-                                {resetStr && (
-                                  <span className="text-[10px] text-[#687080]">
-                                    Resets {resetStr}
+                                {conn.usage?.plan_status && (
+                                  <span className="shrink-0 rounded border border-indigo-400/30 bg-indigo-500/15 px-1.5 py-0.5 text-[9.5px] font-medium leading-none text-indigo-200">
+                                    {conn.usage.plan_status}
                                   </span>
                                 )}
-                              </div>
-                              {dailyPct !== null && (
-                                <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[#101218]">
-                                  <div
-                                    className="h-full rounded-full bg-emerald-400 transition-all"
-                                    style={{ width: `${dailyPct}%` }}
-                                  />
-                                </div>
-                              )}
+                              </span>
+                              <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] text-[#9AA2B1]">
+                                {modelCount > 0 && (
+                                  <span className="rounded bg-[#262A32] px-1.5 py-0.5">
+                                    {modelCount}m
+                                  </span>
+                                )}
+                                <span className="max-w-[115px] truncate">
+                                  {conn.account_label || conn.auth_mode}
+                                </span>
+                              </span>
                             </div>
-                            {conn.usage.monthly_left_hours != null && (
-                              <div>
-                                <div className="flex items-center justify-between font-mono text-[10.5px] text-[#9AA2B1]">
-                                  <span>
-                                    {isPercentWeekly
-                                      ? `7-Day Window: ${conn.usage.monthly_left_hours}% left`
-                                      : `Monthly: ${conn.usage.monthly_left_hours}h${
-                                          conn.usage.monthly_limit_hours != null
-                                            ? ` / ${conn.usage.monthly_limit_hours}h`
-                                            : ""
-                                        } left`}
-                                  </span>
-                                  {conn.usage.active_sessions != null &&
-                                    conn.usage.active_sessions > 0 && (
-                                      <span className="text-sky-300">
-                                        {conn.usage.active_sessions} active
+
+                            <div className="space-y-2">
+                              {bars.map((bar) => {
+                                const tone =
+                                  bar.pct !== null
+                                    ? quotaToneClasses(bar.pct)
+                                    : { bar: "bg-sky-400", text: "text-slate-300" };
+                                return (
+                                  <div key={bar.id} className="space-y-1">
+                                    <div className="flex items-center justify-between gap-2 font-mono text-[10.5px]">
+                                      <span
+                                        className={`inline-flex min-w-0 items-center gap-1 truncate ${tone.text}`}
+                                      >
+                                        <Clock className="h-3 w-3 shrink-0 opacity-80" />
+                                        <span className="truncate">{bar.label}</span>
                                       </span>
+                                      <span className="flex shrink-0 items-center gap-2">
+                                        {bar.metaRight && (
+                                          <span className="text-[10px] text-[#687080]">
+                                            {bar.metaRight}
+                                          </span>
+                                        )}
+                                        {bar.pct !== null && (
+                                          <span className={`font-semibold ${tone.text}`}>
+                                            {bar.pct}%
+                                          </span>
+                                        )}
+                                      </span>
+                                    </div>
+                                    {bar.pct !== null && (
+                                      <div className="h-1.5 overflow-hidden rounded-full bg-[#101218]">
+                                        <div
+                                          className={`h-full rounded-full transition-all duration-300 ${tone.bar}`}
+                                          style={{ width: `${Math.max(2, bar.pct)}%` }}
+                                        />
+                                      </div>
                                     )}
-                                </div>
-                                {monthlyPct !== null && (
-                                  <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[#101218]">
-                                    <div
-                                      className="h-full rounded-full bg-sky-400 transition-all"
-                                      style={{ width: `${monthlyPct}%` }}
-                                    />
                                   </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {tokenTrackedProviders.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-[#9AA2B1]">
+                      <span>Token-Tracked ({tokenTrackedProviders.length})</span>
+                      <span className="font-mono text-[9.5px] font-normal normal-case text-[#687080]">
+                        Tracked per turn below
+                      </span>
+                    </div>
+                    <div className="divide-y divide-[#2D313A]/60 rounded-lg border border-[#2D313A] bg-[#191B1F]">
+                      {tokenTrackedProviders.map((conn) => {
+                        const pKey =
+                          conn.provider.kind === "custom"
+                            ? `custom:${conn.provider.name}`
+                            : conn.provider.kind;
+                        const modelCount = new Set([
+                          ...(conn.model ? [conn.model] : []),
+                          ...(conn.available_models ?? []),
+                        ]).size;
+                        return (
+                          <div key={pKey} className="space-y-0.5 px-3 py-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-[#ECEEF2]">
+                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400" />
+                                <span className="whitespace-nowrap">
+                                  {providerDisplayName(conn)}
+                                </span>
+                                {conn.usage?.plan_status && (
+                                  <span className="shrink-0 rounded border border-indigo-400/30 bg-indigo-500/15 px-1.5 py-0.5 text-[9px] font-medium leading-none text-indigo-200">
+                                    {conn.usage.plan_status}
+                                  </span>
                                 )}
+                              </span>
+                              <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] text-[#9AA2B1]">
+                                {modelCount > 0 && (
+                                  <span className="rounded bg-[#262A32] px-1.5 py-0.5">
+                                    {modelCount} model{modelCount === 1 ? "" : "s"}
+                                  </span>
+                                )}
+                                <span className="max-w-[115px] truncate">
+                                  {conn.account_label || conn.auth_mode}
+                                </span>
+                              </span>
+                            </div>
+                            {conn.usage?.summary_text && (
+                              <div className="pl-3 font-mono text-[10px] text-[#687080]">
+                                {conn.usage.summary_text}
                               </div>
                             )}
-                            {conn.usage.summary_text &&
-                              conn.provider.kind === "custom" &&
-                              (conn.provider.name.toLowerCase() === "github" ||
-                                conn.provider.name.toLowerCase() === "github-mcp") && (
-                                <div className="font-mono text-[10px] text-[#687080]">
-                                  {conn.usage.summary_text}
-                                </div>
-                              )}
                           </div>
-                        ) : conn.usage?.summary_text ? (
-                          <div className="font-mono text-[10.5px] text-[#9AA2B1]">
-                            {conn.usage.summary_text}
-                          </div>
-                        ) : (
-                          <div className="text-[10.5px] text-[#687080]">
-                            Connected · live token usage tracked per turn below
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 

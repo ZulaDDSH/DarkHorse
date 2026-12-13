@@ -71,7 +71,7 @@ pub struct GoalSummary {
 impl Default for GoalSummary {
     fn default() -> Self {
         Self {
-            title: "DarkHorse Studio".to_owned(),
+            title: "DarkHorse".to_owned(),
             subtitle: "Connect to agent-harness to stream live threads, swarm tasks, diffs, and approvals.".to_owned(),
         }
     }

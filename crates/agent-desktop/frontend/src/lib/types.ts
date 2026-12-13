@@ -2,6 +2,7 @@ export type HarnessConnectionState = "connecting" | "connected" | "disconnected"
 
 export type StudioViewId =
   | "chat"
+  | "sparky"
   | "swarm"
   | "diffs"
   | "approvals"

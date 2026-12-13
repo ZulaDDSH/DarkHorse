@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Archive,
+  ArchiveRestore,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   CornerDownRight,
+  Eye,
+  EyeOff,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -17,8 +20,11 @@ import {
   RotateCcw,
   Search,
   Settings,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
+import { SparkyAvatar } from "./SparkyAvatar";
+import { isInternalHelperThread, type SparkyRadarSummary } from "../lib/sparkyMonitor";
 import {
   ENTITY_COLORS,
   ENTITY_ICONS,
@@ -62,7 +68,69 @@ interface SidebarProps {
   onRefreshConnectors?: () => Promise<void>;
   entityMetaStore?: EntityMetaStore;
   onEntityMetaChange?: (store: EntityMetaStore) => void;
+  sparkyRadar?: SparkyRadarSummary;
+  sparkyFloatingVisible?: boolean;
+  onOpenSparkyControlCenter?: () => void;
+  onToggleSparkyFloating?: () => void;
+  onResetSparkyPosition?: () => void;
+  onToggleForkTree?: () => void;
 }
+
+type SidebarGroupBy = "project" | "status" | "none";
+type SidebarSortBy = "manual" | "recent" | "alpha";
+
+interface SidebarViewPrefs {
+  groupBy: SidebarGroupBy;
+  sortBy: SidebarSortBy;
+  archivedOnly: boolean;
+  projectsOpen: boolean;
+}
+
+const SIDEBAR_PREFS_KEY = "darkhorse.sidebar.prefs.v1";
+
+function loadSidebarViewPrefs(): SidebarViewPrefs {
+  const defaults: SidebarViewPrefs = {
+    groupBy: "project",
+    sortBy: "manual",
+    archivedOnly: false,
+    projectsOpen: true,
+  };
+  if (typeof window === "undefined" || !window.localStorage) return defaults;
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_PREFS_KEY);
+    if (!raw) return defaults;
+    const p = JSON.parse(raw) as Partial<SidebarViewPrefs>;
+    return {
+      groupBy: p.groupBy === "project" || p.groupBy === "status" || p.groupBy === "none" ? p.groupBy : "project",
+      sortBy: p.sortBy === "manual" || p.sortBy === "recent" || p.sortBy === "alpha" ? p.sortBy : "manual",
+      archivedOnly: Boolean(p.archivedOnly),
+      projectsOpen: typeof p.projectsOpen === "boolean" ? p.projectsOpen : true,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveSidebarViewPrefs(prefs: SidebarViewPrefs): void {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(SIDEBAR_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    void 0;
+  }
+}
+
+const GROUP_BY_LABELS: Record<SidebarGroupBy, string> = {
+  project: "Project",
+  status: "Status",
+  none: "None",
+};
+
+const SORT_BY_LABELS: Record<SidebarSortBy, string> = {
+  manual: "Manual Order",
+  recent: "Recent Activity",
+  alpha: "Alphabetical",
+};
 
 export function deriveThreadTitle(thread: ThreadView): string {
   const explicit = thread.summary.title?.trim();
@@ -357,12 +425,54 @@ export function Sidebar({
   onRefreshConnectors,
   entityMetaStore,
   onEntityMetaChange,
+  sparkyRadar,
+  sparkyFloatingVisible = true,
+  onOpenSparkyControlCenter,
+  onToggleSparkyFloating,
+  onResetSparkyPosition,
+  onToggleForkTree,
 }: SidebarProps) {
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [customizeTarget, setCustomizeTarget] = useState<CustomizeTarget | null>(null);
   const [internalMetaStore, setInternalMetaStore] = useState<EntityMetaStore>(
     () => entityMetaStore ?? loadEntityMetaStore(),
   );
+  const [viewPrefs, setViewPrefs] = useState<SidebarViewPrefs>(() => loadSidebarViewPrefs());
+  const [controlsOpen, setControlsOpen] = useState(false);
+  const [controlsSubmenu, setControlsSubmenu] = useState<"group" | "sort" | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const controlsRef = useRef<HTMLDivElement | null>(null);
+
+  const updateViewPrefs = (patch: Partial<SidebarViewPrefs>) => {
+    setViewPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveSidebarViewPrefs(next);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (!controlsOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (controlsRef.current && !controlsRef.current.contains(event.target as Node)) {
+        setControlsOpen(false);
+        setControlsSubmenu(null);
+      }
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setControlsOpen(false);
+        setControlsSubmenu(null);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [controlsOpen]);
+
   const metaStore = entityMetaStore ?? internalMetaStore;
   const applyMetaStore = (store: EntityMetaStore) => {
     if (!entityMetaStore) setInternalMetaStore(store);
@@ -373,9 +483,11 @@ export function Sidebar({
     return null;
   }
 
-  const projects = deduplicateProjects(snapshot.hierarchy?.projects ?? []).filter(
-    (pv) => !metaStore.projects[pv.project.id]?.archived,
-  );
+  const allProjects = deduplicateProjects(snapshot.hierarchy?.projects ?? []);
+  const projects = allProjects.filter((pv) => {
+    const isArchived = Boolean(metaStore.projects[pv.project.id]?.archived);
+    return viewPrefs.archivedOnly ? isArchived : !isArchived;
+  });
   const archiveEntity = (kind: EntityMetaKind, id: string) => {
     const existing =
       kind === "project" ? metaStore.projects[id] : metaStore.threads[id];
@@ -384,6 +496,17 @@ export function Sidebar({
       archived: true,
       archivedAt: new Date().toISOString(),
       restoredHighlight: false,
+    });
+    applyMetaStore(next);
+  };
+  const restoreEntity = (kind: EntityMetaKind, id: string) => {
+    const existing =
+      kind === "project" ? metaStore.projects[id] : metaStore.threads[id];
+    const next = setEntityMeta(kind, id, {
+      ...existing,
+      archived: false,
+      archivedAt: undefined,
+      restoredHighlight: true,
     });
     applyMetaStore(next);
   };
@@ -402,13 +525,12 @@ export function Sidebar({
   const normalizePath = (p?: string | null) =>
     (p ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 
-  const isBtwThread = (title?: string | null) =>
-    (title ?? "").trimStart().startsWith("[btw]");
+  const isHiddenHelper = (title?: string | null) => isInternalHelperThread(title);
 
   const threadById = new Map(snapshot.threads.map((t) => [t.summary.thread_id, t]));
   const projectThreadIds = new Set<string>();
   const extraThreadsByProject = new Map<string, Array<{ thread: { id: string; title: string; parent_thread_id?: string | null; updated_at: string }; sessionId: string }>>();
-  for (const pv of projects) {
+  for (const pv of allProjects) {
     for (const sv of pv.sessions) {
       for (const th of sv.threads) {
         projectThreadIds.add(th.id);
@@ -416,11 +538,11 @@ export function Sidebar({
     }
   }
   for (const th of snapshot.threads) {
-    if (isBtwThread(th.summary.title)) continue;
+    if (isHiddenHelper(th.summary.title)) continue;
     if (projectThreadIds.has(th.summary.thread_id)) continue;
     const thWs = normalizePath(th.summary.workspace_dir);
     if (!thWs) continue;
-    const matched = projects.find((pv) => normalizePath(pv.project.workspace_root) === thWs);
+    const matched = allProjects.find((pv) => normalizePath(pv.project.workspace_root) === thWs);
     if (matched) {
       projectThreadIds.add(th.summary.thread_id);
       const list = extraThreadsByProject.get(matched.project.id) ?? [];
@@ -436,9 +558,48 @@ export function Sidebar({
       extraThreadsByProject.set(matched.project.id, list);
     }
   }
-  const standaloneThreads = snapshot.threads.filter(
-    (t) => !projectThreadIds.has(t.summary.thread_id) && !isBtwThread(t.summary.title),
+  const sortThreadViews = (list: ThreadView[]): ThreadView[] => {
+    if (viewPrefs.sortBy === "recent") {
+      return [...list].sort(
+        (a, b) => new Date(b.summary.updated_at).getTime() - new Date(a.summary.updated_at).getTime(),
+      );
+    }
+    if (viewPrefs.sortBy === "alpha") {
+      return [...list].sort((a, b) => {
+        const na = metaStore.threads[a.summary.thread_id]?.customName?.trim() || deriveThreadTitle(a);
+        const nb = metaStore.threads[b.summary.thread_id]?.customName?.trim() || deriveThreadTitle(b);
+        return na.localeCompare(nb);
+      });
+    }
+    return list;
+  };
+
+  const visibleConversations = sortThreadViews(
+    snapshot.threads.filter((t) => {
+      if (isHiddenHelper(t.summary.title)) return false;
+      const isArchived = Boolean(metaStore.threads[t.summary.thread_id]?.archived);
+      if (viewPrefs.archivedOnly ? !isArchived : isArchived) return false;
+      if (viewPrefs.groupBy === "project" && !viewPrefs.archivedOnly) {
+        return !projectThreadIds.has(t.summary.thread_id);
+      }
+      return true;
+    }),
   );
+
+  const sortedProjects =
+    viewPrefs.sortBy === "alpha"
+      ? [...projects].sort((a, b) => {
+          const na =
+            metaStore.projects[a.project.id]?.customName?.trim() ||
+            folderBasename(a.project.workspace_root || a.project.name);
+          const nb =
+            metaStore.projects[b.project.id]?.customName?.trim() ||
+            folderBasename(b.project.workspace_root || b.project.name);
+          return na.localeCompare(nb);
+        })
+      : projects;
+
+  const pendingApprovalThreadIds = new Set(snapshot.pending_approvals.map((a) => a.thread_id));
 
   const approvalCount = snapshot.pending_approvals.length;
 
@@ -506,6 +667,66 @@ export function Sidebar({
         </div>
       </div>
 
+      {onOpenSparkyControlCenter && (
+        <div className="border-b border-[#2D313A] px-2.5 py-2">
+          <div
+            className={`group flex w-full items-center gap-2 rounded-xl border px-2 py-1.5 transition ${
+              activeView === "sparky"
+                ? "border-sky-500/45 bg-sky-500/15 text-[#ECEEF2]"
+                : "border-[#2D313A] bg-[#202329]/80 text-[#ECEEF2] hover:border-sky-500/35 hover:bg-[#262A32]"
+            }`}
+          >
+            <button
+              type="button"
+              onClick={onOpenSparkyControlCenter}
+              title="Open Sparky Master Control Center"
+              className="flex min-w-0 flex-1 items-center gap-2 text-left"
+            >
+              <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#2D313A] bg-[#16181D]">
+                <SparkyAvatar mood={sparkyRadar?.mood ?? "idle"} className="h-7 w-7" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[13px] font-semibold leading-tight text-[#ECEEF2]">
+                    Sparky
+                  </span>
+                  {sparkyRadar?.badgeText && (
+                    <span
+                      style={{ backgroundColor: sparkyRadar.badgeColor }}
+                      className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-bold text-white"
+                    >
+                      {sparkyRadar.badgeText}
+                    </span>
+                  )}
+                </div>
+                <div className="truncate text-[11px] text-[#9AA2B1]">
+                  {sparkyRadar?.statusLine ?? "Monitoring all chats"}
+                </div>
+              </div>
+            </button>
+            {onToggleSparkyFloating && (
+              <button
+                type="button"
+                onClick={onToggleSparkyFloating}
+                title={sparkyFloatingVisible ? "Hide floating Sparky" : "Show floating Sparky"}
+                aria-label={sparkyFloatingVisible ? "Hide floating Sparky" : "Show floating Sparky"}
+                className={`shrink-0 rounded-md p-1 transition ${
+                  sparkyFloatingVisible
+                    ? "text-sky-300 hover:bg-[#191B1F]"
+                    : "text-[#687080] hover:bg-[#191B1F] hover:text-[#ECEEF2]"
+                }`}
+              >
+                {sparkyFloatingVisible ? (
+                  <Eye className="h-3.5 w-3.5" />
+                ) : (
+                  <EyeOff className="h-3.5 w-3.5" />
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="p-3 pb-2">
         <button
           type="button"
@@ -526,49 +747,236 @@ export function Sidebar({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2.5">
-        <div className="mb-1 flex items-center justify-between px-2">
-          <span className="text-[12px] font-medium text-[#687080]">Projects</span>
+        <div className="relative mb-1.5 flex items-center justify-between px-2">
           <button
             type="button"
-            onClick={onOpenNewProject}
-            title="Open / Create Project"
-            className="rounded p-1 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+            onClick={() => updateViewPrefs({ projectsOpen: !viewPrefs.projectsOpen })}
+            className="flex items-center gap-1 text-[12px] font-medium text-[#9AA2B1] transition hover:text-[#ECEEF2]"
           >
-            <FolderPlus className="h-3.5 w-3.5" />
+            <span>Projects</span>
+            {viewPrefs.projectsOpen ? (
+              <ChevronDown className="h-3 w-3 text-[#687080]" />
+            ) : (
+              <ChevronRight className="h-3 w-3 text-[#687080]" />
+            )}
+            {viewPrefs.archivedOnly && (
+              <span className="ml-1 rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-300">
+                Archived
+              </span>
+            )}
           </button>
+          <div className="flex items-center gap-0.5" ref={controlsRef}>
+            <button
+              type="button"
+              onClick={onOpenNewProject}
+              title="Open / Create Project"
+              className="rounded p-1 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setControlsOpen((prev) => !prev);
+                setControlsSubmenu(null);
+              }}
+              title="Group, sort & filter"
+              aria-label="Group, sort and filter"
+              aria-expanded={controlsOpen}
+              className={`rounded p-1 transition ${
+                controlsOpen || viewPrefs.archivedOnly || viewPrefs.groupBy !== "project" || viewPrefs.sortBy !== "manual"
+                  ? "bg-[#262A32] text-[#ECEEF2]"
+                  : "text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+            </button>
+
+            {controlsOpen && (
+              <div
+                role="dialog"
+                aria-label="Sidebar grouping and sorting"
+                className="absolute right-0 top-full z-40 mt-1.5 w-[224px] rounded-xl border border-[#2D313A] bg-[#181A1F] p-1.5 text-[13px] text-[#ECEEF2] shadow-2xl shadow-black/70"
+              >
+                <button
+                  type="button"
+                  onClick={() => setControlsSubmenu((prev) => (prev === "group" ? null : "group"))}
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition hover:bg-[#262A32]"
+                >
+                  <span>Group By</span>
+                  <span className="flex items-center gap-1 text-[12px] text-[#9AA2B1]">
+                    <span>{GROUP_BY_LABELS[viewPrefs.groupBy]}</span>
+                    <ChevronRight className={`h-3.5 w-3.5 transition ${controlsSubmenu === "group" ? "rotate-90" : ""}`} />
+                  </span>
+                </button>
+                {controlsSubmenu === "group" && (
+                  <div className="mb-1 ml-2 space-y-0.5 border-l border-[#2D313A] pl-2">
+                    {(["project", "status", "none"] as SidebarGroupBy[]).map((opt) => (
+                      <button
+                        key={opt}
+                        type="button"
+                        onClick={() => {
+                          updateViewPrefs({ groupBy: opt });
+                          setControlsSubmenu(null);
+                        }}
+                        className="flex w-full items-center justify-between rounded-md px-2 py-1 text-[12px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                      >
+                        <span>{GROUP_BY_LABELS[opt]}</span>
+                        {viewPrefs.groupBy === opt && <Check className="h-3.5 w-3.5 text-sky-400" />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setControlsSubmenu((prev) => (prev === "sort" ? null : "sort"))}
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition hover:bg-[#262A32]"
+                >
+                  <span>Sort By</span>
+                  <span className="flex items-center gap-1 text-[12px] text-[#9AA2B1]">
+                    <span>{SORT_BY_LABELS[viewPrefs.sortBy]}</span>
+                    <ChevronRight className={`h-3.5 w-3.5 transition ${controlsSubmenu === "sort" ? "rotate-90" : ""}`} />
+                  </span>
+                </button>
+                {controlsSubmenu === "sort" && (
+                  <div className="mb-1 ml-2 space-y-0.5 border-l border-[#2D313A] pl-2">
+                    {(["manual", "recent", "alpha"] as SidebarSortBy[]).map((opt) => (
+                      <button
+                        key={opt}
+                        type="button"
+                        onClick={() => {
+                          updateViewPrefs({ sortBy: opt });
+                          setControlsSubmenu(null);
+                        }}
+                        className="flex w-full items-center justify-between rounded-md px-2 py-1 text-[12px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                      >
+                        <span>{SORT_BY_LABELS[opt]}</span>
+                        {viewPrefs.sortBy === opt && <Check className="h-3.5 w-3.5 text-sky-400" />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => updateViewPrefs({ archivedOnly: !viewPrefs.archivedOnly })}
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition hover:bg-[#262A32]"
+                >
+                  <span>Archived Only</span>
+                  <span
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
+                      viewPrefs.archivedOnly ? "bg-sky-500" : "bg-[#2D313A]"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition ${
+                        viewPrefs.archivedOnly ? "translate-x-4" : "translate-x-1"
+                      }`}
+                    />
+                  </span>
+                </button>
+
+                <div className="my-1 border-t border-[#2D313A]" />
+                <button
+                  type="button"
+                  onClick={() => setAdvancedOpen((prev) => !prev)}
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                >
+                  <span>Advanced</span>
+                  <ChevronDown className={`h-3.5 w-3.5 transition ${advancedOpen ? "rotate-180" : ""}`} />
+                </button>
+                {advancedOpen && (
+                  <div className="mt-0.5 space-y-0.5 px-1 pb-1">
+                    {onToggleForkTree && (
+                      <button
+                        type="button"
+                        onClick={onToggleForkTree}
+                        className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-[12px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                      >
+                        <span>Show Fork Tree</span>
+                        <span className={`text-[11px] ${showForkTree ? "text-sky-400" : "text-[#687080]"}`}>
+                          {showForkTree ? "On" : "Off"}
+                        </span>
+                      </button>
+                    )}
+                    {onToggleSparkyFloating && (
+                      <button
+                        type="button"
+                        onClick={onToggleSparkyFloating}
+                        className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-[12px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                      >
+                        <span>Floating Sparky</span>
+                        <span className={`text-[11px] ${sparkyFloatingVisible ? "text-sky-400" : "text-[#687080]"}`}>
+                          {sparkyFloatingVisible ? "Shown" : "Hidden"}
+                        </span>
+                      </button>
+                    )}
+                    {onResetSparkyPosition && sparkyFloatingVisible && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onResetSparkyPosition();
+                          setControlsOpen(false);
+                        }}
+                        className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-[12px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                      >
+                        <span>Reset Sparky Position</span>
+                        <RotateCcw className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
-        {projects.length === 0 ? (
-          <button
-            type="button"
-            onClick={onOpenNewProject}
-            className="mb-4 flex w-full items-center gap-2 rounded-lg border border-dashed border-[#2D313A] px-2.5 py-2 text-[13px] text-[#9AA2B1] transition hover:bg-[#202329] hover:text-[#ECEEF2]"
-          >
-            <FolderPlus className="h-3.5 w-3.5 text-[#687080]" />
-            <span>Open a project folder</span>
-          </button>
-        ) : (
-          <div className="mb-4 space-y-0.5">
-            {projects.map((pv) => {
-              const open = isProjectOpen(pv.project.id);
-              const fallbackName = folderBasename(pv.project.workspace_root || pv.project.name);
-              const projMeta = metaStore.projects[pv.project.id];
-              const displayName = projMeta?.customName?.trim() ? projMeta.customName.trim() : fallbackName;
-              const ProjIcon = getEntityIconDef(projMeta?.icon)?.Icon;
-              const projColorDef = getEntityColorDef(projMeta?.color);
-              const projCustomizing =
-                customizeTarget?.kind === "project" && customizeTarget.id === pv.project.id;
-              const projThreads = [
-                ...pv.sessions.flatMap((sv) =>
-                  sv.threads.map((th) => ({ thread: th, sessionId: sv.session.id })),
-                ),
-                ...(extraThreadsByProject.get(pv.project.id) ?? []),
-              ].filter(
-                (entry) =>
-                  !metaStore.threads[entry.thread.id]?.archived &&
-                  !isBtwThread(entry.thread.title),
-              );
-              const projSelected = selectedProjectId === pv.project.id;
+        {viewPrefs.projectsOpen && viewPrefs.groupBy === "project" && (
+          sortedProjects.length === 0 ? (
+            viewPrefs.archivedOnly ? (
+              <div className="mb-4 px-2.5 py-1.5 text-[12px] text-[#687080]">No archived projects</div>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenNewProject}
+                className="mb-4 flex w-full items-center gap-2 rounded-lg border border-dashed border-[#2D313A] px-2.5 py-2 text-[13px] text-[#9AA2B1] transition hover:bg-[#202329] hover:text-[#ECEEF2]"
+              >
+                <FolderPlus className="h-3.5 w-3.5 text-[#687080]" />
+                <span>Open a project folder</span>
+              </button>
+            )
+          ) : (
+            <div className="mb-4 space-y-0.5">
+              {sortedProjects.map((pv) => {
+                const open = isProjectOpen(pv.project.id);
+                const fallbackName = folderBasename(pv.project.workspace_root || pv.project.name);
+                const projMeta = metaStore.projects[pv.project.id];
+                const displayName = projMeta?.customName?.trim() ? projMeta.customName.trim() : fallbackName;
+                const ProjIcon = getEntityIconDef(projMeta?.icon)?.Icon;
+                const projColorDef = getEntityColorDef(projMeta?.color);
+                const projCustomizing =
+                  customizeTarget?.kind === "project" && customizeTarget.id === pv.project.id;
+                const projThreads = [
+                  ...pv.sessions.flatMap((sv) =>
+                    sv.threads.map((th) => ({ thread: th, sessionId: sv.session.id })),
+                  ),
+                  ...(extraThreadsByProject.get(pv.project.id) ?? []),
+                ].filter(
+                  (entry) =>
+                    !isHiddenHelper(entry.thread.title) &&
+                    (viewPrefs.archivedOnly
+                      ? Boolean(metaStore.threads[entry.thread.id]?.archived)
+                      : !metaStore.threads[entry.thread.id]?.archived),
+                );
+                if (viewPrefs.sortBy === "recent") {
+                  projThreads.sort(
+                    (a, b) => new Date(b.thread.updated_at).getTime() - new Date(a.thread.updated_at).getTime(),
+                  );
+                } else if (viewPrefs.sortBy === "alpha") {
+                  projThreads.sort((a, b) => a.thread.title.localeCompare(b.thread.title));
+                }
+                const projSelected = selectedProjectId === pv.project.id;
 
               return (
                 <div key={pv.project.id}>
@@ -649,12 +1057,28 @@ export function Sidebar({
                     </button>
                     <button
                       type="button"
-                      onClick={() => archiveEntity("project", pv.project.id)}
-                      title={`Archive project ${displayName}`}
-                      aria-label={`Archive project ${displayName}`}
+                      onClick={() =>
+                        viewPrefs.archivedOnly
+                          ? restoreEntity("project", pv.project.id)
+                          : archiveEntity("project", pv.project.id)
+                      }
+                      title={
+                        viewPrefs.archivedOnly
+                          ? `Restore project ${displayName}`
+                          : `Archive project ${displayName}`
+                      }
+                      aria-label={
+                        viewPrefs.archivedOnly
+                          ? `Restore project ${displayName}`
+                          : `Archive project ${displayName}`
+                      }
                       className="rounded p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-amber-300 focus:opacity-100 group-hover:opacity-100"
                     >
-                      <Archive className="h-3.5 w-3.5" />
+                      {viewPrefs.archivedOnly ? (
+                        <ArchiveRestore className="h-3.5 w-3.5" />
+                      ) : (
+                        <Archive className="h-3.5 w-3.5" />
+                      )}
                     </button>
                   </div>
 
@@ -753,19 +1177,117 @@ export function Sidebar({
                 </div>
               );
             })}
-          </div>
+            </div>
+          )
         )}
 
-        <div className="mb-1 flex items-center justify-between px-2">
-          <span className="text-[12px] font-medium text-[#687080]">Threads</span>
+        <div className="mb-1.5 flex items-center justify-between px-2">
+          <span className="text-[12px] font-medium text-[#9AA2B1]">
+            {viewPrefs.archivedOnly
+              ? "Archived Conversations"
+              : viewPrefs.groupBy === "status"
+                ? "Conversations · By Status"
+                : "Conversations"}
+          </span>
+          <button
+            type="button"
+            onClick={onOpenCreateThread}
+            title="New conversation"
+            aria-label="New conversation"
+            className="rounded p-1 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
         </div>
 
         <div className="space-y-0.5">
-          {standaloneThreads.length === 0 ? (
-            <div className="px-2.5 py-1.5 text-[13px] text-[#687080]">No standalone threads</div>
+          {visibleConversations.length === 0 ? (
+            <div className="px-2.5 py-1.5 text-[13px] text-[#687080]">
+              {viewPrefs.archivedOnly ? "No archived conversations" : "No conversations yet"}
+            </div>
+          ) : viewPrefs.groupBy === "status" ? (
+            (["approval", "running", "idle"] as const).map((bucket) => {
+              const bucketThreads = visibleConversations.filter((t) => {
+                const isAp = pendingApprovalThreadIds.has(t.summary.thread_id);
+                const isRun = Boolean(t.active_turn_id);
+                if (bucket === "approval") return isAp;
+                if (bucket === "running") return !isAp && isRun;
+                return !isAp && !isRun;
+              });
+              if (bucketThreads.length === 0) return null;
+              const bucketLabel =
+                bucket === "approval"
+                  ? "Needs Approval"
+                  : bucket === "running"
+                    ? "Running"
+                    : "Idle";
+              return (
+                <div key={bucket} className="mb-2 space-y-0.5">
+                  <div className="px-2 pt-1 text-[11px] font-medium uppercase tracking-wide text-[#687080]">
+                    {bucketLabel} ({bucketThreads.length})
+                  </div>
+                  {bucketThreads.map((th) => {
+                    const id = th.summary.thread_id;
+                    const active = selectedThreadId === id;
+                    const fallbackName = deriveThreadTitle(th);
+                    const thMeta = metaStore.threads[id];
+                    const thDisplayName = thMeta?.customName?.trim()
+                      ? thMeta.customName.trim()
+                      : fallbackName;
+                    return (
+                      <div key={id} className="group flex w-full items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            clearRestoredHighlight("thread", id);
+                            onSelectThread(id);
+                            onNavigateView("chat");
+                          }}
+                          className={`flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition ${
+                            active
+                              ? "bg-[#262A32] font-medium text-[#ECEEF2]"
+                              : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
+                          }`}
+                        >
+                          <span className="truncate">{thDisplayName}</span>
+                          <span className="shrink-0 font-mono text-[11px] text-[#687080]">
+                            {formatRelativeTime(th.summary.updated_at)}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            viewPrefs.archivedOnly
+                              ? restoreEntity("thread", id)
+                              : archiveEntity("thread", id)
+                          }
+                          title={
+                            viewPrefs.archivedOnly
+                              ? `Restore thread ${thDisplayName}`
+                              : `Archive thread ${thDisplayName}`
+                          }
+                          aria-label={
+                            viewPrefs.archivedOnly
+                              ? `Restore thread ${thDisplayName}`
+                              : `Archive thread ${thDisplayName}`
+                          }
+                          className="shrink-0 rounded p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-amber-300 focus:opacity-100 group-hover:opacity-100"
+                        >
+                          {viewPrefs.archivedOnly ? (
+                            <ArchiveRestore className="h-3.5 w-3.5" />
+                          ) : (
+                            <Archive className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })
           ) : (
             flattenThreadTree(
-              standaloneThreads.filter((t) => !metaStore.threads[t.summary.thread_id]?.archived),
+              visibleConversations,
               (t) => t.summary.thread_id,
               (t) => t.summary.parent_thread_id,
               showForkTree,
@@ -826,12 +1348,28 @@ export function Sidebar({
                   </button>
                   <button
                     type="button"
-                    onClick={() => archiveEntity("thread", id)}
-                    title={`Archive thread ${thDisplayName}`}
-                    aria-label={`Archive thread ${thDisplayName}`}
+                    onClick={() =>
+                      viewPrefs.archivedOnly
+                        ? restoreEntity("thread", id)
+                        : archiveEntity("thread", id)
+                    }
+                    title={
+                      viewPrefs.archivedOnly
+                        ? `Restore thread ${thDisplayName}`
+                        : `Archive thread ${thDisplayName}`
+                    }
+                    aria-label={
+                      viewPrefs.archivedOnly
+                        ? `Restore thread ${thDisplayName}`
+                        : `Archive thread ${thDisplayName}`
+                    }
                     className="shrink-0 rounded p-1 text-[#9AA2B1] opacity-0 transition hover:bg-[#262A32] hover:text-amber-300 focus:opacity-100 group-hover:opacity-100"
                   >
-                    <Archive className="h-3.5 w-3.5" />
+                    {viewPrefs.archivedOnly ? (
+                      <ArchiveRestore className="h-3.5 w-3.5" />
+                    ) : (
+                      <Archive className="h-3.5 w-3.5" />
+                    )}
                   </button>
                   {thCustomizing && (
                     <EntityMetaPopover

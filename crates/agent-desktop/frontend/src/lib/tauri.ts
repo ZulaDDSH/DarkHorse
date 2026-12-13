@@ -347,6 +347,23 @@ export async function gitRevertFile(
   });
 }
 
+export interface RepoAgentsInspection {
+  has_skills: boolean;
+  has_mcp: boolean;
+  skill_count: number;
+}
+
+export async function inspectRepoAgentsDir(
+  workspace?: string | null,
+): Promise<RepoAgentsInspection> {
+  if (!isTauriRuntime() || !workspace?.trim()) {
+    return { has_skills: false, has_mcp: false, skill_count: 0 };
+  }
+  return invoke<RepoAgentsInspection>("inspect_repo_agents_dir", {
+    workspace: workspace ?? null,
+  });
+}
+
 export async function workspaceListFiles(
   workspace?: string | null,
   query?: string | null,

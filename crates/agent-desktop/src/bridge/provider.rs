@@ -70,6 +70,56 @@ impl DynamicEmbeddedProvider {
         Some((token.access_token.trim().to_owned(), token.token_type))
     }
 
+    fn resolve_custom_compat_token(
+        token: &StoredToken,
+        default_base_url: &str,
+    ) -> Option<(String, String)> {
+        if Self::is_cli_placeholder(token) {
+            return None;
+        }
+        let access = token.access_token.trim();
+        let access_is_url = access.starts_with("http://") || access.starts_with("https://");
+        if access.is_empty() || access_is_url {
+            return None;
+        }
+        let base_url = token
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+            .or_else(|| {
+                token
+                    .account_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+            })
+            .unwrap_or(default_base_url)
+            .to_owned();
+        Some((base_url, access.to_owned()))
+    }
+
+    fn stored_custom_compat_endpoint(
+        &self,
+        provider_name: &str,
+        default_base_url: &str,
+        env_var: Option<&str>,
+    ) -> Option<(String, String)> {
+        let provider = ProviderKind::Custom(provider_name.to_owned());
+        if let Some(token) = self.cred_store.get(&provider).ok().flatten()
+            && let Some(resolved) = Self::resolve_custom_compat_token(&token, default_base_url)
+        {
+            return Some(resolved);
+        }
+        if let Some(var) = env_var
+            && let Ok(key) = std::env::var(var)
+            && !key.trim().is_empty()
+        {
+            return Some((default_base_url.to_owned(), key.trim().to_owned()));
+        }
+        None
+    }
+
     fn stored_compat_endpoint(&self) -> Option<(String, String)> {
         let token = self
             .cred_store
@@ -506,6 +556,15 @@ impl LlmProvider for DynamicEmbeddedProvider {
         let lower = model.to_ascii_lowercase();
 
         if lower.starts_with("opencode/") || lower.starts_with("opencode-go/") {
+            if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                "opencode",
+                "https://opencode.ai/zen/v1",
+                Some("OPENCODE_API_KEY"),
+            ) {
+                return OpenAiCompatibleProvider::new(base_url, secret)
+                    .stream_completion(request)
+                    .await;
+            }
             let session_key = Self::opencode_session_key(&model, &request);
             let msg_count = request.messages.len();
             let reuse_session = self.opencode_sessions.lock().ok().and_then(|guard| {
@@ -626,6 +685,76 @@ impl LlmProvider for DynamicEmbeddedProvider {
             );
         }
 
+        if lower.starts_with("openrouter/")
+            || (lower.contains('/')
+                && !lower.starts_with("freebuff/")
+                && self
+                    .stored_custom_compat_endpoint(
+                        "openrouter",
+                        "https://openrouter.ai/api/v1",
+                        Some("OPENROUTER_API_KEY"),
+                    )
+                    .is_some())
+        {
+            if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                Some("OPENROUTER_API_KEY"),
+            ) {
+                return OpenAiCompatibleProvider::new(base_url, secret)
+                    .stream_completion(request)
+                    .await;
+            }
+        }
+
+        if lower.starts_with("deepseek")
+            && let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                "deepseek",
+                "https://api.deepseek.com/v1",
+                Some("DEEPSEEK_API_KEY"),
+            )
+        {
+            return OpenAiCompatibleProvider::new(base_url, secret)
+                .stream_completion(request)
+                .await;
+        }
+
+        if (lower.starts_with("llama") || lower.starts_with("meta"))
+            && let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                "meta",
+                "https://api.llama.com/compat/v1",
+                Some("LLAMA_API_KEY"),
+            )
+        {
+            return OpenAiCompatibleProvider::new(base_url, secret)
+                .stream_completion(request)
+                .await;
+        }
+
+        if lower.starts_with("gemini")
+            && let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                "gemini",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                Some("GEMINI_API_KEY"),
+            )
+        {
+            return OpenAiCompatibleProvider::new(base_url, secret)
+                .stream_completion(request)
+                .await;
+        }
+
+        if (lower.starts_with("grok") || lower.starts_with("xai"))
+            && let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                "xai",
+                "https://api.x.ai/v1",
+                Some("XAI_API_KEY"),
+            )
+        {
+            return OpenAiCompatibleProvider::new(base_url, secret)
+                .stream_completion(request)
+                .await;
+        }
+
         if lower.contains("freebuff") || lower.contains("flint") || lower.contains("codebuff") {
             return Err(CoreError::InvalidConfig(
                 "Freebuff CLI currently only supports interactive terminal sessions. Pick an OpenCode, Claude, OpenAI, or OpenAI-Compatible model for Studio chat."
@@ -651,4 +780,60 @@ pub(super) fn embedded_provider_with_store(
     workspace_dir: PathBuf,
 ) -> Arc<dyn LlmProvider> {
     Arc::new(DynamicEmbeddedProvider::new(cred_store, workspace_dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_custom_compat_token_uses_default_or_custom_base_url() {
+        let default_tok = StoredToken {
+            access_token: "sk-test-123".to_owned(),
+            refresh_token: None,
+            expires_at: None,
+            token_type: "ApiKey".to_owned(),
+            scope: None,
+            account_label: Some("Personal".to_owned()),
+            model: None,
+        };
+        assert_eq!(
+            DynamicEmbeddedProvider::resolve_custom_compat_token(
+                &default_tok,
+                "https://api.deepseek.com/v1"
+            ),
+            Some((
+                "https://api.deepseek.com/v1".to_owned(),
+                "sk-test-123".to_owned()
+            ))
+        );
+
+        let custom_tok = StoredToken {
+            scope: Some("https://proxy.example.com/v1".to_owned()),
+            ..default_tok.clone()
+        };
+        assert_eq!(
+            DynamicEmbeddedProvider::resolve_custom_compat_token(
+                &custom_tok,
+                "https://api.deepseek.com/v1"
+            ),
+            Some((
+                "https://proxy.example.com/v1".to_owned(),
+                "sk-test-123".to_owned()
+            ))
+        );
+
+        let cli_tok = StoredToken {
+            access_token: "opencode".to_owned(),
+            token_type: "Cli".to_owned(),
+            ..default_tok
+        };
+        assert_eq!(
+            DynamicEmbeddedProvider::resolve_custom_compat_token(
+                &cli_tok,
+                "https://opencode.ai/zen/v1"
+            ),
+            None
+        );
+    }
 }

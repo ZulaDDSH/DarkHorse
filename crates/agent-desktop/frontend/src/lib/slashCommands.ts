@@ -16,6 +16,38 @@ export interface SlashCommandDef {
 
 export const SLASH_COMMANDS: SlashCommandDef[] = [
   {
+    command: "/interview",
+    usage: "/interview [topic]",
+    description: "Ask 3-5 focused clarifying questions one step at a time before planning or editing",
+    scope: "all",
+    takesArgs: true,
+    handler: "local",
+  },
+  {
+    command: "/review",
+    usage: "/review [focus]",
+    description: "Inspect current git diff/changes for bugs, edge cases, security issues, and missing tests (read-only)",
+    scope: "all",
+    takesArgs: true,
+    handler: "local",
+  },
+  {
+    command: "/agent",
+    usage: "/agent <name> [task]",
+    description: "Invoke a named specialist (file-picker, explorer, implementer, verifier, reviewer)",
+    scope: "all",
+    takesArgs: true,
+    handler: "local",
+  },
+  {
+    command: "/file-picker",
+    usage: "/file-picker <query>",
+    description: "Fast read-only pass ranking the exact workspace files relevant to a query before coding",
+    scope: "all",
+    takesArgs: true,
+    handler: "local",
+  },
+  {
     command: "/goal",
     usage: "/goal <objective>",
     description: "Run an autonomous goal loop that reviews each turn and sends follow-ups until complete (/goal stop to halt)",
@@ -134,14 +166,6 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     handler: "local",
   },
   {
-    command: "/review",
-    usage: "/review [target]",
-    description: "Run a code review on recent changes or a target file",
-    scope: "anthropic",
-    takesArgs: true,
-    handler: "forward",
-  },
-  {
     command: "/init",
     usage: "/init",
     description: "Initialize project instructions (AGENTS.md / CLAUDE.md)",
@@ -223,14 +247,6 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     usage: "/compact [instructions]",
     description: "Compact Claude conversation context",
     scope: "anthropic",
-    takesArgs: true,
-    handler: "forward",
-  },
-  {
-    command: "/review",
-    usage: "/review [target]",
-    description: "Review changes with Codex",
-    scope: "open_ai",
     takesArgs: true,
     handler: "forward",
   },
@@ -394,4 +410,187 @@ export function parseSlashInput(raw: string): { command: string; args: string } 
     command: match[1].toLowerCase(),
     args: (match[2] ?? "").trim(),
   };
+}
+
+export type SpecialistAgentName =
+  | "file-picker"
+  | "explorer"
+  | "implementer"
+  | "verifier"
+  | "reviewer";
+
+export const SPECIALIST_AGENTS: readonly SpecialistAgentName[] = [
+  "file-picker",
+  "explorer",
+  "implementer",
+  "verifier",
+  "reviewer",
+] as const;
+
+export interface ResolvedLocalSlashPrompt {
+  prompt: string;
+  accessModeOverride?: "read_only";
+  toastMessage?: string;
+  error?: string;
+}
+
+function buildFilePickerPrompt(query: string): string {
+  const target = query.trim();
+  return [
+    "[SPECIALIST: FILE-PICKER — FAST READ-ONLY PASS]",
+    "You are acting as the `file-picker` specialist. Do NOT edit any files or run mutating commands.",
+    "Perform a fast, read-only pass over the workspace to locate and rank the top relevant files (with line ranges or brief one-line reasons for each) so coding can start immediately with the exact right context.",
+    target ? `\nQuery:\n${target}` : "\nQuery:\nIdentify the key entry points and core files in this workspace.",
+  ].join("\n");
+}
+
+function buildReviewPrompt(focus: string): string {
+  const target = focus.trim();
+  return [
+    "[CODE REVIEW — READ-ONLY]",
+    "Inspect the current git diff and uncommitted changes in this workspace without modifying any files.",
+    "Audit specifically for:",
+    "1. Logic bugs, regressions, and unhandled edge cases",
+    "2. Security vulnerabilities, unsafe assumptions, or error-handling gaps",
+    "3. Missing or weak test coverage",
+    "Report concrete findings with exact file paths, line references, severity, and suggested fixes. Do not edit files.",
+    target ? `\nReview Focus:\n${target}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function buildInterviewPrompt(topic: string): string {
+  const target = topic.trim();
+  return [
+    "[INTERVIEW MODE — CLARIFY BEFORE PLANNING OR EDITING]",
+    "Before proposing a plan or editing any files, conduct a brief, structured requirements interview:",
+    "- Ask 3 to 5 focused clarifying questions total, ONE step at a time (start with your single most important question now, wait for my answer, then ask the next).",
+    "- Keep each question concise with concrete options or a recommended default when helpful.",
+    "- Do NOT propose an implementation plan or modify any files until the clarifying questions are answered.",
+    target ? `\nTopic:\n${target}` : "\nTopic:\nClarify the goal, constraints, and acceptance criteria for the task I am about to describe.",
+  ].join("\n");
+}
+
+function buildSpecialistPrompt(
+  name: SpecialistAgentName,
+  task: string,
+): ResolvedLocalSlashPrompt {
+  const trimmedTask = task.trim();
+  if (name === "file-picker") {
+    return {
+      prompt: buildFilePickerPrompt(trimmedTask),
+      accessModeOverride: "read_only",
+      toastMessage: "Running file-picker specialist (read-only)",
+    };
+  }
+  if (name === "reviewer") {
+    return {
+      prompt: buildReviewPrompt(trimmedTask),
+      accessModeOverride: "read_only",
+      toastMessage: "Running reviewer specialist (read-only)",
+    };
+  }
+  if (name === "explorer") {
+    return {
+      prompt: [
+        "[SPECIALIST: EXPLORER — READ-ONLY]",
+        "You are acting as the `explorer` specialist. Do NOT edit files.",
+        "Trace the relevant architecture, symbols, data flow, and call sites concisely, citing exact file paths and line numbers.",
+        trimmedTask ? `\nTask:\n${trimmedTask}` : "\nTask:\nMap the high-level architecture and key modules of this workspace.",
+      ].join("\n"),
+      accessModeOverride: "read_only",
+      toastMessage: "Running explorer specialist (read-only)",
+    };
+  }
+  if (name === "verifier") {
+    return {
+      prompt: [
+        "[SPECIALIST: VERIFIER — READ-ONLY]",
+        "You are acting as the `verifier` specialist. Do NOT edit source files.",
+        "Inspect current changes, run relevant build/lint/test verification checks, and report concrete pass/fail results with exact errors if any.",
+        trimmedTask ? `\nVerification Scope:\n${trimmedTask}` : "\nVerification Scope:\nVerify current workspace changes, lints, builds, and tests.",
+      ].join("\n"),
+      accessModeOverride: "read_only",
+      toastMessage: "Running verifier specialist (read-only)",
+    };
+  }
+  return {
+    prompt: [
+      "[SPECIALIST: IMPLEMENTER]",
+      "You are acting as the `implementer` specialist.",
+      "Make focused, minimal, well-tested changes adhering strictly to repository coding standards and verify your changes before finishing.",
+      trimmedTask ? `\nTask:\n${trimmedTask}` : "\nTask:\nImplement the requested changes cleanly and verify them.",
+    ].join("\n"),
+    toastMessage: "Running implementer specialist",
+  };
+}
+
+const LEGACY_CHATVIEW_REVIEW_RE =
+  /^Review the recent git changes in this workspace(?:\s+focusing on\s+([\s\S]+?))?\s+and report any bugs, regressions, or edge cases\.$/;
+
+export function resolveLocalSlashPrompt(raw: string): ResolvedLocalSlashPrompt | null {
+  const trimmed = raw.trim();
+  const legacyReviewMatch = LEGACY_CHATVIEW_REVIEW_RE.exec(trimmed);
+  if (legacyReviewMatch) {
+    return {
+      prompt: buildReviewPrompt(legacyReviewMatch[1] ?? ""),
+      accessModeOverride: "read_only",
+      toastMessage: "Starting read-only code review",
+    };
+  }
+
+  const parsed = parseSlashInput(trimmed);
+  if (!parsed) return null;
+
+  if (parsed.command === "/interview") {
+    return {
+      prompt: buildInterviewPrompt(parsed.args),
+      accessModeOverride: "read_only",
+      toastMessage: "Starting clarifying interview",
+    };
+  }
+
+  if (parsed.command === "/review") {
+    return {
+      prompt: buildReviewPrompt(parsed.args),
+      accessModeOverride: "read_only",
+      toastMessage: "Starting read-only code review",
+    };
+  }
+
+  if (parsed.command === "/file-picker") {
+    if (!parsed.args) {
+      return {
+        prompt: "",
+        error: "Usage: /file-picker <query> — describe what files you want to locate.",
+      };
+    }
+    return {
+      prompt: buildFilePickerPrompt(parsed.args),
+      accessModeOverride: "read_only",
+      toastMessage: "Running file-picker specialist (read-only)",
+    };
+  }
+
+  if (parsed.command === "/agent") {
+    if (!parsed.args) {
+      return {
+        prompt: "",
+        error: `Usage: /agent <name> [task] — specialists: ${SPECIALIST_AGENTS.join(", ")}`,
+      };
+    }
+    const match = /^([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(parsed.args);
+    const rawName = (match?.[1] ?? "").toLowerCase();
+    const task = (match?.[2] ?? "").trim();
+    if (!SPECIALIST_AGENTS.includes(rawName as SpecialistAgentName)) {
+      return {
+        prompt: "",
+        error: `Unknown specialist "${rawName}". Available: ${SPECIALIST_AGENTS.join(", ")}`,
+      };
+    }
+    return buildSpecialistPrompt(rawName as SpecialistAgentName, task);
+  }
+
+  return null;
 }

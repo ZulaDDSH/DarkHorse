@@ -8,6 +8,7 @@ import {
   Plus,
   Power,
   RefreshCw,
+  Search,
   Server,
   Sparkles,
   Terminal,
@@ -54,11 +55,46 @@ interface ConnectorsViewProps {
 const DEFAULT_PROVIDERS: ConnectorStatus[] = [
   { provider: { kind: "anthropic" }, auth_mode: "o_auth", connected: false },
   { provider: { kind: "open_ai" }, auth_mode: "api_key", connected: false },
+  { provider: { kind: "custom", name: "deepseek" }, auth_mode: "api_key", connected: false },
+  { provider: { kind: "custom", name: "gemini" }, auth_mode: "api_key", connected: false },
+  { provider: { kind: "custom", name: "meta" }, auth_mode: "api_key", connected: false },
+  { provider: { kind: "custom", name: "xai" }, auth_mode: "api_key", connected: false },
+  { provider: { kind: "custom", name: "openrouter" }, auth_mode: "api_key", connected: false },
   { provider: { kind: "open_ai_compatible" }, auth_mode: "api_key", connected: false },
   { provider: { kind: "custom", name: "freebuff" }, auth_mode: "cli", connected: false },
   { provider: { kind: "custom", name: "opencode" }, auth_mode: "cli", connected: false },
   { provider: { kind: "custom", name: "github" }, auth_mode: "cli", connected: false },
 ];
+
+const FIRST_CLASS_API_KEY_BASE_URLS: Record<string, string> = {
+  deepseek: "https://api.deepseek.com/v1",
+  meta: "https://api.llama.com/compat/v1",
+  gemini: "https://generativelanguage.googleapis.com/v1beta/openai",
+  xai: "https://api.x.ai/v1",
+  openrouter: "https://openrouter.ai/api/v1",
+};
+
+const OPENCODE_DEFAULT_API_BASE_URL = "https://opencode.ai/zen/v1";
+
+function isFirstClassApiKeyProvider(p: ProviderKind): boolean {
+  return p.kind === "custom" && p.name.trim().toLowerCase() in FIRST_CLASS_API_KEY_BASE_URLS;
+}
+
+function defaultBaseUrlForProvider(p: ProviderKind): string {
+  if (p.kind === "open_ai_compatible") {
+    return "http://localhost:11434/v1";
+  }
+  if (p.kind === "custom") {
+    const lowered = p.name.trim().toLowerCase();
+    if (lowered in FIRST_CLASS_API_KEY_BASE_URLS) {
+      return FIRST_CLASS_API_KEY_BASE_URLS[lowered];
+    }
+    if (lowered === "opencode") {
+      return OPENCODE_DEFAULT_API_BASE_URL;
+    }
+  }
+  return "";
+}
 
 function providerKey(p: ProviderKind): string {
   if (p.kind === "custom") {
@@ -92,7 +128,12 @@ function providerName(provider: ProviderKind): string {
       const lowered = provider.name.trim().toLowerCase();
       if (lowered === "github" || lowered === "github-mcp") return "GitHub";
       if (lowered === "freebuff") return "Freebuff CLI";
-      if (lowered === "opencode") return "OpenCode CLI";
+      if (lowered === "opencode") return "OpenCode";
+      if (lowered === "deepseek") return "DeepSeek";
+      if (lowered === "meta") return "Meta (Llama API)";
+      if (lowered === "gemini") return "Google Gemini";
+      if (lowered === "xai") return "xAI (Grok)";
+      if (lowered === "openrouter") return "OpenRouter";
       return provider.name || "Custom";
     }
   }
@@ -136,9 +177,7 @@ function hasKnownOAuthDefaults(provider: ProviderKind): boolean {
       name === "github" ||
       name === "github-mcp" ||
       name === "freebuff" ||
-      name === "opencode" ||
-      name === "google" ||
-      name === "gemini"
+      name === "opencode"
     );
   }
   return false;
@@ -180,8 +219,10 @@ export function ConnectorsView({
     return Array.from(byKey.values());
   })();
 
+  const [pageTab, setPageTab] = useState<"connectors" | "mcp">("connectors");
+  const [mcpSearch, setMcpSearch] = useState("");
   const [configTarget, setConfigTarget] = useState<ProviderKind | null>(null);
-  const [configTab, setConfigTab] = useState<"api_key" | "cli">("api_key");
+  const [configTab, setConfigTab] = useState<"oauth" | "api_key" | "cli">("api_key");
   const [configError, setConfigError] = useState<string | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [baseUrlInput, setBaseUrlInput] = useState("");
@@ -222,22 +263,35 @@ export function ConnectorsView({
   const [mcpUrl, setMcpUrl] = useState("");
   const [mcpHeaders, setMcpHeaders] = useState("");
 
-  const openConfigModal = (provider: ProviderKind, opts?: { addingNewAccount?: boolean }) => {
+  const openConfigModal = (
+    provider: ProviderKind,
+    opts?: { addingNewAccount?: boolean; preferredTab?: "oauth" | "api_key" | "cli" },
+  ) => {
     const normalized = normalizedProvider(provider);
-    setAddingNewAccount(Boolean(opts?.addingNewAccount));
+    const adding = Boolean(opts?.addingNewAccount);
+    const apiKeyFirst = isFirstClassApiKeyProvider(normalized);
+    setAddingNewAccount(adding);
     setConfigTarget(normalized);
     setConfigError(null);
     setActionError(null);
-    setConfigTab(normalized.kind === "custom" ? "cli" : "api_key");
+    if (opts?.preferredTab) {
+      setConfigTab(opts.preferredTab);
+    } else if (apiKeyFirst || isOpenAiCompatible(normalized)) {
+      setConfigTab("api_key");
+    } else if (adding && hasKnownOAuthDefaults(normalized)) {
+      setConfigTab("oauth");
+    } else if (normalized.kind === "custom" && normalized.name === "opencode") {
+      setConfigTab("api_key");
+    } else {
+      setConfigTab(normalized.kind === "custom" ? "cli" : "api_key");
+    }
     setAccountLabelInput("");
     setApiKeyInput("");
     const existing = connectors.find((c) => providerKey(c.provider) === providerKey(normalized));
     setBaseUrlInput(
       existing?.account_label && existing.account_label.startsWith("http")
         ? existing.account_label
-        : normalized.kind === "open_ai_compatible"
-          ? "http://localhost:11434/v1"
-          : "",
+        : defaultBaseUrlForProvider(normalized),
     );
     setCliBinaryInput(defaultCliBinary(normalized));
   };
@@ -566,546 +620,641 @@ export function ConnectorsView({
     }
   };
 
+  const connectedCount = mergedConnectors.filter((c) => c.connected).length;
+  const mcpPresets = [
+    {
+      name: "google-workspace",
+      label: "Google Workspace (Drive, Docs, Gmail, Calendar)",
+      category: "Google Apps",
+      description: "Read & search Google Drive, Docs, Sheets, Gmail, and Calendar via MCP.",
+      command: "npx",
+      args: ["-y", "@modelcontextprotocol/server-gdrive"],
+    },
+    {
+      name: "gmail",
+      label: "Gmail",
+      category: "Google Apps",
+      description: "Search, read, draft, and send Gmail messages via MCP.",
+      command: "npx",
+      args: ["-y", "@gongrzhe/server-gmail-autoauth-mcp"],
+    },
+    {
+      name: "google-calendar",
+      label: "Google Calendar",
+      category: "Google Apps",
+      description: "List events, check availability, and create calendar invites via MCP.",
+      command: "npx",
+      args: ["-y", "@cocal/google-calendar-mcp"],
+    },
+    {
+      name: "notion",
+      label: "Notion",
+      category: "Productivity",
+      description: "Search, read, and update Notion pages and databases.",
+      command: "npx",
+      args: ["-y", "@notionhq/notion-mcp-server"],
+    },
+    {
+      name: "linear",
+      label: "Linear",
+      category: "Project Management",
+      description: "Manage Linear issues, projects, and cycles.",
+      command: "npx",
+      args: ["-y", "mcp-remote", "https://mcp.linear.app/sse"],
+    },
+    {
+      name: "slack",
+      label: "Slack",
+      category: "Communication",
+      description: "Read channels, search threads, and post Slack messages.",
+      command: "npx",
+      args: ["-y", "@modelcontextprotocol/server-slack"],
+    },
+    {
+      name: "figma",
+      label: "Figma",
+      category: "Design",
+      description: "Inspect Figma frames, components, and design tokens.",
+      command: "npx",
+      args: ["-y", "figma-developer-mcp"],
+    },
+    {
+      name: "playwright",
+      label: "Playwright Browser",
+      category: "Automation",
+      description: "Control a browser for testing, screenshots, and web inspection.",
+      command: "npx",
+      args: ["-y", "@playwright/mcp@latest"],
+    },
+  ];
+  const normalizedMcpSearch = mcpSearch.trim().toLowerCase();
+  const filteredMcpServers = mcpServers.filter((srv) => {
+    if (!normalizedMcpSearch) return true;
+    return srv.name.toLowerCase().includes(normalizedMcpSearch);
+  });
+  const filteredMcpPresets = mcpPresets.filter((preset) => {
+    if (!normalizedMcpSearch) return true;
+    return (
+      preset.label.toLowerCase().includes(normalizedMcpSearch) ||
+      preset.category.toLowerCase().includes(normalizedMcpSearch) ||
+      preset.description.toLowerCase().includes(normalizedMcpSearch)
+    );
+  });
+
   return (
-    <div className="h-full w-full overflow-y-auto px-6 py-6">
+    <div className="h-full w-full overflow-y-auto bg-[#0b0c10] p-6">
       <div className="w-full space-y-6">
-        <section>
-          <div className="mb-3 flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.07] pb-4">
+          <div>
             <div className="flex items-center gap-2">
-              <KeyRound className="h-4 w-4 text-[#9AA2B1]" />
-              <h2 className="text-[14px] font-semibold text-[#ECEEF2]">Model &amp; Auth Connectors</h2>
+              <KeyRound className="h-5 w-5 text-indigo-400" />
+              <h1 className="text-lg font-semibold text-white">Connectors &amp; MCP</h1>
+              <span className="rounded-full border border-white/[0.08] bg-[#141720] px-2 py-0.5 font-mono text-[11px] text-slate-300">
+                {connectedCount} connected · {mcpServers.length} MCP
+              </span>
             </div>
+            <p className="mt-1 text-xs text-slate-400">
+              Sign in to AI providers with OAuth, API keys, or local CLIs, switch between multiple
+              accounts, and manage MCP tool servers.
+            </p>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {pageTab === "mcp" && (
+              <button
+                type="button"
+                onClick={() => setAddMcpOpen(true)}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-400"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Add MCP Server</span>
+              </button>
+            )}
             <button
               type="button"
-              disabled={pendingKey !== null}
-              onClick={() => void runRefresh(onRefreshConnectors, setActionError)}
-              className="inline-flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 text-[12px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32] disabled:opacity-50"
+              disabled={pendingKey !== null || mcpPendingName !== null}
+              onClick={() =>
+                void (pageTab === "connectors"
+                  ? runRefresh(onRefreshConnectors, setActionError)
+                  : runRefresh(onRefreshMcp, setMcpError))
+              }
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#141720] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1b1f2b] disabled:opacity-50"
             >
-              <RefreshCw className="h-3.5 w-3.5 shrink-0" /> Refresh
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Refresh</span>
             </button>
           </div>
-          {actionError && <div className="mb-2 text-[12px] text-rose-300">{actionError}</div>}
-          <div className="w-full divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#141518]">
-            {mergedConnectors.map((c) => {
-              const key = providerKey(c.provider);
-              const isPending = oauthPendingKey === key;
-              return (
-                <div
-                  key={key}
-                  className="flex flex-col gap-2.5 px-4 py-3 transition hover:bg-[#202329]"
-                >
-                  <div className="flex items-center justify-between gap-4">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`h-2 w-2 shrink-0 rounded-full ${c.connected ? "bg-emerald-400" : "bg-[#525866]"}`}
-                          title={c.connected ? "Connected" : "Not Connected"}
-                        />
-                        <strong className="text-[13.5px] font-semibold text-[#ECEEF2]">
-                          {providerName(c.provider)}
-                        </strong>
-                        <span className="text-[11px] text-[#687080]">
-                          {authModeLabel(c.auth_mode)}
-                        </span>
-                        {c.cli_package && (
-                          c.cli_package.update_available && onUpdateCli ? (
-                            <button
-                              type="button"
-                              disabled={updatingCliKey !== null}
-                              onClick={() => void handleUpdateCli(c.provider)}
-                              title={`Run npm install -g ${c.cli_package.package_name}@latest`}
-                              className="inline-flex items-center gap-1 rounded-full border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10.5px] font-medium text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
-                            >
-                              {updatingCliKey === key
-                                ? "Updating…"
-                                : `Update v${c.cli_package.installed_version} → v${c.cli_package.latest_version}`}
-                            </button>
-                          ) : !c.cli_package.installed_version && onUpdateCli ? (
-                            <button
-                              type="button"
-                              disabled={updatingCliKey !== null}
-                              onClick={() => void handleUpdateCli(c.provider)}
-                              title={`Install ${c.cli_package.package_name}@latest via npm`}
-                              className="inline-flex items-center gap-1 rounded-full border border-indigo-400/35 bg-indigo-500/15 px-2 py-0.5 text-[10.5px] font-medium text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-50"
-                            >
-                              {updatingCliKey === key
-                                ? "Installing…"
-                                : `Install ${c.cli_package.binary} CLI`}
-                            </button>
-                          ) : c.cli_package.installed_version ? (
-                            <span
-                              title={`${c.cli_package.package_name} is up to date`}
-                              className="font-mono text-[10.5px] text-[#687080]"
-                            >
-                              v{c.cli_package.installed_version}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-2.5">
+          <div className="flex items-center gap-1.5" role="tablist" aria-label="Connectors and MCP tabs">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={pageTab === "connectors"}
+              onClick={() => setPageTab("connectors")}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                pageTab === "connectors"
+                  ? "bg-[#262A32] text-white"
+                  : "text-slate-400 hover:bg-[#141720] hover:text-slate-200"
+              }`}
+            >
+              <KeyRound className="h-3.5 w-3.5 text-indigo-400" />
+              <span>Connectors</span>
+              <span className="rounded-full bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                {connectedCount}/{mergedConnectors.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={pageTab === "mcp"}
+              onClick={() => setPageTab("mcp")}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                pageTab === "mcp"
+                  ? "bg-[#262A32] text-white"
+                  : "text-slate-400 hover:bg-[#141720] hover:text-slate-200"
+              }`}
+            >
+              <Server className="h-3.5 w-3.5 text-sky-400" />
+              <span>MCP Servers</span>
+              <span className="rounded-full bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                {mcpServers.length}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {pageTab === "connectors" && (
+          <section className="w-full space-y-3">
+            {actionError && (
+              <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs text-rose-200">
+                {actionError}
+              </div>
+            )}
+
+            <div className="w-full divide-y divide-white/[0.06] rounded-xl border border-white/[0.08] bg-[#141720]">
+              {mergedConnectors.map((c) => {
+                const key = providerKey(c.provider);
+                const isPending = oauthPendingKey === key;
+                const accounts = c.accounts ?? [];
+                return (
+                  <div
+                    key={key}
+                    className="flex flex-col gap-2 px-4 py-3 transition hover:bg-[#1a1e29]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${c.connected ? "bg-emerald-400" : "bg-slate-600"}`}
+                          />
+                          <span className="text-[13.5px] font-semibold text-white">
+                            {providerName(c.provider)}
+                          </span>
+                          <span className="rounded border border-white/[0.08] bg-[#0b0c10] px-1.5 py-0.5 text-[10px] font-medium text-slate-400">
+                            {authModeLabel(c.auth_mode)}
+                          </span>
+                          {c.cli_package && (
+                            c.cli_package.update_available && onUpdateCli ? (
+                              <button
+                                type="button"
+                                disabled={updatingCliKey !== null}
+                                onClick={() => void handleUpdateCli(c.provider)}
+                                title={`Run npm install -g ${c.cli_package.package_name}@latest`}
+                                className="inline-flex items-center gap-1 rounded-full border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+                              >
+                                {updatingCliKey === key
+                                  ? "Updating…"
+                                  : `Update v${c.cli_package.installed_version} → v${c.cli_package.latest_version}`}
+                              </button>
+                            ) : !c.cli_package.installed_version && onUpdateCli ? (
+                              <button
+                                type="button"
+                                disabled={updatingCliKey !== null}
+                                onClick={() => void handleUpdateCli(c.provider)}
+                                title={`Install ${c.cli_package.package_name}@latest via npm`}
+                                className="inline-flex items-center gap-1 rounded-full border border-indigo-400/35 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-50"
+                              >
+                                {updatingCliKey === key
+                                  ? "Installing…"
+                                  : `Install ${c.cli_package.binary} CLI`}
+                              </button>
+                            ) : c.cli_package.installed_version ? (
+                              <span
+                                title={`${c.cli_package.package_name} is up to date`}
+                                className="font-mono text-[10.5px] text-slate-500"
+                              >
+                                v{c.cli_package.installed_version}
+                              </span>
+                            ) : null
+                          )}
+                          {c.connected && c.usage?.daily_left_label ? (
+                            <span className="font-mono text-[11px] text-emerald-300">
+                              · {c.usage.daily_left_label}
+                              {c.usage.daily_limit_hours != null ? ` / ${c.usage.daily_limit_hours}h` : ""}
+                              {c.usage.monthly_left_hours != null && c.usage.monthly_limit_hours != null
+                                ? c.provider.kind === "anthropic" && c.usage.monthly_limit_hours === 100
+                                  ? ` · 7d: ${c.usage.monthly_left_hours}% left`
+                                  : ` · ${c.usage.monthly_left_hours}/${c.usage.monthly_limit_hours}h mo`
+                                : ""}
+                              {formatResetTime(c.usage.daily_reset_at)
+                                ? ` · resets ${formatResetTime(c.usage.daily_reset_at)}`
+                                : ""}
                             </span>
-                          ) : null
+                          ) : c.connected && c.usage?.summary_text ? (
+                            <span className="truncate text-[11.5px] text-slate-400">
+                              · {c.usage.summary_text}
+                            </span>
+                          ) : !c.connected ? (
+                            <span className="text-[11.5px] text-slate-500">
+                              · {c.error || "Not connected"}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {isOpenAiCompatible(c.provider) ? (
+                          <button
+                            type="button"
+                            onClick={() => openConfigModal(c.provider, { addingNewAccount: false, preferredTab: "api_key" })}
+                            className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-2.5 text-[11.5px] font-medium text-indigo-100 transition hover:bg-indigo-500/30"
+                          >
+                            <Terminal className="h-3 w-3 shrink-0" />
+                            Configure Endpoint / API Key
+                          </button>
+                        ) : isFirstClassApiKeyProvider(c.provider) ? (
+                          <button
+                            type="button"
+                            onClick={() => openConfigModal(c.provider, { addingNewAccount: false, preferredTab: "api_key" })}
+                            className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-2.5 text-[11.5px] font-medium text-indigo-100 transition hover:bg-indigo-500/30"
+                          >
+                            <KeyRound className="h-3 w-3 shrink-0" />
+                            API Key
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isPending}
+                              onClick={() => void handleDirectOAuth(c.provider)}
+                              className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-2.5 text-[11.5px] font-medium text-indigo-100 transition hover:bg-indigo-500/30 disabled:opacity-50"
+                            >
+                              <ExternalLink className="h-3 w-3 shrink-0" />
+                              {isPending ? "Opening…" : "Connect Browser"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openConfigModal(c.provider, { addingNewAccount: false })}
+                              className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/[0.1] bg-[#0b0c10] px-2.5 text-[11.5px] font-medium text-slate-200 transition hover:bg-[#1b1f2b]"
+                            >
+                              <Terminal className="h-3 w-3 shrink-0" />
+                              API Key / CLI
+                            </button>
+                          </>
                         )}
                         {c.connected && (
                           <button
                             type="button"
-                            onClick={() => openConfigModal(c.provider, { addingNewAccount: true })}
-                            title="Add another account"
-                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-dashed border-[#2D313A] px-1.5 py-0.5 text-[11px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                            disabled={pendingKey === key}
+                            onClick={() => void handleLogout(c.provider)}
+                            className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 text-[11.5px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
                           >
-                            <Plus className="h-3 w-3 shrink-0" /> Add Account
+                            <LogOut className="h-3 w-3 shrink-0" />
+                            {pendingKey === key ? "Signing out…" : "Sign Out"}
                           </button>
                         )}
                       </div>
+                    </div>
 
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-4 text-[12px] text-[#9AA2B1]">
-                        {c.connected ? (
-                          <>
-                            {c.account_label && !(c.accounts && c.accounts.length > 0) && (
-                              <span className="truncate" title={c.account_label}>
-                                {c.account_label}
-                              </span>
-                            )}
-                            {c.model && !/^m-[0-9a-f]{6,}$/i.test(c.model.trim()) && (
-                              <span className="truncate font-mono text-[11px] text-[#687080]">
-                                · {c.model}
-                              </span>
-                            )}
-                            {c.usage?.daily_left_label && (
-                              <span className="font-mono text-[11.5px] text-emerald-300">
-                                · {c.usage.daily_left_label}
-                                {c.usage.daily_limit_hours != null ? `/${c.usage.daily_limit_hours}h` : "h"} today
-                                {c.usage.monthly_left_hours != null && c.usage.monthly_limit_hours != null
-                                  ? ` · ${c.usage.monthly_left_hours}/${c.usage.monthly_limit_hours}h mo`
-                                  : ""}
-                                {formatResetTime(c.usage.daily_reset_at)
-                                  ? ` · resets ${formatResetTime(c.usage.daily_reset_at)}`
-                                  : ""}
-                              </span>
-                            )}
-                          </>
-                        ) : (
-                          <span className="text-[#687080]">
-                            {c.error || "Not connected"}
-                          </span>
+                    {(accounts.length > 0 || c.connected) && (
+                      <div className="flex flex-wrap items-center gap-1.5 pl-4">
+                        {accounts.length > 1 && (
+                          <span className="text-[11px] text-slate-500">Switch:</span>
                         )}
+                        {accounts.map((acc) => {
+                          const isActive =
+                            acc.active || (c.active_account_id ? c.active_account_id === acc.id : false);
+                          const switchKey = `${key}:${acc.id}`;
+                          const isSwitching = switchPendingKey === switchKey;
+                          const isRemoving = pendingKey === switchKey;
+                          return (
+                            <span
+                              key={acc.id}
+                              className={`inline-flex h-6 items-center gap-1.5 whitespace-nowrap rounded-md border px-2 text-[11px] font-medium ${
+                                isActive
+                                  ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-200"
+                                  : "border-white/[0.08] bg-[#0b0c10] text-slate-300 hover:border-white/[0.2]"
+                              }`}
+                              title={
+                                isActive
+                                  ? `Active account: ${acc.label}`
+                                  : `Click to switch to ${acc.label}`
+                              }
+                            >
+                              {isActive && (
+                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" />
+                              )}
+                              <button
+                                type="button"
+                                disabled={isActive || isSwitching || isRemoving || switchPendingKey !== null}
+                                onClick={() => void handleSwitch(c.provider, acc.id)}
+                                className="inline-flex h-6 items-center whitespace-nowrap text-inherit transition disabled:cursor-default enabled:hover:text-white"
+                              >
+                                {isSwitching ? "Switching…" : acc.label}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isRemoving || isSwitching}
+                                onClick={() => void handleLogout(c.provider, acc.id)}
+                                title={`Remove ${acc.label}`}
+                                aria-label={`Remove ${acc.label}`}
+                                className="inline-flex h-6 w-3.5 shrink-0 items-center justify-center text-slate-500 transition hover:text-rose-300 disabled:opacity-50"
+                              >
+                                ×
+                              </button>
+                            </span>
+                          );
+                        })}
+                        <button
+                          type="button"
+                          onClick={() => openConfigModal(c.provider, { addingNewAccount: true })}
+                          title="Add another account via OAuth, API Key, or CLI"
+                          className="inline-flex h-6 items-center gap-1 whitespace-nowrap rounded-md border border-dashed border-white/[0.15] px-2 text-[11px] text-slate-300 transition hover:border-indigo-400/50 hover:bg-indigo-500/10 hover:text-white"
+                        >
+                          <Plus className="h-3 w-3 shrink-0" />
+                          <span>Add Account</span>
+                        </button>
                       </div>
-                    </div>
+                    )}
 
-                    <div className="grid shrink-0 grid-cols-[148px_124px_96px] items-center gap-2">
-                      {c.provider.kind !== "open_ai_compatible" ? (
-                        <>
+                    {isPending && (
+                      <div className="flex flex-wrap items-center gap-2 pl-4">
+                        <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-300">
+                          <span className="spinner-ring h-3 w-3" /> Waiting for browser sign-in…
+                        </span>
+                        {oauthWaitingUrl && (
                           <button
                             type="button"
-                            disabled={isPending}
-                            onClick={() => void handleDirectOAuth(c.provider)}
-                            className="inline-flex h-8 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-3 text-[12px] font-medium text-indigo-100 transition hover:bg-indigo-500/30 disabled:opacity-50"
+                            onClick={() => {
+                              void navigator.clipboard
+                                ?.writeText(oauthWaitingUrl)
+                                .then(() => setCopied(true))
+                                .catch(() => {});
+                            }}
+                            className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-white/[0.1] bg-[#0b0c10] px-2 py-0.5 text-[11px] text-slate-300 hover:text-white"
                           >
-                            <ExternalLink className="h-3.5 w-3.5 shrink-0" />
-                            {isPending ? "Opening…" : "Connect Browser"}
+                            {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}{" "}
+                            {copied ? "Copied" : "Copy URL"}
                           </button>
+                        )}
+                        {oauthWaitingUrl && (
                           <button
                             type="button"
-                            onClick={() => openConfigModal(c.provider, { addingNewAccount: false })}
-                            className="inline-flex h-8 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 text-[12px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
+                            onClick={() => void openExternalUrl(oauthWaitingUrl).catch(() => {})}
+                            className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-white/[0.1] bg-[#0b0c10] px-2 py-0.5 text-[11px] text-slate-300 hover:text-white"
                           >
-                            <Terminal className="h-3.5 w-3.5 shrink-0" />
-                            API Key / CLI
+                            <ExternalLink className="h-3 w-3" /> Reopen
                           </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => openConfigModal(c.provider, { addingNewAccount: false })}
-                          className="col-span-2 inline-flex h-8 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-400/40 bg-indigo-500/20 px-3 text-[12px] font-medium text-indigo-100 transition hover:bg-indigo-500/30"
-                        >
-                          <Terminal className="h-3.5 w-3.5 shrink-0" />
-                          Configure Endpoint / API Key
-                        </button>
-                      )}
-                      {c.connected ? (
-                        <button
-                          type="button"
-                          disabled={pendingKey === key}
-                          onClick={() => void handleLogout(c.provider)}
-                          className="inline-flex h-8 w-full items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-rose-500/35 bg-rose-500/15 px-3 text-[12px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
-                        >
-                          <LogOut className="h-3.5 w-3.5 shrink-0" />
-                          {pendingKey === key ? "Signing out…" : "Sign Out"}
-                        </button>
-                      ) : (
-                        <span className="h-8 w-full" aria-hidden="true" />
-                      )}
-                    </div>
-                  </div>
-
-                  {c.accounts && c.accounts.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 pl-4 pt-0.5">
-                      {c.accounts.length > 1 && (
-                        <span className="whitespace-nowrap text-[11px] text-[#687080]">Switch:</span>
-                      )}
-                      {c.accounts.map((acc) => {
-                        const isActive = acc.active || (c.active_account_id ? c.active_account_id === acc.id : false);
-                        const switchKey = `${key}:${acc.id}`;
-                        const isSwitching = switchPendingKey === switchKey;
-                        const isRemoving = pendingKey === switchKey;
-                        return (
-                          <span
-                            key={acc.id}
-                            className={`inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-[11.5px] font-medium ${isActive ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-200" : "border-[#2D313A] bg-[#191B1F] text-[#ECEEF2]"}`}
-                            title={acc.model ? `${acc.label} · ${acc.model}` : acc.label}
-                          >
-                            {isActive ? <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" /> : null}
-                            <button
-                              type="button"
-                              disabled={isActive || isSwitching || isRemoving || switchPendingKey !== null}
-                              onClick={() => void handleSwitch(c.provider, acc.id)}
-                              className="inline-flex h-7 items-center whitespace-nowrap text-inherit transition disabled:cursor-default disabled:opacity-90 enabled:hover:opacity-80"
-                            >
-                              {isSwitching ? "Switching…" : acc.label}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isRemoving || isSwitching}
-                              onClick={() => void handleLogout(c.provider, acc.id)}
-                              title={`Remove ${acc.label}`}
-                              aria-label={`Remove ${acc.label}`}
-                              className="inline-flex h-7 w-4 shrink-0 items-center justify-center text-[#9AA2B1] transition hover:text-rose-300 disabled:opacity-50"
-                            >
-                              ×
-                            </button>
-                          </span>
-                        );
-                      })}
-                      <button
-                        type="button"
-                        onClick={() => openConfigModal(c.provider, { addingNewAccount: true })}
-                        className="inline-flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-dashed border-[#2D313A] px-2 text-[11.5px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
-                      >
-                        <Plus className="h-3 w-3 shrink-0" />
-                        Add Account
-                      </button>
-                    </div>
-                  )}
-
-                  {isPending && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300">
-                        <span className="spinner-ring h-3 w-3" /> Waiting for browser sign-in…
-                      </span>
-                      {oauthWaitingUrl && (
+                        )}
                         <button
                           type="button"
                           onClick={() => {
-                            void navigator.clipboard
-                              ?.writeText(oauthWaitingUrl)
-                              .then(() => setCopied(true))
-                              .catch(() => {});
+                            setOauthPendingKey(null);
+                            setOauthBaseline(null);
+                            setOauthWaitingUrl(null);
                           }}
-                          className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-[#2D313A] bg-[#191B1F] px-2 py-1 text-[11px] text-[#9AA2B1] hover:text-[#ECEEF2]"
+                          className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-white/[0.1] bg-[#0b0c10] px-2 py-0.5 text-[11px] text-slate-300 hover:text-white"
                         >
-                          {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}{" "}
-                          {copied ? "Copied" : "Copy URL"}
+                          Cancel
                         </button>
-                      )}
-                      {oauthWaitingUrl && (
-                        <button
-                          type="button"
-                          onClick={() => void openExternalUrl(oauthWaitingUrl).catch(() => {})}
-                          className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-[#2D313A] bg-[#191B1F] px-2 py-1 text-[11px] text-[#9AA2B1] hover:text-[#ECEEF2]"
-                        >
-                          <ExternalLink className="h-3 w-3" /> Reopen
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setOauthPendingKey(null);
-                          setOauthBaseline(null);
-                          setOauthWaitingUrl(null);
-                        }}
-                        className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-[#2D313A] bg-[#191B1F] px-2 py-1 text-[11px] text-[#9AA2B1] hover:text-[#ECEEF2]"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  )}
-                  {oauthError && oauthErrorKey === key && (
-                    <div className="text-[12px] text-rose-300">{oauthError}</div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </section>
-
-        <section>
-          <div className="mb-3 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Server className="h-4 w-4 text-[#9AA2B1]" />
-              <h2 className="text-[14px] font-semibold text-[#ECEEF2]">
-                MCP Servers ({mcpServers.length})
-              </h2>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setAddMcpOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3 py-1.5 text-[13px] font-semibold text-[#141518] transition hover:bg-white"
-              >
-                <Plus className="h-3.5 w-3.5" /> Add MCP Server
-              </button>
-              <button
-                type="button"
-                disabled={mcpPendingName !== null}
-                onClick={() => void runRefresh(onRefreshMcp, setMcpError)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#202329] px-3 py-1.5 text-[13px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32] disabled:opacity-50"
-              >
-                <RefreshCw className="h-3.5 w-3.5" /> Refresh
-              </button>
-            </div>
-          </div>
-          {mcpError && <div className="mb-2 text-[12px] text-rose-300">{mcpError}</div>}
-
-          {mcpServers.length === 0 ? (
-            <div className="w-full rounded-xl border border-dashed border-white/[0.08] bg-[#11131a] px-5 py-8 text-center text-xs text-slate-400">
-              No MCP servers configured yet. Add one above or connect an app below.
-            </div>
-          ) : (
-            <div className="w-full divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#141518]">
-              {mcpServers.map((srv) => {
-                const transportBadge =
-                  srv.transport.transport === "stdio" ? "stdio" : "streamable-http";
-                const detail =
-                  srv.transport.transport === "stdio"
-                    ? `${srv.transport.command} ${srv.transport.args.join(" ")}`
-                    : srv.transport.url;
-                return (
-                  <div
-                    key={srv.name}
-                    className="flex items-center justify-between gap-4 px-3.5 py-2.5 transition hover:bg-[#202329]"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate text-[13px] font-medium text-[#ECEEF2]">
-                          {srv.name}
-                        </span>
-                        <span className="rounded bg-[#262A32] px-1.5 py-0.5 font-mono text-[10px] text-[#9AA2B1]">
-                          {transportBadge}
-                        </span>
-                        <span
-                          className={`inline-flex items-center gap-1 text-[10.5px] font-medium ${
-                            srv.enabled ? "text-emerald-300" : "text-[#9AA2B1]"
-                          }`}
-                        >
-                          <span
-                            className={`h-1.5 w-1.5 rounded-full ${
-                              srv.enabled ? "bg-emerald-400" : "bg-slate-600"
-                            }`}
-                          />
-                          {srv.enabled ? "Enabled" : "Disabled"}
-                        </span>
                       </div>
-                      <p className="mt-0.5 truncate font-mono text-[11.5px] text-[#9AA2B1]">
-                        {detail}
-                      </p>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={mcpPendingName === srv.name}
-                        onClick={() =>
-                          void handleMcpAction(srv.name, async () => {
-                            await onToggleMcp(srv.name, !srv.enabled);
-                            await onRefreshMcp();
-                          })
-                        }
-                        className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-50 ${
-                          srv.enabled
-                            ? "border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
-                            : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
-                        }`}
-                      >
-                        <Power className="h-3 w-3 shrink-0" />
-                        {mcpPendingName === srv.name
-                          ? "Saving…"
-                          : srv.enabled
-                            ? "Disable"
-                            : "Enable"}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={mcpPendingName === srv.name}
-                        onClick={() =>
-                          void handleMcpAction(srv.name, async () => {
-                            await onRemoveMcp(srv.name);
-                            await onRefreshMcp();
-                          })
-                        }
-                        title={`Remove ${srv.name}`}
-                        className="inline-flex items-center justify-center rounded-md border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
-                      >
-                        <Trash2 className="h-3.5 w-3.5 shrink-0" />
-                      </button>
-                    </div>
+                    )}
+                    {oauthError && oauthErrorKey === key && (
+                      <div className="pl-4 text-[12px] text-rose-300">{oauthError}</div>
+                    )}
                   </div>
                 );
               })}
             </div>
-          )}
-        </section>
+          </section>
+        )}
 
-        <section>
-          <div className="mb-3 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-indigo-400" />
-              <h2 className="text-[14px] font-semibold text-[#ECEEF2]">
-                Apps &amp; Service Connectors (Google Workspace, Productivity &amp; Dev)
-              </h2>
+        {pageTab === "mcp" && (
+          <div className="w-full space-y-6">
+            <div className="flex min-w-0 items-center gap-2 rounded-lg border border-white/[0.08] bg-[#141720] px-3 py-2">
+              <Search className="h-4 w-4 shrink-0 text-slate-400" />
+              <input
+                type="text"
+                value={mcpSearch}
+                onChange={(e) => setMcpSearch(e.target.value)}
+                placeholder="Search MCP servers and app connectors (e.g. Google, Linear, Slack, Playwright)..."
+                aria-label="Search MCP servers"
+                className="w-full bg-transparent text-xs text-white outline-none placeholder:text-slate-500"
+              />
             </div>
-          </div>
-          <div className="w-full divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#141518]">
-            {[
-              {
-                name: "google-workspace",
-                label: "Google Workspace (Drive, Docs, Gmail, Calendar)",
-                category: "Google Apps",
-                description: "Read & search Google Drive, Docs, Sheets, Gmail, and Calendar via MCP.",
-                command: "npx",
-                args: ["-y", "@modelcontextprotocol/server-gdrive"],
-              },
-              {
-                name: "gmail",
-                label: "Gmail",
-                category: "Google Apps",
-                description: "Search, read, draft, and send Gmail messages via MCP.",
-                command: "npx",
-                args: ["-y", "@gongrzhe/server-gmail-autoauth-mcp"],
-              },
-              {
-                name: "google-calendar",
-                label: "Google Calendar",
-                category: "Google Apps",
-                description: "List events, check availability, and create calendar invites via MCP.",
-                command: "npx",
-                args: ["-y", "@cocal/google-calendar-mcp"],
-              },
-              {
-                name: "notion",
-                label: "Notion",
-                category: "Productivity",
-                description: "Search, read, and update Notion pages and databases.",
-                command: "npx",
-                args: ["-y", "@notionhq/notion-mcp-server"],
-              },
-              {
-                name: "linear",
-                label: "Linear",
-                category: "Project Management",
-                description: "Manage Linear issues, projects, and cycles.",
-                command: "npx",
-                args: ["-y", "mcp-remote", "https://mcp.linear.app/sse"],
-              },
-              {
-                name: "slack",
-                label: "Slack",
-                category: "Communication",
-                description: "Read channels, search threads, and post Slack messages.",
-                command: "npx",
-                args: ["-y", "@modelcontextprotocol/server-slack"],
-              },
-              {
-                name: "figma",
-                label: "Figma",
-                category: "Design",
-                description: "Inspect Figma frames, components, and design tokens.",
-                command: "npx",
-                args: ["-y", "figma-developer-mcp"],
-              },
-              {
-                name: "playwright",
-                label: "Playwright Browser",
-                category: "Automation",
-                description: "Control a browser for testing, screenshots, and web inspection.",
-                command: "npx",
-                args: ["-y", "@playwright/mcp@latest"],
-              },
-            ].map((preset) => {
-              const existing = mcpServers.find(
-                (s) => s.name.toLowerCase() === preset.name.toLowerCase(),
-              );
-              const isBusy = mcpPendingName === preset.name;
-              return (
-                <div
-                  key={preset.name}
-                  className="flex items-center justify-between gap-4 px-3.5 py-2.5 transition hover:bg-[#202329]"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="truncate text-[13px] font-medium text-[#ECEEF2]">
-                        {preset.label}
-                      </span>
-                      <span className="rounded bg-[#262A32] px-1.5 py-0.5 text-[10px] font-medium text-[#9AA2B1]">
-                        {preset.category}
-                      </span>
-                      {existing && (
-                        <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-emerald-300">
-                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                          Connected
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-0.5 truncate text-[12px] text-[#9AA2B1]">
-                      {preset.description}
-                    </p>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {existing ? (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() =>
-                          void handleMcpAction(preset.name, async () => {
-                            await onToggleMcp(existing.name, !existing.enabled);
-                            await onRefreshMcp();
-                          })
-                        }
-                        className={`inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-50 ${
-                          existing.enabled
-                            ? "border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
-                            : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
-                        }`}
-                      >
-                        <Power className="h-3 w-3 shrink-0" />
-                        {existing.enabled ? "Disable" : "Enable"}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() =>
-                          void handleMcpAction(preset.name, async () => {
-                            await onAddMcp({
-                              name: preset.name,
-                              enabled: true,
-                              transport: {
-                                transport: "stdio",
-                                command: preset.command,
-                                args: preset.args,
-                                env: {},
-                              },
-                            });
-                            await onRefreshMcp();
-                          })
-                        }
-                        className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-1 text-[11.5px] font-semibold text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-50"
-                      >
-                        <Plus className="h-3 w-3 shrink-0" />
-                        {isBusy ? "Connecting…" : "Connect"}
-                      </button>
-                    )}
-                  </div>
+
+            {mcpError && (
+              <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs text-rose-200">
+                {mcpError}
+              </div>
+            )}
+
+            <section className="w-full space-y-3">
+              <div className="flex items-center gap-2">
+                <Server className="h-4 w-4 text-sky-400" />
+                <h2 className="text-sm font-semibold text-white">Configured MCP Servers</h2>
+                <span className="rounded-full bg-white/[0.07] px-2 py-0.5 font-mono text-[10.5px] text-slate-300">
+                  {filteredMcpServers.length}
+                </span>
+              </div>
+
+              {filteredMcpServers.length === 0 ? (
+                <div className="w-full rounded-xl border border-dashed border-white/[0.08] bg-[#11131a] px-5 py-8 text-center text-xs text-slate-400">
+                  {mcpServers.length === 0
+                    ? "No MCP servers configured yet. Click 'Add MCP Server' above or connect an app below."
+                    : "No configured MCP servers match your search."}
                 </div>
-              );
-            })}
+              ) : (
+                <div className="w-full divide-y divide-white/[0.06] rounded-xl border border-white/[0.08] bg-[#141720]">
+                  {filteredMcpServers.map((srv) => {
+                    const transportBadge =
+                      srv.transport.transport === "stdio" ? "stdio" : "streamable-http";
+                    const detail =
+                      srv.transport.transport === "stdio"
+                        ? `${srv.transport.command} ${srv.transport.args.join(" ")}`
+                        : srv.transport.url;
+                    return (
+                      <div
+                        key={srv.name}
+                        className="flex items-center justify-between gap-4 px-4 py-2.5 transition hover:bg-[#1a1e29]"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="truncate text-[13.5px] font-semibold text-white">
+                              {srv.name}
+                            </span>
+                            <span className="rounded-md border border-white/[0.08] bg-[#0b0c10] px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                              {transportBadge}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1 text-[10.5px] font-medium ${
+                                srv.enabled ? "text-emerald-300" : "text-slate-400"
+                              }`}
+                            >
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full ${
+                                  srv.enabled ? "bg-emerald-400" : "bg-slate-600"
+                                }`}
+                              />
+                              {srv.enabled ? "Enabled" : "Disabled"}
+                            </span>
+                          </div>
+                          <p className="mt-1 truncate font-mono text-[11.5px] text-slate-400">
+                            {detail}
+                          </p>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={mcpPendingName === srv.name}
+                            onClick={() =>
+                              void handleMcpAction(srv.name, async () => {
+                                await onToggleMcp(srv.name, !srv.enabled);
+                                await onRefreshMcp();
+                              })
+                            }
+                            className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition disabled:opacity-50 ${
+                              srv.enabled
+                                ? "border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
+                            }`}
+                          >
+                            <Power className="h-3 w-3 shrink-0" />
+                            {mcpPendingName === srv.name
+                              ? "Saving…"
+                              : srv.enabled
+                                ? "Disable"
+                                : "Enable"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={mcpPendingName === srv.name}
+                            onClick={() =>
+                              void handleMcpAction(srv.name, async () => {
+                                await onRemoveMcp(srv.name);
+                                await onRefreshMcp();
+                              })
+                            }
+                            title={`Remove ${srv.name}`}
+                            className="inline-flex items-center justify-center rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            <section className="w-full space-y-3">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-indigo-400" />
+                <h2 className="text-sm font-semibold text-white">
+                  Apps &amp; Service MCP Presets
+                </h2>
+                <span className="rounded-full bg-white/[0.07] px-2 py-0.5 font-mono text-[10.5px] text-slate-300">
+                  {filteredMcpPresets.length}
+                </span>
+              </div>
+
+              <div className="w-full divide-y divide-white/[0.06] rounded-xl border border-white/[0.08] bg-[#141720]">
+                {filteredMcpPresets.map((preset) => {
+                  const existing = mcpServers.find(
+                    (s) => s.name.toLowerCase() === preset.name.toLowerCase(),
+                  );
+                  const isBusy = mcpPendingName === preset.name;
+                  return (
+                    <div
+                      key={preset.name}
+                      className="flex items-center justify-between gap-4 px-4 py-2.5 transition hover:bg-[#1a1e29]"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate text-[13.5px] font-semibold text-white">
+                            {preset.label}
+                          </span>
+                          <span className="rounded-md border border-white/[0.08] bg-[#0b0c10] px-1.5 py-0.5 text-[10px] font-medium text-slate-400">
+                            {preset.category}
+                          </span>
+                          {existing && (
+                            <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-emerald-300">
+                              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                              Connected
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1 line-clamp-2 text-[12px] text-slate-400">
+                          {preset.description}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {existing ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void handleMcpAction(preset.name, async () => {
+                                await onToggleMcp(existing.name, !existing.enabled);
+                                await onRefreshMcp();
+                              })
+                            }
+                            className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition disabled:opacity-50 ${
+                              existing.enabled
+                                ? "border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
+                            }`}
+                          >
+                            <Power className="h-3 w-3 shrink-0" />
+                            {existing.enabled ? "Disable" : "Enable"}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void handleMcpAction(preset.name, async () => {
+                                await onAddMcp({
+                                  name: preset.name,
+                                  enabled: true,
+                                  transport: {
+                                    transport: "stdio",
+                                    command: preset.command,
+                                    args: preset.args,
+                                    env: {},
+                                  },
+                                });
+                                await onRefreshMcp();
+                              })
+                            }
+                            className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-indigo-400/40 bg-indigo-500/15 px-3 py-1.5 text-[11.5px] font-semibold text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-50"
+                          >
+                            <Plus className="h-3 w-3 shrink-0" />
+                            {isBusy ? "Connecting…" : "Connect"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
           </div>
-        </section>
+        )}
       </div>
 
       {configTarget && (
@@ -1134,6 +1283,21 @@ export function ConnectorsView({
 
             <div className="p-4">
               <div className="mb-4 flex gap-1 rounded-lg border border-[#2D313A] bg-[#141518] p-1 text-[13px]">
+                {hasKnownOAuthDefaults(configTarget) &&
+                  !isOpenAiCompatible(configTarget) &&
+                  !isFirstClassApiKeyProvider(configTarget) && (
+                  <button
+                    type="button"
+                    onClick={() => setConfigTab("oauth")}
+                    className={`flex-1 rounded-md py-1.5 font-medium transition ${
+                      configTab === "oauth"
+                        ? "bg-indigo-500/25 text-indigo-100"
+                        : "text-[#9AA2B1] hover:text-[#ECEEF2]"
+                    }`}
+                  >
+                    Browser OAuth
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setConfigTab("api_key")}
@@ -1145,106 +1309,139 @@ export function ConnectorsView({
                 >
                   API Key
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setConfigTab("cli")}
-                  className={`flex-1 rounded-md py-1.5 font-medium transition ${
-                    configTab === "cli"
-                      ? "bg-[#262A32] text-[#ECEEF2]"
-                      : "text-[#9AA2B1] hover:text-[#ECEEF2]"
-                  }`}
-                >
-                  CLI Tool
-                </button>
+                {!isFirstClassApiKeyProvider(configTarget) && (
+                  <button
+                    type="button"
+                    onClick={() => setConfigTab("cli")}
+                    className={`flex-1 rounded-md py-1.5 font-medium transition ${
+                      configTab === "cli"
+                        ? "bg-[#262A32] text-[#ECEEF2]"
+                        : "text-[#9AA2B1] hover:text-[#ECEEF2]"
+                    }`}
+                  >
+                    CLI Tool
+                  </button>
+                )}
               </div>
 
               {configError && <div className="mb-3 text-[12px] text-rose-300">{configError}</div>}
-              <div className="mb-3">
-                <label className="mb-1 block text-[13px] text-[#9AA2B1]">
-                  Account Label <span className="text-[#687080]">(optional — e.g. Personal, Work, Local Ollama)</span>
-                </label>
-                <input
-                  type="text"
-                  value={accountLabelInput}
-                  onChange={(e) => setAccountLabelInput(e.target.value)}
-                  placeholder="Personal"
-                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 text-[13px] text-[#ECEEF2] outline-none focus:border-[#687080]"
-                />
-              </div>
-              {configTab === "api_key" ? (
-                <div className="space-y-3 text-[13px]">
-                  <div>
-                    <label className="mb-1 block text-[#9AA2B1]">
-                      API Key{" "}
-                      {isOpenAiCompatible(configTarget) && <span className="text-[#687080]">(optional for local endpoints)</span>}
-                    </label>
-                    <input
-                      type="password"
-                      value={apiKeyInput}
-                      onChange={(e) => setApiKeyInput(e.target.value)}
-                      placeholder="sk-..."
-                      className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[#9AA2B1]">
-                      Base URL{" "}
-                      {isOpenAiCompatible(configTarget) ? (
-                        <span className="text-[#687080]">(required — e.g. http://localhost:11434/v1)</span>
-                      ) : (
-                        <span className="text-[#687080]">(optional)</span>
-                      )}
-                    </label>
-                    <input
-                      type="text"
-                      value={baseUrlInput}
-                      onChange={(e) => setBaseUrlInput(e.target.value)}
-                      placeholder="https://api.openai.com/v1"
-                      className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
-                    />
-                  </div>
-                  {isOpenAiCompatible(configTarget) && (
-                    <p className="text-[12px] text-[#687080]">
-                      Local servers such as Ollama, LM Studio and vLLM need only the base URL.
-                    </p>
-                  )}
+
+              {configTab === "oauth" ? (
+                <div className="space-y-3 rounded-xl border border-indigo-400/25 bg-[#141518] p-4 text-[13px]">
+                  <p className="text-[#ECEEF2]">
+                    Sign in with another <strong>{providerName(configTarget)}</strong> account in
+                    your browser.
+                  </p>
+                  <p className="text-[12px] leading-relaxed text-[#9AA2B1]">
+                    Your current account stays saved automatically — once you finish OAuth, both
+                    accounts will appear as switcher pills so you can pick between them anytime.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = configTarget;
+                      setConfigTarget(null);
+                      setAddingNewAccount(false);
+                      void handleDirectOAuth(target);
+                    }}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-500 px-4 py-2.5 text-[13px] font-semibold text-white transition hover:bg-indigo-400"
+                  >
+                    <ExternalLink className="h-4 w-4" />
+                    <span>Continue with Browser OAuth</span>
+                  </button>
                 </div>
               ) : (
-                <div className="space-y-3 text-[13px]">
-                  <div>
-                    <label className="mb-1 block text-[#9AA2B1]">CLI Binary</label>
+                <>
+                  <div className="mb-3">
+                    <label className="mb-1 block text-[13px] text-[#9AA2B1]">
+                      Account Label <span className="text-[#687080]">(optional — e.g. Personal, Work, Local Ollama)</span>
+                    </label>
                     <input
                       type="text"
-                      value={cliBinaryInput}
-                      onChange={(e) => setCliBinaryInput(e.target.value)}
-                      placeholder="claude / codex / gh"
-                      className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
+                      value={accountLabelInput}
+                      onChange={(e) => setAccountLabelInput(e.target.value)}
+                      placeholder="Personal"
+                      className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 text-[13px] text-[#ECEEF2] outline-none focus:border-[#687080]"
                     />
                   </div>
-                  <p className="text-[12px] text-[#687080]">
-                    Uses your local CLI authentication session.
-                  </p>
-                </div>
+                  {configTab === "api_key" ? (
+                    <div className="space-y-3 text-[13px]">
+                      <div>
+                        <label className="mb-1 block text-[#9AA2B1]">
+                          API Key{" "}
+                          {isOpenAiCompatible(configTarget) && <span className="text-[#687080]">(optional for local endpoints)</span>}
+                        </label>
+                        <input
+                          type="password"
+                          value={apiKeyInput}
+                          onChange={(e) => setApiKeyInput(e.target.value)}
+                          placeholder="sk-..."
+                          className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[#9AA2B1]">
+                          Base URL{" "}
+                          {isOpenAiCompatible(configTarget) ? (
+                            <span className="text-[#687080]">(required — e.g. http://localhost:11434/v1)</span>
+                          ) : (
+                            <span className="text-[#687080]">(optional)</span>
+                          )}
+                        </label>
+                        <input
+                          type="text"
+                          value={baseUrlInput}
+                          onChange={(e) => setBaseUrlInput(e.target.value)}
+                          placeholder={defaultBaseUrlForProvider(configTarget) || "https://api.openai.com/v1"}
+                          className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
+                        />
+                      </div>
+                      {isOpenAiCompatible(configTarget) && (
+                        <p className="text-[12px] text-[#687080]">
+                          Local servers such as Ollama, LM Studio and vLLM need only the base URL.
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-3 text-[13px]">
+                      <div>
+                        <label className="mb-1 block text-[#9AA2B1]">CLI Binary</label>
+                        <input
+                          type="text"
+                          value={cliBinaryInput}
+                          onChange={(e) => setCliBinaryInput(e.target.value)}
+                          placeholder="claude / codex / gh"
+                          className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
+                        />
+                      </div>
+                      <p className="text-[12px] text-[#687080]">
+                        Uses your local CLI authentication session.
+                      </p>
+                    </div>
+                  )}
+                </>
               )}
             </div>
 
-            <div className="flex justify-end gap-2 border-t border-[#2D313A] bg-[#191B1F] px-4 py-3">
-              <button
-                type="button"
-                onClick={() => { setConfigTarget(null); setAddingNewAccount(false); }}
-                className="rounded-lg border border-[#2D313A] px-3 py-1.5 text-[13px] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => void handleSaveConfig()}
-                className="rounded-lg bg-[#ECEEF2] px-3.5 py-1.5 text-[13px] font-semibold text-[#141518] hover:bg-white disabled:opacity-50"
-              >
-                Save Connector
-              </button>
-            </div>
+            {configTab !== "oauth" && (
+              <div className="flex justify-end gap-2 border-t border-[#2D313A] bg-[#191B1F] px-4 py-3">
+                <button
+                  type="button"
+                  onClick={() => { setConfigTarget(null); setAddingNewAccount(false); }}
+                  className="rounded-lg border border-[#2D313A] px-3 py-1.5 text-[13px] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void handleSaveConfig()}
+                  className="rounded-lg bg-[#ECEEF2] px-3.5 py-1.5 text-[13px] font-semibold text-[#141518] hover:bg-white disabled:opacity-50"
+                >
+                  Save Connector
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

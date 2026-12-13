@@ -1,3 +1,4 @@
+mod batch;
 mod checkpoint;
 mod connectors;
 mod fork_model;
@@ -477,6 +478,39 @@ impl HarnessRuntime {
             )));
         }
 
+        if tool_name == batch::BATCH_TOOL_NAME {
+            return self
+                .execute_batch_tool(thread_id, turn_id, item_id, arguments, access_mode)
+                .await;
+        }
+
+        self.execute_single_tool_with_access_mode(
+            thread_id,
+            turn_id,
+            item_id,
+            tool_name,
+            arguments,
+            access_mode,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn execute_single_tool_with_access_mode(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        item_id: &ItemId,
+        tool_name: &str,
+        arguments: Value,
+        access_mode: AccessMode,
+    ) -> Result<ToolOutputEnvelope, HarnessError> {
+        if self.journal_has_completed_tool_for_item(thread_id, item_id) {
+            return Err(HarnessError::InvalidState(format!(
+                "tool `{tool_name}` item `{item_id}` already completed; refusing to re-execute on resume"
+            )));
+        }
+
         let tool = self
             .tools
             .get(tool_name)
@@ -853,13 +887,21 @@ impl HarnessRuntime {
         if let Some(prefix) = plugin_prefix {
             sections.push(prefix);
         }
+        let mut tool_specs = self.tools.list_specs();
+        if !tool_specs.is_empty() {
+            sections.push(batch::BATCH_TOOL_SYSTEM_GUIDANCE.to_owned());
+            if !tool_specs
+                .iter()
+                .any(|spec| spec.name == batch::BATCH_TOOL_NAME)
+            {
+                tool_specs.push(batch::batch_tool_spec());
+            }
+        }
         let system_prompt = if sections.is_empty() {
             None
         } else {
             Some(sections.join("\n\n---\n\n"))
         };
-
-        let tool_specs = self.tools.list_specs();
 
         for _step in 0..self.config.max_tool_steps {
             if *cancel_rx.borrow() {
