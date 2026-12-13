@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::plugins::manifest::{validate_plugin_id, validate_supported_kind};
-use crate::plugins::registry::{DiscoveredPlugin, GitRegistry, default_curated_plugins};
+use crate::plugins::registry::{
+    DiscoveredPlugin, GitRegistry, fetch_live_mcp_registry, fetch_live_mcp_registry_blocking,
+};
 use crate::plugins::{DEFAULT_REGISTRY_URL, PluginError, default_darkhorse_dir};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -99,7 +101,24 @@ impl PluginStore {
         query: Option<&str>,
     ) -> Result<Vec<RegistryPluginEntry>, PluginError> {
         let discovered = self.available_discovered()?;
+        self.filter_available(discovered, kind, query)
+    }
 
+    pub async fn list_available_async(
+        &self,
+        kind: Option<PluginKind>,
+        query: Option<&str>,
+    ) -> Result<Vec<RegistryPluginEntry>, PluginError> {
+        let discovered = self.available_discovered_async().await?;
+        self.filter_available(discovered, kind, query)
+    }
+
+    fn filter_available(
+        &self,
+        discovered: Vec<DiscoveredPlugin>,
+        kind: Option<PluginKind>,
+        query: Option<&str>,
+    ) -> Result<Vec<RegistryPluginEntry>, PluginError> {
         let state = self.load_state()?;
         let normalized_query = query
             .map(str::trim)
@@ -145,8 +164,22 @@ impl PluginStore {
 
     pub fn install(&self, plugin_id: &str) -> Result<InstalledPluginInfo, PluginError> {
         validate_plugin_id(plugin_id)?;
-        let target = self
-            .available_discovered()?
+        let discovered = self.available_discovered()?;
+        self.install_from_discovered(plugin_id, discovered)
+    }
+
+    pub async fn install_async(&self, plugin_id: &str) -> Result<InstalledPluginInfo, PluginError> {
+        validate_plugin_id(plugin_id)?;
+        let discovered = self.available_discovered_async().await?;
+        self.install_from_discovered(plugin_id, discovered)
+    }
+
+    fn install_from_discovered(
+        &self,
+        plugin_id: &str,
+        discovered: Vec<DiscoveredPlugin>,
+    ) -> Result<InstalledPluginInfo, PluginError> {
+        let target = discovered
             .into_iter()
             .find(|item| item.manifest.id == plugin_id)
             .ok_or_else(|| PluginError::PluginNotFound(plugin_id.to_string()))?;
@@ -184,8 +217,19 @@ impl PluginStore {
     }
 
     fn available_discovered(&self) -> Result<Vec<DiscoveredPlugin>, PluginError> {
+        self.available_discovered_with_base(fetch_live_mcp_registry_blocking())
+    }
+
+    async fn available_discovered_async(&self) -> Result<Vec<DiscoveredPlugin>, PluginError> {
+        self.available_discovered_with_base(fetch_live_mcp_registry().await)
+    }
+
+    fn available_discovered_with_base(
+        &self,
+        base: Vec<DiscoveredPlugin>,
+    ) -> Result<Vec<DiscoveredPlugin>, PluginError> {
         let mut merged: BTreeMap<String, DiscoveredPlugin> = BTreeMap::new();
-        for plugin in default_curated_plugins() {
+        for plugin in base {
             merged.insert(plugin.manifest.id.clone(), plugin);
         }
         match self.registry.scan() {

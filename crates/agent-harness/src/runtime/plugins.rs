@@ -36,6 +36,16 @@ impl HarnessRuntime {
             .list_available(params.kind, params.query.as_deref())?)
     }
 
+    pub async fn list_available_plugins_async(
+        &self,
+        params: &PluginListAvailableParams,
+    ) -> Result<Vec<RegistryPluginEntry>, HarnessError> {
+        Ok(self
+            .plugins
+            .list_available_async(params.kind, params.query.as_deref())
+            .await?)
+    }
+
     pub fn list_installed_plugins(
         &self,
         params: &PluginListInstalledParams,
@@ -45,6 +55,13 @@ impl HarnessRuntime {
 
     pub fn install_plugin(&self, plugin_id: &str) -> Result<InstalledPluginInfo, HarnessError> {
         Ok(self.plugins.install(plugin_id)?)
+    }
+
+    pub async fn install_plugin_async(
+        &self,
+        plugin_id: &str,
+    ) -> Result<InstalledPluginInfo, HarnessError> {
+        Ok(self.plugins.install_async(plugin_id).await?)
     }
 
     pub fn uninstall_plugin(&self, plugin_id: &str) -> Result<bool, HarnessError> {

@@ -112,6 +112,17 @@ function authModeLabel(mode: AuthMode): string {
   }
 }
 
+function hasKnownOAuthDefaults(provider: ProviderKind): boolean {
+  if (provider.kind === "anthropic" || provider.kind === "open_ai") {
+    return true;
+  }
+  if (provider.kind === "custom") {
+    const name = provider.name.trim().toLowerCase();
+    return name === "github" || name === "github-mcp" || name === "google" || name === "gemini";
+  }
+  return false;
+}
+
 export function ConnectorsView({
   connectors,
   mcpServers,
@@ -155,6 +166,13 @@ export function ConnectorsView({
   const [oauthError, setOauthError] = useState<string | null>(null);
   const [oauthErrorKey, setOauthErrorKey] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  const [customOAuthTarget, setCustomOAuthTarget] = useState<ProviderKind | null>(null);
+  const [customClientId, setCustomClientId] = useState("");
+  const [customAuthUrl, setCustomAuthUrl] = useState("");
+  const [customTokenUrl, setCustomTokenUrl] = useState("");
+  const [customScopes, setCustomScopes] = useState("");
+  const [customOAuthError, setCustomOAuthError] = useState<string | null>(null);
 
   const [addMcpOpen, setAddMcpOpen] = useState(false);
   const [mcpTransport, setMcpTransport] = useState<"stdio" | "streamable_http">("stdio");
@@ -297,17 +315,25 @@ export function ConnectorsView({
     return () => window.clearInterval(timer);
   }, [mergedConnectors, oauthPendingKey, onRefreshConnectors]);
 
-  const handleDirectOAuth = async (rawProvider: ProviderKind) => {
-    const provider = normalizedProvider(rawProvider);
-    const key = providerKey(provider);
+  const startOAuthRequest = async (params: {
+    provider: ProviderKind;
+    client_id?: string;
+    auth_url?: string;
+    token_url?: string;
+    scopes: string[];
+  }) => {
+    const key = providerKey(params.provider);
     setOauthPendingKey(key);
     setOauthError(null);
     setOauthErrorKey(null);
     setOauthWaitingUrl(null);
     setCopied(false);
     try {
-      const res = await onStartOAuth({ provider, scopes: [] });
-      const authorizeUrl = (res as { authorize_url?: string; auth_url?: string } | undefined)?.authorize_url ?? (res as { auth_url?: string } | undefined)?.auth_url ?? null;
+      const res = await onStartOAuth(params);
+      const authorizeUrl =
+        (res as { authorize_url?: string; auth_url?: string } | undefined)?.authorize_url ??
+        (res as { auth_url?: string } | undefined)?.auth_url ??
+        null;
       if (authorizeUrl && authorizeUrl.trim().length > 0) {
         setOauthWaitingUrl(authorizeUrl);
       } else {
@@ -319,6 +345,55 @@ export function ConnectorsView({
       setOauthPendingKey(null);
       setOauthErrorKey(key);
       setOauthError(err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+  };
+
+  const handleDirectOAuth = async (rawProvider: ProviderKind) => {
+    const provider = normalizedProvider(rawProvider);
+    if (!hasKnownOAuthDefaults(provider)) {
+      setCustomOAuthTarget(provider);
+      setCustomClientId("");
+      setCustomAuthUrl("");
+      setCustomTokenUrl("");
+      setCustomScopes("");
+      setCustomOAuthError(null);
+      return;
+    }
+    try {
+      await startOAuthRequest({ provider, scopes: [] });
+    } catch {
+      return;
+    }
+  };
+
+  const handleCustomOAuthSubmit = async () => {
+    if (!customOAuthTarget) return;
+    const clientId = customClientId.trim();
+    const authUrl = customAuthUrl.trim();
+    const tokenUrl = customTokenUrl.trim();
+    if (!clientId || !authUrl || !tokenUrl) {
+      setCustomOAuthError("Client ID, Authorization URL, and Token URL are required.");
+      return;
+    }
+    const scopes = customScopes
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    setCustomOAuthError(null);
+    const provider = customOAuthTarget;
+    setCustomOAuthTarget(null);
+    try {
+      await startOAuthRequest({
+        provider,
+        client_id: clientId,
+        auth_url: authUrl,
+        token_url: tokenUrl,
+        scopes,
+      });
+    } catch (err) {
+      setCustomOAuthTarget(provider);
+      setCustomOAuthError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -958,6 +1033,95 @@ export function ConnectorsView({
                 className="rounded-lg bg-[#ECEEF2] px-3.5 py-1.5 text-[13px] font-semibold text-[#141518] hover:bg-white disabled:opacity-50"
               >
                 Add Server
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {customOAuthTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          onClick={() => setCustomOAuthTarget(null)}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-xl border border-[#2D313A] bg-[#202329]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[#2D313A] px-4 py-3">
+              <strong className="text-[14px] text-[#ECEEF2]">
+                OAuth Settings · {providerName(customOAuthTarget)}
+              </strong>
+              <button
+                type="button"
+                onClick={() => setCustomOAuthTarget(null)}
+                className="rounded p-1 text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 p-4 text-[13px]">
+              {customOAuthError && <div className="text-[12px] text-rose-300">{customOAuthError}</div>}
+              <div>
+                <label className="mb-1 block text-[#9AA2B1]">Client ID</label>
+                <input
+                  type="text"
+                  value={customClientId}
+                  onChange={(e) => setCustomClientId(e.target.value)}
+                  placeholder="your-oauth-client-id"
+                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[#9AA2B1]">Authorization URL</label>
+                <input
+                  type="text"
+                  value={customAuthUrl}
+                  onChange={(e) => setCustomAuthUrl(e.target.value)}
+                  placeholder="https://idp.example.com/oauth/authorize"
+                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[#9AA2B1]">Token URL</label>
+                <input
+                  type="text"
+                  value={customTokenUrl}
+                  onChange={(e) => setCustomTokenUrl(e.target.value)}
+                  placeholder="https://idp.example.com/oauth/token"
+                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[#9AA2B1]">
+                  Scopes <span className="text-[#687080]">(optional, space or comma separated)</span>
+                </label>
+                <input
+                  type="text"
+                  value={customScopes}
+                  onChange={(e) => setCustomScopes(e.target.value)}
+                  placeholder="openid profile email"
+                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 font-mono text-[#ECEEF2] outline-none focus:border-[#687080]"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-[#2D313A] bg-[#191B1F] px-4 py-3">
+              <button
+                type="button"
+                onClick={() => setCustomOAuthTarget(null)}
+                className="rounded-lg border border-[#2D313A] px-3 py-1.5 text-[13px] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!customClientId.trim() || !customAuthUrl.trim() || !customTokenUrl.trim()}
+                onClick={() => void handleCustomOAuthSubmit()}
+                className="rounded-lg bg-[#ECEEF2] px-3.5 py-1.5 text-[13px] font-semibold text-[#141518] hover:bg-white disabled:opacity-50"
+              >
+                Continue in Browser
               </button>
             </div>
           </div>

@@ -8,7 +8,8 @@ use agent_core::{
     LlmProvider, MockProvider, OpenAiProvider, StreamEvent, TokenUsage, ToolRegistry,
 };
 use agent_harness::{
-    ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy, dispatch_request,
+    ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy,
+    dispatch_request_async,
 };
 use agent_protocol::methods::names;
 use agent_protocol::{
@@ -200,7 +201,7 @@ impl DesktopApp {
                     let resp = if method == names::SWARM_RUN {
                         dispatch_app.handle_swarm_run(&dispatch_runtime, &req)
                     } else {
-                        dispatch_request(&dispatch_runtime, req)
+                        dispatch_request_async(&dispatch_runtime, req).await
                     };
                     dispatch_app.apply_rpc_response(&method, &resp).await;
                     let _ = dispatch_app.handle_rpc_message(resp).await;

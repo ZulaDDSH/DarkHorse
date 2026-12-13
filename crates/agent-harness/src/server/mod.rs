@@ -453,6 +453,33 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
     }
 }
 
+pub async fn dispatch_request_async(
+    runtime: &Arc<HarnessRuntime>,
+    req: JsonRpcRequest,
+) -> JsonRpcResponse {
+    let id = req.id.clone();
+    let params_val = req.params.clone().unwrap_or(Value::Null);
+    match req.method.as_str() {
+        names::PLUGIN_LIST_AVAILABLE => {
+            match parse_params::<PluginListAvailableParams>(params_val) {
+                Ok(params) => match runtime.list_available_plugins_async(&params).await {
+                    Ok(plugins) => ok_response(id, &PluginListAvailableResult { plugins }),
+                    Err(err) => plugin_error_response(id, &err),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
+        names::PLUGIN_INSTALL => match parse_params::<PluginInstallParams>(params_val) {
+            Ok(params) => match runtime.install_plugin_async(&params.plugin_id).await {
+                Ok(plugin) => ok_response(id, &PluginInstallResult { plugin }),
+                Err(err) => plugin_error_response(id, &err),
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        _ => dispatch_request(runtime, req),
+    }
+}
+
 fn hierarchy_unavailable(id: agent_protocol::RequestId) -> JsonRpcResponse {
     JsonRpcResponse::err(
         Some(id),
@@ -533,7 +560,7 @@ impl StdioServer {
                 incoming = agent_core::codec::read_message_async::<_, RpcMessage>(&self.codec, &mut reader) => {
                     match incoming {
                         Ok(Some(RpcMessage::Request(req))) => {
-                            let resp = dispatch_request(&runtime, req);
+                            let resp = dispatch_request_async(&runtime, req).await;
                             agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
                         }
                         Ok(Some(_)) => {}
@@ -612,7 +639,9 @@ async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
                 match ws_msg {
                     Some(Ok(Message::Text(text))) => {
                         let resp = match serde_json::from_str::<RpcMessage>(text.as_str()) {
-                            Ok(RpcMessage::Request(req)) => dispatch_request(&runtime, req),
+                            Ok(RpcMessage::Request(req)) => {
+                                dispatch_request_async(&runtime, req).await
+                            }
                             Ok(_) => continue,
                             Err(err) => JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string())),
                         };
