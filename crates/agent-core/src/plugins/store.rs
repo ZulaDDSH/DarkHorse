@@ -12,7 +12,9 @@ use uuid::Uuid;
 use crate::plugins::manifest::{validate_plugin_id, validate_supported_kind};
 use crate::plugins::registry::{
     DiscoveredPlugin, GitRegistry, default_curated_plugins, fetch_live_mcp_registry,
-    fetch_live_mcp_registry_blocking, merge_curated_and_live, search_live_mcp_plugins,
+    fetch_live_mcp_registry_blocking, hydrate_skills_sh_plugin, lookup_search_plugin,
+    merge_curated_and_live, remember_search_plugins, search_live_mcp_plugins,
+    search_live_skills_sh,
 };
 use crate::plugins::{DEFAULT_REGISTRY_URL, PluginError, default_darkhorse_dir};
 
@@ -111,7 +113,11 @@ impl PluginStore {
         query: Option<&str>,
     ) -> Result<Vec<RegistryPluginEntry>, PluginError> {
         let base = if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
-            let live = search_live_mcp_plugins(q).await.unwrap_or_default();
+            let (mcp_res, skills_res) =
+                tokio::join!(search_live_mcp_plugins(q), search_live_skills_sh(q));
+            let mut live = mcp_res.unwrap_or_default();
+            live.extend(skills_res.unwrap_or_default());
+            remember_search_plugins(&live);
             merge_curated_and_live(default_curated_plugins(), live)
         } else {
             default_curated_plugins()
@@ -177,6 +183,10 @@ impl PluginStore {
 
     pub async fn install_async(&self, plugin_id: &str) -> Result<InstalledPluginInfo, PluginError> {
         validate_plugin_id(plugin_id)?;
+        if let Some(found) = lookup_search_plugin(plugin_id) {
+            let hydrated = hydrate_skills_sh_plugin(found).await;
+            return self.install_from_discovered(plugin_id, vec![hydrated]);
+        }
         let discovered = self.available_discovered_async().await?;
         self.install_from_discovered(plugin_id, discovered)
     }

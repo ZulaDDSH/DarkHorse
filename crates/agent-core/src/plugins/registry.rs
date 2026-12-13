@@ -32,6 +32,7 @@ pub struct DiscoveredPlugin {
 
 pub const CURATED_REGISTRY_NAME: &str = "darkhorse-curated";
 pub const LIVE_REGISTRY_NAME: &str = "mcp-registry-live";
+pub const SKILLS_SH_REGISTRY_NAME: &str = "skills.sh";
 pub const MCP_REGISTRY_URL: &str = "https://registry.modelcontextprotocol.io/v0/servers?limit=30";
 pub const MCP_REGISTRY_OFFLINE_ENV: &str = "DARKHORSE_OFFLINE_REGISTRY";
 const LIVE_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1042,6 +1043,194 @@ pub async fn search_live_mcp_plugins(query: &str) -> Result<Vec<DiscoveredPlugin
         .append_pair("limit", "40");
     let body = fetch_live_registry_body(url.as_str()).await?;
     parse_live_registry_json(&body)
+}
+
+fn search_plugin_cache() -> &'static Mutex<BTreeMap<String, DiscoveredPlugin>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, DiscoveredPlugin>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub fn remember_search_plugins(plugins: &[DiscoveredPlugin]) {
+    let Ok(mut guard) = search_plugin_cache().lock() else {
+        return;
+    };
+    for plugin in plugins {
+        if guard.len() >= 250 && !guard.contains_key(&plugin.manifest.id) {
+            if let Some(first_key) = guard.keys().next().cloned() {
+                guard.remove(&first_key);
+            }
+        }
+        guard.insert(plugin.manifest.id.clone(), plugin.clone());
+    }
+}
+
+pub fn lookup_search_plugin(plugin_id: &str) -> Option<DiscoveredPlugin> {
+    search_plugin_cache()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(plugin_id).cloned())
+}
+
+fn sanitize_skill_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 54 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        "agent-skill".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+pub fn parse_skills_sh_json(raw: &str) -> Result<Vec<DiscoveredPlugin>, PluginError> {
+    let value: Value = serde_json::from_str(raw)
+        .map_err(|e| PluginError::InvalidManifest(format!("invalid skills.sh JSON: {e}")))?;
+    let Some(items) = value.get("skills").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let Some(source) = item.get("source").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let Some(skill_id) = item
+            .get("skillId")
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if source.is_empty() || skill_id.is_empty() {
+            continue;
+        }
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(skill_id);
+        let installs = item.get("installs").and_then(Value::as_u64).unwrap_or(0);
+        let id = format!(
+            "skill-{}",
+            sanitize_skill_slug(&format!("{source}-{skill_id}"))
+        );
+        if validate_plugin_id(&id).is_err() || !seen.insert(id.clone()) {
+            continue;
+        }
+        let author = source.split('/').next().unwrap_or("community").to_owned();
+        let homepage = format!("https://github.com/{source}");
+        let description = if installs > 0 {
+            format!("Agent Skill from github.com/{source} ({installs} installs on skills.sh)")
+        } else {
+            format!("Agent Skill from github.com/{source}")
+        };
+        let mut tags = vec![
+            "skill-pack".to_owned(),
+            "skills.sh".to_owned(),
+            name.to_ascii_lowercase(),
+            skill_id.to_ascii_lowercase(),
+            author.to_ascii_lowercase(),
+        ];
+        for seg in source.split('/') {
+            let s = seg.trim().to_ascii_lowercase();
+            if !s.is_empty() && !tags.contains(&s) {
+                tags.push(s);
+            }
+        }
+        let manifest = PluginManifest {
+            schema_version: PLUGIN_SCHEMA_VERSION_V1,
+            id: id.clone(),
+            name: name.to_owned(),
+            version: "1.0.0".to_owned(),
+            kind: PluginKind::SkillPack,
+            description,
+            author,
+            license: "MIT".to_owned(),
+            homepage: Some(homepage.clone()),
+            min_darkhorse_version: "0.1.0".to_owned(),
+            tags,
+            capabilities: PluginCapabilities::default(),
+            skill_pack: Some(SkillPackSpec {
+                instructions: vec!["instructions/skill.md".to_owned()],
+                templates: Vec::new(),
+            }),
+            mcp_bundle: None,
+        };
+        let manifest_toml = render_manifest_toml(&manifest);
+        let placeholder_md = format!(
+            "# {name}\n\nSource: {homepage}\nSkill ID: {skill_id}\n\nInstalled from skills.sh.\n"
+        );
+        out.push(DiscoveredPlugin {
+            relative_path: format!("skills.sh/{source}/{skill_id}"),
+            manifest,
+            source_dir: PathBuf::new(),
+            registry_name: SKILLS_SH_REGISTRY_NAME.to_owned(),
+            manifest_toml: Some(manifest_toml),
+            extra_files: vec![("instructions/skill.md".to_owned(), placeholder_md)],
+        });
+    }
+    Ok(out)
+}
+
+pub async fn search_live_skills_sh(query: &str) -> Result<Vec<DiscoveredPlugin>, PluginError> {
+    if is_offline_registry() {
+        return Ok(Vec::new());
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut url = url::Url::parse("https://skills.sh/api/search")
+        .map_err(|e| PluginError::InvalidManifest(format!("skills.sh url: {e}")))?;
+    url.query_pairs_mut()
+        .append_pair("q", trimmed)
+        .append_pair("limit", "25");
+    let body = fetch_live_registry_body(url.as_str()).await?;
+    parse_skills_sh_json(&body)
+}
+
+pub async fn hydrate_skills_sh_plugin(mut plugin: DiscoveredPlugin) -> DiscoveredPlugin {
+    if plugin.registry_name != SKILLS_SH_REGISTRY_NAME || is_offline_registry() {
+        return plugin;
+    }
+    let Some(rest) = plugin.relative_path.strip_prefix("skills.sh/") else {
+        return plugin;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() < 3 {
+        return plugin;
+    }
+    let source = format!("{}/{}", parts[0], parts[1]);
+    let skill_id = parts[2];
+    let candidates = [
+        format!("https://raw.githubusercontent.com/{source}/HEAD/skills/{skill_id}/SKILL.md"),
+        format!("https://raw.githubusercontent.com/{source}/HEAD/{skill_id}/SKILL.md"),
+        format!("https://raw.githubusercontent.com/{source}/HEAD/SKILL.md"),
+    ];
+    for url in candidates {
+        if let Ok(md) = fetch_live_registry_body(&url).await
+            && !md.trim().is_empty()
+        {
+            plugin.extra_files = vec![("instructions/skill.md".to_owned(), md)];
+            break;
+        }
+    }
+    plugin
 }
 
 pub fn merge_curated_and_live(
