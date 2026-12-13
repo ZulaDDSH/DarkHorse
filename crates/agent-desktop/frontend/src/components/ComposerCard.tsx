@@ -26,6 +26,7 @@ interface ComposerCardProps {
   maxTokens?: number;
   freebuffUsage?: ConnectorUsageSummary | null;
   onRefreshUsage?: () => void;
+  onOpenConnectors?: () => void;
   onSubmit: () => void;
   onStop?: () => void;
   onAttachContext: (fileName: string) => void;
@@ -57,6 +58,7 @@ export function ComposerCard({
   maxTokens = 0,
   freebuffUsage,
   onRefreshUsage,
+  onOpenConnectors,
   onSubmit,
   onStop,
   onAttachContext,
@@ -67,10 +69,15 @@ export function ComposerCard({
   const [slashIndex, setSlashIndex] = useState(0);
 
   const modelList = Array.from(
-    new Set([...availableModels, model, pendingModel ?? ""].filter(Boolean)),
+    new Set(availableModels.map((m) => m.trim()).filter(Boolean)),
   );
   const hasRealModels = modelList.length > 0;
-  const canSend = !busy && value.trim().length > 0;
+  const effectiveModel = hasRealModels
+    ? modelList.includes(model)
+      ? model
+      : modelList[0]
+    : "";
+  const canSend = !busy && hasRealModels && value.trim().length > 0;
   const activeProvider = useMemo(
     () => detectActiveSlashProvider(pendingModel || model),
     [model, pendingModel],
@@ -123,7 +130,21 @@ export function ComposerCard({
     : "";
 
   return (
-    <div className="relative mx-auto w-full max-w-[780px] rounded-[16px] border border-[#2D313A] bg-[#202329] p-4 transition-colors focus-within:border-[#4B5565]">
+    <div className={`relative mx-auto w-full max-w-[780px] rounded-[16px] border border-[#2D313A] bg-[#202329] p-4 transition-colors focus-within:border-[#4B5565] ${!hasRealModels ? "opacity-65" : ""}`}>
+      {!hasRealModels && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-200">
+          <span>No provider connected — connect a provider in Settings → Connectors &amp; MCP to provide a model.</span>
+          {onOpenConnectors && (
+            <button
+              type="button"
+              onClick={onOpenConnectors}
+              className="shrink-0 rounded-md border border-amber-400/40 bg-amber-500/20 px-2.5 py-1 text-[11.5px] font-semibold text-amber-100 transition hover:bg-amber-500/30"
+            >
+              Connect Provider
+            </button>
+          )}
+        </div>
+      )}
       {showSlashMenu && (
         <div
           role="listbox"
@@ -173,6 +194,7 @@ export function ComposerCard({
       <textarea
         ref={textareaRef}
         rows={3}
+        disabled={!hasRealModels}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
@@ -212,8 +234,12 @@ export function ComposerCard({
             if (canSend) onSubmit();
           }
         }}
-        placeholder="Ask DarkHorse to inspect, edit, or build... (type / for slash commands)"
-        className="w-full resize-none bg-transparent text-[15px] leading-[1.45] text-[#ECEEF2] outline-none placeholder:text-[#687080]"
+        placeholder={
+          hasRealModels
+            ? "Ask DarkHorse to inspect, edit, or build... (type / for slash commands)"
+            : "Connect a provider in Settings → Connectors & MCP to provide a model..."
+        }
+        className="w-full resize-none bg-transparent text-[15px] leading-[1.45] text-[#ECEEF2] outline-none placeholder:text-[#687080] disabled:cursor-not-allowed"
       />
 
       <input
@@ -232,9 +258,9 @@ export function ComposerCard({
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#2D313A] pt-3">
         <div className="flex flex-wrap items-center gap-2">
           <ModelPicker
-            model={model}
+            model={effectiveModel}
             availableModels={modelList}
-            pendingModel={pendingModel}
+            pendingModel={hasRealModels ? pendingModel : null}
             onSelect={onModelChange}
             placement="top"
             disabled={!hasRealModels}

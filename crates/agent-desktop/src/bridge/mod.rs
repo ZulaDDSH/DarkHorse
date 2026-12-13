@@ -158,6 +158,21 @@ impl DesktopApp {
             )?,
         );
         let sessions = JsonlSessionStore::new(workspace_dir.join(".darkhorse").join("sessions"));
+        let cred_store = match CredentialStore::default_store() {
+            Ok(global_store) => {
+                let legacy_path = workspace_dir.join(".darkhorse").join("credentials.json");
+                if !global_store.path().exists() && legacy_path.is_file() {
+                    if let Some(parent) = global_store.path().parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::copy(&legacy_path, global_store.path());
+                }
+                global_store
+            }
+            Err(_) => {
+                CredentialStore::new(workspace_dir.join(".darkhorse").join("credentials.json"))
+            }
+        };
         let runtime = Arc::new(
             HarnessRuntime::new(
                 embedded_provider(),
@@ -166,13 +181,13 @@ impl DesktopApp {
                 Arc::new(ApprovalBroker::default()),
                 sessions,
                 ContextCompactor::new(100_000, 12),
-                HarnessConfig::new(workspace_dir.clone(), "claude-sonnet-4-20250514"),
+                HarnessConfig::new(workspace_dir.clone(), ""),
             )
             .with_hierarchy_store(HierarchyStore::new(
                 workspace_dir.join(".darkhorse").join("projects"),
             ))
             .with_auth_resolver(Arc::new(agent_core::AuthResolver::new(
-                CredentialStore::new(workspace_dir.join(".darkhorse").join("credentials.json")),
+                cred_store,
                 agent_core::AuthOverrides::default(),
             ))),
         );

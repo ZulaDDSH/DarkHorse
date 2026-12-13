@@ -338,13 +338,20 @@ export function ChatView({
   const draftKey = activeThread?.summary.thread_id ?? selectedThreadId ?? "__default__";
   const isStreaming = Boolean(activeThread?.active_turn_id);
 
-  const activeModel =
+  const rawActiveModel =
     activeThread?.active_model ||
     activeThread?.summary.active_model ||
     availableModels[0] ||
     "";
-  const pendingModel =
-    activeThread?.pending_model || activeThread?.summary.pending_model || null;
+  const hasRealModels = availableModels.length > 0;
+  const activeModel = hasRealModels
+    ? availableModels.includes(rawActiveModel)
+      ? rawActiveModel
+      : availableModels[0]
+    : "";
+  const pendingModel = hasRealModels
+    ? activeThread?.pending_model || activeThread?.summary.pending_model || null
+    : null;
 
   const modelChoices = useMemo(() => {
     const map = new Map<string, string>();
@@ -903,6 +910,7 @@ export function ChatView({
             maxTokens={maxContextTokens}
             freebuffUsage={freebuffUsage}
             onRefreshUsage={() => void onRefreshConnectors?.()}
+            onOpenConnectors={() => onOpenSettings?.("connectors")}
             onSubmit={() => void handleSend()}
             onStop={undefined}
             onAttachContext={(fileName) =>
@@ -1025,7 +1033,7 @@ export function ChatView({
               pendingModel={pendingModel}
               onSelect={(next) => void handleModelChange(next)}
               placement="bottom"
-              disabled={!allowMidTurnModelSwitch && isStreaming}
+              disabled={!hasRealModels || (!allowMidTurnModelSwitch && isStreaming)}
             />
           )}
 
@@ -1219,7 +1227,19 @@ export function ChatView({
           </div>
         )}
 
-        <div className="relative w-full rounded-xl border border-[#2D313A] bg-[#191B1F] p-2.5 focus-within:border-indigo-500/60">
+        <div className={`relative w-full rounded-xl border border-[#2D313A] bg-[#191B1F] p-2.5 focus-within:border-indigo-500/60 ${!hasRealModels ? "opacity-65" : ""}`}>
+          {!hasRealModels && (
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[12px] text-amber-200">
+              <span>No provider connected — connect a provider in Settings → Connectors &amp; MCP to provide a model.</span>
+              <button
+                type="button"
+                onClick={() => onOpenSettings?.("connectors")}
+                className="shrink-0 rounded-md border border-amber-400/40 bg-amber-500/20 px-2.5 py-0.5 text-[11.5px] font-semibold text-amber-100 transition hover:bg-amber-500/30"
+              >
+                Connect Provider
+              </button>
+            </div>
+          )}
           {showActiveSlashMenu && (
             <div
               role="listbox"
@@ -1370,7 +1390,7 @@ export function ChatView({
 
             <button
               type="button"
-              disabled={busy || !draftText.trim() || (!activeThread && !draftText.trim().startsWith("/"))}
+              disabled={busy || !draftText.trim() || (!hasRealModels && !draftText.trim().startsWith("/")) || (!activeThread && !draftText.trim().startsWith("/"))}
               onClick={() => void handleSend()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3.5 py-1.5 text-xs font-semibold text-[#141518] transition hover:bg-white disabled:opacity-40"
             >

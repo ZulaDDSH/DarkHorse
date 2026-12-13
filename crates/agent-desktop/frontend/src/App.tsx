@@ -1518,6 +1518,7 @@ export function App() {
           {activeView === "settings" && (
             <SettingsView
               settings={appSettings}
+              availableModels={availableModels}
               onUpdateSetting={handleUpdateSetting}
               onResetSettings={handleResetSettings}
               appearancePrefs={appearancePrefs}

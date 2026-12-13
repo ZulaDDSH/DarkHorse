@@ -34,6 +34,7 @@ export interface SettingsSections {
 
 interface SettingsViewProps {
   settings: AppSettingsState;
+  availableModels?: string[];
   onUpdateSetting: <K extends keyof AppSettingsState>(
     key: K,
     value: AppSettingsState[K],
@@ -69,17 +70,28 @@ const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
 function SettingRow({
   item,
   settings,
+  availableModels = [],
   onUpdateSetting,
   showSection,
+  onOpenConnectors,
 }: {
   item: SettingSchemaItem;
   settings: AppSettingsState;
+  availableModels?: string[];
   onUpdateSetting: SettingsViewProps["onUpdateSetting"];
   showSection?: boolean;
+  onOpenConnectors?: () => void;
 }) {
   const { control } = item;
+  const isModelSelect = control.type === "select" && control.key === "default_model";
+  const resolvedOptions = isModelSelect
+    ? availableModels.map((m) => ({ value: m, label: m }))
+    : control.type === "select"
+      ? control.options
+      : [];
+  const noModelsAvailable = isModelSelect && resolvedOptions.length === 0;
   return (
-    <div className="flex w-full items-center justify-between gap-6 px-1 py-3">
+    <div className={`flex w-full items-center justify-between gap-6 px-1 py-3 ${noModelsAvailable ? "opacity-55" : ""}`}>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2">
           <h3 className="truncate text-[13px] font-medium text-[#ECEEF2]">{item.title}</h3>
@@ -90,7 +102,9 @@ function SettingRow({
           )}
         </div>
         <p title={item.description} className="mt-0.5 truncate text-[12px] text-[#687080]">
-          {item.description}
+          {noModelsAvailable
+            ? "No providers connected — connect a provider in Connectors & MCP to provide a model."
+            : item.description}
         </p>
       </div>
       <div className="flex shrink-0 items-center gap-2">
@@ -120,23 +134,33 @@ function SettingRow({
           </button>
         )}
         {control.type === "select" && (
-          <select
-            aria-label={item.title}
-            value={String(settings[control.key])}
-            onChange={(e) =>
-              onUpdateSetting(
-                control.key,
-                e.target.value as AppSettingsState[typeof control.key],
-              )
-            }
-            className="w-44 rounded-lg border border-[#2D313A] bg-[#141518] px-2.5 py-1.5 text-[12px] text-[#ECEEF2] outline-none focus:border-[#687080]"
-          >
-            {control.options.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
+          noModelsAvailable ? (
+            <button
+              type="button"
+              onClick={() => onOpenConnectors?.()}
+              className="w-44 rounded-lg border border-dashed border-[#2D313A] bg-[#141518] px-2.5 py-1.5 text-[12px] text-[#9AA2B1] transition hover:border-indigo-400/40 hover:text-[#ECEEF2]"
+            >
+              Connect a provider…
+            </button>
+          ) : (
+            <select
+              aria-label={item.title}
+              value={String(settings[control.key] || resolvedOptions[0]?.value || "")}
+              onChange={(e) =>
+                onUpdateSetting(
+                  control.key,
+                  e.target.value as AppSettingsState[typeof control.key],
+                )
+              }
+              className="w-44 rounded-lg border border-[#2D313A] bg-[#141518] px-2.5 py-1.5 text-[12px] text-[#ECEEF2] outline-none focus:border-[#687080]"
+            >
+              {resolvedOptions.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          )
         )}
         {control.type === "number" && (
           <>
@@ -192,6 +216,7 @@ function EmptyCategory({ label }: { label: string }) {
 
 export function SettingsView({
   settings,
+  availableModels = [],
   onUpdateSetting,
   onResetSettings,
   appearancePrefs,
@@ -354,7 +379,12 @@ export function SettingsView({
                     key={item.id}
                     item={item}
                     settings={settings}
+                    availableModels={availableModels}
                     onUpdateSetting={onUpdateSetting}
+                    onOpenConnectors={() => {
+                      setQuery("");
+                      setCategory("connectors");
+                    }}
                     showSection
                   />
                 ))}
@@ -374,7 +404,9 @@ export function SettingsView({
                       key={item.id}
                       item={item}
                       settings={settings}
+                      availableModels={availableModels}
                       onUpdateSetting={onUpdateSetting}
+                      onOpenConnectors={() => setCategory("connectors")}
                     />
                   ))}
                 </div>

@@ -42,7 +42,7 @@ export function sanitizeAutoCompactThreshold(raw: unknown): number {
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettingsState = {
-  default_model: "claude-sonnet-4-20250514",
+  default_model: "",
   auto_context_level: "balanced",
   auto_compact_threshold_pct: 80,
   allow_mid_turn_model_switch: true,
