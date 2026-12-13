@@ -138,57 +138,72 @@ impl HarnessRuntime {
     pub async fn connector_statuses_async(&self) -> Vec<ConnectorStatus> {
         let mut statuses = self.connector_statuses();
         let has_freebuff = statuses.iter().any(
-            |s| matches!(&s.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("freebuff")),
+            |s| s.connected && matches!(&s.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("freebuff")),
         );
-        if has_freebuff && let Some(usage) = fetch_freebuff_usage_async().await {
-            for status in &mut statuses {
-                if matches!(&status.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("freebuff"))
-                {
-                    status.usage = Some(usage.clone());
+        if offline_registry_enabled() {
+            if has_freebuff && let Some(usage) = fetch_freebuff_usage_async().await {
+                for status in &mut statuses {
+                    if matches!(&status.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("freebuff"))
+                    {
+                        status.usage = Some(usage.clone());
+                    }
                 }
             }
-        }
-        if offline_registry_enabled() {
             return statuses;
         }
-        let credentials: Vec<(ProviderKind, Option<StoredToken>, Option<String>)> = statuses
-            .iter()
-            .filter(|status| status.connected)
-            .filter_map(|status| {
-                let store = self.credential_store().ok()?;
-                let token = store.get(&status.provider).ok().flatten();
-                let env_key = match &status.provider {
+        let store = self.credential_store().ok();
+        let tasks = statuses.into_iter().map(|mut status| {
+            let token = if status.connected {
+                store
+                    .as_ref()
+                    .and_then(|s| s.get(&status.provider).ok().flatten())
+            } else {
+                None
+            };
+            let env_key = if status.connected {
+                match &status.provider {
                     ProviderKind::Anthropic => env_value("ANTHROPIC_API_KEY"),
                     ProviderKind::OpenAi => env_value("OPENAI_API_KEY"),
                     _ => None,
-                };
-                Some((status.provider.clone(), token, env_key))
-            })
-            .collect();
-        for status in &mut statuses {
-            status.cli_package = probe_cli_package_status_async(&status.provider).await;
-            if !status.connected {
-                continue;
-            }
-            let entry = credentials
-                .iter()
-                .find(|(provider, _, _)| provider == &status.provider);
-            let (token, env_key) = match entry {
-                Some((_, token, env_key)) => (token.clone(), env_key.clone()),
-                None => (None, None),
+                }
+            } else {
+                None
             };
-            let models = fetch_provider_models_async(
-                &status.provider,
-                token.as_ref(),
-                env_key.as_deref(),
-                status.model.as_deref(),
-            )
-            .await;
-            if !models.is_empty() {
-                status.available_models = models;
+            let is_connected_freebuff = status.connected
+                && matches!(&status.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("freebuff"));
+            async move {
+                let cli_fut = probe_cli_package_status_async(&status.provider);
+                let models_fut = async {
+                    if !status.connected {
+                        return Vec::new();
+                    }
+                    fetch_provider_models_async(
+                        &status.provider,
+                        token.as_ref(),
+                        env_key.as_deref(),
+                        status.model.as_deref(),
+                    )
+                    .await
+                };
+                let usage_fut = async {
+                    if is_connected_freebuff {
+                        fetch_freebuff_usage_async().await
+                    } else {
+                        None
+                    }
+                };
+                let (cli_pkg, models, usage) = tokio::join!(cli_fut, models_fut, usage_fut);
+                status.cli_package = cli_pkg;
+                if !models.is_empty() {
+                    status.available_models = models;
+                }
+                if let Some(u) = usage {
+                    status.usage = Some(u);
+                }
+                status
             }
-        }
-        statuses
+        });
+        futures_util::future::join_all(tasks).await
     }
 
     pub async fn update_connector_cli_async(

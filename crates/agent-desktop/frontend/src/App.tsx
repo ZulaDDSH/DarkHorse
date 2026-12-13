@@ -129,7 +129,7 @@ export function App() {
   const [historyIndex, setHistoryIndex] = useState(0);
   const activeView = viewHistory[historyIndex] ?? "swarm";
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("session");
   const [liveDiffCount, setLiveDiffCount] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -390,6 +390,12 @@ export function App() {
     return out;
   }, [snapshot.connectors]);
 
+  useEffect(() => {
+    if (availableModels.length > 0 && (!selectedModel || !availableModels.includes(selectedModel))) {
+      setSelectedModel(availableModels[0]);
+    }
+  }, [availableModels, selectedModel]);
+
   const activeModalApproval = useMemo(() => {
     return (
       snapshot.pending_approvals.find((a) => !dismissedApprovalIds[a.request.id]) ?? null
@@ -627,14 +633,15 @@ export function App() {
 
   const handleSendPrompt = useCallback(
     async (threadId: string, prompt: string, model?: string) => {
-      const resolvedModel = model?.trim() || undefined;
+      const resolvedModel =
+        model?.trim() || selectedModel.trim() || availableModels[0]?.trim() || undefined;
       await runRpcAction("turn/start", {
         thread_id: threadId,
         input: prompt,
         ...(resolvedModel ? { model: resolvedModel } : {}),
       });
     },
-    [runRpcAction],
+    [availableModels, runRpcAction, selectedModel],
   );
 
   const handleModalSubmit = useCallback(
@@ -692,7 +699,8 @@ export function App() {
 
   const handleSendMessage = useCallback(
     async (prompt: string, mode: ComposerMode) => {
-      const effectiveModel = pendingModel ?? selectedModel;
+      const effectiveModel =
+        (pendingModel || selectedModel || activeThread?.active_model || availableModels[0] || "").trim();
       if (mode === "plan" || mode === "auto") {
         if (!activeSession) {
           showToast("Open or select a project workspace first", true);
@@ -735,8 +743,10 @@ export function App() {
     },
     [
       activeSession,
+      activeThread?.active_model,
       activeThread?.summary.thread_id,
       activeWorkspacePath,
+      availableModels,
       pendingModel,
       runRpcAction,
       selectedModel,

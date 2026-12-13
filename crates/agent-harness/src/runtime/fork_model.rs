@@ -303,18 +303,36 @@ impl HarnessRuntime {
             })?;
             let entry = guard.entry(thread_id.clone()).or_default();
 
-            if let Some(pending) = entry.pending_model.take() {
+            if let Some(pending) = entry.pending_model.take().filter(|m| !m.trim().is_empty()) {
                 entry.active_model = Some(pending);
                 (true, entry.active_model.clone())
             } else {
-                if entry.active_model.is_none() {
-                    entry.active_model = Some(
-                        model_override
-                            .clone()
-                            .unwrap_or_else(|| self.config.default_model.clone()),
-                    );
+                let override_model = model_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_owned);
+                let current_empty = entry
+                    .active_model
+                    .as_deref()
+                    .is_none_or(|m| m.trim().is_empty());
+                if current_empty {
+                    let chosen = override_model
+                        .clone()
+                        .unwrap_or_else(|| self.config.default_model.clone());
+                    entry.active_model = Some(chosen);
+                    let updated = !entry
+                        .active_model
+                        .as_deref()
+                        .is_none_or(|m| m.trim().is_empty());
+                    (updated, entry.active_model.clone())
+                } else if let Some(explicit) = override_model {
+                    let changed = entry.active_model.as_deref() != Some(explicit.as_str());
+                    entry.active_model = Some(explicit);
+                    (changed, entry.active_model.clone())
+                } else {
+                    (false, entry.active_model.clone())
                 }
-                (false, entry.active_model.clone())
             }
         };
 
