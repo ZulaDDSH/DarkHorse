@@ -1,5 +1,6 @@
+use agent_core::{MessageRole, SessionRecord};
 use agent_protocol::{
-    FrameStatus, ItemId, ThreadId, ThreadInfo, ThreadRecoveryState, ThreadSummary,
+    FrameStatus, HarnessEvent, ItemId, ThreadId, ThreadInfo, ThreadRecoveryState, ThreadSummary,
     ToolOutputEnvelope, TurnId,
 };
 use chrono::{DateTime, Utc};
@@ -499,6 +500,93 @@ impl StudioStore {
             }
         }
     }
+
+    pub fn hydrate_thread_records(&mut self, thread_id: &ThreadId, records: &[SessionRecord]) {
+        let already_populated = self
+            .threads
+            .get(thread_id.as_str())
+            .is_some_and(|t| !t.items.is_empty());
+        if already_populated {
+            return;
+        }
+
+        let mut ts = Utc::now();
+        for (idx, record) in records.iter().enumerate() {
+            let frame_id = u64::try_from(idx).ok();
+            match record {
+                SessionRecord::Header(summary) => {
+                    ts = summary.updated_at;
+                    let thread = self.ensure_thread(thread_id, ts);
+                    thread.summary = summary.clone();
+                }
+                SessionRecord::Message(msg) => {
+                    let body = msg.content.trim();
+                    if body.is_empty() {
+                        continue;
+                    }
+                    let thread = self.ensure_thread(thread_id, ts);
+                    match msg.role {
+                        MessageRole::User => {
+                            push_bounded(
+                                &mut thread.items,
+                                ThreadItem::UserMessage {
+                                    item_id: format!("hist-user-{idx}"),
+                                    text: msg.content.clone(),
+                                    frame_id,
+                                    timestamp: ts,
+                                },
+                                MAX_ITEMS_PER_THREAD,
+                            );
+                        }
+                        MessageRole::Assistant => {
+                            push_bounded(
+                                &mut thread.items,
+                                ThreadItem::AssistantText {
+                                    item_id: ItemId::new(format!("hist-asst-{idx}")),
+                                    turn_id: TurnId::new(format!("hist-turn-{idx}")),
+                                    text: msg.content.clone(),
+                                    status: Some(FrameStatus::Completed),
+                                    frame_id,
+                                    timestamp: ts,
+                                },
+                                MAX_ITEMS_PER_THREAD,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                SessionRecord::Event(event) => match event {
+                    HarnessEvent::ToolCallStarted {
+                        item_id,
+                        turn_id,
+                        tool_name,
+                        arguments,
+                        ..
+                    } => {
+                        self.start_tool_call(thread_id, turn_id, item_id, tool_name, arguments, ts);
+                    }
+                    HarnessEvent::ToolCallCompleted {
+                        item_id,
+                        tool_name,
+                        output,
+                        is_error,
+                        ..
+                    } => {
+                        self.complete_tool_call(
+                            thread_id, item_id, tool_name, output, *is_error, ts,
+                        );
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        if let Some(thread) = self.threads.get_mut(thread_id.as_str()) {
+            thread.active_turn_id = None;
+            "Idle".clone_into(&mut thread.status_label);
+        }
+    }
 }
 
 fn next_frame_id(items: &[ThreadItem]) -> Option<u64> {
@@ -548,4 +636,50 @@ fn estimate_cost_micro_usd(
         )
         .saturating_add(u128::from(output_tokens).saturating_mul(u128::from(out_per_m)));
     u64::try_from(total_pico / 1_000_000).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_core::{ChatMessage, SessionRecord};
+    use agent_protocol::{ThreadId, ThreadSummary};
+    use chrono::Utc;
+
+    use crate::state::{DesktopConfig, StudioStore, ThreadItem};
+
+    #[test]
+    fn hydrates_saved_session_records_without_duplicating() {
+        let mut store = StudioStore::new(&DesktopConfig::default());
+        let tid = ThreadId::new("thread-hydrate-test");
+        let now = Utc::now();
+        let records = vec![
+            SessionRecord::Header(ThreadSummary {
+                thread_id: tid.clone(),
+                title: Some("Audit Repo".to_owned()),
+                workspace_dir: Some(".".to_owned()),
+                created_at: now,
+                updated_at: now,
+                turn_count: 1,
+            }),
+            SessionRecord::Message(ChatMessage::user("Find 20 issues")),
+            SessionRecord::Message(ChatMessage::assistant("Here are all 20 issues...")),
+        ];
+
+        store.hydrate_thread_records(&tid, &records);
+        store.hydrate_thread_records(&tid, &records);
+
+        let snap = store.snapshot();
+        let thread = snap.threads.iter().find(|t| t.summary.thread_id == tid);
+        assert!(thread.is_some());
+        if let Some(thread) = thread {
+            assert_eq!(thread.items.len(), 2);
+            assert!(matches!(
+                &thread.items[0],
+                ThreadItem::UserMessage { text, .. } if text == "Find 20 issues"
+            ));
+            assert!(matches!(
+                &thread.items[1],
+                ThreadItem::AssistantText { text, .. } if text == "Here are all 20 issues..."
+            ));
+        }
+    }
 }

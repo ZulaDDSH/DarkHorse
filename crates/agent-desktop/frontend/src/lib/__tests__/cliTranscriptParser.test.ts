@@ -60,3 +60,42 @@ test("extracts Freebuff shell commands, reads, thinking, and TODOs into structur
   assert.equal(toolItems[1].completed, false);
   assert.equal(toolItems[0].completed, true);
 });
+
+test("filters shell banners, compiler warnings, git diffs, and line-count bloat into Tools", () => {
+  const sample = [
+    "$ cargo fmt --all -- --check; echo fmt_exit=$?",
+    "=== FMT ===",
+    "",
+    "fmt_exit=0",
+    "",
+    "=== CLIPPY ===",
+    "",
+    "warning: unused field repository in workspace.package",
+    "",
+    "--> Cargo.toml:19:1",
+    "",
+    "Show 25 more lines rs' | wc -l (1m timeout)",
+    "",
+    "crates/agent-cli/src: 11 files, 1986 lines",
+    "crates/agent-core/src: 32 files, 10443 lines",
+    "1 file changed, 6 insertions(+), 1 deletion(-)",
+    "--- DIFF ---",
+    "diff --git a/crates/agent-harness/tests/harness_tests.rs b/crates/agent-harness/tests/harness_tests.rs",
+    "index b835fcc..835c0e4 100644",
+    "",
+    "All workspace checks are now clean.",
+  ].join("\n");
+
+  const { blocks, tools } = parseRichTranscript(sample, "item-2");
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].toolName, "Shell");
+  assert.ok(tools[0].output.includes("fmt_exit=0"));
+  assert.ok(tools[0].output.includes("Cargo.toml:19:1"));
+  assert.ok(tools[0].output.includes("crates/agent-cli/src"));
+
+  const mdText = blocks
+    .filter((b) => b.type === "markdown")
+    .map((b) => (b.type === "markdown" ? b.content : ""))
+    .join("\n");
+  assert.equal(mdText.trim(), "All workspace checks are now clean.");
+});

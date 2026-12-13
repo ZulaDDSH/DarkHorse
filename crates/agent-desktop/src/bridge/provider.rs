@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
@@ -900,23 +901,66 @@ impl LlmProvider for DynamicEmbeddedProvider {
                         .last()
                         .map_or_else(String::new, |m| m.content.trim().to_owned())
                 } else {
-                    let recent_start = non_system.len().saturating_sub(6);
-                    let mut parts = Vec::new();
-                    for msg in &non_system[recent_start..non_system.len() - 1] {
+                    let latest = non_system.last().map_or("", |m| m.content.trim());
+                    let prior = &non_system[..non_system.len() - 1];
+                    let mut full_transcript = String::new();
+                    for (idx, msg) in prior.iter().enumerate() {
                         let role = match msg.role {
                             MessageRole::User => "User",
                             MessageRole::Assistant => "Assistant",
                             MessageRole::Tool => "Tool",
                             _ => "Note",
                         };
-                        let snippet: String = msg.content.trim().chars().take(600).collect();
-                        parts.push(format!("{role}: {snippet}"));
+                        let _ = write!(
+                            full_transcript,
+                            "### Turn {} ({role})\n{}\n\n",
+                            idx + 1,
+                            msg.content.trim()
+                        );
                     }
-                    let latest = non_system.last().map_or("", |m| m.content.trim());
-                    format!(
-                        "Conversation context: {} | Latest user request: {latest}",
-                        parts.join(" | ")
-                    )
+                    if full_transcript.chars().count() <= 3_500 {
+                        let inline = prior
+                            .iter()
+                            .map(|msg| {
+                                let role = match msg.role {
+                                    MessageRole::User => "User",
+                                    MessageRole::Assistant => "Assistant",
+                                    MessageRole::Tool => "Tool",
+                                    _ => "Note",
+                                };
+                                format!("{role}: {}", msg.content.trim())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        format!("Conversation context: {inline} | Latest user request: {latest}")
+                    } else {
+                        let ctx_dir = cwd.join(".darkhorse");
+                        let ctx_file = ctx_dir.join("freebuff-thread-context.md");
+                        let saved_path = std::fs::create_dir_all(&ctx_dir)
+                            .and_then(|()| std::fs::write(&ctx_file, &full_transcript))
+                            .ok()
+                            .map(|()| ctx_file.to_string_lossy().into_owned());
+                        let recent_tail: String = prior
+                            .last()
+                            .map(|m| {
+                                let chars: Vec<char> = m.content.trim().chars().collect();
+                                if chars.len() <= 2_000 {
+                                    chars.into_iter().collect()
+                                } else {
+                                    chars[chars.len() - 2_000..].iter().collect()
+                                }
+                            })
+                            .unwrap_or_default();
+                        if let Some(path) = saved_path {
+                            format!(
+                                "Full prior conversation transcript (including all earlier lists/reports) is saved at `{path}` — read it first so you have every item verbatim. Recent tail: {recent_tail} | Latest user request: {latest}"
+                            )
+                        } else {
+                            format!(
+                                "Recent prior message tail: {recent_tail} | Latest user request: {latest}"
+                            )
+                        }
+                    }
                 };
                 return super::freebuff_pty::stream_freebuff_pty(prompt, &cwd);
             }

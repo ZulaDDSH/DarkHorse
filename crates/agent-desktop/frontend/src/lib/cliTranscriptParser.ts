@@ -36,8 +36,11 @@ const COMMAND_PREFIX_RE = /^(?:\$\s+|command:\s*)(.+)$/i;
 const TOOL_META_LINE_RE =
   /^(?:path|paths|pattern|cwd|dir|directory|file|files|query|processId|backgroundProcessStatus|exitCode|exit_code|stdout|stderr):\s*/i;
 
-const EXIT_CODE_RE = /^[A-Z0-9_]*EXIT(?:_CODE)?=(\d+)\s*$/;
-const SHOW_MORE_RE = /^Show\s+\d+\s+more\s+lines?\s*$/i;
+const EXIT_CODE_RE = /^[A-Za-z0-9_]*exit(?:_code)?=\d+\s*$/i;
+const SHOW_MORE_RE = /^Show\s+\d+\s+more\s+lines?\b/i;
+const SHELL_BANNER_RE = /^(?:={3,}|-{3,})\s*[A-Za-z0-9 _/-]+\s*(?:={3,}|-{3,})$/;
+const COMPILER_OR_DIFF_RE =
+  /^(?:warning:|error(?:\[[A-Z0-9]+\])?:|note:|help:|-->\s+\S+:\d+:\d+|diff --git\s+|index\s+[0-9a-f]+\.\.[0-9a-f]+|@@\s+-\d+|\d+\s+files?\s+changed,\s+)/i;
 
 function parseTodoMarker(marker: string): "done" | "in_progress" | "pending" {
   const m = marker.trim();
@@ -88,6 +91,8 @@ function isToolOutputContinuation(line: string): boolean {
     TOOL_META_LINE_RE.test(trimmed) ||
     EXIT_CODE_RE.test(trimmed) ||
     SHOW_MORE_RE.test(trimmed) ||
+    SHELL_BANNER_RE.test(trimmed) ||
+    COMPILER_OR_DIFF_RE.test(trimmed) ||
     trimmed.startsWith("./") ||
     trimmed.startsWith("/e/") ||
     trimmed.startsWith("E:\\") ||
@@ -97,6 +102,10 @@ function isToolOutputContinuation(line: string): boolean {
     trimmed.startsWith("timeout)") ||
     trimmed.startsWith("head ") ||
     trimmed.startsWith("null ") ||
+    trimmed.startsWith("git ") ||
+    trimmed.startsWith("remote -v") ||
+    trimmed.includes(" | head ") ||
+    trimmed.includes("; echo ") ||
     /^\d+\s*>&\s*\d+/.test(trimmed) ||
     /^>\s*\//.test(trimmed)
   ) {
@@ -332,6 +341,11 @@ export function parseRichTranscript(
       while (i < lines.length) {
         const ct = lines[i].trim();
         if (ct === "") {
+          const nextNonBlank = lines.slice(i + 1).find((l) => l.trim() !== "");
+          if (nextNonBlank && isToolOutputContinuation(nextNonBlank)) {
+            i += 1;
+            continue;
+          }
           i += 1;
           break;
         }
@@ -372,6 +386,11 @@ export function parseRichTranscript(
       while (i < lines.length) {
         const ct = lines[i].trim();
         if (ct === "") {
+          const nextNonBlank = lines.slice(i + 1).find((l) => l.trim() !== "");
+          if (nextNonBlank && isToolOutputContinuation(nextNonBlank)) {
+            i += 1;
+            continue;
+          }
           i += 1;
           break;
         }

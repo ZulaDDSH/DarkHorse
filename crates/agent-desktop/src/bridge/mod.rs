@@ -233,6 +233,7 @@ impl DesktopApp {
             });
             app.broadcast_status().await;
             let _ = app.refresh_from_harness().await;
+            app.hydrate_threads_from_runtime(&runtime2).await;
             loop {
                 match events.recv().await {
                     Ok(event) if !matches!(event, HarnessEvent::SwarmProgress { .. }) => {
@@ -840,6 +841,33 @@ impl DesktopApp {
         threads.and(connectors).and(servers).and(hierarchy)?;
         self.broadcast_status().await;
         Ok(())
+    }
+
+    async fn hydrate_threads_from_runtime(&self, runtime: &HarnessRuntime) {
+        let thread_ids: Vec<ThreadId> = {
+            let store = self.store.read().await;
+            store
+                .threads
+                .keys()
+                .map(|id| ThreadId::new(id.clone()))
+                .collect()
+        };
+        if thread_ids.is_empty() {
+            return;
+        }
+        let mut hydrated_any = false;
+        for tid in thread_ids {
+            if let Ok((_summary, records)) = runtime.resume_thread(&tid)
+                && !records.is_empty()
+            {
+                let mut store = self.store.write().await;
+                store.hydrate_thread_records(&tid, &records);
+                hydrated_any = true;
+            }
+        }
+        if hydrated_any {
+            self.broadcast_status().await;
+        }
     }
 
     async fn request_typed<P: serde::Serialize>(
