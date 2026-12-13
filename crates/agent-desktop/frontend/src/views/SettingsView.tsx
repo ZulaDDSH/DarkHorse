@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Archive,
+  ArrowLeft,
   Brain,
   Boxes,
+  Cpu,
   FileDiff,
   Globe,
   KeyRound,
@@ -12,12 +14,14 @@ import {
   ScrollText,
   Search,
   SlidersHorizontal,
+  Star,
   Webhook,
   X,
 } from "lucide-react";
 import AppearanceSettingsPanel from "../components/AppearanceSettingsPanel";
 import { LogsSettingsPanel } from "../components/LogsSettingsPanel";
 import { QuotasAndNotificationsPanel } from "../components/QuotasAndNotificationsPanel";
+import { PROVIDER_ORDER, providerForModel, shortModelName } from "../components/ModelPicker";
 import {
   SETTINGS_REGISTRY,
   SETTINGS_SECTIONS,
@@ -40,6 +44,7 @@ export interface SettingsSections {
 
 export type SettingsCategory =
   | "general"
+  | "models"
   | "appearance"
   | "connectors"
   | "hooks"
@@ -53,6 +58,11 @@ export type SettingsCategory =
 interface SettingsViewProps {
   settings: AppSettingsState;
   availableModels?: string[];
+  favoriteModels?: string[];
+  hiddenModels?: string[];
+  onToggleFavoriteModel?: (model: string) => void;
+  onToggleHiddenModel?: (model: string) => void;
+  onShowAllModels?: () => void;
   initialCategory?: SettingsCategory;
   initialCategorySeq?: number;
   onUpdateSetting: <K extends keyof AppSettingsState>(
@@ -64,11 +74,13 @@ interface SettingsViewProps {
   appearancePrefs?: AppearancePrefs;
   onAppearanceChange?: (prefs: AppearancePrefs) => void;
   sections?: SettingsSections;
+  onBackToChat?: () => void;
   onNotify?: (message: string, isError?: boolean) => void;
 }
 
 const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <SlidersHorizontal className="h-4 w-4" /> },
+  { id: "models", label: "Models", icon: <Cpu className="h-4 w-4" /> },
   { id: "appearance", label: "Appearance", icon: <Palette className="h-4 w-4" /> },
   { id: "connectors", label: "Connectors & MCP", icon: <KeyRound className="h-4 w-4" /> },
   { id: "hooks", label: "Hooks", icon: <Webhook className="h-4 w-4" /> },
@@ -114,7 +126,7 @@ function SettingRow({
             </span>
           )}
         </div>
-        <p title={item.description} className="mt-0.5 truncate text-[12px] text-[#687080]">
+        <p className="mt-0.5 text-[12px] leading-relaxed text-[#687080]">
           {noModelsAvailable
             ? "No providers connected — connect a provider in Connectors & MCP to provide a model."
             : item.description}
@@ -227,9 +239,216 @@ function EmptyCategory({ label }: { label: string }) {
   );
 }
 
+function ModelVisibilityManager({
+  availableModels,
+  favoriteModels,
+  hiddenModels,
+  onToggleFavoriteModel,
+  onToggleHiddenModel,
+  onShowAllModels,
+}: {
+  availableModels: string[];
+  favoriteModels: string[];
+  hiddenModels: string[];
+  onToggleFavoriteModel?: (model: string) => void;
+  onToggleHiddenModel?: (model: string) => void;
+  onShowAllModels?: () => void;
+}) {
+  const [filterText, setFilterText] = useState("");
+  const [providerFilter, setProviderFilter] = useState("All");
+  const favoriteSet = useMemo(() => new Set(favoriteModels), [favoriteModels]);
+  const hiddenSet = useMemo(() => new Set(hiddenModels), [hiddenModels]);
+
+  const uniqueModels = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const m of availableModels) {
+      const trimmed = m?.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    }
+    return out;
+  }, [availableModels]);
+
+  const providers = useMemo(() => {
+    const present = new Set(uniqueModels.map((m) => providerForModel(m)));
+    return PROVIDER_ORDER.filter((p) => present.has(p));
+  }, [uniqueModels]);
+
+  const hasFavoriteModels = useMemo(
+    () => uniqueModels.some((m) => favoriteSet.has(m)),
+    [favoriteSet, uniqueModels],
+  );
+
+  useEffect(() => {
+    if (providerFilter === "Favorites" && !hasFavoriteModels) {
+      setProviderFilter("All");
+    } else if (
+      providerFilter !== "All" &&
+      providerFilter !== "Favorites" &&
+      !(providers as readonly string[]).includes(providerFilter)
+    ) {
+      setProviderFilter("All");
+    }
+  }, [hasFavoriteModels, providerFilter, providers]);
+
+  const filtered = useMemo(() => {
+    const needle = filterText.trim().toLowerCase();
+    return uniqueModels.filter((m) => {
+      const provider = providerForModel(m);
+      if (providerFilter === "Favorites" && !favoriteSet.has(m)) return false;
+      if (providerFilter !== "All" && providerFilter !== "Favorites" && provider !== providerFilter) {
+        return false;
+      }
+      if (!needle) return true;
+      return (
+        m.toLowerCase().includes(needle) ||
+        provider.toLowerCase().includes(needle) ||
+        shortModelName(m).toLowerCase().includes(needle)
+      );
+    });
+  }, [favoriteSet, filterText, providerFilter, uniqueModels]);
+
+  const hiddenCount = uniqueModels.filter((m) => hiddenSet.has(m)).length;
+
+  if (uniqueModels.length === 0) {
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center p-10 text-center">
+        <p className="text-[13px] font-medium text-[#ECEEF2]">No models available</p>
+        <p className="mt-1 text-[12px] text-[#687080]">
+          Connect a provider in Connectors &amp; MCP to manage and favorite models here.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="w-full space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h4 className="text-[14px] font-semibold text-[#ECEEF2]">
+            Model Visibility &amp; Favorites
+          </h4>
+          <p className="mt-0.5 text-[12px] text-[#687080]">
+            Star models to pin them to the top of the picker, or toggle models off to hide them.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          {hiddenCount > 0 && onShowAllModels && (
+            <button
+              type="button"
+              onClick={onShowAllModels}
+              className="rounded-lg border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-1 text-[11.5px] font-medium text-indigo-200 transition hover:bg-indigo-500/25"
+            >
+              Show all ({hiddenCount} hidden)
+            </button>
+          )}
+          <div className="relative">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#687080]" />
+            <input
+              type="text"
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+              placeholder="Filter models..."
+              className="w-48 rounded-lg border border-[#2D313A] bg-[#141518] py-1 pr-2.5 pl-8 text-[12px] text-[#ECEEF2] outline-none placeholder:text-[#687080] focus:border-[#4B5565]"
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center gap-1.5">
+        {["All", ...(favoriteModels.length > 0 ? ["Favorites"] : []), ...providers].map((p) => (
+          <button
+            key={p}
+            type="button"
+            onClick={() => setProviderFilter(p)}
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
+              providerFilter === p
+                ? "border-indigo-400/50 bg-indigo-500/25 text-indigo-100"
+                : "border-[#2D313A] bg-[#141518] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+            }`}
+          >
+            {p === "Favorites" && <Star className="h-2.5 w-2.5 fill-amber-400 text-amber-400" />}
+            {p}
+          </button>
+        ))}
+      </div>
+
+      <div className="mt-3 grid w-full grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {filtered.map((m) => {
+          const isFav = favoriteSet.has(m);
+          const isHidden = hiddenSet.has(m);
+          return (
+            <div
+              key={m}
+              className={`flex items-center justify-between gap-2 rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 transition ${
+                isHidden ? "opacity-55" : ""
+              }`}
+            >
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[12.5px] font-medium text-[#ECEEF2]">
+                  {shortModelName(m)}
+                </div>
+                <div className="truncate font-mono text-[10.5px] text-[#687080]">
+                  {providerForModel(m)} · {m}
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {onToggleFavoriteModel && (
+                  <button
+                    type="button"
+                    aria-label={isFav ? `Unfavorite ${m}` : `Favorite ${m}`}
+                    title={isFav ? "Remove from favorites" : "Add to favorites"}
+                    onClick={() => onToggleFavoriteModel(m)}
+                    className={`rounded p-1 transition ${
+                      isFav
+                        ? "text-amber-400 hover:bg-amber-500/15"
+                        : "text-[#687080] hover:bg-[#262A32] hover:text-amber-300"
+                    }`}
+                  >
+                    <Star className={`h-3.5 w-3.5 ${isFav ? "fill-amber-400" : ""}`} />
+                  </button>
+                )}
+                {onToggleHiddenModel && (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={!isHidden}
+                    aria-label={isHidden ? `Show ${m}` : `Hide ${m}`}
+                    title={isHidden ? "Show in model picker" : "Hide from model picker"}
+                    onClick={() => onToggleHiddenModel(m)}
+                    className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full border transition ${
+                      !isHidden
+                        ? "border-indigo-400/50 bg-indigo-500"
+                        : "border-[#2D313A] bg-[#191B1F]"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-2.5 w-2.5 rounded-full bg-white transition-transform ${
+                        !isHidden ? "translate-x-3.5" : "translate-x-0.5"
+                      }`}
+                    />
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function SettingsView({
   settings,
   availableModels = [],
+  favoriteModels = [],
+  hiddenModels = [],
+  onToggleFavoriteModel,
+  onToggleHiddenModel,
+  onShowAllModels,
   initialCategory,
   initialCategorySeq = 0,
   onUpdateSetting,
@@ -238,6 +457,7 @@ export function SettingsView({
   appearancePrefs,
   onAppearanceChange,
   sections,
+  onBackToChat,
   onNotify,
 }: SettingsViewProps) {
   const [query, setQuery] = useState("");
@@ -264,6 +484,8 @@ export function SettingsView({
     }
   };
 
+  const [searchOpen, setSearchOpen] = useState(false);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -275,13 +497,19 @@ export function SettingsView({
           target.isContentEditable);
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f" && !isEditable) {
         e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
+        setSearchOpen(true);
+        requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        });
         return;
       }
       if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey && !isEditable) {
         e.preventDefault();
-        searchInputRef.current?.focus();
+        setSearchOpen(true);
+        requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -305,7 +533,17 @@ export function SettingsView({
   return (
     <div className="flex h-full w-full overflow-hidden">
       <aside className="flex w-52 shrink-0 flex-col overflow-y-auto border-r border-[#2D313A] bg-[#191B1F] p-2">
-        <div className="px-2 pt-2 pb-3">
+        {onBackToChat && (
+          <button
+            type="button"
+            onClick={onBackToChat}
+            className="mb-2 flex w-full items-center gap-2 rounded-lg border border-[#2D313A] bg-[#141518] px-2.5 py-1.5 text-[12.5px] font-medium text-[#ECEEF2] transition hover:border-[#3a404d] hover:bg-[#262A32]"
+          >
+            <ArrowLeft className="h-3.5 w-3.5 shrink-0 text-[#9AA2B1]" />
+            <span>Back to Chat</span>
+          </button>
+        )}
+        <div className="px-2 pt-1 pb-3">
           <h2 className="text-[14px] font-semibold text-[#ECEEF2]">Settings</h2>
           <p className="mt-0.5 text-[12px] text-[#687080]">Everything, in one place.</p>
         </div>
@@ -319,6 +557,7 @@ export function SettingsView({
                 onClick={() => {
                   setCategory(cat.id);
                   setQuery("");
+                  setSearchOpen(false);
                 }}
                 className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] transition ${
                   active
@@ -336,39 +575,48 @@ export function SettingsView({
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <div className="sticky top-0 z-10 shrink-0 border-b border-[#2D313A] bg-[#141518]/95 px-6 py-3 backdrop-blur-md">
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="relative min-w-[240px] flex-1">
-              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#687080]" />
-              <input
-                ref={searchInputRef}
-                type="text"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    setQuery("");
-                    searchInputRef.current?.blur();
-                  }
-                }}
-                placeholder='Search settings… try "cache", "fork", "model", "theme"'
-                className="w-full rounded-lg border border-[#2D313A] bg-[#191B1F] py-2 pr-24 pl-9 text-[13px] text-[#ECEEF2] outline-none placeholder:text-[#687080] focus:border-[#687080]"
-              />
-              <div className="absolute top-1/2 right-2.5 flex -translate-y-1/2 items-center gap-1.5">
-                {query && (
-                  <button
-                    type="button"
-                    onClick={() => setQuery("")}
-                    title="Clear search"
-                    className="rounded p-0.5 text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                )}
-                <kbd className="rounded border border-[#2D313A] bg-[#141518] px-1.5 py-0.5 font-mono text-[10px] text-[#687080]">
-                  / or Ctrl+F
-                </kbd>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {category === "general" || searching || searchOpen ? (
+              <div className="relative min-w-[240px] flex-1">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#687080]" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      setQuery("");
+                      setSearchOpen(false);
+                      searchInputRef.current?.blur();
+                    }
+                  }}
+                  placeholder='Search settings… try "cache", "fork", "model", "theme"'
+                  className="w-full rounded-lg border border-[#2D313A] bg-[#191B1F] py-2 pr-24 pl-9 text-[13px] text-[#ECEEF2] outline-none placeholder:text-[#687080] focus:border-[#687080]"
+                />
+                <div className="absolute top-1/2 right-2.5 flex -translate-y-1/2 items-center gap-1.5">
+                  {query && (
+                    <button
+                      type="button"
+                      onClick={() => setQuery("")}
+                      title="Clear search"
+                      className="rounded p-0.5 text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <kbd className="rounded border border-[#2D313A] bg-[#141518] px-1.5 py-0.5 font-mono text-[10px] text-[#687080]">
+                    / or Ctrl+F
+                  </kbd>
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <h2 className="text-[14px] font-semibold text-[#ECEEF2]">
+                  {CATEGORIES.find((c) => c.id === category)?.label ?? "Settings"}
+                </h2>
+              </div>
+            )}
             {searching && (
               <span className="font-mono text-[11px] text-[#687080]">
                 {filtered.length} / {SETTINGS_REGISTRY.length}
@@ -461,6 +709,17 @@ export function SettingsView({
               </div>
             ))}
             <QuotasAndNotificationsPanel />
+          </div>
+        ) : category === "models" ? (
+          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
+            <ModelVisibilityManager
+              availableModels={availableModels}
+              favoriteModels={favoriteModels}
+              hiddenModels={hiddenModels}
+              onToggleFavoriteModel={onToggleFavoriteModel}
+              onToggleHiddenModel={onToggleHiddenModel}
+              onShowAllModels={onShowAllModels}
+            />
           </div>
         ) : category === "appearance" ? (
           <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">

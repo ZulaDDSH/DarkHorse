@@ -271,6 +271,7 @@ impl SwarmCoordinator {
                 tools: tool_specs.clone(),
                 max_tokens: None,
                 temperature: None,
+                session_id: None,
             };
 
             let mut budget_reservation = if let Some(budgets) = &self.budgets {

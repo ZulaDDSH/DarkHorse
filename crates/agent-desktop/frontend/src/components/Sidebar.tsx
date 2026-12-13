@@ -12,7 +12,6 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
-  Globe,
   MessageSquare,
   PanelLeftClose,
   Pencil,
@@ -406,7 +405,7 @@ export function Sidebar({
   selectedProjectId,
   selectedThreadId,
   showForkTree,
-  browserTabCount,
+  browserTabCount: _browserTabCount,
   canGoBack,
   canGoForward,
   onGoBack,
@@ -1374,11 +1373,6 @@ export function Sidebar({
           onRefresh={onRefreshConnectors}
           onOpenConnectors={() => onNavigateView("connectors")}
         />
-        <button type="button" onClick={() => onNavigateView("browser")} title="Browser" className={`flex flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-[13px] transition ${activeView === "browser" ? "bg-[#262A32] font-medium text-[#ECEEF2]" : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"}`}>
-          <Globe className="h-4 w-4 shrink-0" />
-          <span>Browser</span>
-          {browserTabCount > 0 && <span className="ml-auto rounded-full bg-[#262A32] px-1.5 py-0.5 font-mono text-[11px] text-[#9AA2B1]">{browserTabCount}</span>}
-        </button>
         <button type="button" onClick={() => onNavigateView("settings")} title="Settings" className={`relative flex flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-[13px] transition ${activeView === "settings" ? "bg-[#262A32] font-medium text-[#ECEEF2]" : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"}`}>
           <Settings className="h-4 w-4 shrink-0" />
           <span>Settings</span>

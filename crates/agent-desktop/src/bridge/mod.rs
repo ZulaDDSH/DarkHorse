@@ -584,6 +584,15 @@ impl DesktopApp {
         self.store.read().await.snapshot()
     }
 
+    /// Reports a harness startup failure; the status must end as `Disconnected`.
+    pub async fn note_harness_failure(&self, message: String) {
+        {
+            let mut store = self.store.write().await;
+            store.set_harness_status(HarnessConnectionState::Disconnected, Some(message));
+        }
+        self.broadcast_status().await;
+    }
+
     pub fn broadcast_notification(&self, method: &str, params: serde_json::Value) {
         let notif = JsonRpcNotification::new(method, Some(params));
         if let Ok(serialized) = serde_json::to_string(&notif) {
@@ -721,7 +730,11 @@ impl DesktopApp {
 
     pub fn spawn_upstream_bridge(&self, mut shutdown_rx: watch::Receiver<bool>) {
         if self.config.is_embedded() {
-            let _ = self.boot_embedded_harness(self.config.workspace.as_deref());
+            if let Err(err) = self.boot_embedded_harness(self.config.workspace.as_deref()) {
+                let app = self.clone();
+                let message = format!("embedded harness failed to start: {err}");
+                tokio::spawn(async move { app.note_harness_failure(message).await });
+            }
             tokio::spawn(async move {
                 let _ = shutdown_rx.changed().await;
                 info!("embedded harness bridge stopped (shutdown)");

@@ -1101,6 +1101,7 @@ impl HarnessRuntime {
                 tools: tool_specs.clone(),
                 max_tokens: None,
                 temperature: None,
+                session_id: Some(thread_id.to_string()),
             };
 
             let mut stream = tokio::select! {
