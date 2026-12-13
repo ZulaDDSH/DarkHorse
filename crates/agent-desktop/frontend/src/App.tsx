@@ -1397,6 +1397,7 @@ export function App() {
             <ChatView
               thread={activeThread}
               activeSession={activeSession}
+              connectors={snapshot.connectors}
               defaultWorkspace={snapshot.workspace}
               defaultModel={appSettings.default_model}
               availableModels={availableModels}
@@ -1425,6 +1426,27 @@ export function App() {
               onSetThreadModel={handleSetThreadModel}
               onPlanDag={handlePlanDag}
               onRunControl={handleRunControl}
+              onRefreshConnectors={() =>
+                runRpcAction("connector/status", {}, "Connectors refreshed").then(() => {})
+              }
+              onOpenSettings={(section) => {
+                if (section === "memory") {
+                  navigateView("memory");
+                } else if (section === "connectors") {
+                  navigateView("connectors");
+                } else if (section === "diffs") {
+                  navigateView("approvals");
+                } else {
+                  navigateView("settings");
+                }
+              }}
+              onRunSwarm={(objective) => handleRunSwarm(objective, activeSession?.session.id ?? null)}
+              onStartOAuth={async (provider) => {
+                await handleStartOAuth({ provider, scopes: [] });
+              }}
+              onLogoutConnector={async (provider) => {
+                await handleLogoutConnector(provider);
+              }}
               swarmPanel={
                 <SwarmBoardView snapshot={snapshot} activeSession={activeSession} onRunSwarm={(objective) => handleRunSwarm(objective, activeSession?.session.id ?? null)} />
               }

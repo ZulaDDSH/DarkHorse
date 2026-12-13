@@ -52,6 +52,7 @@ const DEFAULT_PROVIDERS: ConnectorStatus[] = [
   { provider: { kind: "anthropic" }, auth_mode: "o_auth", connected: false },
   { provider: { kind: "open_ai" }, auth_mode: "api_key", connected: false },
   { provider: { kind: "open_ai_compatible" }, auth_mode: "api_key", connected: false },
+  { provider: { kind: "custom", name: "freebuff" }, auth_mode: "cli", connected: false },
   { provider: { kind: "custom", name: "github" }, auth_mode: "cli", connected: false },
 ];
 
@@ -83,8 +84,12 @@ function providerName(provider: ProviderKind): string {
       return "OpenAI";
     case "open_ai_compatible":
       return "OpenAI-Compatible";
-    case "custom":
-      return provider.name.trim().toLowerCase() === "github" || provider.name.trim().toLowerCase() === "github-mcp" ? "GitHub" : provider.name || "Custom";
+    case "custom": {
+      const lowered = provider.name.trim().toLowerCase();
+      if (lowered === "github" || lowered === "github-mcp") return "GitHub";
+      if (lowered === "freebuff") return "Freebuff CLI";
+      return provider.name || "Custom";
+    }
   }
 }
 
@@ -95,7 +100,7 @@ function defaultCliBinary(provider: ProviderKind): string {
     case "open_ai":
       return "codex";
     case "custom":
-      return "gh";
+      return provider.name.trim().toLowerCase() === "freebuff" ? "freebuff" : "gh";
     default:
       return "ollama";
   }
@@ -118,9 +123,26 @@ function hasKnownOAuthDefaults(provider: ProviderKind): boolean {
   }
   if (provider.kind === "custom") {
     const name = provider.name.trim().toLowerCase();
-    return name === "github" || name === "github-mcp" || name === "google" || name === "gemini";
+    return (
+      name === "github" ||
+      name === "github-mcp" ||
+      name === "freebuff" ||
+      name === "google" ||
+      name === "gemini"
+    );
   }
   return false;
+}
+
+function formatResetTime(iso?: string | null): string | null {
+  if (!iso) return null;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toLocaleString(undefined, {
+    weekday: "short",
+    hour: "numeric",
+    minute: "2-digit",
+  });
 }
 
 export function ConnectorsView({
@@ -351,7 +373,10 @@ export function ConnectorsView({
       const res = await onStartOAuth(params);
       const parsed = res as { authorize_url?: string; auth_url?: string; state?: string } | undefined;
       const authorizeUrl = parsed?.authorize_url ?? parsed?.auth_url ?? null;
-      const cliLoginPending = parsed?.state === "claude-cli-login" || parsed?.state === "gh-cli-login";
+      const cliLoginPending =
+        parsed?.state === "claude-cli-login" ||
+        parsed?.state === "gh-cli-login" ||
+        parsed?.state === "freebuff-cli-login";
       if (authorizeUrl && authorizeUrl.trim().length > 0) {
         setOauthWaitingUrl(authorizeUrl);
       } else if (cliLoginPending) {
@@ -561,6 +586,37 @@ export function ConnectorsView({
                       </div>
                       {c.error && !c.connected && (
                         <div className="mt-1 text-[11.5px] text-amber-300/90">{c.error}</div>
+                      )}
+                      {c.usage && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11.5px]">
+                          {c.usage.daily_left_label && (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-emerald-200">
+                              Today: {c.usage.daily_left_label}
+                              {c.usage.daily_limit_hours != null ? ` / ${c.usage.daily_limit_hours}h` : ""} left
+                            </span>
+                          )}
+                          {formatResetTime(c.usage.daily_reset_at) && (
+                            <span className="text-[#9AA2B1]">
+                              Resets {formatResetTime(c.usage.daily_reset_at)}
+                            </span>
+                          )}
+                          {c.usage.monthly_left_hours != null && c.usage.monthly_limit_hours != null && (
+                            <span className="rounded-full border border-[#2D313A] bg-[#191B1F] px-2 py-0.5 font-mono text-[#ECEEF2]">
+                              Month: {c.usage.monthly_left_hours} / {c.usage.monthly_limit_hours}h
+                            </span>
+                          )}
+                          {c.usage.active_sessions != null && c.usage.active_sessions > 0 && (
+                            <span className="rounded-full border border-indigo-400/35 bg-indigo-500/15 px-2 py-0.5 text-indigo-200">
+                              {c.usage.active_sessions} active
+                              {c.usage.active_mins_left != null ? ` · ${c.usage.active_mins_left}m left` : ""}
+                            </span>
+                          )}
+                          {c.usage.plan_status && (
+                            <span className="rounded bg-[#262A32] px-1.5 py-0.5 text-[10.5px] uppercase tracking-wide text-[#9AA2B1]">
+                              {c.usage.plan_status}
+                            </span>
+                          )}
+                        </div>
                       )}
                     </div>
 

@@ -43,8 +43,8 @@ fn cli_command_async(bin: &str, args: &[&str]) -> tokio::process::Command {
 use agent_core::{CredentialStore, OAuthConfig, OAuthFlow, StoredToken};
 use agent_protocol::{
     AuthMode, ConnectorAccountSummary, ConnectorConfigureParams, ConnectorOAuthStartParams,
-    ConnectorOAuthStartResult, ConnectorStatus, ConnectorSwitchAccountParams, McpServerConfig,
-    ProviderKind,
+    ConnectorOAuthStartResult, ConnectorStatus, ConnectorSwitchAccountParams,
+    ConnectorUsageSummary, McpServerConfig, ProviderKind,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -127,7 +127,24 @@ impl HarnessRuntime {
             },
             accounts: summaries,
             active_account_id: active_id,
+            usage: None,
         })
+    }
+
+    pub async fn connector_statuses_async(&self) -> Vec<ConnectorStatus> {
+        let mut statuses = self.connector_statuses();
+        let has_freebuff = statuses.iter().any(
+            |s| matches!(&s.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("freebuff")),
+        );
+        if has_freebuff && let Some(usage) = fetch_freebuff_usage_async().await {
+            for status in &mut statuses {
+                if matches!(&status.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("freebuff"))
+                {
+                    status.usage = Some(usage.clone());
+                }
+            }
+        }
+        statuses
     }
 
     pub fn configure_connector(
@@ -337,6 +354,11 @@ impl HarnessRuntime {
             {
                 let normalized = ProviderKind::Custom("github".to_owned());
                 return self.start_github_browser_auth(&normalized);
+            }
+            if matches!(&params.provider, ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case("freebuff"))
+            {
+                let normalized = ProviderKind::Custom("freebuff".to_owned());
+                return self.start_freebuff_browser_auth(&normalized);
             }
             if matches!(params.provider, ProviderKind::OpenAiCompatible) {
                 return Err(HarnessError::InvalidState(
@@ -640,11 +662,78 @@ impl HarnessRuntime {
             state: "gh-cli-login".to_owned(),
         })
     }
+
+    fn start_freebuff_browser_auth(
+        &self,
+        provider: &ProviderKind,
+    ) -> Result<ConnectorOAuthStartResult, HarnessError> {
+        let store = self.credential_store()?;
+        let already_connected = store.get(provider)?.is_some_and(|t| !t.is_expired());
+        if !already_connected && let Ok(label) = probe_freebuff_cli_account() {
+            store.add_or_update_account(
+                provider,
+                None,
+                Some(label.as_str()),
+                StoredToken {
+                    access_token: "freebuff".to_owned(),
+                    refresh_token: None,
+                    expires_at: None,
+                    token_type: "Cli".to_owned(),
+                    scope: Some("codebuff.com".to_owned()),
+                    account_label: Some(label.clone()),
+                    model: freebuff_configured_model(),
+                },
+            )?;
+            return Ok(ConnectorOAuthStartResult {
+                auth_url: String::new(),
+                state: "connected".to_owned(),
+            });
+        }
+        let provider_owned = provider.clone();
+        tokio::spawn(async move {
+            #[cfg(windows)]
+            let status = tokio::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "start",
+                    "/WAIT",
+                    "DarkHorse Freebuff Login",
+                    "freebuff",
+                    "login",
+                ])
+                .status()
+                .await;
+            #[cfg(not(windows))]
+            let status = cli_command_async("freebuff", &["login"]).status().await;
+            if matches!(status, Ok(s) if s.success())
+                && let Ok(label) = probe_freebuff_cli_account()
+            {
+                let _ = store.add_or_update_account(
+                    &provider_owned,
+                    None,
+                    Some(label.as_str()),
+                    StoredToken {
+                        access_token: "freebuff".to_owned(),
+                        refresh_token: None,
+                        expires_at: None,
+                        token_type: "Cli".to_owned(),
+                        scope: Some("codebuff.com".to_owned()),
+                        account_label: Some(label.clone()),
+                        model: freebuff_configured_model(),
+                    },
+                );
+            }
+        });
+        Ok(ConnectorOAuthStartResult {
+            auth_url: String::new(),
+            state: "freebuff-cli-login".to_owned(),
+        })
+    }
 }
 
 fn is_cli_browser_provider(provider: &ProviderKind) -> bool {
     matches!(provider, ProviderKind::Anthropic)
-        || matches!(&provider, ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case("github") || n.trim().eq_ignore_ascii_case("github-mcp") || n.trim().eq_ignore_ascii_case("claude") || n.trim().eq_ignore_ascii_case("anthropic"))
+        || matches!(&provider, ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case("github") || n.trim().eq_ignore_ascii_case("github-mcp") || n.trim().eq_ignore_ascii_case("claude") || n.trim().eq_ignore_ascii_case("anthropic") || n.trim().eq_ignore_ascii_case("freebuff"))
 }
 
 fn normalized_provider_name(provider: &ProviderKind) -> String {
@@ -681,6 +770,13 @@ fn verify_cli_connector(bin: &str) -> Result<String, HarnessError> {
     }
     if lower == "gh" || lower.ends_with("\\gh.exe") || lower.ends_with("/gh") {
         return probe_gh_cli_account();
+    }
+    if lower == "freebuff"
+        || lower.ends_with("\\freebuff.exe")
+        || lower.ends_with("\\freebuff.cmd")
+        || lower.ends_with("/freebuff")
+    {
+        return probe_freebuff_cli_account();
     }
     let output = cli_command_sync(bin, &["--version"])
         .output()
@@ -786,6 +882,264 @@ fn probe_gh_cli_account() -> Result<String, HarnessError> {
         return Ok(format!("@{acct} (github.com)"));
     }
     Ok("github.com (gh CLI)".to_owned())
+}
+
+fn freebuff_config_dir() -> Option<PathBuf> {
+    let base = directories::BaseDirs::new()?;
+    Some(base.home_dir().join(".config").join("manicode"))
+}
+
+fn freebuff_configured_model() -> Option<String> {
+    let path = freebuff_config_dir()?.join("settings.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    parsed
+        .get("freebuffModelKey")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn read_freebuff_token() -> Option<String> {
+    let cred_path = freebuff_config_dir()?.join("credentials.json");
+    let cred_path_str = cred_path.to_string_lossy().into_owned();
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let target = format!("freebuff-cli/{cred_path_str}");
+        if let Ok(entry) = keyring::Entry::new_with_target(&target, "freebuff-cli", &cred_path_str)
+        {
+            if let Ok(secret) = entry.get_secret() {
+                if let Some(tok) = decode_keyring_bytes(&secret) {
+                    return Some(tok);
+                }
+            }
+            if let Ok(pw) = entry.get_password() {
+                let trimmed = pw.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    let raw = fs::read_to_string(cred_path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    for key in ["authToken", "token", "accessToken"] {
+        if let Some(val) = parsed
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn decode_keyring_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.contains(&0) && bytes.len() >= 2 && bytes.len() % 2 == 0 {
+        let utf16: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let decoded = String::from_utf16_lossy(&utf16);
+        let trimmed = decoded.trim_matches('\0').trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let decoded = String::from_utf8_lossy(bytes);
+    let trimmed = decoded.trim_matches('\0').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn probe_freebuff_cli_account() -> Result<String, HarnessError> {
+    let version_output = cli_command_sync("freebuff", &["--version"])
+        .output()
+        .map_err(|err| {
+            HarnessError::InvalidState(format!(
+                "Freebuff CLI (`freebuff`) not found or failed to run: {err}"
+            ))
+        })?;
+    if !version_output.status.success() {
+        return Err(HarnessError::InvalidState(
+            "Freebuff CLI (`freebuff`) is not available on PATH".to_owned(),
+        ));
+    }
+    let version = String::from_utf8_lossy(&version_output.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let has_token = read_freebuff_token().is_some();
+    if !has_token {
+        return Err(HarnessError::InvalidState(
+            "Freebuff CLI is not signed in; click Connect Browser to run `freebuff login`"
+                .to_owned(),
+        ));
+    }
+    let email_or_user = freebuff_config_dir()
+        .map(|d| d.join("credentials.json"))
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("email")
+                .or_else(|| v.get("name"))
+                .or_else(|| v.get("user").and_then(|u| u.get("email")))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    Ok(match (email_or_user, version.is_empty()) {
+        (Some(user), false) => format!("{user} (freebuff v{version})"),
+        (Some(user), true) => format!("{user} (freebuff)"),
+        (None, false) => format!("freebuff v{version}"),
+        (None, true) => "freebuff CLI".to_owned(),
+    })
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn freebucks_to_hours(fb: f64) -> u32 {
+    ((fb.max(0.0) / 5.0) + 1e-9).floor() as u32
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn freebucks_to_hm(fb: f64) -> String {
+    let total_mins = ((fb.max(0.0) / 5.0) * 60.0).floor() as u32;
+    format!("{}:{:02}", total_mins / 60, total_mins % 60)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::too_many_lines
+)]
+async fn fetch_freebuff_usage_async() -> Option<ConnectorUsageSummary> {
+    if std::env::var("DARKHORSE_OFFLINE_REGISTRY")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return None;
+    }
+    let token = read_freebuff_token()?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .ok()?;
+    let resp = client
+        .get("https://www.codebuff.com/api/v1/freebuff/session")
+        .bearer_auth(token)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let fb = body.get("freebucks")?;
+    let daily = fb.get("daily");
+    let now = chrono::Utc::now();
+    let open_hours = daily
+        .and_then(|d| d.get("openHours"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut unused_fb = 0.0_f64;
+    let mut first_active_mins: Option<u32> = None;
+    for entry in &open_hours {
+        let amount = entry
+            .get("amount")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let mins_left = entry
+            .get("endsAt")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|iso| chrono::DateTime::parse_from_rfc3339(iso).ok())
+            .map_or(0.0, |dt| {
+                let secs = (dt.with_timezone(&chrono::Utc) - now).num_seconds();
+                (secs.max(0) as f64) / 60.0
+            });
+        unused_fb += amount * mins_left / 60.0;
+        if first_active_mins.is_none() {
+            first_active_mins = Some(mins_left.round().max(0.0) as u32);
+        }
+    }
+
+    let daily_remaining = daily
+        .and_then(|d| d.get("remaining"))
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0);
+    let daily_limit = daily
+        .and_then(|d| d.get("limit"))
+        .and_then(serde_json::Value::as_f64)
+        .map(freebucks_to_hours);
+    let daily_left_label = Some(freebucks_to_hm(daily_remaining + unused_fb));
+    let daily_reset_at = daily
+        .and_then(|d| d.get("resetAt"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+
+    let monthly = fb.get("wallet").and_then(|w| w.get("monthlyUsage"));
+    let monthly_left_hours = monthly
+        .and_then(|m| m.get("remaining"))
+        .and_then(serde_json::Value::as_f64)
+        .map(freebucks_to_hours);
+    let monthly_limit_hours = monthly
+        .and_then(|m| m.get("limit"))
+        .and_then(serde_json::Value::as_f64)
+        .map(freebucks_to_hours);
+
+    let plan_status = body
+        .get("subscription")
+        .and_then(|s| s.get("status"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+
+    let active_sessions = u32::try_from(open_hours.len()).ok();
+    let mut parts = Vec::new();
+    if let (Some(left), Some(limit)) = (&daily_left_label, daily_limit) {
+        parts.push(format!("{left} / {limit} hrs left today"));
+    }
+    if let (Some(ml), Some(mlim)) = (monthly_left_hours, monthly_limit_hours) {
+        parts.push(format!("{ml} / {mlim} hrs/mo"));
+    }
+    if let Some(active) = active_sessions
+        && active > 0
+    {
+        if let Some(mins) = first_active_mins {
+            parts.push(format!("{active} active ({mins}m left)"));
+        } else {
+            parts.push(format!("{active} active"));
+        }
+    }
+
+    Some(ConnectorUsageSummary {
+        daily_left_label,
+        daily_limit_hours: daily_limit,
+        daily_reset_at,
+        monthly_left_hours,
+        monthly_limit_hours,
+        active_sessions,
+        active_mins_left: first_active_mins,
+        plan_status,
+        summary_text: if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        },
+    })
 }
 
 fn default_oauth_for(provider: &ProviderKind) -> Option<OAuthDefaults> {

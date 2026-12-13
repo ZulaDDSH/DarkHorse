@@ -61,6 +61,8 @@ export const MODEL_OPTIONS: { value: string; label: string }[] = [
   { value: "gpt-4.1", label: "GPT-4.1" },
   { value: "o3", label: "OpenAI o3" },
   { value: "o4-mini", label: "OpenAI o4-mini" },
+  { value: "freebuff/default", label: "Freebuff CLI (Default)" },
+  { value: "freebuff/deepseek-v4.1-flash", label: "Freebuff · DeepSeek V4.1 Flash" },
   { value: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
 ];
 

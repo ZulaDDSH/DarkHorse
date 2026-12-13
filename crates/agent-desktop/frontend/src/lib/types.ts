@@ -274,6 +274,18 @@ export type ProviderKind =
 
 export interface ConnectorAccountSummary { id: string; label: string; auth_mode: AuthMode; active: boolean; model?: string | null; }
 
+export interface ConnectorUsageSummary {
+  daily_left_label?: string | null;
+  daily_limit_hours?: number | null;
+  daily_reset_at?: string | null;
+  monthly_left_hours?: number | null;
+  monthly_limit_hours?: number | null;
+  active_sessions?: number | null;
+  active_mins_left?: number | null;
+  plan_status?: string | null;
+  summary_text?: string | null;
+}
+
 export interface ConnectorStatus {
   provider: ProviderKind;
   auth_mode: AuthMode;
@@ -283,6 +295,7 @@ export interface ConnectorStatus {
   error?: string | null;
   accounts?: ConnectorAccountSummary[];
   active_account_id?: string | null;
+  usage?: ConnectorUsageSummary | null;
 }
 
 export type McpTransport =

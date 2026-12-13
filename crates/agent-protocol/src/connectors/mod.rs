@@ -32,6 +32,28 @@ pub struct ConnectorAccountSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorUsageSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_left_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_limit_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_reset_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_left_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monthly_limit_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sessions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_mins_left: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorStatus {
     pub provider: ProviderKind,
     pub auth_mode: AuthMode,
@@ -46,6 +68,8 @@ pub struct ConnectorStatus {
     pub accounts: Vec<ConnectorAccountSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ConnectorUsageSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

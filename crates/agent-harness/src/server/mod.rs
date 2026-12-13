@@ -460,6 +460,16 @@ pub async fn dispatch_request_async(
     let id = req.id.clone();
     let params_val = req.params.clone().unwrap_or(Value::Null);
     match req.method.as_str() {
+        names::CONNECTOR_STATUS => match parse_params::<ConnectorStatusParams>(params_val) {
+            Ok(params) => {
+                let mut connectors = runtime.connector_statuses_async().await;
+                if let Some(filter) = params.provider {
+                    connectors.retain(|c| c.provider == filter);
+                }
+                ok_response(id, &ConnectorStatusResult { connectors })
+            }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
         names::PLUGIN_LIST_AVAILABLE => {
             match parse_params::<PluginListAvailableParams>(params_val) {
                 Ok(params) => match runtime.list_available_plugins_async(&params).await {

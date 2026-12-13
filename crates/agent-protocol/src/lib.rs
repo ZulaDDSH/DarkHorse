@@ -17,7 +17,8 @@ pub use approval::{ApprovalDecision, ApprovalKind, ApprovalRequest};
 pub use checkpoint::{CheckpointInfo, CheckpointStorageKind};
 pub use codec::{DEFAULT_MAX_LINE_BYTES, StdioCodec};
 pub use connectors::{
-    AuthMode, ConnectorAccountSummary, ConnectorStatus, McpServerConfig, McpTransport, ProviderKind,
+    AuthMode, ConnectorAccountSummary, ConnectorStatus, ConnectorUsageSummary, McpServerConfig,
+    McpTransport, ProviderKind,
 };
 pub use error::ProtocolError;
 pub use events::{HarnessEvent, ToolOutputEnvelope};

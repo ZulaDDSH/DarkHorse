@@ -254,6 +254,7 @@ impl AuthResolver {
                 error: None,
                 accounts,
                 active_account_id,
+                usage: None,
             };
         }
         if self.overrides.auth_mode == Some(AuthMode::Cli)
@@ -272,6 +273,7 @@ impl AuthResolver {
                 error: None,
                 accounts,
                 active_account_id,
+                usage: None,
             };
         }
         match self.store.get(provider) {
@@ -287,6 +289,7 @@ impl AuthResolver {
                     error: None,
                     accounts,
                     active_account_id,
+                    usage: None,
                 };
             }
             Ok(Some(token)) => {
@@ -303,6 +306,7 @@ impl AuthResolver {
                     )),
                     accounts,
                     active_account_id,
+                    usage: None,
                 };
             }
             Ok(None) => {}
@@ -316,6 +320,7 @@ impl AuthResolver {
                     error: Some(err.to_string()),
                     accounts,
                     active_account_id,
+                    usage: None,
                 };
             }
         }
@@ -329,6 +334,7 @@ impl AuthResolver {
                 error: Some("not authenticated".to_owned()),
                 accounts,
                 active_account_id,
+                usage: None,
             };
         }
         if self.env_api_key(provider).is_some() {
@@ -341,6 +347,7 @@ impl AuthResolver {
                 error: None,
                 accounts,
                 active_account_id,
+                usage: None,
             };
         }
         if let Some(bin) = self
@@ -359,6 +366,7 @@ impl AuthResolver {
                 error: None,
                 accounts,
                 active_account_id,
+                usage: None,
             };
         }
         ConnectorStatus {
@@ -370,6 +378,7 @@ impl AuthResolver {
             error: Some("not authenticated".to_owned()),
             accounts,
             active_account_id,
+            usage: None,
         }
     }
 
@@ -378,6 +387,7 @@ impl AuthResolver {
             ProviderKind::Anthropic,
             ProviderKind::OpenAi,
             ProviderKind::OpenAiCompatible,
+            ProviderKind::Custom("freebuff".to_owned()),
             ProviderKind::Custom("github".to_owned()),
         ];
         if let Ok(stored) = self.store.list() {

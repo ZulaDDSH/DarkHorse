@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  Clock,
   Cpu,
   Database,
   DollarSign,
@@ -29,13 +30,29 @@ import {
   type EntityMetaStore,
 } from "../lib/entityMeta";
 import { MODEL_OPTIONS } from "../lib/settingsRegistry";
-import type { AutoContextLevel, SessionView, ThreadItem, ThreadView } from "../lib/types";
+import {
+  SLASH_COMMANDS,
+  detectActiveSlashProvider,
+  filterSlashCommands,
+  parseSlashInput,
+  scopeLabel,
+  type SlashCommandDef,
+} from "../lib/slashCommands";
+import type {
+  AutoContextLevel,
+  ConnectorStatus,
+  ProviderKind,
+  SessionView,
+  ThreadItem,
+  ThreadView,
+} from "../lib/types";
 
 interface ChatViewProps {
   thread: ThreadView | null;
   threads?: ThreadView[];
   selectedThreadId?: string | null;
   activeSession: SessionView | null;
+  connectors?: ConnectorStatus[];
   defaultWorkspace?: string | null;
   workspaceLabel?: string | null;
   defaultModel: string;
@@ -61,6 +78,11 @@ interface ChatViewProps {
   onSetThreadModel: (threadId: string, model: string) => Promise<void>;
   onPlanDag: (prompt: string) => Promise<void>;
   onRunControl: () => Promise<void>;
+  onRefreshConnectors?: () => Promise<void>;
+  onOpenSettings?: (section?: string) => void;
+  onRunSwarm?: (objective: string) => Promise<void>;
+  onStartOAuth?: (provider: ProviderKind) => Promise<void>;
+  onLogoutConnector?: (provider: ProviderKind) => Promise<void>;
   swarmPanel?: ReactNode;
   swarmCounts?: { active: number; total: number };
 }
@@ -272,6 +294,7 @@ export function ChatView({
   threads = [],
   selectedThreadId,
   activeSession,
+  connectors = [],
   defaultWorkspace,
   workspaceLabel,
   defaultModel,
@@ -297,12 +320,20 @@ export function ChatView({
   onSetThreadModel,
   onPlanDag,
   onRunControl,
+  onRefreshConnectors,
+  onOpenSettings,
+  onRunSwarm,
+  onStartOAuth,
+  onLogoutConnector,
   swarmPanel,
   swarmCounts,
 }: ChatViewProps) {
   const [swarmOpen, setSwarmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState<ComposerMode>("chat");
+  const [slashNotice, setSlashNotice] = useState<{ title: string; body: string } | null>(null);
+  const [activeSlashDismissed, setActiveSlashDismissed] = useState(false);
+  const [activeSlashIndex, setActiveSlashIndex] = useState(0);
   const activeThread = thread;
   const items = activeThread?.items ?? [];
   const draftKey = activeThread?.summary.thread_id ?? selectedThreadId ?? "__default__";
@@ -336,11 +367,258 @@ export function ChatView({
     ? `Current turn finishes on ${modelLabel(activeModel)}. Switches to ${modelLabel(pendingModel!)} on your next message.`
     : undefined;
 
+  const freebuffConnector = useMemo(
+    () =>
+      connectors.find(
+        (c) =>
+          c.provider.kind === "custom" &&
+          c.provider.name.trim().toLowerCase() === "freebuff",
+      ) ?? null,
+    [connectors],
+  );
+  const freebuffUsage = freebuffConnector?.usage ?? null;
+  const activeSlashProvider = useMemo(
+    () => detectActiveSlashProvider(pendingModel || activeModel),
+    [activeModel, pendingModel],
+  );
+  const activeSlashTyping = useMemo(() => {
+    const trimmed = draftText.trimStart();
+    return trimmed.startsWith("/") && !trimmed.includes("\n") && !/\s/.test(trimmed);
+  }, [draftText]);
+  const activeSlashMatches = useMemo(
+    () =>
+      activeSlashTyping && !activeSlashDismissed
+        ? filterSlashCommands(draftText, activeSlashProvider).slice(0, 8)
+        : [],
+    [activeSlashDismissed, activeSlashProvider, activeSlashTyping, draftText],
+  );
+  const showActiveSlashMenu = activeSlashMatches.length > 0;
+
+  const activeProviderKind = useMemo((): ProviderKind => {
+    switch (activeSlashProvider) {
+      case "freebuff":
+        return { kind: "custom", name: "freebuff" };
+      case "open_ai":
+        return { kind: "open_ai" };
+      case "open_ai_compatible":
+        return { kind: "open_ai_compatible" };
+      default:
+        return { kind: "anthropic" };
+    }
+  }, [activeSlashProvider]);
+
+  const applyActiveSlash = (cmd: SlashCommandDef) => {
+    const next = cmd.takesArgs ? `${cmd.command} ` : cmd.command;
+    onDraftChange(draftKey, next);
+    setActiveSlashDismissed(true);
+    setActiveSlashIndex(0);
+  };
+
+  const executeSlashCommand = async (raw: string): Promise<boolean> => {
+    const parsed = parseSlashInput(raw);
+    if (!parsed) return false;
+    const { command, args } = parsed;
+
+    if (command === "/help") {
+      const lines = SLASH_COMMANDS.map(
+        (c) => `${c.usage.padEnd(22)} [${scopeLabel(c.scope)}] ${c.description}`,
+      );
+      setSlashNotice({
+        title: `Slash Commands · Active provider: ${scopeLabel(activeSlashProvider)}`,
+        body: lines.join("\n"),
+      });
+      return true;
+    }
+
+    if (command === "/usage" || command === "/cost") {
+      if (onRefreshConnectors) {
+        await onRefreshConnectors().catch(() => {});
+      }
+      const lines: string[] = [];
+      if (freebuffUsage) {
+        lines.push(
+          `Freebuff Today: ${freebuffUsage.daily_left_label ?? "n/a"}${freebuffUsage.daily_limit_hours != null ? ` / ${freebuffUsage.daily_limit_hours}h` : ""} left${freebuffUsage.daily_reset_at ? ` (resets ${new Date(freebuffUsage.daily_reset_at).toLocaleString()})` : ""}`,
+        );
+        if (freebuffUsage.monthly_left_hours != null && freebuffUsage.monthly_limit_hours != null) {
+          lines.push(`Freebuff Monthly: ${freebuffUsage.monthly_left_hours} / ${freebuffUsage.monthly_limit_hours} hours left`);
+        }
+        if (freebuffUsage.active_sessions != null) {
+          lines.push(
+            `Freebuff Running: ${freebuffUsage.active_sessions} session(s)${freebuffUsage.active_mins_left != null ? ` (${freebuffUsage.active_mins_left} min left)` : ""}`,
+          );
+        }
+        if (freebuffUsage.plan_status) {
+          lines.push(`Freebuff Plan: ${freebuffUsage.plan_status}`);
+        }
+      } else {
+        lines.push("Freebuff usage: not connected or offline (connect Freebuff CLI in Settings → Connectors & MCP).");
+      }
+      if (telemetry) {
+        lines.push(
+          `Thread Tokens: ${telemetry.input_tokens.toLocaleString()} in · ${telemetry.output_tokens.toLocaleString()} out · ${telemetry.cached_input_tokens.toLocaleString()} cached`,
+        );
+        if (telemetry.cost_micro_usd != null) {
+          lines.push(`Estimated Cost: $${(telemetry.cost_micro_usd / 1_000_000).toFixed(4)}`);
+        }
+      }
+      setSlashNotice({ title: "Usage & Quota", body: lines.join("\n") });
+      return true;
+    }
+
+    if (command === "/status") {
+      const conn = connectors.find(
+        (c) =>
+          (activeProviderKind.kind === "custom" &&
+            c.provider.kind === "custom" &&
+            c.provider.name.toLowerCase() === activeProviderKind.name.toLowerCase()) ||
+          c.provider.kind === activeProviderKind.kind,
+      );
+      const lines = [
+        `Active Model: ${activeModel}${pendingModel ? ` (next turn: ${pendingModel})` : ""}`,
+        `Provider: ${scopeLabel(activeSlashProvider)} · ${conn?.connected ? `Connected (${conn.account_label ?? conn.auth_mode})` : "Not connected"}`,
+        `Context: ${contextTokens.toLocaleString()} / ${Math.round(maxContextTokens / 1000)}k tok`,
+        freebuffUsage?.summary_text ? `Freebuff: ${freebuffUsage.summary_text}` : null,
+      ].filter(Boolean);
+      setSlashNotice({ title: "Session Status", body: lines.join("\n") });
+      return true;
+    }
+
+    if (command === "/models") {
+      setSlashNotice({
+        title: "Available Models",
+        body: modelChoices.map((m) => `${m.value === activeModel ? "• " : "  "}${m.value} — ${m.label}`).join("\n"),
+      });
+      return true;
+    }
+
+    if (command === "/model") {
+      if (!args) {
+        setSlashNotice({
+          title: "Current Model",
+          body: `Active: ${activeModel}. Usage: /model <model-id>`,
+        });
+        return true;
+      }
+      await handleModelChange(args);
+      setSlashNotice({
+        title: "Model Updated",
+        body: isStreaming
+          ? `Queued model switch to ${args} for your next turn.`
+          : `Switched active model to ${args}.`,
+      });
+      return true;
+    }
+
+    if (command === "/fork") {
+      const lastItem = activeThread?.items[activeThread.items.length - 1];
+      if (!activeThread || !lastItem) {
+        setSlashNotice({ title: "Fork Unavailable", body: "Send at least one message before forking." });
+        return true;
+      }
+      await onForkThread(activeThread.summary.thread_id, lastItem.item_id);
+      setSlashNotice({ title: "Thread Forked", body: "Created a branched thread from the latest message." });
+      return true;
+    }
+
+    if (command === "/new" || command === "/clear") {
+      onDraftChange(draftKey, "");
+      if (command === "/new") {
+        onCreateThread();
+      } else {
+        setSlashNotice({ title: "Cleared", body: "Composer cleared." });
+      }
+      return true;
+    }
+
+    if (command === "/plan") {
+      if (!args) {
+        setSlashNotice({ title: "Usage", body: "Usage: /plan <goal>" });
+        return true;
+      }
+      await onPlanDag(args);
+      return true;
+    }
+
+    if (command === "/swarm") {
+      if (!args) {
+        setSwarmOpen(true);
+        return true;
+      }
+      setSwarmOpen(true);
+      if (onRunSwarm) {
+        await onRunSwarm(args);
+      }
+      return true;
+    }
+
+    if (command === "/memory") {
+      onOpenSettings?.("memory");
+      return true;
+    }
+
+    if (command === "/settings" || command === "/endpoint") {
+      onOpenSettings?.("connectors");
+      return true;
+    }
+
+    if (command === "/approvals") {
+      onOpenSettings?.("diffs");
+      return true;
+    }
+
+    if (command === "/login") {
+      if (onStartOAuth) {
+        await onStartOAuth(activeProviderKind);
+        setSlashNotice({
+          title: "Browser Sign-In Started",
+          body: `Started sign-in for ${scopeLabel(activeSlashProvider)}.`,
+        });
+      }
+      return true;
+    }
+
+    if (command === "/logout") {
+      if (onLogoutConnector) {
+        await onLogoutConnector(activeProviderKind);
+        setSlashNotice({
+          title: "Signed Out",
+          body: `Signed out ${scopeLabel(activeSlashProvider)}.`,
+        });
+      }
+      return true;
+    }
+
+    if (command === "/doctor") {
+      if (onRefreshConnectors) {
+        await onRefreshConnectors().catch(() => {});
+      }
+      const lines = connectors.map((c) => {
+        const name = c.provider.kind === "custom" ? c.provider.name : c.provider.kind;
+        const usageStr = c.usage?.summary_text ? ` · ${c.usage.summary_text}` : "";
+        return `${c.connected ? "✓" : "✗"} ${name}: ${c.connected ? c.account_label ?? c.auth_mode : c.error ?? "not connected"}${usageStr}`;
+      });
+      setSlashNotice({
+        title: "Provider Diagnostics",
+        body: lines.length > 0 ? lines.join("\n") : "No connectors loaded yet.",
+      });
+      return true;
+    }
+
+    return false;
+  };
+
   const handleSend = async () => {
     const text = draftText.trim();
     if (!text) return;
     setBusy(true);
     try {
+      if (text.startsWith("/")) {
+        const handledLocally = await executeSlashCommand(text);
+        if (handledLocally) {
+          onDraftChange(draftKey, "");
+          return;
+        }
+      }
       if (onSendMessage && mode !== "chat") {
         await onSendMessage(text, mode);
         onDraftChange(draftKey, "");
@@ -596,6 +874,23 @@ export function ChatView({
           <h1 className="mb-6 text-center text-[28px] font-semibold tracking-tight text-[#ECEEF2]">
             What are we building?
           </h1>
+          {slashNotice && (
+            <div className="mb-3 w-full max-w-[780px] rounded-xl border border-indigo-400/30 bg-[#191B1F] px-4 py-3 text-left text-[12.5px] text-[#ECEEF2]">
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <strong className="font-semibold text-indigo-200">{slashNotice.title}</strong>
+                <button
+                  type="button"
+                  onClick={() => setSlashNotice(null)}
+                  className="rounded p-0.5 text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-relaxed text-[#9AA2B1]">
+                {slashNotice.body}
+              </pre>
+            </div>
+          )}
           <ComposerCard
             value={draftText}
             onChange={(value) => onDraftChange(draftKey, value)}
@@ -609,6 +904,8 @@ export function ChatView({
             busy={busy}
             contextTokens={contextTokens}
             maxTokens={maxContextTokens}
+            freebuffUsage={freebuffUsage}
+            onRefreshUsage={() => void onRefreshConnectors?.()}
             onSubmit={() => void handleSend()}
             onStop={undefined}
             onAttachContext={(fileName) =>
@@ -931,12 +1228,110 @@ export function ChatView({
           </div>
         </div>
 
-        <div className="w-full rounded-xl border border-[#2D313A] bg-[#191B1F] p-2.5 focus-within:border-indigo-500/60">
+        {slashNotice && (
+          <div className="mb-2 w-full rounded-xl border border-indigo-400/30 bg-[#191B1F] px-3.5 py-2.5 text-[12px] text-[#ECEEF2]">
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <strong className="font-semibold text-indigo-200">{slashNotice.title}</strong>
+              <button
+                type="button"
+                onClick={() => setSlashNotice(null)}
+                className="rounded p-0.5 text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-relaxed text-[#9AA2B1]">
+              {slashNotice.body}
+            </pre>
+          </div>
+        )}
+
+        <div className="relative w-full rounded-xl border border-[#2D313A] bg-[#191B1F] p-2.5 focus-within:border-indigo-500/60">
+          {showActiveSlashMenu && (
+            <div
+              role="listbox"
+              aria-label="Slash commands"
+              className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-xl border border-[#2D313A] bg-[#191B1F] shadow-2xl"
+            >
+              <div className="flex items-center justify-between border-b border-[#2D313A] px-3 py-1.5 text-[11px] text-[#9AA2B1]">
+                <span className="inline-flex items-center gap-1.5 font-medium text-[#ECEEF2]">
+                  <Terminal className="h-3 w-3 text-indigo-300" />
+                  Slash Commands ({scopeLabel(activeSlashProvider)})
+                </span>
+                <span>↑↓ navigate · Tab/Enter select · Esc close</span>
+              </div>
+              <div className="max-h-56 overflow-y-auto py-1">
+                {activeSlashMatches.map((item, idx) => {
+                  const selected = idx === activeSlashIndex;
+                  return (
+                    <button
+                      key={item.command}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyActiveSlash(item);
+                      }}
+                      className={`flex w-full items-center justify-between gap-3 px-3 py-1.5 text-left text-[12px] transition ${
+                        selected ? "bg-indigo-500/20 text-[#ECEEF2]" : "text-[#ECEEF2] hover:bg-[#262A32]"
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="shrink-0 font-mono font-semibold text-indigo-300">
+                          {item.usage}
+                        </span>
+                        <span className="truncate text-[#9AA2B1]">{item.description}</span>
+                      </div>
+                      <span className="shrink-0 rounded bg-[#262A32] px-1.5 py-0.5 text-[10px] font-medium text-[#9AA2B1]">
+                        {scopeLabel(item.scope)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
           <textarea
             rows={2}
             value={draftText}
-            onChange={(e) => onDraftChange(draftKey, e.target.value)}
+            onChange={(e) => {
+              setActiveSlashDismissed(false);
+              setActiveSlashIndex(0);
+              onDraftChange(draftKey, e.target.value);
+            }}
             onKeyDown={(e) => {
+              if (showActiveSlashMenu) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setActiveSlashIndex((i) => (i + 1) % activeSlashMatches.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setActiveSlashIndex((i) => (i - 1 + activeSlashMatches.length) % activeSlashMatches.length);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setActiveSlashDismissed(true);
+                  return;
+                }
+                if (e.key === "Tab") {
+                  e.preventDefault();
+                  const chosen = activeSlashMatches[activeSlashIndex];
+                  if (chosen) applyActiveSlash(chosen);
+                  return;
+                }
+                if (e.key === "Enter" && !e.shiftKey) {
+                  const chosen = activeSlashMatches[activeSlashIndex];
+                  if (chosen && draftText.trim().toLowerCase() !== chosen.command) {
+                    e.preventDefault();
+                    applyActiveSlash(chosen);
+                    return;
+                  }
+                }
+              }
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 void handleSend();
@@ -944,8 +1339,8 @@ export function ChatView({
             }}
             placeholder={
               activeThread
-                ? "Message DarkHorse... (Enter to send, Shift+Enter for newline — drafts auto-save)"
-                : "Create a thread first, or enter an objective for Plan DAG..."
+                ? "Message DarkHorse... (type / for slash commands, Enter to send, Shift+Enter for newline)"
+                : "Create a thread first, type / for slash commands, or enter an objective for Plan DAG..."
             }
             className="w-full resize-none bg-transparent px-1.5 py-1 text-sm text-[#ECEEF2] outline-none placeholder:text-[#687080]"
           />
@@ -979,11 +1374,30 @@ export function ChatView({
                 <Play className="h-3.5 w-3.5" />
                 Run Control
               </button>
+              {freebuffUsage?.daily_left_label && (
+                <button
+                  type="button"
+                  onClick={() => void onRefreshConnectors?.()}
+                  title={freebuffUsage.summary_text ?? "Freebuff hourly usage — click to refresh"}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1 font-mono text-[11.5px] font-medium text-emerald-200 transition hover:bg-emerald-500/25"
+                >
+                  <Clock className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    Freebuff: {freebuffUsage.daily_left_label}
+                    {freebuffUsage.daily_limit_hours != null ? `/${freebuffUsage.daily_limit_hours}h` : "h"} left
+                  </span>
+                  {freebuffUsage.monthly_left_hours != null && (
+                    <span className="text-emerald-300/80">
+                      · {freebuffUsage.monthly_left_hours}h mo
+                    </span>
+                  )}
+                </button>
+              )}
             </div>
 
             <button
               type="button"
-              disabled={busy || !draftText.trim() || !activeThread}
+              disabled={busy || !draftText.trim() || (!activeThread && !draftText.trim().startsWith("/"))}
               onClick={() => void handleSend()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3.5 py-1.5 text-xs font-semibold text-[#141518] transition hover:bg-white disabled:opacity-40"
             >

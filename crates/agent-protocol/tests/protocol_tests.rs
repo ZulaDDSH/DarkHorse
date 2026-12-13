@@ -272,6 +272,7 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             error: None,
             accounts: Vec::new(),
             active_account_id: None,
+            usage: None,
         },
         ConnectorStatus {
             provider: ProviderKind::OpenAi,
@@ -282,6 +283,7 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             error: None,
             accounts: Vec::new(),
             active_account_id: None,
+            usage: None,
         },
         ConnectorStatus {
             provider: ProviderKind::OpenAiCompatible,
@@ -292,6 +294,7 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             error: Some("missing base url".to_owned()),
             accounts: Vec::new(),
             active_account_id: None,
+            usage: None,
         },
         ConnectorStatus {
             provider: ProviderKind::Custom("local-ollama".to_owned()),
@@ -302,6 +305,7 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             error: None,
             accounts: Vec::new(),
             active_account_id: None,
+            usage: None,
         },
     ];
     for status in &connectors {

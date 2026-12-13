@@ -137,7 +137,7 @@ async fn disconnected_harness_surfaces_an_explicit_error() {
     assert_eq!(health.harness_url, "ws://127.0.0.1:19998/ws");
 
     let snapshot = desktop.snapshot().await;
-    assert_eq!(snapshot.connectors.len(), 4);
+    assert_eq!(snapshot.connectors.len(), 5);
 }
 
 #[tokio::test]
