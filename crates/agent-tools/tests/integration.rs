@@ -328,6 +328,20 @@ async fn shell_exec_captures_output_truncates_and_enforces_timeout() {
         matches!(err, CoreError::Timeout(_)),
         "expected CoreError::Timeout, got: {err:?}"
     );
+
+    let mut short_ctx = make_ctx(tmp.path());
+    short_ctx.timeout = std::time::Duration::from_millis(150);
+    let clamped = shell
+        .execute(
+            json!({ "command": sleep_cmd, "timeout_ms": 60_000 }),
+            &short_ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(clamped, CoreError::Timeout(_)),
+        "an explicit timeout must not exceed the context timeout, got: {clamped:?}"
+    );
 }
 
 async fn spawn_mock_mcp_http_server(

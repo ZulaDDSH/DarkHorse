@@ -263,6 +263,7 @@ impl SwarmCoordinator {
                 tools: tool_specs.clone(),
                 max_tokens: None,
                 temperature: None,
+                session_id: None,
             };
 
             let mut stream = self.provider.stream_completion(req).await?;

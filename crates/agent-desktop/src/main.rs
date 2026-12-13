@@ -208,17 +208,8 @@ fn main() -> anyhow::Result<()> {
                 }
             });
             let bridge_for_ws = setup_bridge.clone();
-            let embedded_config = config.clone();
             tauri::async_runtime::spawn(async move {
-                if embedded_config.is_embedded() {
-                    if let Err(err) =
-                        bridge_for_ws.boot_embedded_harness(embedded_config.workspace.as_deref())
-                    {
-                        tracing::warn!(error = %err, "embedded harness boot failed");
-                    }
-                } else {
-                    bridge_for_ws.spawn_upstream_bridge(shutdown_rx);
-                }
+                bridge_for_ws.spawn_upstream_bridge(shutdown_rx);
                 drop(spawn_tauri_event_bridge(setup_bridge, app_handle));
             });
             Ok(())

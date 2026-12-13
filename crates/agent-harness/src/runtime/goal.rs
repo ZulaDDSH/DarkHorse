@@ -437,6 +437,7 @@ impl HarnessRuntime {
             tools: Vec::new(),
             max_tokens: Some(800),
             temperature: Some(0.1),
+            session_id: None,
         };
 
         let mut stream = tokio::select! {
@@ -532,6 +533,7 @@ impl HarnessRuntime {
             tools: Vec::new(),
             max_tokens: Some(1_024),
             temperature: Some(0.3),
+            session_id: None,
         };
 
         let mut stream = self.provider.stream_completion(req).await?;

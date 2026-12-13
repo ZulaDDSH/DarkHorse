@@ -242,7 +242,7 @@ impl StudioStore {
                     updated_at: ts,
                     turn_count: 0,
                 },
-                status_label: "Moving".to_owned(),
+                status_label: "Running".to_owned(),
                 active_turn_id: None,
                 parent_thread_id: None,
                 fork_from_frame_id: None,
