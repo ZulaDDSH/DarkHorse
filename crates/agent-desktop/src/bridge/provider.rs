@@ -233,6 +233,7 @@ impl DynamicEmbeddedProvider {
                             && let Some(text) = block.get("text").and_then(Value::as_str)
                             && !text.is_empty()
                         {
+                            *saw_stream_deltas = true;
                             out.push(StreamEvent::TextDelta(text.to_owned()));
                         }
                     }
