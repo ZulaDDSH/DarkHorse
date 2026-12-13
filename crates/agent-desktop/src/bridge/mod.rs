@@ -159,7 +159,7 @@ impl DesktopApp {
                 policy,
                 Arc::new(ApprovalBroker::default()),
                 sessions,
-                ContextCompactor::new(200_000, 12),
+                ContextCompactor::new(1_000_000, 12),
                 HarnessConfig::new(workspace_dir.clone(), ""),
             )
             .with_hierarchy_store(HierarchyStore::new(

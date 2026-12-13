@@ -13,10 +13,17 @@ export function modelMaxContextTokens(model?: string | null): number {
     lower.includes("muse-spark") ||
     lower.includes("nemotron-3.5-super") ||
     lower.includes("tidepool") ||
+    lower.includes("deepseek-v4") ||
+    lower.includes("deepseek v4") ||
+    lower.includes("sonnet-4") ||
+    lower.includes("sonnet 4") ||
+    lower.includes("opus-4") ||
+    lower.includes("opus 4") ||
+    lower.includes("claude-4") ||
     ((lower.includes("claude") || lower.includes("sonnet") || lower.includes("opus")) &&
       lower.includes("1m"))
   ) {
-    return 1_048_576;
+    return 1_000_000;
   }
   if (lower.includes("gpt-5") || lower.includes("codex")) return 272_000;
   if (

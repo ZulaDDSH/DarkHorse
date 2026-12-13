@@ -176,3 +176,20 @@ test("folds standalone code diff hunks, diff-stat lines, and untagged thinking o
     .join("\n");
   assert.equal(mdText.trim(), "I removed the unauthenticated WebSocket bind.");
 });
+
+test("keeps final summary mentioning code symbols visible instead of folding as Thinking", () => {
+  const sample = [
+    "$ cargo test -p agent-desktop --test studio",
+    "DONE after ~70s --- tail --- Compiling agent-desktop v0.1.0 Show 17 more lines",
+    "",
+    "All three follow-ups are done and verified. 1. Token test — strengthened ws_server_guard with StatusCode::UNAUTHORIZED and Result<()>. 2. Bind guard — verified WsServer::bind returns a non-empty token. 3. Studio e2e — all 7 tests passed.",
+  ].join("\n");
+
+  const { blocks } = parseRichTranscript(sample, "item-5");
+  const mdText = blocks
+    .filter((b) => b.type === "markdown")
+    .map((b) => (b.type === "markdown" ? b.content : ""))
+    .join("\n");
+  assert.ok(mdText.includes("All three follow-ups are done and verified."));
+  assert.ok(!mdText.includes("DONE after ~70s"));
+});

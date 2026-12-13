@@ -52,7 +52,7 @@ const EXIT_CODE_RE = /^[A-Za-z0-9_]*exit(?:_code)?=\d+\s*$/i;
 const SHOW_MORE_RE = /\bShow\s+\d+\s+more\s+lines?\b/i;
 const SHELL_BANNER_RE = /^(?:={3,}|-{3,})\s*[A-Za-z0-9 _/-]+\s*(?:={3,}|-{3,})$/;
 const COMPILER_OR_DIFF_RE =
-  /^(?:warning:|error(?:\[[A-Z0-9]+\])?:|note:|help:|-->\s+\S+:\d+:\d+|diff --git\s+|Diff in\s+|index\s+[0-9a-f]+\.\.[0-9a-f]+|@@\s+-\d+|\d+\s+files?\s+changed,\s+|running\s+\d+\s+tests?\b|test\s+\S+\s+\.\.\.\s+(?:ok|FAILED|ignored)\b|(?:fmt|clippy|test)=\d+\b)/i;
+  /^(?:warning:|error(?:\[[A-Z0-9]+\])?:|note:|help:|-->\s+\S+:\d+:\d+|diff --git\s+|Diff in\s+|DONE after\s+|Compiling\s+\S+\s+v\d|index\s+[0-9a-f]+\.\.[0-9a-f]+|@@\s+-\d+|\d+\s+files?\s+changed,\s+|running\s+\d+\s+tests?\b|test\s+\S+\s+\.\.\.\s+(?:ok|FAILED|ignored)\b|(?:fmt|clippy|test)=\d+\b)/i;
 const DIFF_STAT_LINE_RE = /\|\s+\d+\s+[+-]+/;
 const WC_OR_GREP_LINE_RE =
   /^(?:\s*\d+\s+(?:src\/|crates\/|total\b)|\S+:\d+:\s*.*|\S+\s+\(\d+\s+results?\))$/;
@@ -74,21 +74,27 @@ function isStandaloneCodeDiffLine(rawLine: string): boolean {
   return false;
 }
 
+const FINAL_ANSWER_START_RE =
+  /^(?:All\s+\w+.*(?:done|complete|verified|fixed|passed)|Done\b|Completed\b|Summary\b|Result\b|Changes\b|Checks\b|What\s+I\s+(?:changed|fixed|found|could\s+not)|I\s+(?:removed|fixed|added|updated|implemented|created|built|verified|pushed)|PR\s+open:|Here\s+(?:is|are)\b)/i;
+
 function looksLikeRawCodeDump(text: string): boolean {
   const trimmed = text.trim();
-  if (trimmed.length < 120) return false;
-  const codeTokens =
+  if (trimmed.length < 140) return false;
+  if (FINAL_ANSWER_START_RE.test(trimmed)) return false;
+  const bracesAndSemicolons = (trimmed.match(/[{}();]/g)?.length ?? 0);
+  if (bracesAndSemicolons < 10) return false;
+  const codeKeywords =
     trimmed.match(
-      /(?:\bfn\s+[a-z_]+|\blet\s+(?:mut\s+)?[a-z_]+|\bpub(?:\(crate\))?\s+|\bimpl\b|::[a-zA-Z_]+|\bResult<|\bOption<|\bOk\(|\bErr\(|\bStatusCode::|\bSome\(|\bNone\b|=>|;\s*\}|\.\w+\([^)]*\))/g,
+      /(?:\bfn\s+[a-z_]+\s*\(|\blet\s+(?:mut\s+)?[a-z_]+\s*=|\bpub(?:\(crate\))?\s+(?:fn|struct|enum|mod)\b|\bimpl\b|=>\s*\{|;\s*\})/g,
     )?.length ?? 0;
-  if (codeTokens >= 4) return true;
-  if ((trimmed.match(/[{}();]/g)?.length ?? 0) >= 12 && codeTokens >= 2) return true;
-  return false;
+  return codeKeywords >= 3;
 }
 
 function looksLikeInternalThinkingParagraph(text: string): boolean {
-  if (text.length < 80) return false;
-  if (looksLikeRawCodeDump(text)) return true;
+  const trimmed = text.trim();
+  if (trimmed.length < 80) return false;
+  if (FINAL_ANSWER_START_RE.test(trimmed) || FOLLOWUPS_HEADER_RE.test(trimmed)) return false;
+  if (looksLikeRawCodeDump(trimmed)) return true;
   const markers = [
     /\bLet me (?:check|search|read|verify|inspect|batch|run|do both|find|look|apply|write|update|add|fix)\b/i,
     /\bWait\s*[—-]/i,
@@ -109,9 +115,9 @@ function looksLikeInternalThinkingParagraph(text: string): boolean {
   ];
   let hits = 0;
   for (const re of markers) {
-    if (re.test(text)) hits += 1;
+    if (re.test(trimmed)) hits += 1;
   }
-  return hits >= 1 && (text.length >= 160 || hits >= 2);
+  return hits >= 1 && (trimmed.length >= 160 || hits >= 2);
 }
 
 function stripLeakedPromptHeader(text: string): string {

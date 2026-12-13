@@ -949,12 +949,18 @@ export function ChatView({
   const autoResponderStepsRef = useRef(0);
   const activeThread = thread;
   const items = activeThread?.items ?? [];
+  const activeTurnId = activeThread?.active_turn_id ?? null;
   const threadToolCalls = useMemo(() => {
+    if (!activeTurnId) return [];
     const combined: ToolCallItem[] = [];
     for (const item of items) {
-      if (item.kind === "tool_call") {
+      if (item.kind === "tool_call" && item.turn_id === activeTurnId) {
         combined.push(item);
-      } else if (item.kind === "assistant_text" && item.text) {
+      } else if (
+        item.kind === "assistant_text" &&
+        item.turn_id === activeTurnId &&
+        item.text
+      ) {
         const { tools } = parseRichTranscript(item.text, item.item_id);
         if (tools.length > 0) {
           combined.push(
@@ -964,7 +970,7 @@ export function ChatView({
       }
     }
     return combined;
-  }, [items]);
+  }, [activeTurnId, items]);
   const runningToolCount = useMemo(
     () => threadToolCalls.filter((tc) => getToolStatus(tc) === "running").length,
     [threadToolCalls],
@@ -1045,6 +1051,49 @@ export function ChatView({
     return !ownedByOther;
   }, [connectors, effectiveActiveModel, effectiveModelLower, freebuffConnector]);
   const visibleFreebuffUsage = isFreebuffActive ? freebuffUsage : null;
+  const [freebuffEndsAtMs, setFreebuffEndsAtMs] = useState<number | null>(null);
+  const [freebuffCountdownLabel, setFreebuffCountdownLabel] = useState<string | null>(null);
+
+  useEffect(() => {
+    const mins = visibleFreebuffUsage?.active_mins_left;
+    const activeCount = visibleFreebuffUsage?.active_sessions ?? 0;
+    if (activeCount > 0 && mins != null && mins > 0) {
+      setFreebuffEndsAtMs(Date.now() + mins * 60_000);
+    } else if (isFreebuffActive && isStreaming && !freebuffEndsAtMs) {
+      setFreebuffEndsAtMs(Date.now() + 60 * 60_000);
+    } else if (activeCount === 0 && !isStreaming) {
+      setFreebuffEndsAtMs(null);
+      setFreebuffCountdownLabel(null);
+    }
+  }, [
+    freebuffEndsAtMs,
+    isFreebuffActive,
+    isStreaming,
+    visibleFreebuffUsage?.active_mins_left,
+    visibleFreebuffUsage?.active_sessions,
+  ]);
+
+  useEffect(() => {
+    if (!freebuffEndsAtMs) {
+      setFreebuffCountdownLabel(null);
+      return;
+    }
+    const tick = () => {
+      const secs = Math.max(0, Math.floor((freebuffEndsAtMs - Date.now()) / 1000));
+      const m = Math.floor(secs / 60);
+      const s = secs % 60;
+      setFreebuffCountdownLabel(`${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`);
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [freebuffEndsAtMs]);
+
+  useEffect(() => {
+    if (isFreebuffActive && isStreaming) {
+      void onRefreshConnectors?.();
+    }
+  }, [isFreebuffActive, isStreaming, onRefreshConnectors]);
 
   const { mention: activeAtMention, matches: activeAtMatches } = useAtFileMention(
     draftText,
@@ -2871,6 +2920,11 @@ export function ChatView({
                     Freebuff: {visibleFreebuffUsage.daily_left_label}
                     {visibleFreebuffUsage.daily_limit_hours != null ? `/${visibleFreebuffUsage.daily_limit_hours}h` : "h"} left
                   </span>
+                  {freebuffCountdownLabel && (
+                    <span className="rounded bg-sky-500/20 px-1.5 py-[1px] text-sky-200">
+                      ⏱ {freebuffCountdownLabel}
+                    </span>
+                  )}
                   {visibleFreebuffUsage.monthly_left_hours != null && (
                     <span className="text-emerald-300/80">
                       · {visibleFreebuffUsage.monthly_left_hours}h mo
