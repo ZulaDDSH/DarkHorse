@@ -46,18 +46,17 @@ impl HarnessRuntime {
     ) -> Result<ScheduleRunNowResult, HarnessError> {
         let job = self.schedules.get(&params.id)?;
         let thread = self.create_thread(ThreadCreateParams {
-            title: Some(format!("Schedule: {}", job.name)),
+            title: Some(format!("[sparky] Schedule: {}", job.name)),
             workspace_dir: Some(self.config.workspace_dir.to_string_lossy().into_owned()),
             model: None,
             session_id: None,
         })?;
+        let sparky_prompt = format!(
+            "[SPARKY_AUTOMATION] Scheduled job `{}` (cron: `{}`). Execute and report concisely:\n\n{}",
+            job.name, job.cron, job.prompt
+        );
         let output = self
-            .run_turn(
-                &thread.thread_id,
-                &TurnId::new_v4(),
-                job.prompt.clone(),
-                None,
-            )
+            .run_turn(&thread.thread_id, &TurnId::new_v4(), sparky_prompt, None)
             .await?;
         let updated = self.schedules.mark_ran(&job.id, Utc::now())?;
         Ok(ScheduleRunNowResult {

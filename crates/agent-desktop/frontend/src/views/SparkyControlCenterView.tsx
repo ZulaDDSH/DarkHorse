@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { MarkdownBlock } from "../components/MarkdownBlock";
+import { SparkyAutomationsPanel } from "../components/SparkyAutomationsPanel";
 import { SparkyAvatar } from "../components/SparkyAvatar";
 import { SparkyModelPicker } from "../components/SparkyModelPicker";
 import {
@@ -50,7 +51,7 @@ interface SparkyControlCenterViewProps {
 }
 
 type StateFilter = "all" | MonitoredThreadState;
-type ControlViewMode = "split" | "chats" | "console";
+type ControlViewMode = "split" | "chats" | "console" | "automations";
 
 const QUICK_BRIEF_ACTIONS = [
   {
@@ -323,6 +324,7 @@ export function SparkyControlCenterView({
                   ["split", "Split"],
                   ["chats", "Chats"],
                   ["console", "Console"],
+                  ["automations", "Automations"],
                 ] as [ControlViewMode, string][]
               ).map(([mode, label]) => (
                 <button
@@ -413,6 +415,15 @@ export function SparkyControlCenterView({
             viewMode === "split" ? "xl:grid-cols-[1.15fr_0.85fr]" : ""
           }`}
         >
+          {viewMode === "automations" && (
+            <SparkyAutomationsPanel
+              onSendSparkyPrompt={async (prompt) => {
+                setViewMode("console");
+                await onSendSparkyPrompt(prompt);
+              }}
+              hasRealModels={hasRealModels}
+            />
+          )}
           {viewMode !== "console" && (
           <section className="flex min-h-0 flex-col rounded-2xl border border-white/[0.09] bg-[#0c101b]/78 backdrop-blur-md">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] px-4 py-3">

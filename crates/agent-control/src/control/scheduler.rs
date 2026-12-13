@@ -36,19 +36,27 @@ impl ScheduleRunner {
         let mut ran = Vec::new();
         for job in due {
             let workspace = self.controller.workspace_root().to_path_buf();
-            let session = match self.controller.create_session(&job.project_id, &job.name) {
+            let sparky_title = format!("[sparky] Schedule: {}", job.name);
+            let session = match self
+                .controller
+                .create_session(&job.project_id, &sparky_title)
+            {
                 Ok(s) => s,
                 Err(ControlError::ProjectNotFound(_)) => {
                     let project = self
                         .controller
                         .ensure_project(job.project_id.as_str(), &workspace)?;
-                    self.controller.create_session(&project.id, &job.name)?
+                    self.controller.create_session(&project.id, &sparky_title)?
                 }
                 Err(err) => return Err(err),
             };
+            let sparky_prompt = format!(
+                "[SPARKY_AUTOMATION] Scheduled job `{}` (cron: `{}`). Execute and report concisely:\n\n{}",
+                job.name, job.cron, job.prompt
+            );
             let _outcome = self
                 .controller
-                .run(session, Some(&job.prompt), None)
+                .run(session, Some(&sparky_prompt), None)
                 .await?;
             let updated = self.store.mark_ran(&job.id, now)?;
             ran.push(updated);
