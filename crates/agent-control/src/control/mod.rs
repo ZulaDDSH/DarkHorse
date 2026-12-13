@@ -1,3 +1,7 @@
+pub mod scheduler;
+
+pub use scheduler::ScheduleRunner;
+
 use std::path::{Path, PathBuf};
 
 use agent_core::{ChatMessage, HierarchyStore, ThreadRecord, truncate_head_tail};

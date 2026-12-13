@@ -147,7 +147,15 @@ fn main() -> anyhow::Result<()> {
             commands::hooks_save,
             commands::hooks_import,
             commands::hooks_toggle,
-            commands::hooks_delete
+            commands::hooks_delete,
+            commands::profile_status,
+            commands::profile_use,
+            commands::profile_set_execution_backend,
+            commands::schedule_list,
+            commands::schedule_add,
+            commands::schedule_remove,
+            commands::schedule_set_enabled,
+            commands::schedule_run_now
         ])
         .setup(move |app| {
             let labels: Vec<String> = app.webview_windows().keys().cloned().collect();

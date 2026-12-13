@@ -12,6 +12,7 @@ pub mod memory;
 pub mod plugins;
 pub mod recovery;
 pub mod rpc;
+pub mod scheduler;
 
 pub use approval::{AccessMode, ApprovalDecision, ApprovalKind, ApprovalRequest};
 pub use checkpoint::{CheckpointInfo, CheckpointStorageKind};
@@ -63,15 +64,19 @@ pub use rpc::methods::{
     PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
     PolicySetAccessModeParams, PolicySetAccessModeResult, ProjectCreateParams, ProjectCreateResult,
     ProjectListParams, ProjectListResult, ProjectView, PromptEnhanceParams, PromptEnhanceResult,
-    SessionCreateParams, SessionCreateResult, SessionListParams, SessionListResult, SessionView,
-    SwarmRunParams, SwarmRunResult, ThreadCompactParams, ThreadCompactResult, ThreadCreateParams,
-    ThreadCreateResult, ThreadForkParams, ThreadForkResult, ThreadImportMessagesParams,
-    ThreadImportMessagesResult, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
-    ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
-    ThreadRewindResult, ThreadSetModelParams, ThreadSetModelResult, ThreadSummary,
-    TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+    ScheduleAddParams, ScheduleAddResult, ScheduleListParams, ScheduleListResult,
+    ScheduleRemoveParams, ScheduleRemoveResult, ScheduleRunNowParams, ScheduleRunNowResult,
+    ScheduleSetEnabledParams, ScheduleSetEnabledResult, SessionCreateParams, SessionCreateResult,
+    SessionListParams, SessionListResult, SessionView, SwarmRunParams, SwarmRunResult,
+    ThreadCompactParams, ThreadCompactResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadForkParams, ThreadForkResult, ThreadImportMessagesParams, ThreadImportMessagesResult,
+    ThreadInfoParams, ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams,
+    ThreadResumeResult, ThreadRewindParams, ThreadRewindResult, ThreadSetModelParams,
+    ThreadSetModelResult, ThreadSummary, TurnCancelParams, TurnCancelResult, TurnStartParams,
+    TurnStartResult,
 };
 pub use rpc::{
     JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     RpcMessage, error_codes, methods,
 };
+pub use scheduler::{ExecutionBackendConfig, ScheduleTarget, ScheduledJob};

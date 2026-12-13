@@ -7,6 +7,7 @@ mod goal;
 mod memory;
 mod plugins;
 mod recovery;
+mod scheduler;
 
 pub use coalescer::{DEFAULT_COALESCE_INTERVAL, DEFAULT_COALESCE_MAX_BYTES, DeltaCoalescer};
 pub use fork_model::ThreadModelState;
@@ -19,8 +20,8 @@ use std::sync::{Arc, Mutex};
 
 use agent_core::{
     AuthResolver, ChatMessage, CheckpointStore, CompletionRequest, ContextCompactor,
-    JsonlSessionStore, LlmProvider, MemoryStore, PluginStore, SessionRecord, SkillLoader,
-    StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, truncate_head_tail,
+    JsonlSessionStore, LlmProvider, MemoryStore, PluginStore, ScheduleStore, SessionRecord,
+    SkillLoader, StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, truncate_head_tail,
 };
 use agent_protocol::{
     AccessMode, ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent, ItemId,
@@ -91,6 +92,7 @@ pub struct HarnessRuntime {
     completed_items: Mutex<HashMap<ThreadId, HashSet<String>>>,
     thread_workspaces: Mutex<HashMap<ThreadId, PathBuf>>,
     hierarchy: Option<Arc<HierarchyService>>,
+    schedules: Arc<ScheduleStore>,
     plugins: PluginStore,
     event_tx: broadcast::Sender<HarnessEvent>,
     config: HarnessConfig,
@@ -118,6 +120,12 @@ impl HarnessRuntime {
         let (event_tx, _) = broadcast::channel(512);
         let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
         let memory = MemoryStore::for_workspace(&config.workspace_dir);
+        let schedules = Arc::new(ScheduleStore::new(
+            config
+                .workspace_dir
+                .join(".darkhorse")
+                .join("schedules.toml"),
+        ));
         let initial_access_mode = if policy.policy().read_only {
             AccessMode::ReadOnly
         } else {
@@ -142,6 +150,7 @@ impl HarnessRuntime {
             completed_items: Mutex::new(HashMap::new()),
             thread_workspaces: Mutex::new(HashMap::new()),
             hierarchy: None,
+            schedules,
             plugins: PluginStore::default_home(),
             event_tx,
             config,
@@ -151,6 +160,15 @@ impl HarnessRuntime {
     pub fn with_memory_store(mut self, memory: MemoryStore) -> Self {
         self.memory = memory;
         self
+    }
+
+    pub fn with_schedule_store(mut self, schedules: Arc<ScheduleStore>) -> Self {
+        self.schedules = schedules;
+        self
+    }
+
+    pub fn schedules(&self) -> &Arc<ScheduleStore> {
+        &self.schedules
     }
 
     pub fn memory(&self) -> &MemoryStore {

@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import AppearanceSettingsPanel from "../components/AppearanceSettingsPanel";
+import { AutomationsAndProfilesPanel } from "../components/AutomationsAndProfilesPanel";
 import { LogsSettingsPanel } from "../components/LogsSettingsPanel";
 import {
   SETTINGS_REGISTRY,
@@ -459,6 +460,7 @@ export function SettingsView({
                 </div>
               </div>
             ))}
+            <AutomationsAndProfilesPanel />
           </div>
         ) : category === "appearance" ? (
           <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">

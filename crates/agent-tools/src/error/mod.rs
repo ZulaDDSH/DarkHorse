@@ -57,6 +57,9 @@ pub enum ToolsError {
 
     #[error("mcp server not found: {0}")]
     McpNotFound(String),
+
+    #[error("execution backend `{backend}` unavailable: {reason}")]
+    BackendUnavailable { backend: String, reason: String },
 }
 
 impl ToolsError {

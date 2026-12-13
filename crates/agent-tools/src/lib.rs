@@ -34,4 +34,7 @@ pub use process::{
     MAX_CONCURRENT_WORKERS, ProcessTreeGuard, acquire_worker_permit, kill_process_tree,
 };
 pub use registry::register_builtin_tools;
-pub use shell::{DEFAULT_SHELL_TIMEOUT_MS, ShellExecTool};
+pub use shell::{
+    ContainerBackend, DEFAULT_SHELL_TIMEOUT_MS, ExecutionBackend, LocalBackend, ShellExecRequest,
+    ShellExecTool, ShellRawOutput, SshBackend, backend_from_config,
+};

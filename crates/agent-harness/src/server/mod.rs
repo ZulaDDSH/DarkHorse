@@ -20,10 +20,12 @@ use agent_protocol::{
     PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
     PolicySetAccessModeParams, PolicySetAccessModeResult, ProjectCreateParams, ProjectCreateResult,
     ProjectListParams, ProjectListResult, PromptEnhanceParams, PromptEnhanceResult, RpcMessage,
-    SessionCreateParams, SessionCreateResult, SessionListParams, SessionListResult, StdioCodec,
-    ThreadCompactParams, ThreadCreateParams, ThreadCreateResult, ThreadForkParams,
-    ThreadImportMessagesParams, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
-    ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
+    ScheduleAddParams, ScheduleAddResult, ScheduleListParams, ScheduleListResult,
+    ScheduleRemoveParams, ScheduleRemoveResult, ScheduleRunNowParams, ScheduleSetEnabledParams,
+    ScheduleSetEnabledResult, SessionCreateParams, SessionCreateResult, SessionListParams,
+    SessionListResult, StdioCodec, ThreadCompactParams, ThreadCreateParams, ThreadCreateResult,
+    ThreadForkParams, ThreadImportMessagesParams, ThreadInfoParams, ThreadInfoResult,
+    ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
     ThreadSetModelParams, TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams,
     TurnStartResult,
 };
@@ -141,6 +143,15 @@ pub async fn dispatch_request_async(
                 }
                 Err(err) => {
                     JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::SCHEDULE_RUN_NOW => match parse_params::<ScheduleRunNowParams>(params_val) {
+            Ok(params) => match runtime.schedule_run_now(&params).await {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
                 }
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
@@ -675,6 +686,48 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             Ok(params) => match runtime.set_plugin_enabled(&params.plugin_id, params.enabled) {
                 Ok(plugin) => ok_response(id, &PluginSetEnabledResult { plugin }),
                 Err(err) => plugin_error_response(id, &err),
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::SCHEDULE_LIST => match parse_params::<ScheduleListParams>(params_val) {
+            Ok(params) => match runtime.schedule_list(&params) {
+                Ok(jobs) => ok_response(id, &ScheduleListResult { jobs }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::SCHEDULE_ADD => match parse_params::<ScheduleAddParams>(params_val) {
+            Ok(params) => match runtime.schedule_add(params) {
+                Ok(job) => ok_response(id, &ScheduleAddResult { job }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::SCHEDULE_REMOVE => match parse_params::<ScheduleRemoveParams>(params_val) {
+            Ok(params) => match runtime.schedule_remove(&params) {
+                Ok(removed) => ok_response(
+                    id,
+                    &ScheduleRemoveResult {
+                        id: params.id,
+                        removed,
+                    },
+                ),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::SCHEDULE_SET_ENABLED => match parse_params::<ScheduleSetEnabledParams>(params_val) {
+            Ok(params) => match runtime.schedule_set_enabled(&params) {
+                Ok(job) => ok_response(id, &ScheduleSetEnabledResult { job }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
