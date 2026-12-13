@@ -10,7 +10,7 @@ use agent_core::{
 use agent_protocol::{AuthMode, ProviderKind};
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 #[cfg(windows)]
@@ -129,7 +129,7 @@ impl DynamicEmbeddedProvider {
             c
         };
         cmd.current_dir(cwd)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -289,6 +289,7 @@ impl DynamicEmbeddedProvider {
     fn stream_cli_command(
         bin: &str,
         args: &[String],
+        prompt_stdin: String,
         cwd: &Path,
         provider_label: &str,
         format: CliStreamFormat,
@@ -299,6 +300,7 @@ impl DynamicEmbeddedProvider {
                 "failed to launch {provider_label} CLI (`{bin}`): {err}"
             ))
         })?;
+        let stdin_pipe = child.stdin.take();
         let Some(mut stdout) = child.stdout.take() else {
             return Err(CoreError::InvalidConfig(format!(
                 "{provider_label} CLI did not expose stdout"
@@ -309,6 +311,13 @@ impl DynamicEmbeddedProvider {
         let provider_name = provider_label.to_owned();
 
         tokio::spawn(async move {
+            if let Some(mut stdin) = stdin_pipe {
+                tokio::spawn(async move {
+                    let _ = stdin.write_all(prompt_stdin.as_bytes()).await;
+                    let _ = stdin.write_all(b"\n").await;
+                    let _ = stdin.shutdown().await;
+                });
+            }
             let stderr_task = tokio::spawn(async move {
                 let mut err_buf = Vec::new();
                 if let Some(mut err_pipe) = stderr {
@@ -464,8 +473,8 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     "json".to_owned(),
                     "-m".to_owned(),
                     model,
-                    prompt,
                 ],
+                prompt,
                 &self.workspace_dir,
                 "opencode",
                 CliStreamFormat::OpenCodeJson,
@@ -503,8 +512,8 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     "--include-partial-messages".to_owned(),
                     "--model".to_owned(),
                     model,
-                    prompt,
                 ],
+                prompt,
                 &self.workspace_dir,
                 "claude",
                 CliStreamFormat::ClaudeStreamJson,
@@ -529,7 +538,8 @@ impl LlmProvider for DynamicEmbeddedProvider {
             let prompt = Self::extract_cli_prompt(&request);
             return Self::stream_cli_command(
                 "codex",
-                &["exec".to_owned(), "--model".to_owned(), model, prompt],
+                &["exec".to_owned(), "--model".to_owned(), model],
+                prompt,
                 &self.workspace_dir,
                 "codex",
                 CliStreamFormat::PlainText,

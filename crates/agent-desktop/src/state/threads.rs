@@ -301,7 +301,10 @@ impl StudioStore {
             .telemetry
             .cached_input_tokens
             .saturating_add(cache_read_input_tokens);
-        thread.telemetry.context_tokens = total_input.saturating_add(output_tokens);
+        thread.telemetry.context_tokens = thread
+            .telemetry
+            .context_tokens
+            .max(total_input.saturating_add(output_tokens));
         if thread.telemetry.max_context_tokens == 0 {
             thread.telemetry.max_context_tokens = model_max_context_tokens(model);
         }
