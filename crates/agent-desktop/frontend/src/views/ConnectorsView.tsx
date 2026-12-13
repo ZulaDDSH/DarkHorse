@@ -555,69 +555,63 @@ export function ConnectorsView({
                   key={key}
                   className="flex flex-col gap-2.5 px-4 py-3 transition hover:bg-[#202329]"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center justify-between gap-4">
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${c.connected ? "bg-emerald-400" : "bg-[#525866]"}`}
+                          title={c.connected ? "Connected" : "Not Connected"}
+                        />
                         <strong className="text-[13.5px] font-semibold text-[#ECEEF2]">
                           {providerName(c.provider)}
                         </strong>
-                        <span
-                          className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium ${
-                            c.connected
-                              ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
-                              : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1]"
-                          }`}
-                        >
-                          {c.connected ? "Connected" : "Not Connected"}
-                        </span>
-                        <span className="whitespace-nowrap rounded bg-[#262A32] px-2 py-0.5 text-[11px] font-medium text-[#ECEEF2]">
+                        <span className="text-[11px] text-[#687080]">
                           {authModeLabel(c.auth_mode)}
                         </span>
-                        {c.account_label && (
-                          <span className="truncate text-[12px] text-[#9AA2B1]" title={c.account_label}>
-                            {c.account_label}
-                          </span>
+                        {c.connected && c.accounts && c.accounts.length <= 1 && (
+                          <button
+                            type="button"
+                            onClick={() => openConfigModal(c.provider)}
+                            title="Add another account"
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                          >
+                            <Plus className="h-3 w-3" /> Add account
+                          </button>
                         )}
-                        {c.model && (
-                          <span className="truncate font-mono text-[11.5px] text-[#ECEEF2]">
-                            {c.model}
+                      </div>
+
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-4 text-[12px] text-[#9AA2B1]">
+                        {c.connected ? (
+                          <>
+                            {c.account_label && (
+                              <span className="truncate" title={c.account_label}>
+                                {c.account_label}
+                              </span>
+                            )}
+                            {c.model && !/^m-[0-9a-f]{6,}$/i.test(c.model.trim()) && (
+                              <span className="truncate font-mono text-[11px] text-[#687080]">
+                                · {c.model}
+                              </span>
+                            )}
+                            {c.usage?.daily_left_label && (
+                              <span className="font-mono text-[11.5px] text-emerald-300">
+                                · {c.usage.daily_left_label}
+                                {c.usage.daily_limit_hours != null ? `/${c.usage.daily_limit_hours}h` : "h"} today
+                                {c.usage.monthly_left_hours != null && c.usage.monthly_limit_hours != null
+                                  ? ` · ${c.usage.monthly_left_hours}/${c.usage.monthly_limit_hours}h mo`
+                                  : ""}
+                                {formatResetTime(c.usage.daily_reset_at)
+                                  ? ` · resets ${formatResetTime(c.usage.daily_reset_at)}`
+                                  : ""}
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <span className="text-[#687080]">
+                            {c.error || "Not connected"}
                           </span>
                         )}
                       </div>
-                      {c.error && !c.connected && (
-                        <div className="mt-1 text-[11.5px] text-amber-300/90">{c.error}</div>
-                      )}
-                      {c.usage && (
-                        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11.5px]">
-                          {c.usage.daily_left_label && (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-emerald-200">
-                              Today: {c.usage.daily_left_label}
-                              {c.usage.daily_limit_hours != null ? ` / ${c.usage.daily_limit_hours}h` : ""} left
-                            </span>
-                          )}
-                          {formatResetTime(c.usage.daily_reset_at) && (
-                            <span className="text-[#9AA2B1]">
-                              Resets {formatResetTime(c.usage.daily_reset_at)}
-                            </span>
-                          )}
-                          {c.usage.monthly_left_hours != null && c.usage.monthly_limit_hours != null && (
-                            <span className="rounded-full border border-[#2D313A] bg-[#191B1F] px-2 py-0.5 font-mono text-[#ECEEF2]">
-                              Month: {c.usage.monthly_left_hours} / {c.usage.monthly_limit_hours}h
-                            </span>
-                          )}
-                          {c.usage.active_sessions != null && c.usage.active_sessions > 0 && (
-                            <span className="rounded-full border border-indigo-400/35 bg-indigo-500/15 px-2 py-0.5 text-indigo-200">
-                              {c.usage.active_sessions} active
-                              {c.usage.active_mins_left != null ? ` · ${c.usage.active_mins_left}m left` : ""}
-                            </span>
-                          )}
-                          {c.usage.plan_status && (
-                            <span className="rounded bg-[#262A32] px-1.5 py-0.5 text-[10.5px] uppercase tracking-wide text-[#9AA2B1]">
-                              {c.usage.plan_status}
-                            </span>
-                          )}
-                        </div>
-                      )}
                     </div>
 
                     <div className="grid shrink-0 grid-cols-[148px_124px_96px] items-center gap-2">
@@ -667,9 +661,9 @@ export function ConnectorsView({
                     </div>
                   </div>
 
-                  {c.accounts && c.accounts.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                      <span className="whitespace-nowrap text-[11px] font-medium text-[#9AA2B1]">Accounts</span>
+                  {c.accounts && c.accounts.length > 1 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pl-4 pt-0.5">
+                      <span className="whitespace-nowrap text-[11px] text-[#687080]">Switch:</span>
                       {c.accounts.map((acc) => {
                         const isActive = acc.active || (c.active_account_id ? c.active_account_id === acc.id : false);
                         const switchKey = `${key}:${acc.id}`;
@@ -678,7 +672,7 @@ export function ConnectorsView({
                         return (
                           <span
                             key={acc.id}
-                            className={`inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 text-[12px] font-medium ${isActive ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-200" : "border-[#2D313A] bg-[#191B1F] text-[#ECEEF2]"}`}
+                            className={`inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-[11.5px] font-medium ${isActive ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-200" : "border-[#2D313A] bg-[#191B1F] text-[#ECEEF2]"}`}
                             title={acc.model ? `${acc.label} · ${acc.model}` : acc.label}
                           >
                             {isActive ? <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" /> : null}
@@ -686,18 +680,17 @@ export function ConnectorsView({
                               type="button"
                               disabled={isActive || isSwitching || isRemoving || switchPendingKey !== null}
                               onClick={() => void handleSwitch(c.provider, acc.id)}
-                              className="inline-flex h-8 items-center whitespace-nowrap rounded-lg text-inherit transition disabled:cursor-default disabled:opacity-90 enabled:hover:opacity-80"
+                              className="inline-flex h-7 items-center whitespace-nowrap text-inherit transition disabled:cursor-default disabled:opacity-90 enabled:hover:opacity-80"
                             >
                               {isSwitching ? "Switching…" : acc.label}
                             </button>
-                            {acc.model && !isActive ? <span className="max-w-[140px] truncate font-mono text-[11px] text-[#9AA2B1]">{acc.model}</span> : null}
                             <button
                               type="button"
                               disabled={isRemoving || isSwitching}
                               onClick={() => void handleLogout(c.provider, acc.id)}
                               title={`Remove ${acc.label}`}
                               aria-label={`Remove ${acc.label}`}
-                              className="inline-flex h-8 w-5 shrink-0 items-center justify-center whitespace-nowrap rounded-lg text-[#9AA2B1] transition hover:text-rose-300 disabled:opacity-50"
+                              className="inline-flex h-7 w-4 shrink-0 items-center justify-center text-[#9AA2B1] transition hover:text-rose-300 disabled:opacity-50"
                             >
                               ×
                             </button>
@@ -707,10 +700,10 @@ export function ConnectorsView({
                       <button
                         type="button"
                         onClick={() => openConfigModal(c.provider)}
-                        className="inline-flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-dashed border-[#2D313A] bg-[#141518] px-3 text-[12px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
+                        className="inline-flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-dashed border-[#2D313A] px-2 text-[11.5px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
                       >
-                        <Plus className="h-3.5 w-3.5 shrink-0" />
-                        Add Account
+                        <Plus className="h-3 w-3 shrink-0" />
+                        Add
                       </button>
                     </div>
                   )}
