@@ -186,8 +186,17 @@ impl HarnessRuntime {
                     .await
                 };
                 let usage_fut = async {
+                    if !status.connected {
+                        return None;
+                    }
                     if is_connected_freebuff {
                         fetch_freebuff_usage_async().await
+                    } else if matches!(&status.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("github") || n.eq_ignore_ascii_case("github-mcp")) {
+                        fetch_github_usage_async().await
+                    } else if matches!(status.provider, ProviderKind::Anthropic) {
+                        fetch_anthropic_usage_async().await
+                    } else if matches!(status.provider, ProviderKind::OpenAi) {
+                        Some(fetch_openai_usage(token.as_ref()))
                     } else {
                         None
                     }
@@ -1829,6 +1838,222 @@ async fn fetch_freebuff_usage_async() -> Option<ConnectorUsageSummary> {
             Some(parts.join(" · "))
         },
     })
+}
+
+async fn fetch_github_usage_async() -> Option<ConnectorUsageSummary> {
+    let mut cmd = cli_command_async("gh", &["api", "rate_limit"]);
+    cmd.kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(3), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let core = body.pointer("/resources/core")?;
+    let remaining = core.get("remaining").and_then(serde_json::Value::as_u64)?;
+    let limit = core.get("limit").and_then(serde_json::Value::as_u64)?;
+    let reset_epoch = core.get("reset").and_then(serde_json::Value::as_i64);
+    let daily_reset_at = reset_epoch
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .map(|dt| dt.to_rfc3339());
+
+    let graphql_part = body.pointer("/resources/graphql").and_then(|g| {
+        let g_rem = g.get("remaining").and_then(serde_json::Value::as_u64)?;
+        let g_lim = g.get("limit").and_then(serde_json::Value::as_u64)?;
+        Some(format!("GraphQL: {g_rem}/{g_lim}"))
+    });
+
+    let mut summary_parts = vec![format!("Core API: {remaining}/{limit} left")];
+    if let Some(gp) = graphql_part {
+        summary_parts.push(gp);
+    }
+
+    Some(ConnectorUsageSummary {
+        daily_left_label: Some(format!("{remaining} / {limit} API calls")),
+        daily_limit_hours: None,
+        daily_reset_at,
+        monthly_left_hours: None,
+        monthly_limit_hours: None,
+        active_sessions: None,
+        active_mins_left: None,
+        plan_status: Some("GitHub API".to_owned()),
+        summary_text: Some(summary_parts.join(" · ")),
+    })
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+async fn fetch_anthropic_usage_async() -> Option<ConnectorUsageSummary> {
+    let sub_type = directories::BaseDirs::new().and_then(|base| {
+        let raw =
+            fs::read_to_string(base.home_dir().join(".claude").join(".credentials.json")).ok()?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        parsed
+            .pointer("/claudeAiOauth/subscriptionType")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+
+    let token = read_claude_cli_oauth_token();
+    if let Some(tok) = token {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .ok();
+        if let Some(client) = client
+            && let Ok(resp) = client
+                .get("https://api.anthropic.com/api/oauth/usage")
+                .bearer_auth(tok)
+                .header("anthropic-beta", "oauth-2025-04-20")
+                .header("accept", "application/json")
+                .send()
+                .await
+            && resp.status().is_success()
+            && let Ok(body) = resp.json::<serde_json::Value>().await
+        {
+            let five_h_used = body
+                .pointer("/five_hour/utilization")
+                .and_then(serde_json::Value::as_f64)
+                .map(|v| v.clamp(0.0, 100.0).round() as u32);
+            let five_h_reset = body
+                .pointer("/five_hour/resets_at")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let seven_d_used = body
+                .pointer("/seven_day/utilization")
+                .and_then(serde_json::Value::as_f64)
+                .map(|v| v.clamp(0.0, 100.0).round() as u32);
+
+            let mut parts = Vec::new();
+            if let Some(used) = five_h_used {
+                parts.push(format!(
+                    "5h window: {}% left ({used}% used)",
+                    100u32.saturating_sub(used)
+                ));
+            }
+            if let Some(used) = seven_d_used {
+                parts.push(format!(
+                    "7d window: {}% left ({used}% used)",
+                    100u32.saturating_sub(used)
+                ));
+            }
+
+            if !parts.is_empty() {
+                return Some(ConnectorUsageSummary {
+                    daily_left_label: five_h_used
+                        .map(|u| format!("{}% / 100% left (5h)", 100u32.saturating_sub(u))),
+                    daily_limit_hours: None,
+                    daily_reset_at: five_h_reset,
+                    monthly_left_hours: seven_d_used.map(|u| 100u32.saturating_sub(u)),
+                    monthly_limit_hours: seven_d_used.map(|_| 100u32),
+                    active_sessions: None,
+                    active_mins_left: None,
+                    plan_status: sub_type.or_else(|| Some("Claude OAuth".to_owned())),
+                    summary_text: Some(parts.join(" · ")),
+                });
+            }
+        }
+    }
+
+    Some(ConnectorUsageSummary {
+        daily_left_label: None,
+        daily_limit_hours: None,
+        daily_reset_at: None,
+        monthly_left_hours: None,
+        monthly_limit_hours: None,
+        active_sessions: None,
+        active_mins_left: None,
+        plan_status: sub_type.clone().or_else(|| Some("Claude".to_owned())),
+        summary_text: Some(match sub_type {
+            Some(plan) => format!("Plan: {plan} · live token usage tracked per turn"),
+            None => "Connected · live token usage tracked per turn".to_owned(),
+        }),
+    })
+}
+
+fn fetch_openai_usage(token: Option<&StoredToken>) -> ConnectorUsageSummary {
+    let codex_plan = directories::BaseDirs::new().and_then(|base| {
+        let raw = fs::read_to_string(base.home_dir().join(".codex").join("auth.json")).ok()?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        if let Some(plan) = parsed
+            .get("plan_type")
+            .or_else(|| parsed.pointer("/tokens/plan_type"))
+            .and_then(serde_json::Value::as_str)
+        {
+            return Some(plan.to_owned());
+        }
+        let id_tok = parsed
+            .pointer("/tokens/id_token")
+            .and_then(serde_json::Value::as_str)?;
+        let payload_b64 = id_tok.split('.').nth(1)?;
+        let decoded = decode_base64url(payload_b64)?;
+        let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+        claims
+            .pointer("/https:~1~1api.openai.com~1auth/chatgpt_plan_type")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    });
+
+    let plan_label = match codex_plan
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("free") => "Free plan".to_owned(),
+        Some("plus") => "Plus plan".to_owned(),
+        Some("pro") => "Pro plan".to_owned(),
+        Some("team") => "Team plan".to_owned(),
+        Some("enterprise") => "Enterprise plan".to_owned(),
+        Some(other) => format!("{other} plan"),
+        None => {
+            if token.is_some_and(|t| t.token_type.eq_ignore_ascii_case("apikey")) {
+                "Free / API tier".to_owned()
+            } else {
+                "Free plan".to_owned()
+            }
+        }
+    };
+
+    ConnectorUsageSummary {
+        daily_left_label: None,
+        daily_limit_hours: None,
+        daily_reset_at: None,
+        monthly_left_hours: None,
+        monthly_limit_hours: None,
+        active_sessions: None,
+        active_mins_left: None,
+        plan_status: Some(plan_label.clone()),
+        summary_text: Some(format!(
+            "{plan_label} · usage limits apply per OpenAI tier; session tokens tracked below"
+        )),
+    }
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }
 
 fn default_oauth_for(provider: &ProviderKind) -> Option<OAuthDefaults> {

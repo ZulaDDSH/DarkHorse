@@ -41,6 +41,7 @@ interface ComposerCardProps {
   onAccessModeChange: (mode: AccessMode) => void;
   model: string;
   availableModels: string[];
+  connectorsLoading?: boolean;
   pendingModel: string | null;
   onModelChange: (model: string) => void;
   isStreaming: boolean;
@@ -92,6 +93,7 @@ export function ComposerCard({
   onAccessModeChange,
   model,
   availableModels,
+  connectorsLoading = false,
   pendingModel,
   onModelChange,
   isStreaming,
@@ -241,9 +243,9 @@ export function ComposerCard({
           : goalMode
             ? "border-amber-400/50 focus-within:border-amber-400/70"
             : "border-[#2D313A] focus-within:border-[#4B5565]"
-      } ${!hasRealModels ? "opacity-65" : ""}`}
+      } ${!hasRealModels && !connectorsLoading ? "opacity-65" : ""}`}
     >
-      {!hasRealModels && (
+      {!hasRealModels && !connectorsLoading && (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-200">
           <span>
             No provider connected — connect a provider in Settings → Connectors &amp; MCP to provide
@@ -371,7 +373,7 @@ export function ComposerCard({
       <textarea
         ref={textareaRef}
         rows={3}
-        disabled={!hasRealModels}
+        disabled={!hasRealModels && !connectorsLoading}
         value={value}
         onChange={(e) => {
           setAtDismissed(false);
@@ -447,7 +449,7 @@ export function ComposerCard({
           }
         }}
         placeholder={
-          !hasRealModels
+          !hasRealModels && !connectorsLoading
             ? "Connect a provider in Settings → Connectors & MCP to provide a model..."
             : goalMode
               ? "Describe the goal to run autonomously until complete… (@ to attach files, paste/drop images)"

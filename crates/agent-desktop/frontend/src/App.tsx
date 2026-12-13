@@ -431,11 +431,46 @@ export function App() {
     return out;
   }, [snapshot.connectors]);
 
-  useEffect(() => {
-    if (availableModels.length > 0 && (!selectedModel || !availableModels.includes(selectedModel))) {
-      setSelectedModel(availableModels[0]);
+  const connectorsLoading = useMemo(() => {
+    if (!snapshot.harness_connected) return true;
+    if (snapshot.connectors.length === 0) return true;
+    return snapshot.connectors.some((c) =>
+      (c.error ?? "").toLowerCase().includes("waiting for agent-harness"),
+    );
+  }, [snapshot.connectors, snapshot.harness_connected]);
+
+  const [cachedModels, setCachedModels] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("darkhorse.cachedModels");
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((m): m is string => typeof m === "string" && m.trim().length > 0) : [];
+    } catch {
+      return [];
     }
-  }, [availableModels, selectedModel]);
+  });
+
+  useEffect(() => {
+    if (!connectorsLoading) {
+      setCachedModels(availableModels);
+      try {
+        localStorage.setItem("darkhorse.cachedModels", JSON.stringify(availableModels));
+      } catch {
+        void 0;
+      }
+    }
+  }, [availableModels, connectorsLoading]);
+
+  const effectiveAvailableModels =
+    availableModels.length > 0 ? availableModels : connectorsLoading ? cachedModels : [];
+
+  useEffect(() => {
+    if (
+      effectiveAvailableModels.length > 0 &&
+      (!selectedModel || !effectiveAvailableModels.includes(selectedModel))
+    ) {
+      setSelectedModel(effectiveAvailableModels[0]);
+    }
+  }, [effectiveAvailableModels, selectedModel]);
 
   const activeModalApproval = useMemo(() => {
     return (
@@ -1912,7 +1947,8 @@ export function App() {
               connectors={snapshot.connectors}
               defaultWorkspace={snapshot.workspace}
               defaultModel={appSettings.default_model}
-              availableModels={availableModels}
+              availableModels={effectiveAvailableModels}
+              connectorsLoading={connectorsLoading}
               allowMidTurnModelSwitch={appSettings.allow_mid_turn_model_switch}
               virtualizeThreshold={appSettings.chat_virtualize_threshold}
               showJumpPills={appSettings.chat_show_jump_pills}

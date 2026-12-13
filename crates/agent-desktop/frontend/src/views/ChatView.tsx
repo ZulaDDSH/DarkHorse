@@ -81,6 +81,7 @@ interface ChatViewProps {
   workspaceLabel?: string | null;
   defaultModel: string;
   availableModels: string[];
+  connectorsLoading?: boolean;
   allowMidTurnModelSwitch: boolean;
   autoContextLevel?: AutoContextLevel;
   autoContextTokens?: number;
@@ -344,6 +345,7 @@ export function ChatView({
   workspaceLabel,
   defaultModel: _defaultModel,
   availableModels,
+  connectorsLoading = false,
   allowMidTurnModelSwitch,
   entityMetaStore,
   virtualizeThreshold,
@@ -1254,6 +1256,7 @@ export function ChatView({
             onAccessModeChange={onAccessModeChange}
             model={activeModel}
             availableModels={availableModels}
+            connectorsLoading={connectorsLoading}
             pendingModel={pendingModel}
             onModelChange={(model) => void handleModelChange(model)}
             isStreaming={isStreaming}
@@ -1564,6 +1567,7 @@ export function ChatView({
               onAccessModeChange={onAccessModeChange}
               model={activeModel}
               availableModels={availableModels}
+              connectorsLoading={connectorsLoading}
               pendingModel={pendingModel}
               onModelChange={(model) => void handleModelChange(model)}
               isStreaming={isStreaming}
@@ -1848,7 +1852,7 @@ export function ChatView({
               : goalMode
                 ? "border-amber-400/50 focus-within:border-amber-400/70"
                 : "border-[#2D313A] focus-within:border-indigo-500/60"
-          } ${!hasRealModels ? "opacity-65" : ""}`}
+          } ${!hasRealModels && !connectorsLoading ? "opacity-65" : ""}`}
         >
           {goalMode && (
             <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-medium text-amber-200">
@@ -1856,7 +1860,7 @@ export function ChatView({
               <span>Goal Mode active — runs autonomously until complete</span>
             </div>
           )}
-          {!hasRealModels && (
+          {!hasRealModels && !connectorsLoading && (
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[12px] text-amber-200">
               <span>No provider connected — connect a provider in Settings → Connectors &amp; MCP to provide a model.</span>
               <button

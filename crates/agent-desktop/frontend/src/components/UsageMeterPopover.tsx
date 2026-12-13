@@ -41,6 +41,24 @@ function formatCost(microUsd: number): string {
   return `$${usd.toFixed(2)}`;
 }
 
+function parseRatioFromLabel(raw?: string | null): number | null {
+  if (!raw?.trim()) return null;
+  const s = raw.trim();
+  const pct = /(\d+(?:\.\d+)?)\s*%\s*\/\s*100\s*%/i.exec(s);
+  if (pct) {
+    return Math.min(100, Math.max(0, Math.round(Number(pct[1]))));
+  }
+  const frac = /^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/.exec(s);
+  if (frac) {
+    const num = Number(frac[1]);
+    const den = Number(frac[2]);
+    if (den > 0 && Number.isFinite(num)) {
+      return Math.min(100, Math.max(0, Math.round((num / den) * 100)));
+    }
+  }
+  return null;
+}
+
 function parseHoursFromLabel(raw?: string | null): number | null {
   if (!raw?.trim()) return null;
   const s = raw.trim();
@@ -313,15 +331,24 @@ export function UsageMeterPopover({
                       ...(conn.available_models ?? []),
                     ]).size;
                     const dailyLeft = parseHoursFromLabel(conn.usage?.daily_left_label);
+                    const labelRatioPct = parseRatioFromLabel(conn.usage?.daily_left_label);
                     const dailyPct =
-                      dailyLeft !== null &&
-                      conn.usage?.daily_limit_hours != null &&
-                      conn.usage.daily_limit_hours > 0
-                        ? Math.min(
-                            100,
-                            Math.max(0, Math.round((dailyLeft / conn.usage.daily_limit_hours) * 100)),
-                          )
-                        : null;
+                      labelRatioPct !== null
+                        ? labelRatioPct
+                        : dailyLeft !== null &&
+                            conn.usage?.daily_limit_hours != null &&
+                            conn.usage.daily_limit_hours > 0
+                          ? Math.min(
+                              100,
+                              Math.max(
+                                0,
+                                Math.round((dailyLeft / conn.usage.daily_limit_hours) * 100),
+                              ),
+                            )
+                          : null;
+                    const isPercentWeekly =
+                      conn.provider.kind === "anthropic" &&
+                      conn.usage?.monthly_limit_hours === 100;
                     const monthlyPct =
                       conn.usage?.monthly_left_hours != null &&
                       conn.usage?.monthly_limit_hours != null &&
@@ -345,6 +372,11 @@ export function UsageMeterPopover({
                           <span className="flex min-w-0 items-center gap-1.5 font-medium text-[#ECEEF2]">
                             <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
                             <span className="truncate">{providerDisplayName(conn)}</span>
+                            {conn.usage?.plan_status && (
+                              <span className="shrink-0 rounded border border-indigo-400/30 bg-indigo-500/15 px-1.5 py-0.2 text-[9.5px] font-medium text-indigo-200">
+                                {conn.usage.plan_status}
+                              </span>
+                            )}
                           </span>
                           <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] text-[#9AA2B1]">
                             {modelCount > 0 && (
@@ -364,11 +396,9 @@ export function UsageMeterPopover({
                               <div className="flex items-center justify-between font-mono text-[10.5px]">
                                 <span className="inline-flex items-center gap-1 text-emerald-300">
                                   <Clock className="h-3 w-3" />
-                                  Daily: {conn.usage.daily_left_label}
                                   {conn.usage.daily_limit_hours != null
-                                    ? ` / ${conn.usage.daily_limit_hours}h`
-                                    : ""}{" "}
-                                  left
+                                    ? `Daily: ${conn.usage.daily_left_label} / ${conn.usage.daily_limit_hours}h left`
+                                    : conn.usage.daily_left_label}
                                 </span>
                                 {resetStr && (
                                   <span className="text-[10px] text-[#687080]">
@@ -389,11 +419,13 @@ export function UsageMeterPopover({
                               <div>
                                 <div className="flex items-center justify-between font-mono text-[10.5px] text-[#9AA2B1]">
                                   <span>
-                                    Monthly: {conn.usage.monthly_left_hours}h
-                                    {conn.usage.monthly_limit_hours != null
-                                      ? ` / ${conn.usage.monthly_limit_hours}h`
-                                      : ""}{" "}
-                                    left
+                                    {isPercentWeekly
+                                      ? `7-Day Window: ${conn.usage.monthly_left_hours}% left`
+                                      : `Monthly: ${conn.usage.monthly_left_hours}h${
+                                          conn.usage.monthly_limit_hours != null
+                                            ? ` / ${conn.usage.monthly_limit_hours}h`
+                                            : ""
+                                        } left`}
                                   </span>
                                   {conn.usage.active_sessions != null &&
                                     conn.usage.active_sessions > 0 && (
@@ -412,6 +444,14 @@ export function UsageMeterPopover({
                                 )}
                               </div>
                             )}
+                            {conn.usage.summary_text &&
+                              conn.provider.kind === "custom" &&
+                              (conn.provider.name.toLowerCase() === "github" ||
+                                conn.provider.name.toLowerCase() === "github-mcp") && (
+                                <div className="font-mono text-[10px] text-[#687080]">
+                                  {conn.usage.summary_text}
+                                </div>
+                              )}
                           </div>
                         ) : conn.usage?.summary_text ? (
                           <div className="font-mono text-[10.5px] text-[#9AA2B1]">
