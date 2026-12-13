@@ -22,6 +22,16 @@ pub enum ProviderKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorAccountSummary {
+    pub id: String,
+    pub label: String,
+    pub auth_mode: AuthMode,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorStatus {
     pub provider: ProviderKind,
     pub auth_mode: AuthMode,
@@ -32,6 +42,10 @@ pub struct ConnectorStatus {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub accounts: Vec<ConnectorAccountSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -560,8 +560,9 @@ export function SwarmBoardView({
                               <g
                                 key={node.id}
                                 transform={`translate(${x},${y})`}
-                                className="cursor-pointer outline-none"
+                                className="cursor-pointer outline-none focus:outline-none [&:focus-visible]:[outline:2px_solid_#ECEEF2] [&:focus-visible]:[outline-offset:2px]"
                                 role="button"
+                                tabIndex={0}
                                 aria-label={`${node.title}, ${node.role}, ${node.status}`}
                                 onClick={() => setSelectedGraphId(node.id)}
                                 onKeyDown={(e) => {
@@ -631,8 +632,9 @@ export function SwarmBoardView({
                           <g
                             key={n.id}
                             transform={`translate(${n.x},${n.y})`}
-                            className="cursor-pointer outline-none"
+                            className="cursor-pointer outline-none focus:outline-none [&:focus-visible]:[outline:2px_solid_#ECEEF2] [&:focus-visible]:[outline-offset:2px]"
                             role="button"
+                            tabIndex={0}
                             aria-label={`${n.label}, ${stateLabel}`}
                             onClick={() => setSelectedGraphId(n.id)}
                             onKeyDown={(e) => {

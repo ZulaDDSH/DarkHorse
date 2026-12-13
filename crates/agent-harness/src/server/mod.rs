@@ -4,7 +4,8 @@ use std::sync::Arc;
 use agent_protocol::{
     ApprovalRespondParams, ApprovalRespondResult, ConnectorConfigureParams,
     ConnectorConfigureResult, ConnectorLogoutParams, ConnectorLogoutResult,
-    ConnectorOAuthStartParams, ConnectorStatusParams, ConnectorStatusResult, ControlStatusParams,
+    ConnectorOAuthStartParams, ConnectorStatusParams, ConnectorStatusResult,
+    ConnectorSwitchAccountParams, ConnectorSwitchAccountResult, ControlStatusParams,
     HierarchySnapshotParams, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     McpAddParams, McpAddResult, McpListParams, McpListResult, McpRemoveParams, McpRemoveResult,
     McpToggleParams, McpToggleResult, MemoryDeleteParams, MemoryListParams, MemoryPinParams,
@@ -168,7 +169,7 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::CONNECTOR_CONFIGURE => match parse_params::<ConnectorConfigureParams>(params_val) {
-            Ok(params) => match runtime.configure_connector(params) {
+            Ok(params) => match runtime.configure_connector(&params) {
                 Ok(status) => ok_response(id, &ConnectorConfigureResult { status }),
                 Err(err) => {
                     JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
@@ -177,7 +178,9 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::CONNECTOR_LOGOUT => match parse_params::<ConnectorLogoutParams>(params_val) {
-            Ok(params) => match runtime.logout_connector(&params.provider) {
+            Ok(params) => match runtime
+                .logout_connector(&params.provider, params.account_id.as_deref())
+            {
                 Ok(status) => ok_response(id, &ConnectorLogoutResult { status }),
                 Err(err) => {
                     JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
@@ -185,6 +188,18 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::CONNECTOR_SWITCH_ACCOUNT => {
+            match parse_params::<ConnectorSwitchAccountParams>(params_val) {
+                Ok(params) => match runtime.switch_connector_account(&params) {
+                    Ok(status) => ok_response(id, &ConnectorSwitchAccountResult { status }),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
         names::CONNECTOR_OAUTH_START => {
             match parse_params::<ConnectorOAuthStartParams>(params_val) {
                 Ok(params) => match runtime.start_connector_oauth(params) {

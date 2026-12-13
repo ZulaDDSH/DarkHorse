@@ -270,6 +270,8 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             account_label: Some("personal".to_owned()),
             model: Some("claude-sonnet-4-6".to_owned()),
             error: None,
+            accounts: Vec::new(),
+            active_account_id: None,
         },
         ConnectorStatus {
             provider: ProviderKind::OpenAi,
@@ -278,6 +280,8 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             account_label: None,
             model: Some("gpt-5".to_owned()),
             error: None,
+            accounts: Vec::new(),
+            active_account_id: None,
         },
         ConnectorStatus {
             provider: ProviderKind::OpenAiCompatible,
@@ -286,6 +290,8 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             account_label: None,
             model: None,
             error: Some("missing base url".to_owned()),
+            accounts: Vec::new(),
+            active_account_id: None,
         },
         ConnectorStatus {
             provider: ProviderKind::Custom("local-ollama".to_owned()),
@@ -294,6 +300,8 @@ fn approval_and_connector_types_round_trip() -> TestResult {
             account_label: None,
             model: Some("qwen2.5-coder".to_owned()),
             error: None,
+            accounts: Vec::new(),
+            active_account_id: None,
         },
     ];
     for status in &connectors {

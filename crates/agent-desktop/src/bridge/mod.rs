@@ -900,6 +900,24 @@ impl DesktopApp {
                         }
                     }
                 }
+                names::CONNECTOR_SWITCH_ACCOUNT => {
+                    match serde_json::from_value::<agent_protocol::ConnectorSwitchAccountResult>(
+                        result.clone(),
+                    ) {
+                        Ok(parsed) => {
+                            if let Some(existing) = store.connectors.iter_mut().find(|c| {
+                                provider_matches_bridge(&c.provider, &parsed.status.provider)
+                            }) {
+                                *existing = parsed.status;
+                            } else {
+                                store.connectors.push(parsed.status);
+                            }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, method = %method, "failed to parse connector switch_account response");
+                        }
+                    }
+                }
                 names::CONNECTOR_OAUTH_START => {
                     let _ = store;
                 }

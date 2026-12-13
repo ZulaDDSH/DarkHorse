@@ -18,6 +18,7 @@ pub mod names {
     pub const CONNECTOR_STATUS: &str = "connector/status";
     pub const CONNECTOR_CONFIGURE: &str = "connector/configure";
     pub const CONNECTOR_LOGOUT: &str = "connector/logout";
+    pub const CONNECTOR_SWITCH_ACCOUNT: &str = "connector/switch_account";
     pub const CONNECTOR_OAUTH_START: &str = "connector/oauth_start";
     pub const MCP_LIST: &str = "mcp/list";
     pub const MCP_ADD: &str = "mcp/add";
@@ -159,6 +160,10 @@ pub struct ConnectorConfigureParams {
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_binary: Option<String>,
+    #[serde(default)]
+    pub account_label: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,10 +174,23 @@ pub struct ConnectorConfigureResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorLogoutParams {
     pub provider: ProviderKind,
+    #[serde(default)]
+    pub account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorLogoutResult {
+    pub status: ConnectorStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorSwitchAccountParams {
+    pub provider: ProviderKind,
+    pub account_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorSwitchAccountResult {
     pub status: ConnectorStatus,
 }
 

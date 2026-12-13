@@ -21,12 +21,12 @@ function detailEntries(details: unknown): [string, string][] {
 }
 
 export function ApprovalsView({ approvals, onRespond }: ApprovalsViewProps) {
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Set<string>>(new Set());
   const [errorById, setErrorById] = useState<Record<string, string>>({});
 
   const handleRespond = async (approvalId: string, decision: ApprovalDecision) => {
-    if (busyId === approvalId) return;
-    setBusyId(approvalId);
+    if (busyIds.has(approvalId)) return;
+    setBusyIds((prev) => new Set(prev).add(approvalId));
     setErrorById((prev) => {
       const next = { ...prev };
       delete next[approvalId];
@@ -40,7 +40,11 @@ export function ApprovalsView({ approvals, onRespond }: ApprovalsViewProps) {
         [approvalId]: err instanceof Error ? err.message : String(err),
       }));
     } finally {
-      setBusyId(null);
+      setBusyIds((prev) => {
+        const next = new Set(prev);
+        next.delete(approvalId);
+        return next;
+      });
     }
   };
 
@@ -72,7 +76,7 @@ export function ApprovalsView({ approvals, onRespond }: ApprovalsViewProps) {
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
             {approvals.map((item) => {
               const request = item.request;
-              const isBusy = busyId === request.id;
+              const isBusy = busyIds.has(request.id);
               const entries = detailEntries(request.details);
               const error = errorById[request.id];
               return (

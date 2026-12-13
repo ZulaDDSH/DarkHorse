@@ -250,11 +250,21 @@ export function App() {
     setSelectedThreadId((prev) => prev ?? next.threads[0]?.summary.thread_id ?? null);
     const uniqueProjects = deduplicateProjects(next.hierarchy?.projects ?? []);
     const firstProj = uniqueProjects[0];
-    if (firstProj) {
-      setSelectedProjectId((prev) => prev ?? firstProj.project.id);
-      if (firstProj.sessions[0]) {
-        setSelectedSessionId((prev) => prev ?? firstProj.sessions[0].session.id);
+    setSelectedProjectId((prev) => {
+      if (prev && uniqueProjects.some((p) => p.project.id === prev)) {
+        return prev;
       }
+      return firstProj?.project.id ?? null;
+    });
+    if (firstProj?.sessions[0]) {
+      setSelectedSessionId((prev) => {
+        if (prev && uniqueProjects.some((p) => p.sessions.some((s) => s.session.id === prev))) {
+          return prev;
+        }
+        return firstProj.sessions[0].session.id;
+      });
+    } else if (uniqueProjects.length === 0) {
+      setSelectedSessionId(null);
     }
     const connectedModel = next.connectors.find((c) => c.connected && c.model)?.model;
     if (connectedModel) {
@@ -399,6 +409,20 @@ export function App() {
     [refreshSnapshot, showToast],
   );
 
+  const runRpcActionOrThrow = useCallback(
+    async (
+      method: string,
+      params: Record<string, unknown> | null,
+      successMsg?: string,
+    ) => {
+      const res = await sendRpc(method, params);
+      if (successMsg) showToast(successMsg);
+      await refreshSnapshot();
+      return res;
+    },
+    [refreshSnapshot, showToast],
+  );
+
   const handleModelChange = useCallback(
     (nextModel: string) => {
       if (activeThread?.active_turn_id) {
@@ -415,36 +439,35 @@ export function App() {
     async (projectId: string, customTitle?: string) => {
       const pv = uniqueProjects.find((p) => p.project.id === projectId);
       if (!pv) {
-        showToast("Project not found", true);
-        return;
+        throw new Error("Project not found");
       }
       const displayName = folderBasename(pv.project.workspace_root || pv.project.name);
       setSelectedProjectId(projectId);
       let sessionId: string | undefined = pv.sessions[0]?.session.id;
       if (!sessionId) {
-        const sessRes = await runRpcAction("session/create", {
+        const sessRes = await runRpcActionOrThrow("session/create", {
           project_id: projectId,
           title: `${displayName} Session`,
         });
         sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session?.id;
+        if (!sessionId) throw new Error("Session creation failed");
       }
       if (sessionId) {
         setSelectedSessionId(sessionId);
       }
       const title = customTitle?.trim() || "Untitled";
-      const thRes = await runRpcAction("thread/create", {
+      const thRes = await runRpcActionOrThrow("thread/create", {
         title,
         workspace_dir: pv.project.workspace_root,
         model: selectedModel,
       });
       const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)?.thread
         ?.thread_id;
-      if (threadId) {
-        setSelectedThreadId(threadId);
-        navigateView("chat");
-      }
+      if (!threadId) throw new Error("Thread creation failed");
+      setSelectedThreadId(threadId);
+      navigateView("chat");
     },
-    [navigateView, runRpcAction, selectedModel, showToast, uniqueProjects],
+    [navigateView, runRpcActionOrThrow, selectedModel, uniqueProjects],
   );
 
   const createProjectFromPath = useCallback(
@@ -502,35 +525,34 @@ export function App() {
     async (projectId: string, customTitle?: string) => {
       const pv = (snapshot.hierarchy?.projects ?? []).find((p) => p.project.id === projectId);
       if (!pv) {
-        showToast("Selected project was not found", true);
-        return;
+        throw new Error("Selected project was not found");
       }
       setSelectedProjectId(projectId);
       let sessionId: string | undefined = pv.sessions[0]?.session.id;
       if (!sessionId) {
-        const sessRes = await runRpcAction("session/create", {
+        const sessRes = await runRpcActionOrThrow("session/create", {
           project_id: projectId,
           title: `${pv.project.name} Session`,
         });
         sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session?.id;
+        if (!sessionId) throw new Error("Session creation failed");
       }
       if (sessionId) {
         setSelectedSessionId(sessionId);
       }
       const title = customTitle?.trim() || `${pv.project.name} Chat`;
-      const thRes = await runRpcAction(
+      const thRes = await runRpcActionOrThrow(
         "thread/create",
         { title, workspace_dir: pv.project.workspace_root },
         `Started "${title}" in ${pv.project.name}`,
       );
       const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)?.thread
         ?.thread_id;
-      if (threadId) {
-        setSelectedThreadId(threadId);
-        navigateView("chat");
-      }
+      if (!threadId) throw new Error("Thread creation failed");
+      setSelectedThreadId(threadId);
+      navigateView("chat");
     },
-    [navigateView, runRpcAction, showToast, snapshot.hierarchy],
+    [navigateView, runRpcActionOrThrow, snapshot.hierarchy],
   );
 
   const handleConfirmNewConversation = useCallback(
@@ -542,52 +564,48 @@ export function App() {
       if (selection.mode === "folder") {
         const trimmed = selection.folderPath.trim();
         const name = folderBasename(trimmed);
-        const projRes = await runRpcAction(
+        const projRes = await runRpcActionOrThrow(
           "project/create",
           { name, workspace_root: trimmed },
           `Opened project "${name}"`,
         );
         const projectId = (projRes?.result as { project?: { id?: string } } | undefined)?.project
           ?.id;
-        if (projectId) {
-          setSelectedProjectId(projectId);
-          const sessRes = await runRpcAction("session/create", {
-            project_id: projectId,
-            title: `${name} Session`,
-          });
-          const sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
-            ?.id;
-          if (sessionId) {
-            setSelectedSessionId(sessionId);
-          }
-        }
-        const thRes = await runRpcAction(
+        if (!projectId) throw new Error("Project creation failed");
+        setSelectedProjectId(projectId);
+        const sessRes = await runRpcActionOrThrow("session/create", {
+          project_id: projectId,
+          title: `${name} Session`,
+        });
+        const sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
+          ?.id;
+        if (!sessionId) throw new Error("Session creation failed");
+        setSelectedSessionId(sessionId);
+        const thRes = await runRpcActionOrThrow(
           "thread/create",
           { title: selection.title, workspace_dir: trimmed },
           `Started "${selection.title}"`,
         );
         const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)?.thread
           ?.thread_id;
-        if (threadId) {
-          setSelectedThreadId(threadId);
-          navigateView("chat");
-        }
+        if (!threadId) throw new Error("Thread creation failed");
+        setSelectedThreadId(threadId);
+        navigateView("chat");
         return;
       }
 
-      const res = await runRpcAction(
+      const res = await runRpcActionOrThrow(
         "thread/create",
         { title: selection.title, workspace_dir: snapshot.workspace ?? undefined },
         `Started "${selection.title}"`,
       );
       const createdId = (res?.result as { thread?: { thread_id?: string } } | undefined)?.thread
         ?.thread_id;
-      if (createdId) {
-        setSelectedThreadId(createdId);
-        navigateView("chat");
-      }
+      if (!createdId) throw new Error("Thread creation failed");
+      setSelectedThreadId(createdId);
+      navigateView("chat");
     },
-    [handleNewConversationInProject, navigateView, runRpcAction, snapshot.workspace],
+    [handleNewConversationInProject, navigateView, runRpcActionOrThrow, snapshot.workspace],
   );
 
   const handleSendPrompt = useCallback(
@@ -606,52 +624,48 @@ export function App() {
       if (selection.mode === "folder") {
         const trimmed = selection.folderPath.trim();
         const name = folderBasename(trimmed);
-        const projRes = await runRpcAction(
+        const projRes = await runRpcActionOrThrow(
           "project/create",
           { name, workspace_root: trimmed },
           `Opened project ${name}`,
         );
         const projectId = (projRes?.result as { project?: { id?: string } } | undefined)?.project
           ?.id;
-        if (projectId) {
-          setSelectedProjectId(projectId);
-          const sessRes = await runRpcAction("session/create", {
-            project_id: projectId,
-            title: `${name} Session`,
-          });
-          const sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
-            ?.id;
-          if (sessionId) {
-            setSelectedSessionId(sessionId);
-          }
-        }
-        const thRes = await runRpcAction("thread/create", {
+        if (!projectId) throw new Error("Project creation failed");
+        setSelectedProjectId(projectId);
+        const sessRes = await runRpcActionOrThrow("session/create", {
+          project_id: projectId,
+          title: `${name} Session`,
+        });
+        const sessionId = (sessRes?.result as { session?: { id?: string } } | undefined)?.session
+          ?.id;
+        if (!sessionId) throw new Error("Session creation failed");
+        setSelectedSessionId(sessionId);
+        const thRes = await runRpcActionOrThrow("thread/create", {
           title: selection.title,
           workspace_dir: trimmed,
           model: selectedModel,
         });
         const threadId = (thRes?.result as { thread?: { thread_id?: string } } | undefined)?.thread
           ?.thread_id;
-        if (threadId) {
-          setSelectedThreadId(threadId);
-          navigateView("chat");
-        }
+        if (!threadId) throw new Error("Thread creation failed");
+        setSelectedThreadId(threadId);
+        navigateView("chat");
         return;
       }
 
-      const res = await runRpcAction("thread/create", {
+      const res = await runRpcActionOrThrow("thread/create", {
         title: selection.title,
         workspace_dir: snapshot.workspace ?? undefined,
         model: selectedModel,
       });
       const createdId = (res?.result as { thread?: { thread_id?: string } } | undefined)?.thread
         ?.thread_id;
-      if (createdId) {
-        setSelectedThreadId(createdId);
-        navigateView("chat");
-      }
+      if (!createdId) throw new Error("Thread creation failed");
+      setSelectedThreadId(createdId);
+      navigateView("chat");
     },
-    [handleNewThreadInProject, navigateView, runRpcAction, selectedModel, snapshot.workspace],
+    [handleNewThreadInProject, navigateView, runRpcActionOrThrow, selectedModel, snapshot.workspace],
   );
 
   const handleSendMessage = useCallback(
@@ -835,20 +849,20 @@ export function App() {
       const targetSessionId = sessionId ?? activeSession?.session.id ?? null;
       const sessionThreads = targetSessionId ? activeSession?.session.id === targetSessionId ? activeSession.threads : uniqueProjects.flatMap((p) => p.sessions).find((s) => s.session.id === targetSessionId)?.threads ?? [] : [];
       const threadId = sessionThreads[0]?.id ?? (targetSessionId && targetSessionId === activeSession?.session.id ? selectedThreadId : null) ?? selectedThreadId ?? snapshot.threads[0]?.summary.thread_id ?? "default";
-      await runRpcAction("swarm/run", { session_id: targetSessionId ?? undefined, thread_id: threadId, objective }, "Swarm run started");
+      await runRpcActionOrThrow("swarm/run", { session_id: targetSessionId ?? undefined, thread_id: threadId, objective }, "Swarm run started");
     },
-    [activeSession, runRpcAction, selectedThreadId, snapshot.threads, uniqueProjects],
+    [activeSession, runRpcActionOrThrow, selectedThreadId, snapshot.threads, uniqueProjects],
   );
 
   const handleApprovalRespond = useCallback(
     async (approvalId: string, decision: ApprovalDecision) => {
-      await runRpcAction(
+      await runRpcActionOrThrow(
         "approval/respond",
         { approval_id: approvalId, decision },
         `Approval sent: ${decision.decision}`,
       );
     },
-    [runRpcAction],
+    [runRpcActionOrThrow],
   );
 
   const handleConfigureConnector = useCallback(
@@ -858,6 +872,8 @@ export function App() {
       api_key?: string;
       base_url?: string;
       cli_binary?: string;
+      account_label?: string;
+      account_id?: string;
     }) => {
       await runRpcAction("connector/configure", params, "Connector saved");
     },
@@ -865,11 +881,13 @@ export function App() {
   );
 
   const handleLogoutConnector = useCallback(
-    async (provider: ProviderKind) => {
-      await runRpcAction("connector/logout", { provider }, "Signed out");
+    async (provider: ProviderKind, accountId?: string) => {
+      await runRpcAction("connector/logout", { provider, account_id: accountId }, "Signed out");
     },
     [runRpcAction],
   );
+
+  const handleSwitchAccount = useCallback(async (provider: ProviderKind, accountId: string) => { await runRpcAction("connector/switch_account", { provider, account_id: accountId }, "Switched account"); }, [runRpcAction]);
 
   const handleStartOAuth = useCallback(
     async (params: {
@@ -882,7 +900,9 @@ export function App() {
       const res = await runRpcAction("connector/oauth_start", params);
       const result = res?.result as { authorize_url?: string; auth_url?: string; state?: string } | undefined;
       const authorizeUrl = (result?.authorize_url ?? result?.auth_url ?? "").trim();
-      if (authorizeUrl) {
+      if (result?.state === "claude-cli-login") {
+        showToast("Launching Claude browser sign-in via Claude CLI…");
+      } else if (authorizeUrl) {
         try {
           await openExternalUrl(authorizeUrl);
           showToast("Opened sign-in in browser");
@@ -1426,6 +1446,7 @@ export function App() {
               diffs={snapshot.diffs}
               planMarkdown={snapshot.plan_markdown}
               activeSession={activeSession}
+              workspacePath={activeWorkspacePath}
             />
           )}
           {activeView === "approvals" && (
@@ -1448,6 +1469,7 @@ export function App() {
               }
               onConfigureConnector={handleConfigureConnector}
               onLogoutConnector={handleLogoutConnector}
+              onSwitchAccount={handleSwitchAccount}
               onStartOAuth={handleStartOAuth}
               onAddMcp={handleAddMcp}
               onRemoveMcp={handleRemoveMcp}
@@ -1471,6 +1493,7 @@ export function App() {
                     onRefreshMcp={() => runRpcAction("mcp/list", { include_disabled: true }, "MCP servers refreshed").then(() => {})}
                     onConfigureConnector={handleConfigureConnector}
                     onLogoutConnector={handleLogoutConnector}
+                    onSwitchAccount={handleSwitchAccount}
                     onStartOAuth={handleStartOAuth}
                     onAddMcp={handleAddMcp}
                     onRemoveMcp={handleRemoveMcp}
@@ -1485,7 +1508,7 @@ export function App() {
                 ),
                 diffs: (
                   <div className="flex h-full w-full flex-col">
-                    <DiffsView diffs={snapshot.diffs} planMarkdown={snapshot.plan_markdown} activeSession={activeSession} />
+                    <DiffsView diffs={snapshot.diffs} planMarkdown={snapshot.plan_markdown} activeSession={activeSession} workspacePath={activeWorkspacePath} />
                     <ApprovalsView approvals={snapshot.pending_approvals} onRespond={handleApprovalRespond} />
                   </div>
                 ),

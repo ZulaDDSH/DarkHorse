@@ -182,12 +182,10 @@ export function BrowserView({
       const target = tabs.find((t) => t.id === tabId);
       if (!target) return;
       if (!isTauriRuntime()) {
-        const updated: BrowserTab = { ...target, is_muted: !target.is_muted };
-        onChangeTabs(
-          tabs.map((t) => (t.id === tabId ? updated : t)),
-          activeTab?.id ?? tabId,
+        onNotify(
+          "Native tab muting is unavailable in browser preview — mute only works in the desktop app and will not silence iframe audio.",
+          true,
         );
-        onNotify(`${updated.is_muted ? "Muted" : "Unmuted"} tab "${target.title || hostnameLabel(target.url)}"`);
         return;
       }
       const nextMuted = !target.is_muted;

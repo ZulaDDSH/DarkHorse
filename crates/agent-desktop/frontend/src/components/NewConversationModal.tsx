@@ -52,7 +52,10 @@ export function NewConversationModal({
     setSubmitError(null);
     setTitle("");
     const deduped = deduplicateProjects(projects);
-    if (defaultProjectId && deduped.some((p) => p.project.id === defaultProjectId)) {
+    if (defaultProjectId && projects.some((p) => p.project.id === defaultProjectId)) {
+      setMode("project");
+      setSelectedProjectId(defaultProjectId);
+    } else if (defaultProjectId && deduped.some((p) => p.project.id === defaultProjectId)) {
       setMode("project");
       setSelectedProjectId(defaultProjectId);
     } else if (deduped.length > 0) {
@@ -101,7 +104,9 @@ export function NewConversationModal({
     const trimmed = title.trim();
     if (trimmed) return trimmed;
     if (mode === "project") {
-      const proj = uniqueProjects.find((p) => p.project.id === selectedProjectId);
+      const proj =
+        projects.find((p) => p.project.id === selectedProjectId) ??
+        uniqueProjects.find((p) => p.project.id === selectedProjectId);
       return proj ? `${proj.project.name} Chat` : "New Conversation";
     }
     if (mode === "folder" && folderPath.trim()) {

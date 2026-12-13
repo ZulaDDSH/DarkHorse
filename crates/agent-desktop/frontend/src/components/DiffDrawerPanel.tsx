@@ -50,10 +50,27 @@ export function DiffDrawerPanel({
   const [confirmRevertPath, setConfirmRevertPath] = useState<string | null>(null);
   const [hasLoaded, setHasLoaded] = useState(false);
 
+  const loadSeqRef = useRef(0);
+  const workspaceRef = useRef(workspacePath);
+  workspaceRef.current = workspacePath;
+  const loadedForRef = useRef<string | null>(null);
+  const [prevWorkspacePath, setPrevWorkspacePath] = useState(workspacePath);
+  if (workspacePath !== prevWorkspacePath) {
+    setPrevWorkspacePath(workspacePath);
+    setFiles([]);
+    setConfirmRevertPath(null);
+    setExpandedPath(null);
+    loadedForRef.current = null;
+  }
+
   const loadDiffs = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    const requestedWorkspace = workspacePath;
     setLoading(true);
     try {
-      const next = await gitWorkspaceDiffs(workspacePath);
+      const next = await gitWorkspaceDiffs(requestedWorkspace);
+      if (seq !== loadSeqRef.current || workspaceRef.current !== requestedWorkspace) return;
+      loadedForRef.current = requestedWorkspace;
       setFiles(next);
       setError(null);
       onCountChange?.(next.length);
@@ -61,11 +78,19 @@ export function DiffDrawerPanel({
         prev && next.some((f) => f.path === prev) ? prev : (next[0]?.path ?? null),
       );
     } catch (err) {
+      if (seq !== loadSeqRef.current || workspaceRef.current !== requestedWorkspace) return;
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
+      setConfirmRevertPath(null);
+      if (loadedForRef.current !== requestedWorkspace) {
+        setFiles([]);
+        onCountChange?.(0);
+      }
     } finally {
-      setLoading(false);
-      setHasLoaded(true);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+        setHasLoaded(true);
+      }
     }
   }, [workspacePath, onCountChange]);
 
@@ -235,13 +260,13 @@ export function DiffDrawerPanel({
                   <>
                     <button
                       type="button"
-                      disabled={isBusy || busyPath !== null || file.staged}
+                      disabled={isBusy || busyPath !== null}
                       onClick={() => void handleAccept(file)}
-                      title={file.staged ? "Already staged" : "Stage this file in git"}
+                      title={file.staged ? "Re-stage this file in git" : "Stage this file in git"}
                       className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-45"
                     >
                       <Check className="h-3 w-3 shrink-0" />
-                      <span>{isBusy ? "Working…" : file.staged ? "Staged" : "Accept"}</span>
+                      <span>{isBusy ? "Working…" : file.staged ? "Accept" : "Accept"}</span>
                     </button>
                     <button
                       type="button"

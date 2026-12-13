@@ -63,6 +63,8 @@ export function MemoryView({
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const searchSeqRef = useRef(0);
   const listSeqRef = useRef(0);
+  const draftRevisionRef = useRef(0);
+  const editorIdentityRef = useRef<string | null>(null);
 
   const loadEntries = useCallback(async () => {
     const seq = ++listSeqRef.current;
@@ -132,7 +134,13 @@ export function MemoryView({
     );
   }, [entries, searchHits, selectedId]);
 
+  const bumpDraft = () => {
+    draftRevisionRef.current += 1;
+  };
+
   const startInspect = (entry: MemoryEntry) => {
+    editorIdentityRef.current = entry.id;
+    bumpDraft();
     setIsCreating(false);
     setSelectedId(entry.id);
     setDraftTitle(entry.title);
@@ -144,6 +152,8 @@ export function MemoryView({
   };
 
   const startCreate = () => {
+    editorIdentityRef.current = "new";
+    bumpDraft();
     setSelectedId(null);
     setIsCreating(true);
     setDraftTitle("");
@@ -163,6 +173,11 @@ export function MemoryView({
       onNotify(message, true);
       return;
     }
+    const savingWasCreating = isCreating;
+    const savingEditorId = isCreating ? "new" : (selectedEntry?.id ?? editorIdentityRef.current);
+    const savingRevision = draftRevisionRef.current;
+    const savingPinned = draftPinned;
+    const savingScope = scope;
     setSaving(true);
     setSaveError(null);
     try {
@@ -171,29 +186,36 @@ export function MemoryView({
         .map((t) => t.trim())
         .filter(Boolean);
       const saved = await onSaveMemory({
-        id: isCreating ? undefined : (selectedEntry?.id ?? undefined),
-        scope,
+        id: savingWasCreating ? undefined : (selectedEntry?.id ?? undefined),
+        scope: savingScope,
         title,
         content,
         tags,
-        pinned: draftPinned,
+        pinned: savingPinned,
       });
       const savedEntry = saved ?? null;
       await loadEntries();
-      if (savedEntry) {
-        setIsCreating(false);
-        setSelectedId(savedEntry.id);
-        setDraftTitle(savedEntry.title);
-        setDraftTags((savedEntry.tags ?? []).join(", "));
-        setDraftContent(savedEntry.content);
-        setDraftPinned(Boolean(savedEntry.pinned));
-      } else if (!isCreating && selectedEntry) {
-        setDraftTitle(title);
-        setDraftContent(content);
-        setDraftPinned(draftPinned);
+      const stillSameEditor = editorIdentityRef.current === savingEditorId;
+      const stillSameDraft = draftRevisionRef.current === savingRevision;
+      if (stillSameEditor && stillSameDraft) {
+        if (savedEntry) {
+          editorIdentityRef.current = savedEntry.id;
+          setIsCreating(false);
+          setSelectedId(savedEntry.id);
+          setDraftTitle(savedEntry.title);
+          setDraftTags((savedEntry.tags ?? []).join(", "));
+          setDraftContent(savedEntry.content);
+          setDraftPinned(Boolean(savedEntry.pinned));
+        } else if (!savingWasCreating) {
+          setDraftTitle(title);
+          setDraftContent(content);
+          setDraftPinned(savingPinned);
+        }
+        setPendingDeleteId(null);
+      } else if (stillSameEditor && savedEntry && savingWasCreating) {
+        setSelectedId((prev) => prev ?? savedEntry.id);
       }
-      setPendingDeleteId(null);
-      onNotify(isCreating ? `Saved memory "${title}"` : `Updated memory "${title}"`);
+      onNotify(savingWasCreating ? `Saved memory "${title}"` : `Updated memory "${title}"`);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       setSaveError(message);
@@ -212,18 +234,20 @@ export function MemoryView({
     setBusyId(entry.id);
     try {
       await onDeleteMemory(entry.scope, entry.id);
-      setPendingDeleteId(null);
-      if (selectedId === entry.id) {
+      setPendingDeleteId((prev) => (prev === entry.id ? null : prev));
+      if (editorIdentityRef.current === entry.id) {
+        editorIdentityRef.current = null;
+        bumpDraft();
         setSelectedId(null);
         setIsCreating(false);
       }
       await loadEntries();
       onNotify(`Deleted memory "${entry.title}"`);
     } catch (err) {
-      setPendingDeleteId(null);
+      setPendingDeleteId((prev) => (prev === entry.id ? null : prev));
       onNotify(err instanceof Error ? err.message : String(err), true);
     } finally {
-      setBusyId(null);
+      setBusyId((prev) => (prev === entry.id ? null : prev));
     }
   };
 
@@ -289,6 +313,8 @@ export function MemoryView({
             <button
               type="button"
               onClick={() => {
+                editorIdentityRef.current = null;
+                bumpDraft();
                 setScope("project");
                 setSelectedId(null);
                 setIsCreating(false);
@@ -310,6 +336,8 @@ export function MemoryView({
             <button
               type="button"
               onClick={() => {
+                editorIdentityRef.current = null;
+                bumpDraft();
                 setScope("global");
                 setSelectedId(null);
                 setIsCreating(false);
@@ -515,6 +543,8 @@ export function MemoryView({
                 <button
                   type="button"
                   onClick={() => {
+                    editorIdentityRef.current = null;
+                    bumpDraft();
                     setIsCreating(false);
                     setSelectedId(null);
                     setSaveError(null);

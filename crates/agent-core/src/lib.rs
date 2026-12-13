@@ -14,8 +14,8 @@ pub mod tool;
 pub mod truncation;
 
 pub use auth::{
-    AuthOverrides, AuthResolver, CredentialStore, DeviceCodeResponse, OAuthConfig, OAuthFlow,
-    PkceChallenge, ResolvedCredential, StoredToken,
+    AuthOverrides, AuthResolver, CredentialFile, CredentialStore, DeviceCodeResponse, OAuthConfig,
+    OAuthFlow, PkceChallenge, ResolvedCredential, StoredAccount, StoredToken,
 };
 pub use codec::{read_message_async, write_message_async};
 pub use compaction::{CompactionResult, ContextCompactor};

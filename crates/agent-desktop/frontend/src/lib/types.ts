@@ -272,6 +272,8 @@ export type ProviderKind =
   | { kind: "open_ai_compatible" }
   | { kind: "custom"; name: string };
 
+export interface ConnectorAccountSummary { id: string; label: string; auth_mode: AuthMode; active: boolean; model?: string | null; }
+
 export interface ConnectorStatus {
   provider: ProviderKind;
   auth_mode: AuthMode;
@@ -279,6 +281,8 @@ export interface ConnectorStatus {
   account_label?: string | null;
   model?: string | null;
   error?: string | null;
+  accounts?: ConnectorAccountSummary[];
+  active_account_id?: string | null;
 }
 
 export type McpTransport =

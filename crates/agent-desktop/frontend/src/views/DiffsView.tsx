@@ -74,8 +74,15 @@ export function DiffsView({ diffs, planMarkdown, activeSession, workspacePath, o
   const [busyPath, setBusyPath] = useState<string | null>(null);
   const [confirmRevertPath, setConfirmRevertPath] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ message: string; isError: boolean } | null>(null);
+  const [prevEffectiveWorkspace, setPrevEffectiveWorkspace] = useState<string | null>(workspacePath ?? null);
 
   const effectiveWorkspace = workspacePath ?? null;
+  if (effectiveWorkspace !== prevEffectiveWorkspace) {
+    setPrevEffectiveWorkspace(effectiveWorkspace);
+    setLiveFiles([]);
+    setConfirmRevertPath(null);
+    setSelectedLivePath(null);
+  }
   const session = activeSession?.session ?? null;
   const branchLabel = session?.worktrees[0]?.branch ?? "workspace/main";
 
@@ -116,6 +123,7 @@ export function DiffsView({ diffs, planMarkdown, activeSession, workspacePath, o
       );
     } catch (err) {
       setLiveError(err instanceof Error ? err.message : String(err));
+      setConfirmRevertPath(null);
     } finally {
       setLoadingLive(false);
     }
@@ -197,13 +205,13 @@ export function DiffsView({ diffs, planMarkdown, activeSession, workspacePath, o
       <span className="inline-flex shrink-0 items-center gap-1.5">
         <button
           type="button"
-          disabled={isBusy || busyPath !== null || file.staged}
+          disabled={isBusy || busyPath !== null}
           onClick={() => void handleAccept(file)}
-          title={file.staged ? "Already staged" : "Stage this file in git"}
+          title={file.staged ? "Re-stage this file in git" : "Stage this file in git"}
           className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-45"
         >
           <Check className="h-3 w-3" />
-          <span>{isBusy ? "Working…" : file.staged ? "Staged" : "Accept"}</span>
+          <span>{isBusy ? "Working…" : "Accept"}</span>
         </button>
         <button
           type="button"

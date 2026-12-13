@@ -74,7 +74,10 @@ export function NewThreadModal({
       setMode("folder");
       return;
     }
-    if (defaultProjectId && uniqueProjects.some((p) => p.project.id === defaultProjectId)) {
+    if (defaultProjectId && projects.some((p) => p.project.id === defaultProjectId)) {
+      setMode("project");
+      setSelectedProjectId(defaultProjectId);
+    } else if (defaultProjectId && uniqueProjects.some((p) => p.project.id === defaultProjectId)) {
       setMode("project");
       setSelectedProjectId(defaultProjectId);
     } else if (uniqueProjects.length > 0) {

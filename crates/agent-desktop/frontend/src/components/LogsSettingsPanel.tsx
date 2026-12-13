@@ -150,7 +150,7 @@ export function LogsSettingsPanel({
     setUploading(true);
     setIssueUrl(null);
     try {
-      const truncatedBody = body.slice(0, 6000);
+      const truncatedBody = Array.from(body).slice(0, 6000).join("");
       const draftUrl = `${GITHUB_REPO_NEW_ISSUE_URL}?title=${encodeURIComponent(title)}&body=${encodeURIComponent(truncatedBody)}`;
       await openExternalUrl(draftUrl);
       setIssueUrl(draftUrl);

@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use agent_core::{CredentialStore, OAuthConfig, OAuthFlow, StoredToken};
 use agent_protocol::{
-    AuthMode, ConnectorConfigureParams, ConnectorOAuthStartParams, ConnectorOAuthStartResult,
-    ConnectorStatus, McpServerConfig, ProviderKind,
+    AuthMode, ConnectorAccountSummary, ConnectorConfigureParams, ConnectorOAuthStartParams,
+    ConnectorOAuthStartResult, ConnectorStatus, ConnectorSwitchAccountParams, McpServerConfig,
+    ProviderKind,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -14,6 +15,14 @@ use tracing::{info, warn};
 
 use crate::error::HarnessError;
 use crate::runtime::HarnessRuntime;
+
+fn stored_account_auth_mode(token_type: &str) -> AuthMode {
+    match token_type.trim().to_ascii_lowercase().as_str() {
+        "apikey" | "api_key" | "api-key" => AuthMode::ApiKey,
+        "cli" => AuthMode::Cli,
+        _ => AuthMode::OAuth,
+    }
+}
 
 impl HarnessRuntime {
     fn credential_store(&self) -> Result<CredentialStore, HarnessError> {
@@ -46,12 +55,62 @@ impl HarnessRuntime {
         Ok(())
     }
 
-    pub fn configure_connector(
+    fn status_from_store(
         &self,
-        params: ConnectorConfigureParams,
+        provider: &ProviderKind,
+        auth_mode: AuthMode,
     ) -> Result<ConnectorStatus, HarnessError> {
         let store = self.credential_store()?;
-        let (secret, token_type, account_label) = match params.auth_mode {
+        let (stored_accounts, active_id) = store.list_accounts(provider)?;
+        let active = active_id
+            .as_ref()
+            .and_then(|id| stored_accounts.iter().find(|account| &account.id == id));
+        let summaries: Vec<ConnectorAccountSummary> = stored_accounts
+            .iter()
+            .map(|account| ConnectorAccountSummary {
+                id: account.id.clone(),
+                label: account.label.clone(),
+                auth_mode: stored_account_auth_mode(&account.token.token_type),
+                active: active_id.as_deref() == Some(account.id.as_str()),
+                model: account.token.model.clone(),
+            })
+            .collect();
+        let connected = active.is_some_and(|account| !account.token.is_expired());
+        let account_label = active.map(|account| account.label.clone());
+        Ok(ConnectorStatus {
+            provider: provider.clone(),
+            auth_mode,
+            connected,
+            account_label,
+            model: active.and_then(|account| account.token.model.clone()),
+            error: if connected {
+                None
+            } else {
+                Some("not authenticated".to_owned())
+            },
+            accounts: summaries,
+            active_account_id: active_id,
+        })
+    }
+
+    pub fn configure_connector(
+        &self,
+        params: &ConnectorConfigureParams,
+    ) -> Result<ConnectorStatus, HarnessError> {
+        let store = self.credential_store()?;
+        let requested_label = params
+            .account_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let requested_id = params
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let (secret, token_type, account_label, stored_base_url) = match params.auth_mode {
             AuthMode::ApiKey => {
                 let base_url = params
                     .base_url
@@ -73,16 +132,24 @@ impl HarnessRuntime {
                             "base_url is required for OpenAI-compatible endpoints (api_key is optional for local servers such as Ollama, LM Studio and vLLM)".to_owned(),
                         ));
                     }
-                    let secret = key.unwrap_or_else(|| base_url.clone().unwrap_or_default());
-                    (secret, "ApiKey".to_owned(), base_url)
+                    let secret = key.unwrap_or_default();
+                    (
+                        secret,
+                        "ApiKey".to_owned(),
+                        requested_label.clone().or_else(|| base_url.clone()),
+                        base_url,
+                    )
                 } else {
                     let key = key.ok_or_else(|| {
                         HarnessError::InvalidState(
                             "api_key is required when auth_mode is api_key".to_owned(),
                         )
                     })?;
-                    let label = base_url.or_else(|| Some("api-key".to_owned()));
-                    (key, "ApiKey".to_owned(), label)
+                    let label = requested_label
+                        .clone()
+                        .or_else(|| base_url.clone())
+                        .or_else(|| Some("api-key".to_owned()));
+                    (key, "ApiKey".to_owned(), label, base_url)
                 }
             }
             AuthMode::Cli => {
@@ -97,7 +164,12 @@ impl HarnessRuntime {
                         )
                     })?;
                 let verified = verify_cli_connector(bin)?;
-                (bin.to_owned(), "Cli".to_owned(), Some(verified))
+                (
+                    bin.to_owned(),
+                    "Cli".to_owned(),
+                    Some(requested_label.clone().unwrap_or(verified)),
+                    None,
+                )
             }
             AuthMode::OAuth => {
                 return Err(HarnessError::InvalidState(
@@ -111,63 +183,97 @@ impl HarnessRuntime {
             }
         };
 
-        store.set(
+        store.add_or_update_account(
             &params.provider,
+            requested_id.as_deref(),
+            account_label.as_deref(),
             StoredToken {
                 access_token: secret,
                 refresh_token: None,
                 expires_at: None,
                 token_type,
-                scope: None,
+                scope: stored_base_url,
                 account_label: account_label.clone(),
                 model: None,
             },
         )?;
 
-        Ok(ConnectorStatus {
-            provider: params.provider,
-            auth_mode: params.auth_mode,
-            connected: true,
-            account_label,
-            model: None,
-            error: None,
-        })
+        self.status_from_store(&params.provider, params.auth_mode)
+    }
+
+    pub fn switch_connector_account(
+        &self,
+        params: &ConnectorSwitchAccountParams,
+    ) -> Result<ConnectorStatus, HarnessError> {
+        let store = self.credential_store()?;
+        let account = store.switch_account(&params.provider, &params.account_id)?;
+        let auth_mode = stored_account_auth_mode(&account.token.token_type);
+        self.status_from_store(&params.provider, auth_mode)
     }
 
     pub fn logout_connector(
         &self,
         provider: &ProviderKind,
+        account_id: Option<&str>,
     ) -> Result<ConnectorStatus, HarnessError> {
         let store = self.credential_store()?;
-        store.remove(provider)?;
-        if let ProviderKind::Custom(name) = provider {
-            let lowered = name.trim().to_ascii_lowercase();
-            if lowered == "github" || lowered == "github-mcp" {
-                let alias = ProviderKind::Custom(if lowered == "github" {
-                    "github-mcp".to_owned()
-                } else {
-                    "github".to_owned()
-                });
-                store.remove(&alias)?;
+        let target_id = account_id.map(str::trim).filter(|value| !value.is_empty());
+        let (affected_token_type, was_cli_backed) = if let Some(target) = target_id {
+            let (accounts, _) = store.list_accounts(provider)?;
+            let token_type = accounts
+                .iter()
+                .find(|account| account.id == target)
+                .map(|account| account.token.token_type.clone());
+            let cli_backed = token_type
+                .as_deref()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("cli"));
+            (token_type, cli_backed)
+        } else {
+            let token_type = store.get(provider)?.map(|token| token.token_type);
+            let cli_backed = token_type
+                .as_deref()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("cli"));
+            (token_type, cli_backed)
+        };
+        let removed = store.remove_account(provider, target_id)?;
+        if target_id.is_none() {
+            if let ProviderKind::Custom(name) = provider {
+                let lowered = name.trim().to_ascii_lowercase();
+                if lowered == "github" || lowered == "github-mcp" {
+                    let alias = ProviderKind::Custom(if lowered == "github" {
+                        "github-mcp".to_owned()
+                    } else {
+                        "github".to_owned()
+                    });
+                    let _ = store.remove_account(&alias, None);
+                }
             }
         }
-        if is_cli_browser_provider(provider) {
+        if removed && was_cli_backed && is_cli_browser_provider(provider) {
             run_cli_logout(provider);
-            let _ = store.remove(provider);
         }
         let default_mode = match provider {
             ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => AuthMode::ApiKey,
             ProviderKind::Custom(_) => AuthMode::Cli,
             _ => AuthMode::OAuth,
         };
-        Ok(ConnectorStatus {
-            provider: provider.clone(),
-            auth_mode: default_mode,
-            connected: false,
-            account_label: None,
-            model: None,
-            error: Some("not authenticated".to_owned()),
-        })
+        let auth_mode = affected_token_type
+            .as_deref()
+            .map_or(default_mode, stored_account_auth_mode);
+        let mut status = self.status_from_store(provider, auth_mode)?;
+        if target_id.is_none() {
+            status.connected = false;
+            status.account_label = None;
+            status.model = None;
+            status.error = Some("not authenticated".to_owned());
+            status.active_account_id = None;
+        } else if status.active_account_id.is_none() {
+            status.connected = false;
+            status.account_label = None;
+            status.model = None;
+            status.error = Some("not authenticated".to_owned());
+        }
+        Ok(status)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -227,8 +333,16 @@ impl HarnessRuntime {
         let token_url =
             pick(&params.token_url, defaults.as_ref().map(|d| d.token_url)).ok_or_else(missing)?;
 
-        let preferred_port = defaults.as_ref().and_then(|d| d.preferred_port);
-        let callback_path = defaults.as_ref().map_or("/callback", |d| d.callback_path);
+        let preferred_port = if has_explicit_oauth {
+            None
+        } else {
+            defaults.as_ref().and_then(|d| d.preferred_port)
+        };
+        let callback_path = if has_explicit_oauth {
+            "/callback"
+        } else {
+            defaults.as_ref().map_or("/callback", |d| d.callback_path)
+        };
         let std_listener = match preferred_port {
             Some(port) => std::net::TcpListener::bind(("127.0.0.1", port))
                 .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))?,
@@ -276,7 +390,13 @@ impl HarnessRuntime {
                 {
                     Ok(code) => match flow.exchange_code(&code, &pkce.verifier).await {
                         Ok(token) => {
-                            if let Err(err) = store.set(&provider, token) {
+                            let label = token.account_label.clone();
+                            if let Err(err) = store.add_or_update_account(
+                                &provider,
+                                None,
+                                label.as_deref(),
+                                token,
+                            ) {
                                 warn!(error = %err, "failed to persist OAuth token");
                             } else {
                                 info!(?provider, "OAuth token stored via loopback callback");
@@ -361,15 +481,17 @@ impl HarnessRuntime {
     ) -> Result<ConnectorOAuthStartResult, HarnessError> {
         let store = self.credential_store()?;
         if let Ok(label) = probe_claude_cli_account() {
-            store.set(
+            store.add_or_update_account(
                 provider,
+                None,
+                Some(label.as_str()),
                 StoredToken {
                     access_token: "claude".to_owned(),
                     refresh_token: None,
                     expires_at: None,
                     token_type: "Cli".to_owned(),
                     scope: Some("claude.ai".to_owned()),
-                    account_label: Some(label),
+                    account_label: Some(label.clone()),
                     model: None,
                 },
             )?;
@@ -387,22 +509,24 @@ impl HarnessRuntime {
             if matches!(status, Ok(s) if s.success())
                 && let Ok(label) = probe_claude_cli_account()
             {
-                let _ = store.set(
+                let _ = store.add_or_update_account(
                     &provider_owned,
+                    None,
+                    Some(label.as_str()),
                     StoredToken {
                         access_token: "claude".to_owned(),
                         refresh_token: None,
                         expires_at: None,
                         token_type: "Cli".to_owned(),
                         scope: Some("claude.ai".to_owned()),
-                        account_label: Some(label),
+                        account_label: Some(label.clone()),
                         model: None,
                     },
                 );
             }
         });
         Ok(ConnectorOAuthStartResult {
-            auth_url: "https://claude.ai/login".to_owned(),
+            auth_url: String::new(),
             state: "claude-cli-login".to_owned(),
         })
     }
@@ -413,15 +537,17 @@ impl HarnessRuntime {
     ) -> Result<ConnectorOAuthStartResult, HarnessError> {
         let store = self.credential_store()?;
         if let Ok(label) = probe_gh_cli_account() {
-            store.set(
+            store.add_or_update_account(
                 provider,
+                None,
+                Some(label.as_str()),
                 StoredToken {
                     access_token: "gh".to_owned(),
                     refresh_token: None,
                     expires_at: None,
                     token_type: "Cli".to_owned(),
                     scope: Some("github.com".to_owned()),
-                    account_label: Some(label),
+                    account_label: Some(label.clone()),
                     model: None,
                 },
             )?;

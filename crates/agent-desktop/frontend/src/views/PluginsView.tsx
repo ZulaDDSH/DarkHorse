@@ -93,6 +93,7 @@ export function PluginsView({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [rowError, setRowError] = useState<Record<string, string>>({});
   const [pendingUninstallId, setPendingUninstallId] = useState<string | null>(null);
+  const [errorSource, setErrorSource] = useState<"list" | "sync">("list");
   const refreshSeqRef = useRef(0);
 
   const refreshPlugins = useCallback(
@@ -100,6 +101,7 @@ export function PluginsView({
       const seq = ++refreshSeqRef.current;
       setLoading(true);
       setLoadError(null);
+      setErrorSource("list");
       let failed = false;
       try {
         const [availRes, instRes] = await Promise.all([
@@ -113,11 +115,23 @@ export function PluginsView({
           }),
         ]);
         if (seq !== refreshSeqRef.current) return;
-        if (availRes !== null) setAvailable(availRes);
-        if (instRes !== null) setInstalled(instRes);
-        if (failed) setLoadError("Some plugin data could not be loaded. Check the harness connection and retry.");
+        if (availRes !== null) {
+          setAvailable(availRes);
+        } else {
+          failed = true;
+        }
+        if (instRes !== null) {
+          setInstalled(instRes);
+        } else {
+          failed = true;
+        }
+        if (failed) {
+          setErrorSource("list");
+          setLoadError("Some plugin data could not be loaded. Check the harness connection and retry.");
+        }
       } catch {
         if (seq !== refreshSeqRef.current) return;
+        setErrorSource("list");
         setLoadError("Failed to load plugins. Check the harness connection and retry.");
       } finally {
         if (seq === refreshSeqRef.current) setLoading(false);
@@ -128,6 +142,7 @@ export function PluginsView({
 
   useEffect(() => {
     if (!harnessConnected) {
+      setErrorSource("list");
       setLoadError("Harness offline — sync, install, and refresh are unavailable until agent-harness connects.");
       return;
     }
@@ -137,15 +152,18 @@ export function PluginsView({
   const handleSync = async () => {
     setSyncing(true);
     setLoadError(null);
+    setErrorSource("sync");
     try {
       const res = await onSyncRegistry(registryUrl.trim() || null);
       if (res) {
         setLastSync(res);
         await refreshPlugins(kindFilter, searchQuery);
       } else {
+        setErrorSource("sync");
         setLoadError("Registry sync failed. Check the URL and harness connection, then retry.");
       }
     } catch {
+      setErrorSource("sync");
       setLoadError("Registry sync failed. Check the URL and harness connection, then retry.");
     } finally {
       setSyncing(false);
@@ -266,7 +284,7 @@ export function PluginsView({
         {loadError && (
           <div role="alert" className="flex w-full items-center justify-between gap-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
             <span className="min-w-0">{loadError}</span>
-            <button type="button" disabled={!harnessConnected || loading} onClick={() => void refreshPlugins(kindFilter, searchQuery)} className="shrink-0 rounded-md border border-rose-400/40 px-2.5 py-1 font-medium hover:bg-rose-500/20 disabled:opacity-50">Retry</button>
+            <button type="button" disabled={!harnessConnected || loading || syncing} onClick={() => void (errorSource === "sync" ? handleSync() : refreshPlugins(kindFilter, searchQuery))} className="shrink-0 rounded-md border border-rose-400/40 px-2.5 py-1 font-medium hover:bg-rose-500/20 disabled:opacity-50">Retry</button>
           </div>
         )}
 

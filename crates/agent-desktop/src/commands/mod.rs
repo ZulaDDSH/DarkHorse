@@ -171,7 +171,14 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
         ));
     }
 
-    tracing::info!(url = %trimmed, "opening external URL in default browser");
+    let redacted = tauri::Url::parse(&trimmed).map_or_else(
+        |_| "<redacted>".to_owned(),
+        |parsed| {
+            let host = parsed.host_str().unwrap_or("");
+            format!("{}://{}{}", parsed.scheme(), host, parsed.path())
+        },
+    );
+    tracing::info!(url = %redacted, "opening external URL in default browser");
     tokio::task::spawn_blocking(move || open::that_detached(&trimmed))
         .await
         .map_err(|err| format!("failed to join browser launcher task: {err}"))?

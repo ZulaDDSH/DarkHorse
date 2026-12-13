@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Check,
   Copy,
@@ -31,8 +31,11 @@ interface ConnectorsViewProps {
     api_key?: string;
     base_url?: string;
     cli_binary?: string;
+    account_label?: string;
+    account_id?: string;
   }) => Promise<void>;
-  onLogoutConnector: (provider: ProviderKind) => Promise<void>;
+  onLogoutConnector: (provider: ProviderKind, accountId?: string) => Promise<void>;
+  onSwitchAccount: (provider: ProviderKind, accountId: string) => Promise<void>;
   onStartOAuth: (params: {
     provider: ProviderKind;
     client_id?: string;
@@ -116,6 +119,7 @@ export function ConnectorsView({
   onRefreshMcp,
   onConfigureConnector,
   onLogoutConnector,
+  onSwitchAccount,
   onStartOAuth,
   onAddMcp,
   onRemoveMcp,
@@ -138,6 +142,8 @@ export function ConnectorsView({
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [baseUrlInput, setBaseUrlInput] = useState("");
   const [cliBinaryInput, setCliBinaryInput] = useState("");
+  const [accountLabelInput, setAccountLabelInput] = useState("");
+  const [switchPendingKey, setSwitchPendingKey] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pendingKey, setPendingKey] = useState<string | null>(null);
@@ -164,6 +170,7 @@ export function ConnectorsView({
     setConfigError(null);
     setActionError(null);
     setConfigTab(normalized.kind === "custom" ? "cli" : "api_key");
+    setAccountLabelInput("");
     setApiKeyInput("");
     const existing = connectors.find((c) => providerKey(c.provider) === providerKey(normalized));
     setBaseUrlInput(
@@ -218,12 +225,14 @@ export function ConnectorsView({
           auth_mode: "api_key",
           api_key: apiKeyInput.trim() || undefined,
           base_url: baseUrlInput.trim() || undefined,
+          account_label: accountLabelInput.trim() || undefined,
         });
       } else {
         await onConfigureConnector({
           provider: configTarget,
           auth_mode: "cli",
           cli_binary: cliBinaryInput.trim() || undefined,
+          account_label: accountLabelInput.trim() || undefined,
         });
       }
       setConfigTarget(null);
@@ -235,18 +244,33 @@ export function ConnectorsView({
     }
   };
 
-  const handleLogout = async (provider: ProviderKind) => {
+  const handleLogout = async (provider: ProviderKind, accountId?: string) => {
     const normalized = normalizedProvider(provider);
-    const key = providerKey(normalized);
+    const key = accountId ? `${providerKey(normalized)}:${accountId}` : providerKey(normalized);
     setPendingKey(key);
     setActionError(null);
     try {
-      await onLogoutConnector(normalized);
+      await onLogoutConnector(normalized, accountId);
       await onRefreshConnectors();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setPendingKey(null);
+    }
+  };
+
+  const handleSwitch = async (provider: ProviderKind, accountId: string) => {
+    const normalized = normalizedProvider(provider);
+    const key = `${providerKey(normalized)}:${accountId}`;
+    setSwitchPendingKey(key);
+    setActionError(null);
+    try {
+      await onSwitchAccount(normalized, accountId);
+      await onRefreshConnectors();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitchPendingKey(null);
     }
   };
 
@@ -259,6 +283,20 @@ export function ConnectorsView({
     }
   };
 
+  useEffect(() => {
+    if (!oauthPendingKey) return;
+    const match = mergedConnectors.find((c) => providerKey(c.provider) === oauthPendingKey);
+    if (match?.connected) {
+      setOauthPendingKey(null);
+      setOauthWaitingUrl(null);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void onRefreshConnectors().catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [mergedConnectors, oauthPendingKey, onRefreshConnectors]);
+
   const handleDirectOAuth = async (rawProvider: ProviderKind) => {
     const provider = normalizedProvider(rawProvider);
     const key = providerKey(provider);
@@ -268,8 +306,7 @@ export function ConnectorsView({
     setOauthWaitingUrl(null);
     setCopied(false);
     try {
-      const scopes = provider.kind === "custom" && provider.name === "github" ? ["repo", "read:user", "user:email"] : ["openid", "profile"];
-      const res = await onStartOAuth({ provider, scopes });
+      const res = await onStartOAuth({ provider, scopes: [] });
       const authorizeUrl = (res as { authorize_url?: string; auth_url?: string } | undefined)?.authorize_url ?? (res as { auth_url?: string } | undefined)?.auth_url ?? null;
       if (authorizeUrl && authorizeUrl.trim().length > 0) {
         setOauthWaitingUrl(authorizeUrl);
@@ -477,6 +514,54 @@ export function ConnectorsView({
                     </div>
                   </div>
 
+                  {c.accounts && c.accounts.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <span className="whitespace-nowrap text-[11px] font-medium text-[#9AA2B1]">Accounts</span>
+                      {c.accounts.map((acc) => {
+                        const isActive = acc.active || (c.active_account_id ? c.active_account_id === acc.id : false);
+                        const switchKey = `${key}:${acc.id}`;
+                        const isSwitching = switchPendingKey === switchKey;
+                        const isRemoving = pendingKey === switchKey;
+                        return (
+                          <span
+                            key={acc.id}
+                            className={`inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 text-[12px] font-medium ${isActive ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-200" : "border-[#2D313A] bg-[#191B1F] text-[#ECEEF2]"}`}
+                            title={acc.model ? `${acc.label} · ${acc.model}` : acc.label}
+                          >
+                            {isActive ? <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" /> : null}
+                            <button
+                              type="button"
+                              disabled={isActive || isSwitching || isRemoving || switchPendingKey !== null}
+                              onClick={() => void handleSwitch(c.provider, acc.id)}
+                              className="inline-flex h-8 items-center whitespace-nowrap rounded-lg text-inherit transition disabled:cursor-default disabled:opacity-90 enabled:hover:opacity-80"
+                            >
+                              {isSwitching ? "Switching…" : acc.label}
+                            </button>
+                            {acc.model && !isActive ? <span className="max-w-[140px] truncate font-mono text-[11px] text-[#9AA2B1]">{acc.model}</span> : null}
+                            <button
+                              type="button"
+                              disabled={isRemoving || isSwitching}
+                              onClick={() => void handleLogout(c.provider, acc.id)}
+                              title={`Remove ${acc.label}`}
+                              aria-label={`Remove ${acc.label}`}
+                              className="inline-flex h-8 w-5 shrink-0 items-center justify-center whitespace-nowrap rounded-lg text-[#9AA2B1] transition hover:text-rose-300 disabled:opacity-50"
+                            >
+                              ×
+                            </button>
+                          </span>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        onClick={() => openConfigModal(c.provider)}
+                        className="inline-flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-dashed border-[#2D313A] bg-[#141518] px-3 text-[12px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
+                      >
+                        <Plus className="h-3.5 w-3.5 shrink-0" />
+                        Add Account
+                      </button>
+                    </div>
+                  )}
+
                   {isPending && (
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300">
@@ -655,6 +740,18 @@ export function ConnectorsView({
               </div>
 
               {configError && <div className="mb-3 text-[12px] text-rose-300">{configError}</div>}
+              <div className="mb-3">
+                <label className="mb-1 block text-[13px] text-[#9AA2B1]">
+                  Account Label <span className="text-[#687080]">(optional — e.g. Personal, Work, Local Ollama)</span>
+                </label>
+                <input
+                  type="text"
+                  value={accountLabelInput}
+                  onChange={(e) => setAccountLabelInput(e.target.value)}
+                  placeholder="Personal"
+                  className="w-full rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-2 text-[13px] text-[#ECEEF2] outline-none focus:border-[#687080]"
+                />
+              </div>
               {configTab === "api_key" ? (
                 <div className="space-y-3 text-[13px]">
                   <div>
