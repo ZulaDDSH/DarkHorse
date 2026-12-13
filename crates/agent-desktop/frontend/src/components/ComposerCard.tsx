@@ -107,8 +107,7 @@ export function ComposerCard({
   };
 
   const showFreebuffPill =
-    Boolean(freebuffUsage?.daily_left_label) &&
-    (activeProvider === "freebuff" || Boolean(freebuffUsage?.active_sessions));
+    Boolean(freebuffUsage?.daily_left_label) && activeProvider === "freebuff";
   const freebuffTooltip = freebuffUsage
     ? [
         freebuffUsage.daily_left_label

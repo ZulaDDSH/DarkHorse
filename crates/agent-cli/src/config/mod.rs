@@ -141,6 +141,7 @@ pub async fn build_provider(
                         input_tokens: 12,
                         output_tokens: 8,
                         total_tokens: 20,
+                        ..TokenUsage::default()
                     })),
                     Ok(StreamEvent::Finished {
                         stop_reason: Some("end_turn".to_owned()),

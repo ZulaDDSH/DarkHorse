@@ -37,6 +37,7 @@ pub mod names {
     pub const THREAD_INFO: &str = "thread/info";
     pub const THREAD_FORK: &str = "thread/fork";
     pub const THREAD_REWIND: &str = "thread/rewind";
+    pub const THREAD_COMPACT: &str = "thread/compact";
     pub const THREAD_SET_MODEL: &str = "thread/set_model";
     pub const HIERARCHY_SNAPSHOT: &str = "hierarchy/snapshot";
     pub const MEMORY_LIST: &str = "memory/list";
@@ -610,4 +611,21 @@ pub struct PluginSetEnabledParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginSetEnabledResult {
     pub plugin: InstalledPluginInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadCompactParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadCompactResult {
+    pub thread_id: ThreadId,
+    pub compacted: bool,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }

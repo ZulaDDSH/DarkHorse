@@ -55,10 +55,11 @@ pub use rpc::methods::{
     PluginUninstallParams, PluginUninstallResult, ProjectCreateParams, ProjectCreateResult,
     ProjectListParams, ProjectListResult, ProjectView, SessionCreateParams, SessionCreateResult,
     SessionListParams, SessionListResult, SessionView, SwarmRunParams, SwarmRunResult,
-    ThreadCreateParams, ThreadCreateResult, ThreadForkParams, ThreadForkResult, ThreadInfoParams,
-    ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult,
-    ThreadRewindParams, ThreadRewindResult, ThreadSetModelParams, ThreadSetModelResult,
-    ThreadSummary, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+    ThreadCompactParams, ThreadCompactResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadForkParams, ThreadForkResult, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
+    ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
+    ThreadRewindResult, ThreadSetModelParams, ThreadSetModelResult, ThreadSummary,
+    TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
 };
 pub use rpc::{
     JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,

@@ -53,6 +53,32 @@ impl StudioStore {
                 thread.summary.turn_count = thread.summary.turn_count.saturating_add(1);
                 self.upsert_member("harness", "harness", "working", "Executing turn");
             }
+            HarnessEvent::UserMessage {
+                thread_id,
+                item_id,
+                text,
+                timestamp,
+                ..
+            } => self.push_user_message(thread_id, item_id, text, *timestamp),
+            HarnessEvent::UsageUpdated {
+                thread_id,
+                model,
+                input_tokens,
+                output_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+                cost_micro_usd,
+                ..
+            } => self.record_usage(
+                thread_id,
+                model,
+                *input_tokens,
+                *output_tokens,
+                *cache_read_input_tokens,
+                *cache_creation_input_tokens,
+                *cost_micro_usd,
+                now,
+            ),
             HarnessEvent::TextDelta {
                 thread_id,
                 turn_id,

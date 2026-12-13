@@ -60,6 +60,28 @@ pub enum HarnessEvent {
         started_at: DateTime<Utc>,
     },
 
+    UserMessage {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        item_id: ItemId,
+        text: String,
+        timestamp: DateTime<Utc>,
+    },
+
+    UsageUpdated {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        model: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        #[serde(default)]
+        cache_read_input_tokens: u64,
+        #[serde(default)]
+        cache_creation_input_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_micro_usd: Option<u64>,
+    },
+
     TextDelta {
         thread_id: ThreadId,
         turn_id: TurnId,

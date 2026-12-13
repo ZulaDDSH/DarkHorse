@@ -626,8 +626,13 @@ export function App() {
   );
 
   const handleSendPrompt = useCallback(
-    async (threadId: string, prompt: string) => {
-      await runRpcAction("turn/start", { thread_id: threadId, input: prompt });
+    async (threadId: string, prompt: string, model?: string) => {
+      const resolvedModel = model?.trim() || undefined;
+      await runRpcAction("turn/start", {
+        thread_id: threadId,
+        input: prompt,
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+      });
     },
     [runRpcAction],
   );
@@ -1440,6 +1445,19 @@ export function App() {
               onCancelTurn={handleCancelTurn}
               onForkThread={handleForkThread}
               onRewindThread={(tid, fid) => handleRewindThread(tid, fid, false)}
+              onCompactThread={async (tid, instructions) => {
+                const res = await sendRpc("thread/compact", {
+                  thread_id: tid,
+                  instructions: instructions || null,
+                });
+                const result = (res as { result?: { compacted?: boolean; before_tokens?: number; after_tokens?: number; summary?: string } })?.result;
+                return {
+                  compacted: Boolean(result?.compacted),
+                  before_tokens: result?.before_tokens ?? 0,
+                  after_tokens: result?.after_tokens ?? 0,
+                  summary: result?.summary ?? null,
+                };
+              }}
               onSetThreadModel={handleSetThreadModel}
               onPlanDag={handlePlanDag}
               onRunControl={handleRunControl}

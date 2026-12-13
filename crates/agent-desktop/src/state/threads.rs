@@ -249,6 +249,82 @@ impl StudioStore {
             })
     }
 
+    pub(crate) fn push_user_message(
+        &mut self,
+        thread_id: &ThreadId,
+        item_id: &ItemId,
+        text: &str,
+        ts: DateTime<Utc>,
+    ) {
+        let thread = self.ensure_thread(thread_id, ts);
+        thread.summary.updated_at = ts;
+        if thread
+            .items
+            .iter()
+            .rev()
+            .any(|item| matches!(item, ThreadItem::UserMessage { item_id: id, .. } if id == item_id.as_str()))
+        {
+            return;
+        }
+        let frame_id = next_frame_id(&thread.items);
+        push_bounded(
+            &mut thread.items,
+            ThreadItem::UserMessage {
+                item_id: item_id.as_str().to_owned(),
+                text: text.to_owned(),
+                frame_id,
+                timestamp: ts,
+            },
+            MAX_ITEMS_PER_THREAD,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_usage(
+        &mut self,
+        thread_id: &ThreadId,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_input_tokens: u64,
+        cache_creation_input_tokens: u64,
+        cost_micro_usd: Option<u64>,
+        ts: DateTime<Utc>,
+    ) {
+        let thread = self.ensure_thread(thread_id, ts);
+        thread.summary.updated_at = ts;
+        let total_input = input_tokens.max(cache_read_input_tokens);
+        thread.telemetry.input_tokens = thread.telemetry.input_tokens.saturating_add(total_input);
+        thread.telemetry.output_tokens =
+            thread.telemetry.output_tokens.saturating_add(output_tokens);
+        thread.telemetry.cached_input_tokens = thread
+            .telemetry
+            .cached_input_tokens
+            .saturating_add(cache_read_input_tokens);
+        thread.telemetry.context_tokens = total_input.saturating_add(output_tokens);
+        if thread.telemetry.max_context_tokens == 0 {
+            thread.telemetry.max_context_tokens = model_max_context_tokens(model);
+        }
+        let step_cost = cost_micro_usd.or_else(|| {
+            estimate_cost_micro_usd(
+                model,
+                total_input,
+                output_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+            )
+        });
+        if let Some(delta_cost) = step_cost {
+            thread.telemetry.cost_micro_usd = Some(
+                thread
+                    .telemetry
+                    .cost_micro_usd
+                    .unwrap_or(0)
+                    .saturating_add(delta_cost),
+            );
+        }
+    }
+
     pub(crate) fn append_text_delta(
         &mut self,
         thread_id: &ThreadId,
@@ -398,4 +474,59 @@ fn next_frame_id(items: &[ThreadItem]) -> Option<u64> {
         Some(max) => Some(max.saturating_add(1)),
         None => u64::try_from(items.len()).ok(),
     }
+}
+
+fn model_max_context_tokens(model: &str) -> u64 {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.contains("gpt-4.1") || lower.contains("gemini") {
+        1_000_000
+    } else if lower.contains("claude") {
+        200_000
+    } else if lower.contains("gpt-5") || lower.contains("codex") {
+        272_000
+    } else {
+        128_000
+    }
+}
+
+fn estimate_cost_micro_usd(
+    model: &str,
+    total_input: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_create_tokens: u64,
+) -> Option<u64> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.ends_with("-free") || lower.contains("free") {
+        return Some(0);
+    }
+    let (in_per_m, out_per_m, cache_read_per_m, cache_write_per_m): (u64, u64, u64, u64) =
+        if lower.contains("opus") {
+            (15_000_000, 75_000_000, 1_500_000, 18_750_000)
+        } else if lower.contains("sonnet") || lower.contains("fable") {
+            (3_000_000, 15_000_000, 300_000, 3_750_000)
+        } else if lower.contains("haiku") {
+            (800_000, 4_000_000, 80_000, 1_000_000)
+        } else if lower.contains("gpt-5") || lower.contains("codex") {
+            (2_500_000, 10_000_000, 625_000, 2_500_000)
+        } else if lower.contains("gpt-4o-mini") || lower.contains("mini") {
+            (150_000, 600_000, 75_000, 150_000)
+        } else if lower.contains("gpt-4") || lower.contains("o1") || lower.contains("o3") {
+            (2_500_000, 10_000_000, 1_250_000, 2_500_000)
+        } else if lower.contains("deepseek") {
+            (270_000, 1_100_000, 70_000, 270_000)
+        } else {
+            return None;
+        };
+    let uncached_input = total_input
+        .saturating_sub(cache_read_tokens)
+        .saturating_sub(cache_create_tokens);
+    let total_pico = u128::from(uncached_input)
+        .saturating_mul(u128::from(in_per_m))
+        .saturating_add(u128::from(cache_read_tokens).saturating_mul(u128::from(cache_read_per_m)))
+        .saturating_add(
+            u128::from(cache_create_tokens).saturating_mul(u128::from(cache_write_per_m)),
+        )
+        .saturating_add(u128::from(output_tokens).saturating_mul(u128::from(out_per_m)));
+    u64::try_from(total_pico / 1_000_000).ok()
 }

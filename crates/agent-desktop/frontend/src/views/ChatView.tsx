@@ -69,11 +69,15 @@ interface ChatViewProps {
   onCreateThread: () => void;
   onOpenProjectPicker?: () => void;
   onModelChange?: (model: string) => void;
-  onSendPrompt: (threadId: string, prompt: string) => Promise<void>;
+  onSendPrompt: (threadId: string, prompt: string, model?: string) => Promise<void>;
   onSendMessage?: (prompt: string, mode: ComposerMode) => Promise<void>;
   onCancelTurn: (threadId: string, turnId: string) => Promise<void>;
   onForkThread: (threadId: string, frameId: string) => Promise<void>;
   onRewindThread: (threadId: string, frameId: number) => Promise<void>;
+  onCompactThread?: (
+    threadId: string,
+    instructions?: string,
+  ) => Promise<{ compacted: boolean; before_tokens: number; after_tokens: number; summary?: string | null }>;
   onSetThreadModel: (threadId: string, model: string) => Promise<void>;
   onPlanDag: (prompt: string) => Promise<void>;
   onRunControl: () => Promise<void>;
@@ -316,6 +320,7 @@ export function ChatView({
   onCancelTurn,
   onForkThread,
   onRewindThread,
+  onCompactThread,
   onSetThreadModel,
   onPlanDag,
   onRunControl,
@@ -373,11 +378,13 @@ export function ChatView({
       ) ?? null,
     [connectors],
   );
-  const freebuffUsage = freebuffConnector?.usage ?? null;
+  const freebuffUsage = freebuffConnector?.connected ? freebuffConnector.usage ?? null : null;
   const activeSlashProvider = useMemo(
     () => detectActiveSlashProvider(pendingModel || activeModel),
     [activeModel, pendingModel],
   );
+  const isFreebuffActive = Boolean(freebuffConnector?.connected) && activeSlashProvider === "freebuff";
+  const visibleFreebuffUsage = isFreebuffActive ? freebuffUsage : null;
   const activeSlashTyping = useMemo(() => {
     const trimmed = draftText.trimStart();
     return trimmed.startsWith("/") && !trimmed.includes("\n") && !/\s/.test(trimmed);
@@ -560,13 +567,71 @@ export function ChatView({
       return true;
     }
 
-    if (command === "/settings" || command === "/endpoint") {
+    if (command === "/compact") {
+      if (!activeThread) {
+        setSlashNotice({
+          title: "Compact Unavailable",
+          body: "Open a thread with messages before compacting context.",
+        });
+        return true;
+      }
+      if (!onCompactThread) {
+        setSlashNotice({
+          title: "Compact Unavailable",
+          body: "Compaction RPC is not connected.",
+        });
+        return true;
+      }
+      try {
+        const res = await onCompactThread(activeThread.summary.thread_id, args || undefined);
+        setSlashNotice({
+          title: res.compacted ? "Context Compacted" : "Nothing to Compact",
+          body: res.compacted
+            ? `Reduced thread context from ${res.before_tokens.toLocaleString()} → ${res.after_tokens.toLocaleString()} tokens.${res.summary ? `\n${res.summary}` : ""}`
+            : `Thread currently uses ${res.before_tokens.toLocaleString()} tokens (too short to compact further).`,
+        });
+      } catch (err) {
+        setSlashNotice({
+          title: "Compact Failed",
+          body: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return true;
+    }
+
+    if (command === "/permissions" || command === "/approvals" || command === "/diff") {
+      onOpenSettings?.("diffs");
+      return true;
+    }
+
+    if (command === "/import") {
       onOpenSettings?.("connectors");
       return true;
     }
 
-    if (command === "/approvals") {
-      onOpenSettings?.("diffs");
+    if (command === "/review") {
+      const target = args ? ` focusing on ${args}` : "";
+      const prompt = `Review the recent git changes in this workspace${target} and report any bugs, regressions, or edge cases.`;
+      if (activeThread) {
+        await onSendPrompt(activeThread.summary.thread_id, prompt, activeModel || undefined);
+      } else if (onSendMessage) {
+        await onSendMessage(prompt, mode);
+      }
+      return true;
+    }
+
+    if (command === "/init") {
+      const prompt = "Inspect this repository and summarize or initialize project instructions (AGENTS.md / CLAUDE.md).";
+      if (activeThread) {
+        await onSendPrompt(activeThread.summary.thread_id, prompt, activeModel || undefined);
+      } else if (onSendMessage) {
+        await onSendMessage(prompt, mode);
+      }
+      return true;
+    }
+
+    if (command === "/settings" || command === "/endpoint") {
+      onOpenSettings?.("connectors");
       return true;
     }
 
@@ -635,7 +700,7 @@ export function ChatView({
         }
         return;
       }
-      await onSendPrompt(activeThread.summary.thread_id, text);
+      await onSendPrompt(activeThread.summary.thread_id, text, activeModel || undefined);
       onDraftChange(draftKey, "");
     } finally {
       setBusy(false);
@@ -671,7 +736,7 @@ export function ChatView({
         return;
       }
       if (activeThread) {
-        await onSendPrompt(activeThread.summary.thread_id, starter);
+        await onSendPrompt(activeThread.summary.thread_id, starter, activeModel || undefined);
       } else if (onSendMessage) {
         await onSendMessage(starter, mode);
       }
@@ -908,7 +973,7 @@ export function ChatView({
             busy={busy}
             contextTokens={contextTokens}
             maxTokens={maxContextTokens}
-            freebuffUsage={freebuffUsage}
+            freebuffUsage={visibleFreebuffUsage}
             onRefreshUsage={() => void onRefreshConnectors?.()}
             onOpenConnectors={() => onOpenSettings?.("connectors")}
             onSubmit={() => void handleSend()}
@@ -1100,6 +1165,23 @@ export function ChatView({
               <span className="font-mono">turn/start</span> or{" "}
               <span className="font-mono">control/plan</span>.
             </div>
+            {slashNotice && (
+              <div className="mb-4 w-full rounded-xl border border-indigo-400/30 bg-[#191B1F] px-3.5 py-2.5 text-[12px] text-[#ECEEF2]">
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <strong className="font-semibold text-indigo-200">{slashNotice.title}</strong>
+                  <button
+                    type="button"
+                    onClick={() => setSlashNotice(null)}
+                    className="rounded p-0.5 text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-relaxed text-[#9AA2B1]">
+                  {slashNotice.body}
+                </pre>
+              </div>
+            )}
             <ComposerCard
               value={draftText}
               onChange={(value) => onDraftChange(draftKey, value)}
@@ -1113,7 +1195,7 @@ export function ChatView({
               busy={busy}
               contextTokens={contextTokens}
               maxTokens={maxContextTokens}
-              freebuffUsage={freebuffUsage}
+              freebuffUsage={visibleFreebuffUsage}
               onRefreshUsage={() => void onRefreshConnectors?.()}
               onOpenConnectors={() => onOpenSettings?.("connectors")}
               onSubmit={() => void handleSend()}
@@ -1148,16 +1230,29 @@ export function ChatView({
           </div>
         </div>
       ) : (
-        <VirtualMessageList
-          items={activeThread.items}
-          getKey={getItemKey}
-          estimateHeight={estimateThreadItemHeight}
-          renderItem={renderItem}
-          virtualizeThreshold={virtualizeThreshold}
-          showJumpPills={showJumpPills}
-          isStreaming={isStreaming}
-          threadKey={activeThread.summary.thread_id}
-        />
+        <div className="flex min-h-0 flex-1 flex-col">
+          <VirtualMessageList
+            items={activeThread.items}
+            getKey={getItemKey}
+            estimateHeight={estimateThreadItemHeight}
+            renderItem={renderItem}
+            virtualizeThreshold={virtualizeThreshold}
+            showJumpPills={showJumpPills}
+            isStreaming={isStreaming}
+            threadKey={activeThread.summary.thread_id}
+          />
+          {isStreaming &&
+            activeThread.items[activeThread.items.length - 1]?.kind === "user_message" && (
+              <div className="mx-auto w-full max-w-4xl px-6 pb-3">
+                <div className="studio-card flex items-center gap-2.5 px-4 py-3 text-xs text-[#9AA2B1]">
+                  <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-indigo-400" />
+                  <span className="font-mono uppercase tracking-wider text-indigo-300">
+                    Thinking…
+                  </span>
+                </div>
+              </div>
+            )}
+        </div>
       )}
 
       {items.length > 0 && (
@@ -1372,21 +1467,21 @@ export function ChatView({
                 <Play className="h-3.5 w-3.5" />
                 Run Control
               </button>
-              {freebuffUsage?.daily_left_label && (
+              {visibleFreebuffUsage?.daily_left_label && (
                 <button
                   type="button"
                   onClick={() => void onRefreshConnectors?.()}
-                  title={freebuffUsage.summary_text ?? "Freebuff hourly usage — click to refresh"}
+                  title={visibleFreebuffUsage.summary_text ?? "Freebuff hourly usage — click to refresh"}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1 font-mono text-[11.5px] font-medium text-emerald-200 transition hover:bg-emerald-500/25"
                 >
                   <Clock className="h-3.5 w-3.5 shrink-0" />
                   <span>
-                    Freebuff: {freebuffUsage.daily_left_label}
-                    {freebuffUsage.daily_limit_hours != null ? `/${freebuffUsage.daily_limit_hours}h` : "h"} left
+                    Freebuff: {visibleFreebuffUsage.daily_left_label}
+                    {visibleFreebuffUsage.daily_limit_hours != null ? `/${visibleFreebuffUsage.daily_limit_hours}h` : "h"} left
                   </span>
-                  {freebuffUsage.monthly_left_hours != null && (
+                  {visibleFreebuffUsage.monthly_left_hours != null && (
                     <span className="text-emerald-300/80">
-                      · {freebuffUsage.monthly_left_hours}h mo
+                      · {visibleFreebuffUsage.monthly_left_hours}h mo
                     </span>
                   )}
                 </button>

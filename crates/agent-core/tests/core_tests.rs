@@ -269,6 +269,7 @@ async fn sse_parsers_and_providers_stream_events() -> TestResult {
         input_tokens: 12,
         output_tokens: 8,
         total_tokens: 20,
+        ..TokenUsage::default()
     })));
     assert!(anth_events.contains(&StreamEvent::Finished {
         stop_reason: Some("tool_use".to_owned()),
@@ -293,6 +294,7 @@ async fn sse_parsers_and_providers_stream_events() -> TestResult {
         input_tokens: 10,
         output_tokens: 5,
         total_tokens: 15,
+        ..TokenUsage::default()
     })));
 
     let (sse_port, _sse_srv) = spawn_one_shot_http_server(

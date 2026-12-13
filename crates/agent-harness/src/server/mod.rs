@@ -15,10 +15,10 @@ use agent_protocol::{
     PluginSetEnabledParams, PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
     ProjectCreateParams, ProjectCreateResult, ProjectListParams, ProjectListResult, RpcMessage,
     SessionCreateParams, SessionCreateResult, SessionListParams, SessionListResult, StdioCodec,
-    ThreadCreateParams, ThreadCreateResult, ThreadForkParams, ThreadInfoParams, ThreadInfoResult,
-    ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
-    ThreadSetModelParams, TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams,
-    TurnStartResult,
+    ThreadCompactParams, ThreadCreateParams, ThreadCreateResult, ThreadForkParams,
+    ThreadInfoParams, ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams,
+    ThreadResumeResult, ThreadRewindParams, ThreadSetModelParams, TurnCancelParams,
+    TurnCancelResult, TurnId, TurnStartParams, TurnStartResult,
 };
 use agent_protocol::{error_codes, methods::names};
 use axum::extract::State;
@@ -105,6 +105,15 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                         &conflicting_files,
                     ),
                 ),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::THREAD_COMPACT => match parse_params::<ThreadCompactParams>(params_val) {
+            Ok(params) => match runtime.compact_thread(params) {
+                Ok(result) => ok_response(id, &result),
                 Err(err) => {
                     JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
                 }

@@ -44,6 +44,7 @@ fn scripted_turns() -> Vec<Vec<Result<StreamEvent, agent_core::CoreError>>> {
                 input_tokens: 6,
                 output_tokens: 4,
                 total_tokens: 10,
+                ..TokenUsage::default()
             })),
             Ok(StreamEvent::Finished {
                 stop_reason: Some("end_turn".to_owned()),

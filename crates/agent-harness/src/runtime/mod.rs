@@ -218,6 +218,43 @@ impl HarnessRuntime {
         Ok(self.sessions.resume_thread(thread_id)?)
     }
 
+    pub fn compact_thread(
+        &self,
+        params: agent_protocol::ThreadCompactParams,
+    ) -> Result<agent_protocol::ThreadCompactResult, HarnessError> {
+        let records = self.sessions.load(&params.thread_id)?;
+        let messages: Vec<ChatMessage> = records
+            .into_iter()
+            .filter_map(|rec| match rec {
+                SessionRecord::Message(msg) => Some(msg),
+                _ => None,
+            })
+            .collect();
+        let preserve = if messages.len() > 4 { 4 } else { 1 };
+        let compactor = ContextCompactor::new(0, preserve);
+        let result = compactor.compact(params.instructions.as_deref(), &messages);
+        if result.compacted {
+            let event = HarnessEvent::ContextCompacted {
+                thread_id: params.thread_id.clone(),
+                turn_id: TurnId::new_v4(),
+                before_tokens: result.before_tokens,
+                after_tokens: result.after_tokens,
+                summary: result.summary.clone(),
+            };
+            let _ = self.event_tx.send(event.clone());
+            let _ = self
+                .sessions
+                .append(&params.thread_id, &SessionRecord::Event(event));
+        }
+        Ok(agent_protocol::ThreadCompactResult {
+            thread_id: params.thread_id,
+            compacted: result.compacted,
+            before_tokens: result.before_tokens,
+            after_tokens: result.after_tokens,
+            summary: result.summary,
+        })
+    }
+
     pub fn cancel_turn(&self, turn_id: &TurnId) -> bool {
         let sender = self
             .active_turns
@@ -584,6 +621,14 @@ impl HarnessRuntime {
             .collect();
 
         if let Some(user_input) = input {
+            let user_event = HarnessEvent::UserMessage {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                item_id: ItemId::new_v4(),
+                text: user_input.clone(),
+                timestamp: Utc::now(),
+            };
+            let _ = self.event_tx.send(user_event);
             let user_msg = ChatMessage::user(user_input);
             self.sessions
                 .append(thread_id, &SessionRecord::Message(user_msg.clone()))?;
@@ -667,7 +712,19 @@ impl HarnessRuntime {
                     StreamEvent::ToolCall(call) => {
                         tool_calls.push(call);
                     }
-                    StreamEvent::Usage(_) | StreamEvent::Finished { .. } | _ => {}
+                    StreamEvent::Usage(usage) => {
+                        let _ = self.event_tx.send(HarnessEvent::UsageUpdated {
+                            thread_id: thread_id.clone(),
+                            turn_id: turn_id.clone(),
+                            model: model.clone(),
+                            input_tokens: usage.input_tokens,
+                            output_tokens: usage.output_tokens,
+                            cache_read_input_tokens: usage.cache_read_input_tokens,
+                            cache_creation_input_tokens: usage.cache_creation_input_tokens,
+                            cost_micro_usd: usage.cost_micro_usd,
+                        });
+                    }
+                    StreamEvent::Finished { .. } | _ => {}
                 }
             }
 

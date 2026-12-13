@@ -92,6 +92,7 @@ impl LlmProvider for ConcurrencyTrackingProvider {
                 input_tokens: 10,
                 output_tokens: 5,
                 total_tokens: 15,
+                ..TokenUsage::default()
             })),
             Ok(StreamEvent::Finished {
                 stop_reason: Some("stop".to_owned()),
@@ -241,6 +242,7 @@ async fn budget_exhaustion_returns_explicit_error() -> TestResult {
             input_tokens: 800,
             output_tokens: 400,
             total_tokens: 1200,
+            ..TokenUsage::default()
         })),
         Ok(StreamEvent::Finished {
             stop_reason: Some("stop".to_owned()),
@@ -354,6 +356,7 @@ async fn end_to_end_explorer_implementer_verifier_pipeline() -> TestResult {
                 input_tokens: 20,
                 output_tokens: 10,
                 total_tokens: 30,
+                ..TokenUsage::default()
             })),
             Ok(StreamEvent::Finished {
                 stop_reason: Some("stop".to_owned()),
@@ -369,6 +372,7 @@ async fn end_to_end_explorer_implementer_verifier_pipeline() -> TestResult {
                 input_tokens: 30,
                 output_tokens: 15,
                 total_tokens: 45,
+                ..TokenUsage::default()
             })),
             Ok(StreamEvent::Finished {
                 stop_reason: Some("tool_use".to_owned()),
@@ -380,6 +384,7 @@ async fn end_to_end_explorer_implementer_verifier_pipeline() -> TestResult {
                 input_tokens: 25,
                 output_tokens: 10,
                 total_tokens: 35,
+                ..TokenUsage::default()
             })),
             Ok(StreamEvent::Finished {
                 stop_reason: Some("stop".to_owned()),
@@ -391,6 +396,7 @@ async fn end_to_end_explorer_implementer_verifier_pipeline() -> TestResult {
                 input_tokens: 20,
                 output_tokens: 10,
                 total_tokens: 30,
+                ..TokenUsage::default()
             })),
             Ok(StreamEvent::Finished {
                 stop_reason: Some("stop".to_owned()),

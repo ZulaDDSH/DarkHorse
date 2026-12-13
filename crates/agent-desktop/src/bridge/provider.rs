@@ -5,14 +5,23 @@ use std::sync::Arc;
 use agent_core::{
     AnthropicProvider, CompletionRequest, CoreError, CredentialStore, LlmProvider, MessageRole,
     OpenAiCompatibleProvider, OpenAiProvider, ProviderEventStream, StoredToken, StreamEvent,
+    TokenUsage,
 };
 use agent_protocol::{AuthMode, ProviderKind};
 use async_trait::async_trait;
-use tokio::io::AsyncReadExt;
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::mpsc;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliStreamFormat {
+    PlainText,
+    OpenCodeJson,
+    ClaudeStreamJson,
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct DynamicEmbeddedProvider {
@@ -127,11 +136,161 @@ impl DynamicEmbeddedProvider {
         cmd
     }
 
+    fn usd_to_micro_usd(usd: f64) -> Option<u64> {
+        if !usd.is_finite() || usd < 0.0 {
+            return None;
+        }
+        let scaled = (usd * 1_000_000.0).round();
+        if scaled < 0.0 {
+            return Some(0);
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(scaled as u64)
+    }
+
+    fn parse_opencode_line(line: &str) -> Vec<StreamEvent> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        let Some(kind) = value.get("type").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        match kind {
+            "text" => {
+                if let Some(text) = value.pointer("/part/text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    out.push(StreamEvent::TextDelta(text.to_owned()));
+                }
+            }
+            "step_finish" => {
+                if let Some(tokens) = value.pointer("/part/tokens") {
+                    let uncached_in = tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
+                    let output = tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
+                    let cache_read = tokens
+                        .pointer("/cache/read")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_write = tokens
+                        .pointer("/cache/write")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let total_in = uncached_in
+                        .saturating_add(cache_read)
+                        .saturating_add(cache_write);
+                    let total = tokens
+                        .get("total")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(|| total_in.saturating_add(output));
+                    let cost_micro_usd = value
+                        .pointer("/part/cost")
+                        .and_then(Value::as_f64)
+                        .and_then(Self::usd_to_micro_usd);
+                    out.push(StreamEvent::Usage(TokenUsage {
+                        input_tokens: total_in,
+                        output_tokens: output,
+                        total_tokens: total,
+                        cache_read_input_tokens: cache_read,
+                        cache_creation_input_tokens: cache_write,
+                        cost_micro_usd,
+                    }));
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn parse_claude_line(line: &str, saw_stream_deltas: &mut bool) -> Vec<StreamEvent> {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        let Some(kind) = value.get("type").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        match kind {
+            "stream_event" => {
+                if value.pointer("/event/type").and_then(Value::as_str)
+                    == Some("content_block_delta")
+                    && value.pointer("/event/delta/type").and_then(Value::as_str)
+                        == Some("text_delta")
+                    && let Some(text) = value.pointer("/event/delta/text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    *saw_stream_deltas = true;
+                    out.push(StreamEvent::TextDelta(text.to_owned()));
+                }
+            }
+            "assistant" => {
+                if !*saw_stream_deltas
+                    && let Some(blocks) =
+                        value.pointer("/message/content").and_then(Value::as_array)
+                {
+                    for block in blocks {
+                        if block.get("type").and_then(Value::as_str) == Some("text")
+                            && let Some(text) = block.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            out.push(StreamEvent::TextDelta(text.to_owned()));
+                        }
+                    }
+                }
+            }
+            "result" => {
+                if !*saw_stream_deltas
+                    && let Some(result_text) = value.get("result").and_then(Value::as_str)
+                    && !result_text.is_empty()
+                {
+                    out.push(StreamEvent::TextDelta(result_text.to_owned()));
+                }
+                if let Some(usage) = value.get("usage") {
+                    let uncached_in = usage
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let output = usage
+                        .get("output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_read = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_create = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let total_in = uncached_in
+                        .saturating_add(cache_read)
+                        .saturating_add(cache_create);
+                    let cost_micro_usd = value
+                        .get("total_cost_usd")
+                        .and_then(Value::as_f64)
+                        .and_then(Self::usd_to_micro_usd);
+                    out.push(StreamEvent::Usage(TokenUsage {
+                        input_tokens: total_in,
+                        output_tokens: output,
+                        total_tokens: total_in.saturating_add(output),
+                        cache_read_input_tokens: cache_read,
+                        cache_creation_input_tokens: cache_create,
+                        cost_micro_usd,
+                    }));
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn stream_cli_command(
         bin: &str,
         args: &[String],
         cwd: &Path,
         provider_label: &str,
+        format: CliStreamFormat,
     ) -> Result<ProviderEventStream, CoreError> {
         let mut cmd = Self::build_cli_command(bin, args, cwd);
         let mut child = cmd.spawn().map_err(|err| {
@@ -157,28 +316,75 @@ impl DynamicEmbeddedProvider {
                 String::from_utf8_lossy(&err_buf).trim().to_owned()
             });
 
-            let mut buf = [0u8; 4096];
             let mut emitted_any = false;
-            loop {
-                match stdout.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
-                        if !chunk.is_empty() {
-                            emitted_any = true;
-                            if tx.send(Ok(StreamEvent::TextDelta(chunk))).await.is_err() {
-                                let _ = child.kill().await;
+            match format {
+                CliStreamFormat::PlainText => {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stdout.read(&mut buf).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                if !chunk.is_empty() {
+                                    emitted_any = true;
+                                    if tx.send(Ok(StreamEvent::TextDelta(chunk))).await.is_err() {
+                                        let _ = child.kill().await;
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx
+                                    .send(Err(CoreError::InvalidConfig(format!(
+                                        "{provider_name} CLI read error: {err}"
+                                    ))))
+                                    .await;
                                 return;
                             }
                         }
                     }
-                    Err(err) => {
-                        let _ = tx
-                            .send(Err(CoreError::InvalidConfig(format!(
-                                "{provider_name} CLI read error: {err}"
-                            ))))
-                            .await;
-                        return;
+                }
+                CliStreamFormat::OpenCodeJson | CliStreamFormat::ClaudeStreamJson => {
+                    let mut reader = BufReader::new(stdout);
+                    let mut line = String::new();
+                    let mut saw_stream_deltas = false;
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let events = match format {
+                                    CliStreamFormat::OpenCodeJson => {
+                                        Self::parse_opencode_line(trimmed)
+                                    }
+                                    CliStreamFormat::ClaudeStreamJson => {
+                                        Self::parse_claude_line(trimmed, &mut saw_stream_deltas)
+                                    }
+                                    CliStreamFormat::PlainText => Vec::new(),
+                                };
+                                for ev in events {
+                                    if matches!(ev, StreamEvent::TextDelta(_)) {
+                                        emitted_any = true;
+                                    }
+                                    if tx.send(Ok(ev)).await.is_err() {
+                                        let _ = child.kill().await;
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx
+                                    .send(Err(CoreError::InvalidConfig(format!(
+                                        "{provider_name} CLI read error: {err}"
+                                    ))))
+                                    .await;
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -253,12 +459,15 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 &[
                     "run".to_owned(),
                     "--pure".to_owned(),
+                    "--format".to_owned(),
+                    "json".to_owned(),
                     "-m".to_owned(),
                     model,
                     prompt,
                 ],
                 &self.workspace_dir,
                 "opencode",
+                CliStreamFormat::OpenCodeJson,
             );
         }
 
@@ -285,9 +494,19 @@ impl LlmProvider for DynamicEmbeddedProvider {
             let prompt = Self::extract_cli_prompt(&request);
             return Self::stream_cli_command(
                 "claude",
-                &["-p".to_owned(), "--model".to_owned(), model, prompt],
+                &[
+                    "-p".to_owned(),
+                    "--output-format".to_owned(),
+                    "stream-json".to_owned(),
+                    "--verbose".to_owned(),
+                    "--include-partial-messages".to_owned(),
+                    "--model".to_owned(),
+                    model,
+                    prompt,
+                ],
                 &self.workspace_dir,
                 "claude",
+                CliStreamFormat::ClaudeStreamJson,
             );
         }
 
@@ -312,6 +531,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 &["exec".to_owned(), "--model".to_owned(), model, prompt],
                 &self.workspace_dir,
                 "codex",
+                CliStreamFormat::PlainText,
             );
         }
 
