@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Copy,
@@ -237,26 +237,33 @@ export function App() {
     return () => window.clearTimeout(id);
   }, [toast]);
 
+  const hierarchyHydratedRef = useRef(false);
+
   const applySnapshot = useCallback((next: StudioSnapshot) => {
     setSnapshot(next);
     setSelectedThreadId((prev) => prev ?? next.threads[0]?.summary.thread_id ?? null);
     const uniqueProjects = deduplicateProjects(next.hierarchy?.projects ?? []);
-    const firstProj = uniqueProjects[0];
-    setSelectedProjectId((prev) => {
-      if (prev && uniqueProjects.some((p) => p.project.id === prev)) {
-        return prev;
-      }
-      return firstProj?.project.id ?? null;
-    });
-    if (firstProj?.sessions[0]) {
-      setSelectedSessionId((prev) => {
-        if (prev && uniqueProjects.some((p) => p.sessions.some((s) => s.session.id === prev))) {
+    if (uniqueProjects.length > 0) {
+      hierarchyHydratedRef.current = true;
+    }
+    if (hierarchyHydratedRef.current) {
+      const firstProj = uniqueProjects[0];
+      setSelectedProjectId((prev) => {
+        if (prev && uniqueProjects.some((p) => p.project.id === prev)) {
           return prev;
         }
-        return firstProj.sessions[0].session.id;
+        return firstProj?.project.id ?? null;
       });
-    } else if (uniqueProjects.length === 0) {
-      setSelectedSessionId(null);
+      if (firstProj?.sessions[0]) {
+        setSelectedSessionId((prev) => {
+          if (prev && uniqueProjects.some((p) => p.sessions.some((s) => s.session.id === prev))) {
+            return prev;
+          }
+          return firstProj.sessions[0].session.id;
+        });
+      } else if (uniqueProjects.length === 0) {
+        setSelectedSessionId(null);
+      }
     }
     const connectedModel = next.connectors.find((c) => c.connected && c.model)?.model;
     if (connectedModel) {
@@ -267,6 +274,18 @@ export function App() {
   const refreshSnapshot = useCallback(async () => {
     try {
       const next = await getSnapshot();
+      if (next.harness_connected) {
+        try {
+          await sendRpc("hierarchy/snapshot", {});
+          hierarchyHydratedRef.current = true;
+          const hydrated = await getSnapshot();
+          applySnapshot(hydrated);
+          return;
+        } catch {
+          applySnapshot(next);
+          return;
+        }
+      }
       applySnapshot(next);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);

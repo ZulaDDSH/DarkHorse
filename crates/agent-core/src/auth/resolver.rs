@@ -250,6 +250,7 @@ impl AuthResolver {
                 auth_mode: AuthMode::ApiKey,
                 connected: true,
                 account_label: Some("cli-override".to_owned()),
+                base_url: None,
                 model: None,
                 error: None,
                 accounts,
@@ -268,6 +269,7 @@ impl AuthResolver {
                 auth_mode: AuthMode::Cli,
                 connected: true,
                 account_label: Some(bin),
+                base_url: None,
                 model: None,
                 error: None,
                 accounts,
@@ -277,12 +279,13 @@ impl AuthResolver {
         match self.store.get(provider) {
             Ok(Some(token)) if !token.is_expired() => {
                 let auth_mode = stored_auth_mode(&token.token_type);
-                let (_, label) = split_stored_credential(provider, &token);
+                let (base_url, label) = split_stored_credential(provider, &token);
                 return ConnectorStatus {
                     provider: provider.clone(),
                     auth_mode,
                     connected: true,
                     account_label: label,
+                    base_url,
                     model: token.model.clone(),
                     error: None,
                     accounts,
@@ -291,12 +294,13 @@ impl AuthResolver {
             }
             Ok(Some(token)) => {
                 let auth_mode = stored_auth_mode(&token.token_type);
-                let (_, label) = split_stored_credential(provider, &token);
+                let (base_url, label) = split_stored_credential(provider, &token);
                 return ConnectorStatus {
                     provider: provider.clone(),
                     auth_mode,
                     connected: false,
                     account_label: label,
+                    base_url,
                     model: token.model.clone(),
                     error: Some(format!(
                         "stored {auth_mode:?} credential expired; sign in again"
@@ -312,6 +316,7 @@ impl AuthResolver {
                     auth_mode: AuthMode::OAuth,
                     connected: false,
                     account_label: None,
+                    base_url: None,
                     model: None,
                     error: Some(err.to_string()),
                     accounts,
@@ -325,6 +330,7 @@ impl AuthResolver {
                 auth_mode: AuthMode::Cli,
                 connected: false,
                 account_label: None,
+                base_url: None,
                 model: None,
                 error: Some("not authenticated".to_owned()),
                 accounts,
@@ -337,6 +343,7 @@ impl AuthResolver {
                 auth_mode: AuthMode::ApiKey,
                 connected: true,
                 account_label: Some("env".to_owned()),
+                base_url: None,
                 model: None,
                 error: None,
                 accounts,
@@ -355,6 +362,7 @@ impl AuthResolver {
                 auth_mode: AuthMode::Cli,
                 connected: true,
                 account_label: Some(bin),
+                base_url: None,
                 model: None,
                 error: None,
                 accounts,
@@ -366,6 +374,7 @@ impl AuthResolver {
             auth_mode: default_auth_mode_for(provider),
             connected: false,
             account_label: None,
+            base_url: None,
             model: None,
             error: Some("not authenticated".to_owned()),
             accounts,
@@ -380,8 +389,8 @@ impl AuthResolver {
             ProviderKind::OpenAiCompatible,
             ProviderKind::Custom("github".to_owned()),
         ];
-        if let Ok(stored) = self.store.list() {
-            for key in stored.keys() {
+        if let Ok(keys) = self.store.list_provider_keys() {
+            for key in keys {
                 let extra = match key.as_str() {
                     "anthropic" => Some(ProviderKind::Anthropic),
                     "openai" => Some(ProviderKind::OpenAi),

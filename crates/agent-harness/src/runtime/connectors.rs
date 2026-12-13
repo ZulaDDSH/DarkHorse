@@ -105,6 +105,33 @@ use tracing::{info, warn};
 use crate::error::HarnessError;
 use crate::runtime::HarnessRuntime;
 
+async fn run_oauth_callback_task(
+    listener: TcpListener,
+    port: u16,
+    expected_state: &str,
+    flow: OAuthFlow,
+    pkce: agent_core::PkceChallenge,
+    store: CredentialStore,
+    provider: ProviderKind,
+) {
+    match await_loopback_code(listener, port, expected_state, Duration::from_secs(300)).await {
+        Ok(code) => match flow.exchange_code(&code, &pkce.verifier).await {
+            Ok(token) => {
+                let label = token.account_label.clone();
+                if let Err(err) =
+                    store.add_or_update_account(&provider, None, label.as_deref(), token)
+                {
+                    warn!(error = %err, "failed to persist OAuth token");
+                } else {
+                    info!(?provider, "OAuth token stored via loopback callback");
+                }
+            }
+            Err(err) => warn!(error = %err, "OAuth token exchange failed"),
+        },
+        Err(err) => warn!(error = %err, "OAuth loopback callback failed"),
+    }
+}
+
 fn stored_account_auth_mode(token_type: &str) -> AuthMode {
     match token_type.trim().to_ascii_lowercase().as_str() {
         "apikey" | "api_key" | "api-key" => AuthMode::ApiKey,
@@ -174,11 +201,30 @@ impl HarnessRuntime {
             .collect();
         let connected = active.is_some_and(|account| !account.token.is_expired());
         let account_label = active.map(|account| account.label.clone());
+        let base_url = active.and_then(|account| {
+            let is_compat = matches!(provider, ProviderKind::OpenAiCompatible)
+                || matches!(provider, ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("openai-compatible") || name.trim().eq_ignore_ascii_case("open_ai_compatible") || name.trim().eq_ignore_ascii_case("local") || name.trim().eq_ignore_ascii_case("ollama"));
+            if !is_compat {
+                return None;
+            }
+            let access = account.token.access_token.trim();
+            if access.starts_with("http://") || access.starts_with("https://") {
+                return Some(access.to_owned());
+            }
+            account
+                .token
+                .account_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+                .map(str::to_owned)
+        });
         Ok(ConnectorStatus {
             provider: provider.clone(),
             auth_mode,
             connected,
             account_label,
+            base_url,
             model: active.and_then(|account| account.token.model.clone()),
             error: if connected {
                 None
@@ -321,8 +367,19 @@ impl HarnessRuntime {
         provider: &ProviderKind,
         account_id: Option<&str>,
     ) -> Result<ConnectorStatus, HarnessError> {
+        let target_id = match account_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(HarnessError::InvalidState(
+                        "account_id must not be blank".to_owned(),
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
         let store = self.credential_store()?;
-        let target_id = account_id.map(str::trim).filter(|value| !value.is_empty());
         let (affected_token_type, was_cli_backed) = if let Some(target) = target_id {
             let (accounts, _) = store.list_accounts(provider)?;
             let token_type = accounts
@@ -495,40 +552,57 @@ impl HarnessRuntime {
         let provider = params.provider;
         let expected_state = state.clone();
 
-        match TcpListener::from_std(std_listener) {
-            Ok(listener) => {
-                tokio::spawn(async move {
-                    match await_loopback_code(
-                        listener,
-                        port,
-                        &expected_state,
-                        Duration::from_secs(300),
-                    )
-                    .await
+        let can_spawn_on_current = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        if can_spawn_on_current {
+            match TcpListener::from_std(std_listener) {
+                Ok(listener) => {
+                    tokio::spawn(async move {
+                        run_oauth_callback_task(
+                            listener,
+                            port,
+                            &expected_state,
+                            flow,
+                            pkce,
+                            store,
+                            provider,
+                        )
+                        .await;
+                    });
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to convert loopback listener for OAuth callback");
+                }
+            }
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("darkhorse-oauth-cb".to_owned())
+                .spawn(move || {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
                     {
-                        Ok(code) => match flow.exchange_code(&code, &pkce.verifier).await {
-                            Ok(token) => {
-                                let label = token.account_label.clone();
-                                if let Err(err) = store.add_or_update_account(
-                                    &provider,
-                                    None,
-                                    label.as_deref(),
-                                    token,
-                                ) {
-                                    warn!(error = %err, "failed to persist OAuth token");
-                                } else {
-                                    info!(?provider, "OAuth token stored via loopback callback");
+                        rt.block_on(async move {
+                            match TcpListener::from_std(std_listener) {
+                                Ok(listener) => {
+                                    run_oauth_callback_task(
+                                        listener,
+                                        port,
+                                        &expected_state,
+                                        flow,
+                                        pkce,
+                                        store,
+                                        provider,
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, "failed to convert loopback listener for OAuth callback");
                                 }
                             }
-                            Err(err) => warn!(error = %err, "OAuth token exchange failed"),
-                        },
-                        Err(err) => warn!(error = %err, "OAuth loopback callback failed"),
+                        });
                     }
                 });
-            }
-            Err(err) => {
-                warn!(error = %err, "failed to convert loopback listener for OAuth callback");
-            }
         }
 
         Ok(ConnectorOAuthStartResult {

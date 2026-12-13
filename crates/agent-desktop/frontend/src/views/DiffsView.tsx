@@ -73,6 +73,7 @@ export function DiffsView({ diffs, planMarkdown, activeSession, workspacePath, o
   const [liveError, setLiveError] = useState<string | null>(null);
   const [busyPath, setBusyPath] = useState<string | null>(null);
   const [confirmRevertPath, setConfirmRevertPath] = useState<string | null>(null);
+  const [staleMetadata, setStaleMetadata] = useState(false);
   const [notice, setNotice] = useState<{ message: string; isError: boolean } | null>(null);
   const [prevEffectiveWorkspace, setPrevEffectiveWorkspace] = useState<string | null>(workspacePath ?? null);
 
@@ -121,6 +122,7 @@ export function DiffsView({ diffs, planMarkdown, activeSession, workspacePath, o
     loadSeqRef.current++;
     setBusyPath(null);
     setConfirmRevertPath(null);
+    setStaleMetadata(false);
     setLiveError(null);
   }, [effectiveWorkspace]);
   const loadLiveDiffs = useCallback(async () => {
@@ -132,6 +134,7 @@ export function DiffsView({ diffs, planMarkdown, activeSession, workspacePath, o
       if (seq !== loadSeqRef.current || workspaceRef.current !== requestedWorkspace) return;
       loadedWorkspaceRef.current = requestedWorkspace;
       setLiveFiles(next);
+      setStaleMetadata(false);
       setLiveError(null);
       setSelectedLivePath((prev) =>
         prev && next.some((f) => f.path === prev) ? prev : null,
@@ -165,10 +168,11 @@ export function DiffsView({ diffs, planMarkdown, activeSession, workspacePath, o
   const displayDiff = showingLive ? (activeLiveFile?.unified_diff ?? "") : (activeSnapshotDiff?.unified_diff ?? "");
 
   const handleAccept = async (file: WorkspaceDiffFile) => {
-    if (busyPath) return;
+    if (busyPath || staleMetadata) return;
     setBusyPath(file.path);
     try {
       const msg = await gitAcceptFile(file.path, effectiveWorkspace);
+      setStaleMetadata(true);
       notify(msg, false);
       await loadLiveDiffs();
     } catch (err) {
@@ -179,11 +183,12 @@ export function DiffsView({ diffs, planMarkdown, activeSession, workspacePath, o
   };
 
   const handleRevert = async (file: WorkspaceDiffFile) => {
-    if (busyPath) return;
+    if (busyPath || staleMetadata) return;
     setBusyPath(file.path);
     setConfirmRevertPath(null);
     try {
       const msg = await gitRevertFile(file.path, file.untracked, effectiveWorkspace);
+      setStaleMetadata(true);
       notify(msg, false);
       await loadLiveDiffs();
     } catch (err) {
@@ -201,7 +206,7 @@ export function DiffsView({ diffs, planMarkdown, activeSession, workspacePath, o
           <span className="text-[11px] text-rose-200">Discard changes?</span>
           <button
             type="button"
-            disabled={isBusy}
+            disabled={isBusy || staleMetadata}
             onClick={() => void handleRevert(file)}
             className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/20 px-2 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/30 disabled:opacity-45"
           >
@@ -222,9 +227,15 @@ export function DiffsView({ diffs, planMarkdown, activeSession, workspacePath, o
       <span className="inline-flex shrink-0 items-center gap-1.5">
         <button
           type="button"
-          disabled={isBusy || busyPath !== null}
+          disabled={isBusy || busyPath !== null || staleMetadata}
           onClick={() => void handleAccept(file)}
-          title={file.staged ? "Re-stage this file in git" : "Stage this file in git"}
+          title={
+            staleMetadata
+              ? "Refresh required after last git change"
+              : file.staged
+                ? "Re-stage this file in git"
+                : "Stage this file in git"
+          }
           className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-45"
         >
           <Check className="h-3 w-3" />
@@ -232,7 +243,7 @@ export function DiffsView({ diffs, planMarkdown, activeSession, workspacePath, o
         </button>
         <button
           type="button"
-          disabled={isBusy || busyPath !== null}
+          disabled={isBusy || busyPath !== null || staleMetadata}
           onClick={() => setConfirmRevertPath(file.path)}
           title={file.untracked ? "Remove this untracked file" : "Discard changes and restore file from HEAD"}
           className="inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/15 px-2 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-45"

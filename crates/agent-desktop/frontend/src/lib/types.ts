@@ -279,6 +279,7 @@ export interface ConnectorStatus {
   auth_mode: AuthMode;
   connected: boolean;
   account_label?: string | null;
+  base_url?: string | null;
   model?: string | null;
   error?: string | null;
   accounts?: ConnectorAccountSummary[];

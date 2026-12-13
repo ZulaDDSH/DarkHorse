@@ -48,6 +48,8 @@ export function DiffDrawerPanel({
   const [expandedPath, setExpandedPath] = useState<string | null>(null);
   const [busyPath, setBusyPath] = useState<string | null>(null);
   const [confirmRevertPath, setConfirmRevertPath] = useState<string | null>(null);
+  const [staleMetadata, setStaleMetadata] = useState(false);
+  const prevWorkspaceRef = useRef<{ value: string | null }>({ value: workspacePath });
   const [hasLoaded, setHasLoaded] = useState(false);
 
   const loadSeqRef = useRef(0);
@@ -83,6 +85,7 @@ export function DiffDrawerPanel({
       if (seq !== loadSeqRef.current || workspaceRef.current !== requestedWorkspace) return;
       loadedForRef.current = requestedWorkspace;
       setFiles(next);
+      setStaleMetadata(false);
       setError(null);
       onCountChange?.(next.length);
       setExpandedPath((prev) =>
@@ -117,18 +120,21 @@ export function DiffDrawerPanel({
   }, [loadDiffs, refreshSignal]);
 
   useEffect(() => {
-    if (!hasLoaded) return;
+    if (prevWorkspaceRef.current.value === workspacePath) return;
+    prevWorkspaceRef.current.value = workspacePath;
     loadSeqRef.current++;
     setBusyPath(null);
     setConfirmRevertPath(null);
+    setStaleMetadata(false);
     setError(null);
-  }, [workspacePath, hasLoaded]);
+  }, [workspacePath]);
 
   const handleAccept = async (file: WorkspaceDiffFile) => {
-    if (busyPath) return;
+    if (busyPath || staleMetadata) return;
     setBusyPath(file.path);
     try {
       const msg = await gitAcceptFile(file.path, workspacePath);
+      setStaleMetadata(true);
       onNotify(msg, false);
       await loadDiffs();
     } catch (err) {
@@ -139,11 +145,12 @@ export function DiffDrawerPanel({
   };
 
   const handleRevert = async (file: WorkspaceDiffFile) => {
-    if (busyPath) return;
+    if (busyPath || staleMetadata) return;
     setBusyPath(file.path);
     setConfirmRevertPath(null);
     try {
       const msg = await gitRevertFile(file.path, file.untracked, workspacePath);
+      setStaleMetadata(true);
       onNotify(msg, false);
       await loadDiffs();
     } catch (err) {
@@ -260,7 +267,7 @@ export function DiffDrawerPanel({
                     <span className="text-[11px] text-rose-200">Discard changes?</span>
                     <button
                       type="button"
-                      disabled={isBusy}
+                      disabled={isBusy || staleMetadata}
                       onClick={() => void handleRevert(file)}
                       className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/20 px-2 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-45"
                     >
@@ -279,9 +286,15 @@ export function DiffDrawerPanel({
                   <>
                     <button
                       type="button"
-                      disabled={isBusy || busyPath !== null}
+                      disabled={isBusy || busyPath !== null || staleMetadata}
                       onClick={() => void handleAccept(file)}
-                      title={file.staged ? "Re-stage this file in git" : "Stage this file in git"}
+                      title={
+                        staleMetadata
+                          ? "Refresh required after last git change"
+                          : file.staged
+                            ? "Re-stage this file in git"
+                            : "Stage this file in git"
+                      }
                       className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-45"
                     >
                       <Check className="h-3 w-3 shrink-0" />
@@ -289,7 +302,7 @@ export function DiffDrawerPanel({
                     </button>
                     <button
                       type="button"
-                      disabled={isBusy || busyPath !== null}
+                      disabled={isBusy || busyPath !== null || staleMetadata}
                       onClick={() => setConfirmRevertPath(file.path)}
                       title={
                         file.untracked

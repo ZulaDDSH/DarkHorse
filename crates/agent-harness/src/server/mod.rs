@@ -458,6 +458,12 @@ pub async fn dispatch_request_async(
     req: JsonRpcRequest,
 ) -> JsonRpcResponse {
     let id = req.id.clone();
+    if req.jsonrpc != "2.0" {
+        return JsonRpcResponse::err(
+            Some(id),
+            JsonRpcError::invalid_request("jsonrpc must be '2.0'"),
+        );
+    }
     let params_val = req.params.clone().unwrap_or_else(|| json!({}));
     match req.method.as_str() {
         names::PLUGIN_LIST_AVAILABLE => {

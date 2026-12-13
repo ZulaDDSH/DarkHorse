@@ -124,10 +124,10 @@ impl CredentialStore {
         let serialized = serde_json::to_string_pretty(file)?;
         let tmp_path = self.path.with_extension("json.tmp");
         let write_result = (|| -> Result<(), CoreError> {
-            fs::write(&tmp_path, serialized)?;
-            restrict_file_permissions(&tmp_path);
+            write_private_file(&tmp_path, serialized.as_bytes())?;
+            restrict_file_permissions(&tmp_path)?;
             fs::rename(&tmp_path, &self.path)?;
-            restrict_file_permissions(&self.path);
+            restrict_file_permissions(&self.path)?;
             Ok(())
         })();
         if write_result.is_err() {
@@ -138,6 +138,17 @@ impl CredentialStore {
 
     pub fn list(&self) -> Result<BTreeMap<String, StoredToken>, CoreError> {
         Ok(self.load_file()?.tokens)
+    }
+
+    pub fn list_provider_keys(&self) -> Result<Vec<String>, CoreError> {
+        let file = self.load_file()?;
+        let mut keys: Vec<String> = file.tokens.keys().cloned().collect();
+        for (key, entries) in &file.accounts {
+            if !entries.is_empty() && !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        Ok(keys)
     }
 
     fn legacy_key_aliases(key: &str) -> Vec<String> {
@@ -335,10 +346,6 @@ impl CredentialStore {
             }
         }
         let Some(account) = merged.iter().find(|entry| entry.id == account_id).cloned() else {
-            if !merged.is_empty() {
-                file.accounts.insert(key.clone(), merged);
-                self.write_file(&file)?;
-            }
             return Err(CoreError::InvalidConfig(format!(
                 "unknown account `{account_id}` for provider `{key}`"
             )));
@@ -361,9 +368,21 @@ impl CredentialStore {
         provider: &ProviderKind,
         account_id: Option<&str>,
     ) -> Result<bool, CoreError> {
+        let target_id = match account_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(CoreError::InvalidConfig(
+                        "account_id must not be blank".to_owned(),
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
         let mut file = self.load_file()?;
         let key = provider_key(provider);
-        if let Some(target) = account_id.map(str::trim).filter(|value| !value.is_empty()) {
+        if let Some(target) = target_id {
             let mut merged: Vec<StoredAccount> = Vec::new();
             for candidate in Self::account_keys(&file, &key) {
                 if let Some(entries) = file.accounts.remove(&candidate) {
@@ -487,11 +506,35 @@ impl CredentialStore {
 }
 
 #[cfg(unix)]
-fn restrict_file_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    let perms = fs::Permissions::from_mode(0o600);
-    let _ = fs::set_permissions(path, perms);
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn restrict_file_permissions(_path: &Path) {}
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_file_permissions(path: &Path) -> Result<(), CoreError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let perms = fs::Permissions::from_mode(0o600);
+    fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn restrict_file_permissions(_path: &Path) -> Result<(), CoreError> {
+    Ok(())
+}

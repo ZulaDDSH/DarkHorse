@@ -196,15 +196,12 @@ export function ConnectorsView({
     setAccountLabelInput("");
     setApiKeyInput("");
     const existing = connectors.find((c) => providerKey(c.provider) === providerKey(normalized));
-    const storedBaseUrl =
-      (existing as (ConnectorStatus & { base_url?: string | null }) | undefined)?.base_url ??
-      ([existing?.account_label, ...(existing?.accounts ?? []).map((a) => a.label)].find(
-        (label) => label && /^(https?:\/\/)/i.test(label.trim()),
-      )?.trim() ??
-        "");
+    const storedBaseUrl = existing?.base_url?.trim() ?? "";
     setBaseUrlInput(
       storedBaseUrl ||
-        (normalized.kind === "open_ai_compatible" ? "http://localhost:11434/v1" : ""),
+        (normalized.kind === "open_ai_compatible" && !existing?.connected
+          ? "http://localhost:11434/v1"
+          : ""),
     );
     setCliBinaryInput(defaultCliBinary(normalized));
   };
@@ -227,9 +224,6 @@ export function ConnectorsView({
           }
           if (parsed.username || parsed.password) {
             return "Base URL must not contain credentials; use the API key field for secrets.";
-          }
-          if ((parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "::1") && parsed.protocol !== "http:") {
-            return "Local endpoints must use http:// (HTTPS is only required for non-local hosts).";
           }
         } catch {
           return "Base URL must be a valid http:// or https:// URL.";

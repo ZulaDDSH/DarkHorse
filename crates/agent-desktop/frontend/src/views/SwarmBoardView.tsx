@@ -64,8 +64,13 @@ export function SwarmBoardView({
   const [dispatchState, setDispatchState] = useState<"idle" | "running" | "error">("idle");
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const sessionThreads = activeSession?.threads ?? [];
-
-  const tasks = snapshot.tasks;
+  const sessionThreadIds = new Set(sessionThreads.map((t) => t.id));
+  const tasks = activeSession
+    ? snapshot.tasks.filter((t) => sessionThreadIds.has(t.thread_id))
+    : snapshot.tasks;
+  const visibleThreads = activeSession
+    ? snapshot.threads.filter((th) => sessionThreadIds.has(th.summary.thread_id))
+    : snapshot.threads;
   const runningTasks = tasks.filter((t) => t.status === "running");
   const doneTasks = tasks.filter((t) => t.status === "done");
   const waitingTasks = tasks.filter((t) => t.status === "waiting");
@@ -265,13 +270,13 @@ export function SwarmBoardView({
                   <h2 className="text-[14px] font-semibold text-[#ECEEF2]">Threads</h2>
                   <span className="text-[13px] text-[#687080]">Grouped by outcome</span>
                 </div>
-                {snapshot.threads.length === 0 ? (
+                {visibleThreads.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-[#2D313A] p-5 text-center text-[13px] text-[#687080]">
                     No threads yet.
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {snapshot.threads.map((th) => {
+                    {visibleThreads.map((th) => {
                       const tid = th.summary.thread_id;
                       const nested = tasks.filter((t) => t.thread_id === tid);
                       const nestedDone = nested.filter((t) => t.status === "done").length;
