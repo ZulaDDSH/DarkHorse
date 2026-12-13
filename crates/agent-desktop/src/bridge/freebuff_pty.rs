@@ -740,7 +740,7 @@ fn compute_novel_lines(
         }
     }
     let start = anchor_pos.unwrap_or(0);
-    let recent_start = emitted_lines.len().saturating_sub(40);
+    let recent_start = emitted_lines.len().saturating_sub(400);
     let recent_slice = &emitted_lines[recent_start..];
     let novel: Vec<String> = current_lines[start..]
         .iter()

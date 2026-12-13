@@ -67,6 +67,10 @@ function isStandaloneCodeDiffLine(rawLine: string): boolean {
   if ((t.startsWith("+ ") || t.startsWith("- ")) && (t.includes("::") || t.includes("=>") || t.includes(");") || t.includes(" + "))) {
     return true;
   }
+  const inlinePlusMatches = t.match(/\s\+\s+(?:fn |let |if |return |pub |\}|\.)/g);
+  if (inlinePlusMatches && inlinePlusMatches.length >= 2) {
+    return true;
+  }
   return false;
 }
 
@@ -649,7 +653,10 @@ export function parseRichTranscript(
         }
         break;
       }
-      if (diffLines.length >= 2) {
+      const isSingleHugeDiff =
+        diffLines.length === 1 &&
+        (diffLines[0].length >= 140 || (diffLines[0].match(/\s\+\s+/g)?.length ?? 0) >= 2);
+      if (diffLines.length >= 2 || isSingleHugeDiff) {
         flushMarkdown();
         const diffText = diffLines.join("\n");
         const added = diffLines.filter((l) => l.trimStart().startsWith("+")).length;

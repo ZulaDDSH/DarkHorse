@@ -983,7 +983,9 @@ export function MarkdownBlock({
         .slice(lastWorkIdx + 1)
         .some((b) => b.type === "markdown" || b.type === "todo_list" || b.type === "followups");
 
-    const collapseTrace = lastWorkIdx >= 2 && hasFinalAnswerAfterWork;
+    const collapseTrace =
+      (lastWorkIdx >= 2 && hasFinalAnswerAfterWork) ||
+      (lastWorkIdx >= 3 && !hasFinalAnswerAfterWork);
     const trace = collapseTrace ? blocks.slice(0, lastWorkIdx + 1) : [];
     const rest = collapseTrace ? blocks.slice(lastWorkIdx + 1) : blocks;
     const answerText = rest

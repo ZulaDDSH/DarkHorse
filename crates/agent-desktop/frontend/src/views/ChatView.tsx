@@ -910,6 +910,22 @@ export function ChatView({
   onOpenMemoryView,
 }: ChatViewProps) {
   const [chatSubtab, setChatSubtab] = useState<"chat" | "tools">("chat");
+  const [followChat, setFollowChat] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem("darkhorse.chat.follow.v1");
+      return saved === null ? true : saved === "1";
+    } catch {
+      return true;
+    }
+  });
+  const toggleFollowChat = useCallback((checked: boolean) => {
+    setFollowChat(checked);
+    try {
+      window.localStorage.setItem("darkhorse.chat.follow.v1", checked ? "1" : "0");
+    } catch {
+      void 0;
+    }
+  }, []);
   const [swarmOpen, setSwarmOpen] = useState(false);
   const [compactPopoverOpen, setCompactPopoverOpen] = useState(false);
   const compactPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -2044,6 +2060,20 @@ export function ChatView({
               </button>
             </div>
           )}
+          {activeThread && chatSubtab === "chat" && (
+            <label
+              title="Automatically scroll to the latest message as the chat updates"
+              className="inline-flex cursor-pointer select-none items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#191B1F] px-2.5 py-1.5 text-xs font-medium text-[#C4CCE0] transition hover:bg-[#202329] hover:text-white"
+            >
+              <input
+                type="checkbox"
+                checked={followChat}
+                onChange={(e) => toggleFollowChat(e.target.checked)}
+                className="h-3.5 w-3.5 cursor-pointer rounded border-[#434B5E] bg-[#11141B] accent-indigo-500"
+              />
+              <span>Follow chat</span>
+            </label>
+          )}
           {swarmPanel && (
             <button type="button" aria-pressed={swarmOpen} onClick={() => setSwarmOpen((v) => !v)} title={activeSession ? `Swarm for ${activeSession.session.title}` : "Swarm"} className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${swarmOpen ? "border-violet-500/40 bg-violet-500/15 text-violet-200" : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"}`}>
               <Network className="h-3.5 w-3.5" />
@@ -2313,6 +2343,7 @@ export function ChatView({
             virtualizeThreshold={virtualizeThreshold}
             showJumpPills={showJumpPills}
             isStreaming={isStreaming}
+            followChat={followChat}
             threadKey={activeThread.summary.thread_id}
           />
           {isStreaming &&

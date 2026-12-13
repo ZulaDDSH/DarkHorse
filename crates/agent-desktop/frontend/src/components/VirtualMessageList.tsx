@@ -17,6 +17,7 @@ interface VirtualMessageListProps<T> {
   virtualizeThreshold?: number;
   showJumpPills?: boolean;
   isStreaming?: boolean;
+  followChat?: boolean;
   threadKey: string;
 }
 
@@ -33,6 +34,7 @@ export function VirtualMessageList<T>({
   virtualizeThreshold = 40,
   showJumpPills = true,
   isStreaming = false,
+  followChat = true,
   threadKey,
 }: VirtualMessageListProps<T>) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -130,11 +132,14 @@ export function VirtualMessageList<T>({
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (!el || !isAtBottomRef.current) return;
+    if (!el) return;
+    if (!followChat && !isAtBottomRef.current) return;
+    if (!followChat) return;
     el.scrollTop = el.scrollHeight;
+    isAtBottomRef.current = true;
     setScrollTop(el.scrollTop);
     setDistanceFromBottom(0);
-  }, [items.length, layout.totalHeight, isStreaming]);
+  }, [items.length, layout.totalHeight, isStreaming, followChat, measureVersion]);
 
   const measureRow = useCallback((key: string, node: HTMLDivElement | null) => {
     const prev = rowNodesRef.current.get(key);
