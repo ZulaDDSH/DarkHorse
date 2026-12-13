@@ -242,7 +242,16 @@ export function ChatView({
           </div>
         </div>
       ) : activeThread.items.length === 0 ? (
-        <ChatEmptyState {...emptyProps} heading="What are we building?" showReadyBanner />
+        <ChatEmptyState
+          {...emptyProps}
+          onStop={
+            activeThread.active_turn_id
+              ? () => void onCancelTurn(activeThread.summary.thread_id, activeThread.active_turn_id!)
+              : undefined
+          }
+          heading="What are we building?"
+          showReadyBanner
+        />
       ) : (
         <VirtualMessageList
           items={activeThread.items}

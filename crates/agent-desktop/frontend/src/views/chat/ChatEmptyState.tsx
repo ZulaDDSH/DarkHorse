@@ -18,6 +18,7 @@ interface ChatEmptyStateProps {
   maxContextTokens: number;
   onDraftChange: (threadKey: string, text: string) => void;
   onSend: () => void;
+  onStop?: () => void;
   onStarter: (starter: string) => void;
   onOpenProjectPicker: () => void;
   heading: string;
@@ -41,6 +42,7 @@ export function ChatEmptyState(props: ChatEmptyStateProps) {
     maxContextTokens,
     onDraftChange,
     onSend,
+    onStop,
     onStarter,
     onOpenProjectPicker,
     heading,
@@ -82,7 +84,7 @@ export function ChatEmptyState(props: ChatEmptyStateProps) {
           contextTokens={contextTokens}
           maxTokens={maxContextTokens}
           onSubmit={onSend}
-          onStop={undefined}
+          onStop={onStop}
           onAttachContext={(fileName) =>
             onDraftChange(
               draftKey,
