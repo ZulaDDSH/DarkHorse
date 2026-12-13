@@ -99,9 +99,13 @@ function findRecentToolError(items: ThreadItem[]): string | null {
 export function computeSparkyRadar(
   snapshot: StudioSnapshot,
   recentlyFinishedIds: ReadonlySet<string>,
+  archivedThreadIds?: ReadonlySet<string>,
 ): SparkyRadarSummary {
   const approvalsByThread = new Map<string, PendingApproval>();
+  let visibleApprovalCount = 0;
   for (const ap of snapshot.pending_approvals) {
+    if (archivedThreadIds?.has(ap.thread_id)) continue;
+    visibleApprovalCount += 1;
     if (!approvalsByThread.has(ap.thread_id)) {
       approvalsByThread.set(ap.thread_id, ap);
     }
@@ -111,6 +115,7 @@ export function computeSparkyRadar(
   for (const thread of snapshot.threads) {
     if (isInternalHelperThread(thread.summary.title)) continue;
     const tid = thread.summary.thread_id;
+    if (archivedThreadIds?.has(tid)) continue;
     const title = deriveCleanTitle(thread);
     const pendingApproval = approvalsByThread.get(tid) ?? null;
     const isRunning = Boolean(thread.active_turn_id);
@@ -163,7 +168,7 @@ export function computeSparkyRadar(
     return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
   });
 
-  const approvalCount = snapshot.pending_approvals.length;
+  const approvalCount = visibleApprovalCount;
   const errorCount = entries.filter((e) => e.state === "error").length;
   const runningCount = entries.filter((e) => e.state === "running").length;
 

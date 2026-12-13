@@ -19,6 +19,7 @@ import { MarkdownBlock } from "./MarkdownBlock";
 import { SparkyAvatar } from "./SparkyAvatar";
 import { SparkyModelPicker } from "./SparkyModelPicker";
 import {
+  SPARKY_CONTEXT_OPEN,
   stripSparkyContext,
   type MonitoredThreadEntry,
   type SparkyRadarSummary,
@@ -92,6 +93,12 @@ export function SparkyDrawer({
 
   const sparkyStreaming = Boolean(sparkyThread?.active_turn_id);
   const items = sparkyThread?.items ?? [];
+  const lastUserItem = [...items].reverse().find((it) => it.kind === "user_message");
+  const isCheckingChats = Boolean(
+    lastUserItem &&
+      lastUserItem.kind === "user_message" &&
+      lastUserItem.text.trimStart().startsWith(SPARKY_CONTEXT_OPEN),
+  );
 
   useEffect(() => {
     if (open && tab === "ask") {
@@ -473,7 +480,9 @@ export function SparkyDrawer({
             {(sparkyStreaming || sending) && (
               <div className="flex items-center gap-2 text-[12px] text-sky-300">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>Sparky is checking all chats…</span>
+                <span>
+                  {isCheckingChats ? "Sparky is checking your chats…" : "Sparky is thinking…"}
+                </span>
               </div>
             )}
           </div>
@@ -514,15 +523,18 @@ export function SparkyDrawer({
                 disabled={!hasRealModels}
                 className="max-h-28 min-h-[38px] flex-1 resize-none bg-transparent text-[13px] text-[#ECEEF2] outline-none placeholder:text-[#687080]"
               />
-              {sparkyStreaming && sparkyThread?.active_turn_id ? (
+              {sparkyStreaming || sending ? (
                 <button
                   type="button"
-                  onClick={() =>
-                    void onCancelSparkyTurn(
-                      sparkyThread.summary.thread_id,
-                      sparkyThread.active_turn_id!,
-                    )
-                  }
+                  onClick={() => {
+                    setSending(false);
+                    if (sparkyThread?.summary.thread_id && sparkyThread.active_turn_id) {
+                      void onCancelSparkyTurn(
+                        sparkyThread.summary.thread_id,
+                        sparkyThread.active_turn_id,
+                      );
+                    }
+                  }}
                   title="Stop Sparky"
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-rose-500/20 text-rose-300 transition hover:bg-rose-500/30"
                 >

@@ -5,6 +5,14 @@ use super::StudioStore;
 use super::types::{ActiveGoalState, PendingApproval, TaskStatus, ThreadTelemetry, ThreadView};
 
 impl StudioStore {
+    pub fn clear_active_turn(&mut self, thread_id: &str, status_label: &str) {
+        if let Some(thread) = self.threads.get_mut(thread_id) {
+            thread.active_turn_id = None;
+            status_label.clone_into(&mut thread.status_label);
+            thread.summary.updated_at = Utc::now();
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     pub fn apply_harness_event(&mut self, event: &HarnessEvent) {
         let now = Utc::now();

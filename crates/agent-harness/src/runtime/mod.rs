@@ -849,7 +849,7 @@ impl HarnessRuntime {
         model_override: Option<String>,
         compact_at_tokens: Option<u64>,
         access_mode_override: Option<AccessMode>,
-        cancel_rx: watch::Receiver<bool>,
+        mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, HarnessError> {
         let model = self.promote_and_resolve_turn_model(thread_id, model_override)?;
 
@@ -958,17 +958,32 @@ impl HarnessRuntime {
                 temperature: None,
             };
 
-            let mut stream = self.provider.stream_completion(req).await?;
-            let text_item_id = ItemId::new_v4();
-            let mut assistant_text = String::new();
-            let mut tool_calls: Vec<ToolCallRequest> = Vec::new();
-
-            while let Some(item) = stream.next().await {
-                if *cancel_rx.borrow() {
+            let mut stream = tokio::select! {
+                biased;
+                () = wait_for_cancel(&mut cancel_rx) => {
                     return Err(HarnessError::TurnCancelled {
                         turn_id: turn_id.clone(),
                     });
                 }
+                res = self.provider.stream_completion(req) => res?,
+            };
+            let text_item_id = ItemId::new_v4();
+            let mut assistant_text = String::new();
+            let mut tool_calls: Vec<ToolCallRequest> = Vec::new();
+
+            loop {
+                let next_item = tokio::select! {
+                    biased;
+                    () = wait_for_cancel(&mut cancel_rx) => {
+                        return Err(HarnessError::TurnCancelled {
+                            turn_id: turn_id.clone(),
+                        });
+                    }
+                    item = stream.next() => item,
+                };
+                let Some(item) = next_item else {
+                    break;
+                };
                 match item? {
                     StreamEvent::TextDelta(delta) => {
                         assistant_text.push_str(&delta);
@@ -1200,6 +1215,18 @@ impl HarnessRuntime {
         env.stderr = err_t.content;
         env
     }
+}
+
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    while cancel_rx.changed().await.is_ok() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 #[cfg(test)]

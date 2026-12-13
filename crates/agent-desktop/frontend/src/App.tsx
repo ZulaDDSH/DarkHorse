@@ -1319,13 +1319,82 @@ export function App() {
     [activeThread, handleSendPrompt, showToast],
   );
 
+  const sparkySelectableModels = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const connector of snapshot.connectors) {
+      if (!connector.connected) continue;
+      if (
+        connector.provider.kind === "custom" &&
+        connector.provider.name.toLowerCase().includes("freebuff")
+      ) {
+        continue;
+      }
+      const liveModels = (connector.available_models ?? [])
+        .map((m) => m?.trim())
+        .filter(
+          (m): m is string =>
+            Boolean(m && !/^m-[0-9a-f]{6,}$/i.test(m) && !/freebuff|fbc\//i.test(m)),
+        );
+      for (const trimmed of liveModels) {
+        if (!seen.has(trimmed)) {
+          seen.add(trimmed);
+          out.push(trimmed);
+        }
+      }
+      if (liveModels.length === 0) {
+        const current = connector.model?.trim();
+        if (
+          current &&
+          !/^m-[0-9a-f]{6,}$/i.test(current) &&
+          !/freebuff|fbc\//i.test(current) &&
+          !seen.has(current)
+        ) {
+          seen.add(current);
+          out.push(current);
+        }
+      }
+    }
+    return out;
+  }, [snapshot.connectors]);
+
+  const archivedThreadIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const [tid, meta] of Object.entries(entityMetaStore.threads)) {
+      if (meta?.archived) set.add(tid);
+    }
+    const archivedWorkspaces = new Set<string>();
+    for (const projView of snapshot.hierarchy.projects) {
+      const pid = projView.project.id;
+      if (entityMetaStore.projects[pid]?.archived) {
+        if (projView.project.workspace_root) {
+          archivedWorkspaces.add(projView.project.workspace_root.trim().toLowerCase());
+        }
+        for (const sess of projView.sessions) {
+          for (const th of sess.threads) {
+            set.add(th.id);
+          }
+        }
+      }
+    }
+    if (archivedWorkspaces.size > 0) {
+      for (const th of snapshot.threads) {
+        const ws = th.summary.workspace_dir?.trim().toLowerCase();
+        if (ws && archivedWorkspaces.has(ws)) {
+          set.add(th.summary.thread_id);
+        }
+      }
+    }
+    return set;
+  }, [entityMetaStore, snapshot.hierarchy.projects, snapshot.threads]);
+
   const sparkyRecentlyFinishedSet = useMemo(
     () => new Set(sparkyRecentlyFinishedIds),
     [sparkyRecentlyFinishedIds],
   );
   const sparkyRadar = useMemo(
-    () => computeSparkyRadar(snapshot, sparkyRecentlyFinishedSet),
-    [snapshot, sparkyRecentlyFinishedSet],
+    () => computeSparkyRadar(snapshot, sparkyRecentlyFinishedSet, archivedThreadIds),
+    [archivedThreadIds, snapshot, sparkyRecentlyFinishedSet],
   );
   const sparkyThread = useMemo(() => {
     if (sparkyThreadId) {
@@ -1343,12 +1412,13 @@ export function App() {
     const currentRunning = new Set<string>();
     for (const th of snapshot.threads) {
       if (isInternalHelperThread(th.summary.title)) continue;
+      if (archivedThreadIds.has(th.summary.thread_id)) continue;
       if (th.active_turn_id) currentRunning.add(th.summary.thread_id);
     }
 
     const newlyFinished: string[] = [];
     for (const prevId of prevRunningThreadsRef.current) {
-      if (!currentRunning.has(prevId)) {
+      if (!currentRunning.has(prevId) && !archivedThreadIds.has(prevId)) {
         newlyFinished.push(prevId);
       }
     }
@@ -1371,6 +1441,7 @@ export function App() {
 
     const currentApprovalIds = new Set(snapshot.pending_approvals.map((a) => a.request.id));
     for (const ap of snapshot.pending_approvals) {
+      if (archivedThreadIds.has(ap.thread_id)) continue;
       if (!prevApprovalIdsRef.current.has(ap.request.id)) {
         const th = snapshot.threads.find((t) => t.summary.thread_id === ap.thread_id);
         const label = th ? deriveThreadTitle(th) : "A chat";
@@ -1383,7 +1454,7 @@ export function App() {
       }
     }
     prevApprovalIdsRef.current = currentApprovalIds;
-  }, [selectedThreadId, snapshot.pending_approvals, snapshot.threads]);
+  }, [archivedThreadIds, selectedThreadId, snapshot.pending_approvals, snapshot.threads]);
 
   useEffect(() => {
     if (!sparkySpeechBubble) return;
@@ -1440,20 +1511,14 @@ export function App() {
   );
 
   const resolvedSparkyModel = useMemo(() => {
-    if (sparkyModelPref && effectiveAvailableModels.includes(sparkyModelPref)) {
+    if (sparkyModelPref && sparkySelectableModels.includes(sparkyModelPref)) {
       return sparkyModelPref;
     }
-    const fastDefault = effectiveAvailableModels.find((m) =>
-      /haiku|flash|mini|sonnet/i.test(m),
+    const fastDefault = sparkySelectableModels.find((m) =>
+      /haiku|flash|mini|sonnet|deepseek-chat/i.test(m),
     );
-    return (
-      fastDefault ||
-      selectedModel ||
-      activeThread?.active_model ||
-      effectiveAvailableModels[0] ||
-      ""
-    ).trim();
-  }, [activeThread?.active_model, effectiveAvailableModels, selectedModel, sparkyModelPref]);
+    return (fastDefault || sparkySelectableModels[0] || "").trim();
+  }, [sparkyModelPref, sparkySelectableModels]);
 
   const handleChangeSparkyModel = useCallback((model: string) => {
     setSparkyModelPref(model);
@@ -2472,9 +2537,9 @@ export function App() {
               sparkyThread={sparkyThread}
               activeThreadId={selectedThreadId}
               sparkyModel={resolvedSparkyModel}
-              availableModels={effectiveAvailableModels}
+              availableModels={sparkySelectableModels}
               onChangeSparkyModel={handleChangeSparkyModel}
-              hasRealModels={effectiveAvailableModels.length > 0}
+              hasRealModels={sparkySelectableModels.length > 0}
               floatingVisible={sparkyFloatingVisible}
               onToggleFloating={handleToggleSparkyFloating}
               onResetPosition={handleResetSparkyPosition}
@@ -2718,9 +2783,9 @@ export function App() {
         sparkyThread={sparkyThread}
         activeThreadId={selectedThreadId}
         sparkyModel={resolvedSparkyModel}
-        availableModels={effectiveAvailableModels}
+        availableModels={sparkySelectableModels}
         onChangeSparkyModel={handleChangeSparkyModel}
-        hasRealModels={effectiveAvailableModels.length > 0}
+        hasRealModels={sparkySelectableModels.length > 0}
         floatingVisible={sparkyFloatingVisible}
         onToggleFloating={handleToggleSparkyFloating}
         onResetPosition={handleResetSparkyPosition}

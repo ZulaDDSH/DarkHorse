@@ -484,6 +484,21 @@ impl DesktopApp {
         &self,
         request: JsonRpcRequest,
     ) -> Result<JsonRpcResponse, DesktopError> {
+        let method = request.method.clone();
+        if method == names::TURN_CANCEL
+            && let Some(thread_id) = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("thread_id"))
+                .and_then(serde_json::Value::as_str)
+        {
+            {
+                let mut store = self.store.write().await;
+                store.clear_active_turn(thread_id, "Idle");
+            }
+            self.broadcast_notification("desktop/snapshot", json!(null));
+        }
+
         let sender = { self.upstream_tx.read().await.clone() };
         let Some(tx) = sender else {
             let reason = {
@@ -500,7 +515,6 @@ impl DesktopApp {
             });
         };
 
-        let method = request.method.clone();
         let req_key = request.id.as_str().to_owned();
         let (resp_tx, resp_rx) = oneshot::channel();
 
