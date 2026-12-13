@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use agent_core::{
     ContextCompactor, CoreError, DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_SNIPPET_BYTES,
-    JsonlSessionStore, MemoryStore, MockProvider, SaveMemoryRequest, StreamEvent, Tool,
-    ToolCallRequest, ToolContext, ToolRegistry,
+    JsonlSessionStore, MemoryStore, MockProvider, PluginStore, SaveMemoryRequest, StreamEvent,
+    Tool, ToolCallRequest, ToolContext, ToolRegistry,
 };
 use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessError, HarnessRuntime, PolicyDecision, PolicyEngine,
@@ -177,7 +177,7 @@ async fn approval_broker_pause_resume_session_cache_deny_and_timeout() -> TestRe
             &turn_id,
             ApprovalKind::ShellCommand,
             "Second shell cmd".to_owned(),
-            json!({}),
+            json!({"command": "cargo test"}),
             &tx,
         )
         .await?;
@@ -930,7 +930,8 @@ async fn pinned_only_static_prefix_injection_is_deterministic_and_budget_capped(
         ContextCompactor::new(64_000, 4),
         HarnessConfig::new(workspace, "mock-model"),
     )
-    .with_memory_store(store);
+    .with_memory_store(store)
+    .with_plugin_store(PluginStore::new(dir.path().join("plugins")));
 
     let thread = runtime.create_thread(ThreadCreateParams {
         title: Some("Pinned Prefix".to_owned()),
@@ -971,7 +972,12 @@ async fn pinned_only_static_prefix_injection_is_deterministic_and_budget_capped(
     assert!(sys_1.contains("## Pinned Memory"));
     assert!(sys_1.contains("Global Rule"));
     assert!(!sys_1.contains("UNPINNED_SECRET_TOKEN_NEVER_IN_SYSTEM_PROMPT"));
-    assert!(sys_1.len() <= budget_bytes);
+    assert!(
+        sys_1.len() <= budget_bytes,
+        "system prefix is {} bytes but budget is {budget_bytes}: {:?}",
+        sys_1.len(),
+        sys_1.chars().take(600).collect::<String>()
+    );
 
     Ok(())
 }

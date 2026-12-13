@@ -485,7 +485,36 @@ fn restrict_file_permissions(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn restrict_file_permissions(path: &Path) -> Result<(), CoreError> {
+    use std::process::Command;
+
+    let user = std::env::var("USERNAME")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| {
+            CoreError::InvalidConfig("USERNAME is not set; cannot lock credential ACLs".to_owned())
+        })?;
+    let grant = format!("{user}:F");
+    let output = Command::new("icacls")
+        .arg(path)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .arg(&grant)
+        .output()
+        .map_err(|err| CoreError::InvalidConfig(format!("icacls failed to start: {err}")))?;
+    if !output.status.success() {
+        return Err(CoreError::InvalidConfig(format!(
+            "icacls could not restrict `{}`: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(not(unix))]
+#[cfg(not(windows))]
 #[allow(clippy::unnecessary_wraps)]
 fn restrict_file_permissions(_path: &Path) -> Result<(), CoreError> {
     Ok(())

@@ -119,12 +119,10 @@ impl VerificationGate {
 
         for command in &self.commands {
             let check = self.run_one(command, cwd).await;
-            let ok = check.success;
-            checks.push(check);
-            if !ok {
+            if !check.success {
                 passed = false;
-                break;
             }
+            checks.push(check);
         }
 
         GateReport { checks, passed }

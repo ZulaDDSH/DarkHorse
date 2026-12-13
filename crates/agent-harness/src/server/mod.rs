@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use agent_protocol::{AccessMode, error_codes, methods::names};
 use agent_protocol::{
     ApprovalRespondParams, ApprovalRespondResult, ConnectorConfigureParams,
     ConnectorConfigureResult, ConnectorLogoutParams, ConnectorLogoutResult,
@@ -25,10 +27,10 @@ use agent_protocol::{
     ThreadSetModelParams, TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams,
     TurnStartResult,
 };
-use agent_protocol::{error_codes, methods::names};
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::response::IntoResponse;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -167,12 +169,12 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::THREAD_LIST => match parse_params::<ThreadListParams>(params_val) {
-            Ok(params) => match runtime.list_threads(&params) {
-                Ok(threads) => ok_response(
+            Ok(params) => match runtime.list_threads_page(&params) {
+                Ok((threads, next_cursor)) => ok_response(
                     id,
                     &ThreadListResult {
                         threads,
-                        next_cursor: None,
+                        next_cursor,
                     },
                 ),
                 Err(err) => {
@@ -256,6 +258,10 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                 let rt = Arc::clone(runtime);
                 let tid = params.thread_id.clone();
                 let turn_clone = turn_id.clone();
+                let access_mode = Some(restrict_access_mode(
+                    runtime.access_mode(),
+                    params.access_mode,
+                ));
                 tokio::spawn(async move {
                     if let Err(err) = rt
                         .run_turn_with_access_mode(
@@ -264,7 +270,7 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                             params.input,
                             params.model,
                             params.compact_at_tokens,
-                            params.access_mode,
+                            access_mode,
                         )
                         .await
                     {
@@ -289,12 +295,17 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::GOAL_START => match parse_params::<GoalStartParams>(params_val) {
-            Ok(params) => match runtime.start_goal(params) {
-                Ok(result) => ok_response(id, &result),
-                Err(err) => {
-                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+            Ok(mut params) => {
+                let access_mode = restrict_access_mode(runtime.access_mode(), params.access_mode);
+                params.access_mode = Some(access_mode);
+                match runtime.start_goal(params) {
+                    Ok(result) => ok_response(id, &result),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
                 }
-            },
+            }
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::GOAL_STOP => match parse_params::<GoalStopParams>(params_val) {
@@ -479,7 +490,7 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
         names::CONTROL_RUN => match runtime.hierarchy() {
             None => hierarchy_unavailable(id),
             Some(service) => match parse_params::<ControlRunParams>(params_val) {
-                Ok(params) => match service.run_session(params) {
+                Ok(params) => match service.run_session(&params) {
                     Ok(ran) => ok_response(id, &ran),
                     Err(err) => JsonRpcResponse::err(
                         Some(id),
@@ -795,29 +806,101 @@ impl StdioServer {
 #[derive(Debug, Clone, Copy)]
 pub struct WsServer;
 
+#[derive(Clone)]
+struct WsState {
+    runtime: Arc<HarnessRuntime>,
+    token: Option<Arc<String>>,
+}
+
 impl WsServer {
     pub fn router(runtime: Arc<HarnessRuntime>) -> Router {
+        Self::router_with_token(runtime, None)
+    }
+
+    fn router_with_token(runtime: Arc<HarnessRuntime>, token: Option<String>) -> Router {
         Router::new()
             .route("/health", get(health_handler))
             .route("/ws", get(ws_upgrade_handler))
-            .with_state(runtime)
+            .with_state(WsState {
+                runtime,
+                token: token.map(Arc::new),
+            })
     }
 
     pub async fn bind(
         addr: &str,
         runtime: Arc<HarnessRuntime>,
     ) -> Result<(SocketAddr, JoinHandle<Result<(), HarnessError>>), HarnessError> {
+        let (addr, _token, handle) = Self::bind_inner(addr, runtime, None).await?;
+        Ok((addr, handle))
+    }
+
+    /// Binds a server that requires a per-process token. Clients pass it as
+    pub async fn bind_with_auth(
+        addr: &str,
+        runtime: Arc<HarnessRuntime>,
+    ) -> Result<(SocketAddr, String, JoinHandle<Result<(), HarnessError>>), HarnessError> {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        Self::bind_inner(addr, runtime, Some(token)).await
+    }
+
+    async fn bind_inner(
+        addr: &str,
+        runtime: Arc<HarnessRuntime>,
+        token: Option<String>,
+    ) -> Result<(SocketAddr, String, JoinHandle<Result<(), HarnessError>>), HarnessError> {
         let listener = TcpListener::bind(addr).await?;
         let bound_addr = listener.local_addr()?;
         if let Err(err) = runtime.recover_incomplete_turns() {
             warn!(error = %err, "startup session recovery failed");
         }
-        let app = Self::router(runtime);
+        let app = Self::router_with_token(runtime, token.clone());
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await?;
             Ok(())
         });
-        Ok((bound_addr, handle))
+        Ok((bound_addr, token.unwrap_or_default(), handle))
+    }
+}
+
+const ALLOWED_WS_ORIGINS: [&str; 7] = [
+    "http://localhost",
+    "http://127.0.0.1",
+    "https://localhost",
+    "https://127.0.0.1",
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+];
+
+fn origin_is_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get("origin").and_then(|value| value.to_str().ok()) else {
+        return true;
+    };
+    let lowered = origin.trim().to_ascii_lowercase();
+    ALLOWED_WS_ORIGINS.iter().any(|allowed| {
+        lowered == *allowed
+            || lowered
+                .strip_prefix(allowed)
+                .is_some_and(|rest| rest.starts_with(':'))
+    })
+}
+
+fn access_mode_rank(mode: AccessMode) -> u8 {
+    match mode {
+        AccessMode::ReadOnly => 0,
+        _ => 1,
+    }
+}
+
+fn restrict_access_mode(current: AccessMode, requested: Option<AccessMode>) -> AccessMode {
+    match requested {
+        Some(mode) if access_mode_rank(mode) <= access_mode_rank(current) => mode,
+        Some(_) => {
+            warn!("ignoring wire access_mode escalation; use policy/set_access_mode");
+            current
+        }
+        None => current,
     }
 }
 
@@ -827,9 +910,31 @@ async fn health_handler() -> impl IntoResponse {
 
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
-    State(runtime): State<Arc<HarnessRuntime>>,
-) -> impl IntoResponse {
+    State(state): State<WsState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !origin_is_allowed(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            "cross-origin WebSocket connections are not allowed",
+        )
+            .into_response();
+    }
+    if let Some(expected) = state.token.as_deref() {
+        let header_token = headers
+            .get("x-darkhorse-token")
+            .and_then(|value| value.to_str().ok());
+        let provided = query
+            .get("token")
+            .map_or(header_token, |value| Some(value.as_str()));
+        if provided != Some(expected.as_str()) {
+            return (StatusCode::UNAUTHORIZED, "missing or invalid harness token").into_response();
+        }
+    }
+    let runtime = state.runtime;
     ws.on_upgrade(move |socket| handle_ws_connection(socket, runtime))
+        .into_response()
 }
 
 async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {

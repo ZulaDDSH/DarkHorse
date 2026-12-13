@@ -3,8 +3,8 @@ use agent_core::session::copy_jsonl_frames_byte_for_byte;
 use agent_protocol::{
     ControlPlanParams, ControlPlanResult, ControlRunParams, ControlRunResult, ControlStatusResult,
     HierarchySnapshotResult, Project, ProjectCreateParams, ProjectView, Session,
-    SessionCreateParams, SessionId, SessionStatus, SessionView, TaskDag, TaskNode, TaskStatus,
-    ThreadId, ThreadInfo, WorkerRole,
+    SessionCreateParams, SessionId, SessionStatus, SessionView, TaskDag, TaskNode, ThreadId,
+    ThreadInfo, WorkerRole,
 };
 use chrono::Utc;
 
@@ -125,29 +125,15 @@ impl HierarchyService {
         })
     }
 
-    pub fn run_session(&self, params: ControlRunParams) -> Result<ControlRunResult, HarnessError> {
-        let mut status = self.session_status(&params.session_id)?;
-        if let Some(plan) = params.plan {
-            status
-                .session
-                .apply_plan(plan)
-                .map_err(|err| HarnessError::InvalidState(format!("invalid task DAG: {err}")))?;
-        }
-        for node in &mut status.session.task_dag.nodes {
-            if matches!(node.status, TaskStatus::Pending) && node.depends_on.is_empty() {
-                node.status = TaskStatus::Running;
-            }
-        }
-        status.session.status = SessionStatus::Running;
-        status.session.updated_at = Utc::now();
-        self.store.create_session(&status.session)?;
-        Ok(ControlRunResult {
-            session_id: params.session_id,
-            status: status.session.status,
-            task_dag: status.session.task_dag,
-            tokens_used: status.session.budget.tokens_used,
-            succeeded: true,
-        })
+    pub fn run_session(&self, params: &ControlRunParams) -> Result<ControlRunResult, HarnessError> {
+        let status = self.session_status(&params.session_id)?;
+        Err(HarnessError::InvalidState(format!(
+            "control/run is not executed by agent-harness (session `{}`, {} tasks, status {}); run `darkhorse control run {}` so MasterController dispatches workers, runs the gate, and merges worktrees",
+            status.session.id,
+            status.session.task_dag.nodes.len(),
+            status.session.status.as_str(),
+            status.session.id
+        )))
     }
 
     pub fn thread_info(&self, thread_id: &ThreadId) -> Result<ThreadInfo, HarnessError> {
@@ -349,14 +335,11 @@ mod tests {
             })
             .expect("plan");
         assert_eq!(planned.task_dag.nodes.len(), 3);
-        let ran = service
-            .run_session(ControlRunParams {
-                session_id: session.id,
-                plan: None,
-            })
-            .expect("run");
-        assert!(ran.succeeded);
-        assert_eq!(ran.status, SessionStatus::Running);
-        assert_eq!(ran.task_dag.nodes[0].status, TaskStatus::Running);
+        let ran = service.run_session(&ControlRunParams {
+            session_id: session.id,
+            plan: None,
+        });
+        // The harness must not pretend to run a DAG it does not execute.
+        assert!(ran.is_err());
     }
 }

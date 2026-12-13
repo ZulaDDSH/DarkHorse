@@ -10,7 +10,7 @@ mod recovery;
 pub use fork_model::ThreadModelState;
 pub use memory::SttConfig;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -86,6 +86,8 @@ pub struct HarnessRuntime {
     active_turns: Mutex<HashMap<TurnId, (ThreadId, watch::Sender<bool>)>>,
     active_goals: Mutex<HashMap<ThreadId, (String, watch::Sender<bool>)>>,
     thread_models: Mutex<HashMap<ThreadId, ThreadModelState>>,
+    completed_items: Mutex<HashMap<ThreadId, HashSet<String>>>,
+    thread_workspaces: Mutex<HashMap<ThreadId, PathBuf>>,
     hierarchy: Option<Arc<HierarchyService>>,
     plugins: PluginStore,
     event_tx: broadcast::Sender<HarnessEvent>,
@@ -135,6 +137,8 @@ impl HarnessRuntime {
             active_turns: Mutex::new(HashMap::new()),
             active_goals: Mutex::new(HashMap::new()),
             thread_models: Mutex::new(HashMap::new()),
+            completed_items: Mutex::new(HashMap::new()),
+            thread_workspaces: Mutex::new(HashMap::new()),
             hierarchy: None,
             plugins: PluginStore::default_home(),
             event_tx,
@@ -212,6 +216,20 @@ impl HarnessRuntime {
     }
 
     pub fn resolve_thread_workspace(&self, thread_id: &ThreadId) -> PathBuf {
+        if let Ok(guard) = self.thread_workspaces.lock()
+            && let Some(path) = guard.get(thread_id)
+        {
+            return path.clone();
+        }
+
+        let resolved = self.resolve_thread_workspace_uncached(thread_id);
+        if let Ok(mut guard) = self.thread_workspaces.lock() {
+            guard.insert(thread_id.clone(), resolved.clone());
+        }
+        resolved
+    }
+
+    fn resolve_thread_workspace_uncached(&self, thread_id: &ThreadId) -> PathBuf {
         if let Ok((summary, _)) = self.sessions.resume_thread(thread_id)
             && let Some(ws) = summary.workspace_dir.as_deref()
         {
@@ -334,11 +352,29 @@ impl HarnessRuntime {
         &self,
         params: &ThreadListParams,
     ) -> Result<Vec<ThreadSummary>, HarnessError> {
-        let mut threads = self.sessions.list_threads()?;
-        if let Some(limit) = params.limit {
-            threads.truncate(limit);
-        }
-        Ok(threads)
+        Ok(self.list_threads_page(params)?.0)
+    }
+
+    pub fn list_threads_page(
+        &self,
+        params: &ThreadListParams,
+    ) -> Result<(Vec<ThreadSummary>, Option<String>), HarnessError> {
+        let threads = self.sessions.list_threads()?;
+        let offset = params
+            .cursor
+            .as_deref()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let limit = params.limit.unwrap_or(threads.len()).max(1);
+        let total = threads.len();
+        let page: Vec<ThreadSummary> = threads.into_iter().skip(offset).take(limit).collect();
+        let next_offset = offset.saturating_add(page.len());
+        let next_cursor = if next_offset < total {
+            Some(next_offset.to_string())
+        } else {
+            None
+        };
+        Ok((page, next_cursor))
     }
 
     pub fn resume_thread(
@@ -352,6 +388,11 @@ impl HarnessRuntime {
         &self,
         params: agent_protocol::ThreadCompactParams,
     ) -> Result<agent_protocol::ThreadCompactResult, HarnessError> {
+        if self.is_thread_running(&params.thread_id) {
+            return Err(HarnessError::InvalidState(
+                "cannot compact thread while a turn is running".to_owned(),
+            ));
+        }
         let records = self.sessions.load(&params.thread_id)?;
         let messages: Vec<ChatMessage> = records
             .into_iter()
@@ -364,6 +405,12 @@ impl HarnessRuntime {
         let compactor = ContextCompactor::new(0, preserve);
         let result = compactor.compact(params.instructions.as_deref(), &messages);
         if result.compacted {
+            let header = self
+                .sessions
+                .resume_thread(&params.thread_id)
+                .map(|(h, _)| h)?;
+            self.sessions
+                .rewrite_messages(&params.thread_id, &header, &result.messages)?;
             let event = HarnessEvent::ContextCompacted {
                 thread_id: params.thread_id.clone(),
                 turn_id: TurnId::new_v4(),
@@ -641,13 +688,6 @@ impl HarnessRuntime {
             .sessions
             .append(thread_id, &SessionRecord::Event(started_event));
 
-        if matches!(
-            tool.approval_kind(),
-            Some(ApprovalKind::FileWrite | ApprovalKind::ShellCommand)
-        ) {
-            self.record_checkpoint_at_current_frame(thread_id);
-        }
-
         let ctx = ToolContext::new(thread_workspace, thread_id.clone(), turn_id.clone());
 
         let (envelope, is_error) = match tool.execute(arguments, &ctx).await {
@@ -671,6 +711,7 @@ impl HarnessRuntime {
         let _ = self
             .sessions
             .append(thread_id, &SessionRecord::Event(completed_event));
+        self.mark_tool_item_completed(thread_id, item_id);
 
         Ok(envelope)
     }
@@ -734,15 +775,38 @@ impl HarnessRuntime {
             .await
     }
 
+    pub(crate) fn forget_completed_items(&self, thread_id: &ThreadId) {
+        if let Ok(mut guard) = self.completed_items.lock() {
+            guard.remove(thread_id);
+        }
+    }
+
+    fn mark_tool_item_completed(&self, thread_id: &ThreadId, item_id: &ItemId) {
+        if let Ok(mut guard) = self.completed_items.lock() {
+            guard
+                .entry(thread_id.clone())
+                .or_default()
+                .insert(item_id.as_str().to_owned());
+        }
+    }
+
     pub(crate) fn journal_has_completed_tool_for_item(
         &self,
         thread_id: &ThreadId,
         item_id: &ItemId,
     ) -> bool {
+        if let Ok(guard) = self.completed_items.lock()
+            && guard
+                .get(thread_id)
+                .is_some_and(|done| done.contains(item_id.as_str()))
+        {
+            return true;
+        }
+
         let Ok(records) = self.sessions.load(thread_id) else {
             return false;
         };
-        records.iter().any(|record| {
+        let found = records.iter().any(|record| {
             matches!(
                 record,
                 SessionRecord::Event(HarnessEvent::ToolCallCompleted {
@@ -750,7 +814,11 @@ impl HarnessRuntime {
                     ..
                 }) if done_id == item_id
             )
-        })
+        });
+        if found {
+            self.mark_tool_item_completed(thread_id, item_id);
+        }
+        found
     }
 
     pub(crate) fn journal_has_completed_or_mutating_inflight_tool_for_turn(
@@ -1074,7 +1142,7 @@ impl HarnessRuntime {
                 let item_id = ItemId::new(call.id.clone());
                 let effective_access_mode =
                     access_mode_override.unwrap_or_else(|| self.access_mode());
-                let envelope = self
+                let executed = self
                     .execute_tool_with_access_mode(
                         thread_id,
                         turn_id,
@@ -1083,7 +1151,35 @@ impl HarnessRuntime {
                         call.arguments,
                         effective_access_mode,
                     )
-                    .await?;
+                    .await;
+
+                let envelope = match executed {
+                    Ok(envelope) => envelope,
+                    Err(err) if Self::is_recoverable_tool_error(&err) => {
+                        // A denied or blocked tool must not end the turn. The model receives an error result and can pick another path; previously one Deny...
+                        let denied = self.bound_tool_output(ToolOutputEnvelope::from_output(
+                            Some(1),
+                            0,
+                            String::new(),
+                            format!("tool `{}` was not run: {err}", call.name),
+                        ));
+                        let completed = HarnessEvent::ToolCallCompleted {
+                            thread_id: thread_id.clone(),
+                            turn_id: turn_id.clone(),
+                            item_id: item_id.clone(),
+                            tool_name: call.name.clone(),
+                            output: denied.clone(),
+                            is_error: true,
+                        };
+                        let _ = self.event_tx.send(completed.clone());
+                        let _ = self
+                            .sessions
+                            .append(thread_id, &SessionRecord::Event(completed));
+                        self.mark_tool_item_completed(thread_id, &item_id);
+                        denied
+                    }
+                    Err(err) => return Err(err),
+                };
                 let content = serde_json::to_string(&envelope)?;
                 let tool_msg = ChatMessage::tool_result(call.id, call.name, content);
                 self.sessions
@@ -1252,6 +1348,17 @@ impl HarnessRuntime {
                 }
             }
         }
+    }
+
+    fn is_recoverable_tool_error(err: &HarnessError) -> bool {
+        matches!(
+            err,
+            HarnessError::PolicyDenied { .. }
+                | HarnessError::ApprovalDenied { .. }
+                | HarnessError::ApprovalTimedOut { .. }
+                | HarnessError::ApprovalChannelClosed { .. }
+                | HarnessError::Core(agent_core::CoreError::ToolNotFound(_))
+        )
     }
 
     fn bound_tool_output(&self, mut env: ToolOutputEnvelope) -> ToolOutputEnvelope {

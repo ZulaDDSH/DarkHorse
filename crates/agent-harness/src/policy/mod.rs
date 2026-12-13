@@ -28,6 +28,8 @@ impl SandboxPolicy {
             allowed_commands: Vec::new(),
             denied_commands: vec![
                 "rm -rf /".to_owned(),
+                "rm -fr /".to_owned(),
+                "rm --recursive --force /".to_owned(),
                 "mkfs".to_owned(),
                 "shutdown".to_owned(),
                 "reboot".to_owned(),
@@ -36,6 +38,100 @@ impl SandboxPolicy {
             allowed_read_paths: None,
         }
     }
+}
+
+pub fn split_shell_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut chars = command.chars().peekable();
+    let mut quote: Option<char> = None;
+
+    while let Some(ch) = chars.next() {
+        if let Some(active) = quote {
+            current.push(ch);
+            if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            '$' if chars.peek() == Some(&'(') => {
+                push_segment(&mut segments, &mut current);
+                current.push('$');
+            }
+            '`' => push_segment(&mut segments, &mut current),
+            ';' | '\n' | '|' | '&' => {
+                push_segment(&mut segments, &mut current);
+            }
+            _ => current.push(ch),
+        }
+    }
+    push_segment(&mut segments, &mut current);
+    segments
+}
+
+fn push_segment(segments: &mut Vec<String>, current: &mut String) {
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        segments.push(trimmed.to_owned());
+    }
+    current.clear();
+}
+
+fn normalize_command(command: &str) -> String {
+    let lowered = normalize_command_text(command);
+    let mut tokens: Vec<String> = Vec::new();
+    for raw in lowered.split_whitespace() {
+        let token = raw.to_owned();
+        let mergeable = token.starts_with('-')
+            && !token.starts_with("--")
+            && token.len() > 1
+            && tokens.last().is_some_and(|last: &String| {
+                last.starts_with('-')
+                    && !last.starts_with("--")
+                    && last.len() > 1
+                    && !last.contains(' ')
+            });
+        if mergeable {
+            let last = tokens.last_mut();
+            if let Some(last) = last {
+                last.push_str(&token);
+                continue;
+            }
+        }
+        tokens.push(token);
+    }
+    if let Some(first) = tokens.first_mut() {
+        if let Some(base) = Path::new(first.as_str()).file_name() {
+            *first = base.to_string_lossy().into_owned();
+        }
+    }
+    tokens.join(" ")
+}
+
+fn normalize_command_text(command: &str) -> String {
+    let mut normalized = String::new();
+    for token in command.split_whitespace() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(&token.to_ascii_lowercase());
+    }
+    normalized
+}
+
+fn program_name(normalized: &str) -> String {
+    for token in normalized.split_whitespace() {
+        if token.contains('=') && !token.starts_with('-') {
+            continue;
+        }
+        return token.to_owned();
+    }
+    String::new()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,10 +160,15 @@ impl PolicyEngine {
         let canonical_root = fs::canonicalize(&policy.workspace_root)?;
         let mut canonical_read_paths = Vec::new();
         if let Some(paths) = &policy.allowed_read_paths {
+            if paths.is_empty() {
+                return Err(HarnessError::PolicyDenied {
+                    action: "policy_load".to_owned(),
+                    reason: "allowed_read_paths is empty; the sandbox would deny every read"
+                        .to_owned(),
+                });
+            }
             for p in paths {
-                if let Ok(canon) = fs::canonicalize(p) {
-                    canonical_read_paths.push(canon);
-                }
+                canonical_read_paths.push(fs::canonicalize(p)?);
             }
         }
         Ok(Self {
@@ -183,6 +284,23 @@ impl PolicyEngine {
             }
         };
 
+        if self.policy.allowed_read_paths.is_some() {
+            return if self
+                .canonical_read_paths
+                .iter()
+                .any(|allowed| resolved.starts_with(allowed))
+            {
+                PolicyDecision::Allow
+            } else {
+                PolicyDecision::Deny {
+                    reason: format!(
+                        "read target `{}` is outside the assigned read slice",
+                        resolved.display()
+                    ),
+                }
+            };
+        }
+
         if resolved.starts_with(&self.canonical_root) {
             return PolicyDecision::Allow;
         }
@@ -211,28 +329,43 @@ impl PolicyEngine {
             };
         }
 
-        let lower = trimmed.to_ascii_lowercase();
-        let program = trimmed
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let segments = split_shell_segments(trimmed);
+        if segments.is_empty() {
+            return PolicyDecision::Deny {
+                reason: "empty shell command".to_owned(),
+            };
+        }
 
-        for denied in &self.policy.denied_commands {
-            let denied_lower = denied.trim().to_ascii_lowercase();
-            if !denied_lower.is_empty()
-                && (lower.contains(&denied_lower) || program == denied_lower)
-            {
-                return PolicyDecision::Deny {
-                    reason: format!("command matches denied rule `{denied}`"),
-                };
+        for segment in &segments {
+            let normalized = normalize_command(segment);
+            for denied in &self.policy.denied_commands {
+                let denied_lower = normalize_command_text(denied);
+                if !denied_lower.is_empty()
+                    && (normalized.contains(&denied_lower)
+                        || program_name(&normalized) == denied_lower)
+                {
+                    return PolicyDecision::Deny {
+                        reason: format!("command matches denied rule `{denied}`"),
+                    };
+                }
             }
         }
 
-        let explicitly_allowed = self.policy.allowed_commands.iter().any(|allowed| {
-            let allowed_lower = allowed.trim().to_ascii_lowercase();
-            !allowed_lower.is_empty()
-                && (program == allowed_lower || lower.starts_with(&allowed_lower))
+        let explicitly_allowed = segments.iter().all(|segment| {
+            let normalized = normalize_command(segment);
+            let program = program_name(&normalized);
+            self.policy.allowed_commands.iter().any(|allowed| {
+                let allowed_lower = allowed.trim().to_ascii_lowercase();
+                if allowed_lower.is_empty() {
+                    return false;
+                }
+                if allowed_lower.contains(' ') {
+                    normalized == allowed_lower
+                        || normalized.starts_with(&format!("{allowed_lower} "))
+                } else {
+                    program == allowed_lower
+                }
+            })
         });
 
         if explicitly_allowed {

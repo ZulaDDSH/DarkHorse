@@ -218,7 +218,7 @@ impl HarnessRuntime {
                         turn_id: turn_id.clone(),
                         status: FrameStatus::Interrupted,
                         reason: Some(
-                            "LLM stream interrupted by restart; auto-resuming from last committed frame"
+                            "LLM stream interrupted by restart; send a new message or resume the thread to continue"
                                 .to_owned(),
                         ),
                         interrupted_at: now,
@@ -227,31 +227,11 @@ impl HarnessRuntime {
                     self.sessions
                         .append(&thread_id, &SessionRecord::Event(turn_interrupted))?;
 
-                    let mut auto_resumed = false;
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        let rt = Arc::clone(self);
-                        let tid = thread_id.clone();
-                        let resumed_turn_id = TurnId::new_v4();
-                        handle.spawn(async move {
-                            if let Err(err) =
-                                rt.resume_turn_from_journal(&tid, &resumed_turn_id).await
-                            {
-                                warn!(error = %err, "auto-resumed turn failed");
-                            }
-                        });
-                        auto_resumed = true;
-                        summary.auto_resumed_turns = summary.auto_resumed_turns.saturating_add(1);
-                    }
-
                     summary.threads.push(ThreadRecoverySummary {
                         thread_id,
-                        state: if auto_resumed {
-                            ThreadRecoveryState::AutoResuming
-                        } else {
-                            ThreadRecoveryState::Interrupted
-                        },
+                        state: ThreadRecoveryState::Interrupted,
                         interrupted_turn_id: Some(turn_id),
-                        auto_resumed,
+                        auto_resumed: false,
                         rehydrated_approval_ids: Vec::new(),
                         interrupted_tools: Vec::new(),
                     });

@@ -47,7 +47,7 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let config = match cli.harness_url.clone() {
+    let mut config = match cli.harness_url.clone() {
         Some(url) => DesktopConfig {
             remote_harness_url: Some(url.clone()),
             harness_url: url,
@@ -63,10 +63,9 @@ fn main() -> anyhow::Result<()> {
     };
 
     let _local_harness = if config.spawn_harness && config.remote_harness_url.is_some() {
-        Some(LocalHarness::spawn(
-            &config.harness_url,
-            config.workspace.as_deref(),
-        )?)
+        let harness = LocalHarness::spawn(&config.harness_url, config.workspace.as_deref())?;
+        config.harness_url = LocalHarness::with_token(&config.harness_url, harness.token());
+        Some(harness)
     } else {
         None
     };

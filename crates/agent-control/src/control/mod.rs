@@ -190,6 +190,7 @@ impl MasterController {
         Ok(dag)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn run(
         &self,
         session: Session,
@@ -223,33 +224,75 @@ impl MasterController {
             .await?;
 
         let mut gate = None;
-        let dispatch_ok = session.task_dag.all_succeeded();
+        let mut dispatch_ok = session.task_dag.all_succeeded();
+        let manager = WorktreeManager::new(
+            self.workspace_root.clone(),
+            self.config.worktree_root.clone(),
+        );
+
+        let mut integration: Option<(String, String)> = None;
+        if dispatch_ok && self.config.use_worktrees && !session.worktrees.is_empty() {
+            match manager.begin_integration(session.id.as_ref()).await {
+                Ok((original, branch)) => {
+                    let mut merge_error = None;
+                    for mapping in session.worktrees.clone() {
+                        if let Err(err) = manager.merge(&mapping).await {
+                            let _ = manager.abort_merge().await;
+                            merge_error = Some(err);
+                            break;
+                        }
+                    }
+                    if let Some(err) = merge_error {
+                        warn!(error = %err, "worktree merge failed; integration aborted");
+                        let _ = manager.checkout_branch(&original).await;
+                        let _ = manager.delete_branch(&branch).await;
+                        dispatch_ok = false;
+                    } else {
+                        integration = Some((original, branch));
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "cannot start worktree integration branch");
+                    dispatch_ok = false;
+                }
+            }
+        }
 
         if dispatch_ok && !self.config.gate.is_empty() {
             session.set_status(SessionStatus::Verifying);
             self.emit_session(&session);
 
             let report = self.config.gate.run(&self.workspace_root).await;
-            let passed = report.passed;
+            if !report.passed {
+                dispatch_ok = false;
+            }
             gate = Some(report);
-            if !passed {
-                session.set_status(SessionStatus::Failed);
-                self.persist_and_emit(&mut session, &master)?;
-                return Ok(ControlOutcome {
-                    session_id: session.id.clone(),
-                    status: session.status,
-                    task_dag: session.task_dag.clone(),
-                    gate,
-                    tokens_used: session.budget.tokens_used,
-                    threads,
-                });
+        }
+
+        let verified = gate.as_ref().is_none_or(|report| report.passed);
+        if let Some((original, branch)) = integration {
+            let back_on_original = manager.checkout_branch(&original).await.is_ok();
+            let mut integrated = false;
+            if verified && back_on_original && manager.fast_forward(&branch).await.is_ok() {
+                integrated = true;
+            }
+            if back_on_original {
+                let _ = manager.delete_branch(&branch).await;
+            } else {
+                warn!(branch = %branch, "repository is still on the integration branch; delete it by hand");
+            }
+            if integrated {
+                for mapping in session.worktrees.clone() {
+                    if let Err(err) = manager.remove(&mapping).await {
+                        warn!(worktree = %mapping.path, error = %err, "failed to remove merged worktree");
+                    }
+                }
+            } else {
+                dispatch_ok = false;
             }
         }
 
         if dispatch_ok {
-            if self.config.use_worktrees {
-                self.merge_worktrees(&mut session).await?;
-            }
             session.set_status(SessionStatus::Completed);
         } else {
             session.set_status(SessionStatus::Failed);
@@ -447,27 +490,6 @@ impl MasterController {
         if let Err(err) = manager.commit_all(&mapping, &message).await {
             warn!(task = %task_id, error = %err, "failed to commit worker worktree");
         }
-    }
-
-    async fn merge_worktrees(&self, session: &mut Session) -> Result<(), ControlError> {
-        let manager = WorktreeManager::new(
-            self.workspace_root.clone(),
-            self.config.worktree_root.clone(),
-        );
-        for mapping in session.worktrees.clone() {
-            manager
-                .merge(&mapping)
-                .await
-                .map_err(|err| ControlError::Git {
-                    operation: "merge".to_owned(),
-                    cwd: mapping.path.clone(),
-                    message: err.to_string(),
-                })?;
-            if let Err(err) = manager.remove(&mapping).await {
-                warn!(worktree = %mapping.path, error = %err, "failed to remove merged worktree");
-            }
-        }
-        Ok(())
     }
 
     fn ensure_master_thread(&self, session: &Session) -> Result<ThreadInfo, ControlError> {

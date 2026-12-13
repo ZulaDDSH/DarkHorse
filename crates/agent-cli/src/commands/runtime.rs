@@ -325,9 +325,12 @@ pub async fn execute_serve(args: &ServeArgs, paths: &CliPaths) -> Result<()> {
         let writer = tokio::io::stdout();
         server.run(runtime, reader, writer).await?;
     } else {
-        let (addr, handle) = WsServer::bind(&args.ws, runtime).await?;
+        let (addr, token, handle) = WsServer::bind_with_auth(&args.ws, runtime).await?;
         eprintln!(
-            "DarkHorse app-server listening on ws://{addr}/ws (health: http://{addr}/health)"
+            "DarkHorse app-server listening on ws://{addr}/ws?token={token} (health: http://{addr}/health)"
+        );
+        eprintln!(
+            "Pass this URL to the Studio with `--harness-url`, or set DARKHORSE_HARNESS_TOKEN."
         );
         handle.await??;
     }

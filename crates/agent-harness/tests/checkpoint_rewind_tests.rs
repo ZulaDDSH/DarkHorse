@@ -268,7 +268,8 @@ async fn checkpoint_captured_before_mutating_turn_and_rewind_enforces_dirty_conf
 }
 
 #[tokio::test]
-async fn ws_server_boot_automatically_recovers_incomplete_turns() -> TestResult {
+async fn ws_server_boot_marks_incomplete_turns_interrupted_without_calling_the_model() -> TestResult
+{
     let dir = tempdir()?;
     let ws = dir.path().join("workspace");
     fs::create_dir_all(&ws)?;
@@ -316,30 +317,50 @@ async fn ws_server_boot_automatically_recovers_incomplete_turns() -> TestResult 
     let (_addr, handle) = WsServer::bind("127.0.0.1:0", Arc::clone(&runtime)).await?;
 
     let mut saw_recovered = false;
-    let mut saw_resumed_completed = false;
+    let mut saw_interrupted = false;
+    let mut saw_completed = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline && !(saw_recovered && saw_resumed_completed) {
+    while tokio::time::Instant::now() < deadline && !(saw_recovered && saw_interrupted) {
         match tokio::time::timeout(Duration::from_millis(250), events.recv()).await {
             Ok(Ok(HarnessEvent::SessionRecovered { summary })) => {
-                if summary.auto_resumed_turns == 1 {
+                if summary.auto_resumed_turns == 0 {
                     saw_recovered = true;
                 }
+            }
+            Ok(Ok(HarnessEvent::TurnInterrupted { thread_id, .. }))
+                if thread_id == thread.thread_id =>
+            {
+                saw_interrupted = true;
             }
             Ok(Ok(HarnessEvent::TurnCompleted { thread_id, .. }))
                 if thread_id == thread.thread_id =>
             {
-                saw_resumed_completed = true;
+                saw_completed = true;
             }
             Ok(Ok(_)) => {}
             _ => break,
         }
     }
 
+    while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(150), events.recv()).await
+    {
+        if matches!(
+            event,
+            HarnessEvent::TurnCompleted { ref thread_id, .. } if *thread_id == thread.thread_id
+        ) {
+            saw_completed = true;
+        }
+    }
+
     handle.abort();
     assert!(saw_recovered, "WsServer::bind must invoke startup recovery");
     assert!(
-        saw_resumed_completed,
-        "incomplete mid-LLM turn must auto-resume on server boot"
+        saw_interrupted,
+        "incomplete mid-LLM turn must be marked interrupted on server boot"
+    );
+    assert!(
+        !saw_completed,
+        "server boot must not call the model again without a user action"
     );
     Ok(())
 }

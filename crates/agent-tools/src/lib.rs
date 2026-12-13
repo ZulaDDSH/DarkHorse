@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-pub mod batch;
 pub mod error;
 pub mod fs;
 pub mod git;
@@ -10,16 +9,12 @@ pub mod plugins;
 pub mod registry;
 pub mod shell;
 
-pub use batch::{
-    BATCH_TOOL_DESCRIPTION, BATCH_TOOL_NAME, BatchInvocation, BatchInvocationResult, BatchTool,
-    MAX_BATCH_INVOCATIONS, batch_tool_input_schema, parse_and_validate_batch_input,
-};
 pub use error::ToolsError;
 pub use fs::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, DEFAULT_MAX_RESULTS, EditFileTool, GlobFilesTool,
     GrepSearchTool, ReadFileTool, WriteFileTool, resolve_workspace_path,
 };
-pub use git::{GitDiffTool, GitStatusTool, GitWorktreeHelper};
+pub use git::{GitDiffTool, GitStatusTool};
 pub use mcp::{McpCallResult, McpClient, McpContentBlock, McpManager, McpToolAdapter, McpToolInfo};
 pub use memory::{
     DEFAULT_MEMORY_OUTPUT_BYTES, DEFAULT_MEMORY_OUTPUT_LINES, DEFAULT_MEMORY_SEARCH_LIMIT,
