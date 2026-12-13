@@ -219,6 +219,8 @@ impl McpClient {
     ) -> Result<&'a mut StdioSession, ToolsError> {
         if guard.is_none() {
             let mut cmd = Command::new(command);
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
             cmd.args(args)
                 .envs(env)
                 .stdin(Stdio::piped())

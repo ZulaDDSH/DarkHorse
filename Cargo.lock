@@ -83,6 +83,7 @@ dependencies = [
  "agent-swarm",
  "agent-tools",
  "anyhow",
+ "async-trait",
  "chrono",
  "clap",
  "directories",

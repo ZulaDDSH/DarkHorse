@@ -254,6 +254,7 @@ impl Tool for ShellExecTool {
 fn build_shell_command(command: &str) -> Command {
     let mut cmd = Command::new("cmd");
     cmd.args(["/C", command]);
+    cmd.creation_flags(0x0800_0000);
     cmd
 }
 

@@ -1,11 +1,12 @@
+mod provider;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::{
-    AnthropicProvider, ContextCompactor, CredentialStore, HierarchyStore, JsonlSessionStore,
-    LlmProvider, MockProvider, OpenAiProvider, StreamEvent, TokenUsage, ToolRegistry,
+    ContextCompactor, CredentialStore, HierarchyStore, JsonlSessionStore, LlmProvider, ToolRegistry,
 };
 use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy,
@@ -65,38 +66,10 @@ pub struct EmbeddedHarness {
 }
 
 pub fn embedded_provider() -> Arc<dyn LlmProvider> {
-    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
-        && !key.trim().is_empty()
-    {
-        return Arc::new(AnthropicProvider::new(
-            key,
-            agent_protocol::AuthMode::ApiKey,
-        ));
-    }
-    if let Ok(key) = std::env::var("OPENAI_API_KEY")
-        && !key.trim().is_empty()
-    {
-        return Arc::new(OpenAiProvider::new(key));
-    }
-    let turns: Vec<Vec<Result<StreamEvent, agent_core::CoreError>>> = (0..128)
-        .map(|idx| {
-            vec![
-                Ok(StreamEvent::TextDelta(format!(
-                    "[embedded mock response #{}] configure ANTHROPIC_API_KEY or OPENAI_API_KEY for live completions.",
-                    idx + 1
-                ))),
-                Ok(StreamEvent::Usage(TokenUsage {
-                    input_tokens: 12,
-                    output_tokens: 8,
-                    total_tokens: 20,
-                })),
-                Ok(StreamEvent::Finished {
-                    stop_reason: Some("end_turn".to_owned()),
-                }),
-            ]
-        })
-        .collect();
-    Arc::new(MockProvider::new(turns))
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let store = CredentialStore::default_store()
+        .unwrap_or_else(|_| CredentialStore::new(cwd.join(".darkhorse").join("credentials.json")));
+    provider::embedded_provider_with_store(store, cwd)
 }
 
 #[derive(Debug, Clone)]
@@ -175,7 +148,7 @@ impl DesktopApp {
         };
         let runtime = Arc::new(
             HarnessRuntime::new(
-                embedded_provider(),
+                provider::embedded_provider_with_store(cred_store.clone(), workspace_dir.clone()),
                 Arc::new(registry),
                 policy,
                 Arc::new(ApprovalBroker::default()),

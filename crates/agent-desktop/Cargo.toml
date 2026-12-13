@@ -27,6 +27,7 @@ agent-protocol.workspace = true
 agent-swarm.workspace = true
 agent-tools.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 chrono.workspace = true
 clap.workspace = true
 directories.workspace = true

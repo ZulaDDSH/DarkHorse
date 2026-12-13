@@ -159,6 +159,8 @@ impl WorktreeManager {
         args: &[String],
     ) -> Result<String, ControlError> {
         let mut builder = Command::new("git");
+        #[cfg(windows)]
+        builder.creation_flags(0x0800_0000);
         builder
             .args(args)
             .current_dir(cwd)

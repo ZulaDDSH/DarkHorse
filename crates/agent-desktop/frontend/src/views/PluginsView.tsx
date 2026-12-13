@@ -80,6 +80,7 @@ export function PluginsView({
   onSetPluginEnabled,
 }: PluginsViewProps) {
   const [registryUrl, setRegistryUrl] = useState("");
+  const [showCustomRegistry, setShowCustomRegistry] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
 
@@ -270,15 +271,25 @@ export function PluginsView({
             </p>
           </div>
 
-          <button
-            type="button"
-            disabled={loading || !harnessConnected}
-            onClick={() => void refreshPlugins(kindFilter, searchQuery)}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#141720] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1b1f2b] disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            <span>Refresh</span>
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowCustomRegistry((v) => !v)}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#141720] px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-[#1b1f2b] hover:text-white"
+            >
+              <Globe className="h-3.5 w-3.5" />
+              <span>Custom Git Registry</span>
+            </button>
+            <button
+              type="button"
+              disabled={loading || !harnessConnected}
+              onClick={() => void refreshPlugins(kindFilter, searchQuery)}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#141720] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-[#1b1f2b] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              <span>Refresh</span>
+            </button>
+          </div>
         </div>
 
         {loadError && (
@@ -288,49 +299,51 @@ export function PluginsView({
           </div>
         )}
 
-        <section className="w-full rounded-xl border border-white/[0.08] bg-[#141720] p-4">
-          <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
-            <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2">
-              <Globe className="h-4 w-4 shrink-0 text-slate-500" />
-              <input
-                type="text"
-                value={registryUrl}
-                onChange={(e) => setRegistryUrl(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !syncing) {
-                    void handleSync();
-                  }
-                }}
-                placeholder="Registry Git URL or local path (leave blank for default registry)"
-                aria-label="Registry URL"
-                className="w-full bg-transparent font-mono text-xs text-white outline-none placeholder:text-slate-500"
-              />
+        {showCustomRegistry && (
+          <section className="w-full rounded-xl border border-white/[0.08] bg-[#141720] p-4">
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
+              <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2">
+                <Globe className="h-4 w-4 shrink-0 text-slate-500" />
+                <input
+                  type="text"
+                  value={registryUrl}
+                  onChange={(e) => setRegistryUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !syncing) {
+                      void handleSync();
+                    }
+                  }}
+                  placeholder="https://github.com/org/darkhorse-plugins.git or local path"
+                  aria-label="Registry URL"
+                  className="w-full bg-transparent font-mono text-xs text-white outline-none placeholder:text-slate-500"
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={syncing || !harnessConnected || !registryUrl.trim()}
+                onClick={() => void handleSync()}
+                className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg bg-indigo-500 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+                <span>{syncing ? "Syncing Registry..." : "Sync Registry"}</span>
+              </button>
             </div>
 
-            <button
-              type="button"
-              disabled={syncing || !harnessConnected}
-              onClick={() => void handleSync()}
-              className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg bg-indigo-500 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
-              <span>{syncing ? "Syncing Registry..." : "Sync Registry"}</span>
-            </button>
-          </div>
-
-          {lastSync && (
-            <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-emerald-300">
-              <span className="inline-flex items-center gap-1">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                Synced {lastSync.plugin_count} plugin{lastSync.plugin_count === 1 ? "" : "s"}
-              </span>
-              <span className="font-mono text-slate-400">{lastSync.registry_url}</span>
-              <span className="text-slate-500">
-                at {new Date(lastSync.synced_at).toLocaleTimeString()}
-              </span>
-            </div>
-          )}
-        </section>
+            {lastSync && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-emerald-300">
+                <span className="inline-flex items-center gap-1">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Synced {lastSync.plugin_count} plugin{lastSync.plugin_count === 1 ? "" : "s"}
+                </span>
+                <span className="font-mono text-slate-400">{lastSync.registry_url}</span>
+                <span className="text-slate-500">
+                  at {new Date(lastSync.synced_at).toLocaleTimeString()}
+                </span>
+              </div>
+            )}
+          </section>
+        )}
 
         <section className="flex w-full flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-white/[0.08] bg-[#141720] px-3 py-2">

@@ -1113,6 +1113,9 @@ export function ChatView({
               busy={busy}
               contextTokens={contextTokens}
               maxTokens={maxContextTokens}
+              freebuffUsage={freebuffUsage}
+              onRefreshUsage={() => void onRefreshConnectors?.()}
+              onOpenConnectors={() => onOpenSettings?.("connectors")}
               onSubmit={() => void handleSend()}
               onStop={
                 activeThread?.active_turn_id
@@ -1157,7 +1160,8 @@ export function ChatView({
         />
       )}
 
-      <div className="w-full border-t border-[#2D313A] bg-[#141518] px-6 py-3.5">
+      {items.length > 0 && (
+        <div className="w-full border-t border-[#2D313A] bg-[#141518] px-6 py-3.5">
         <div className="mb-2 flex w-full flex-wrap items-center justify-between gap-3 px-0.5 font-mono text-[11px] text-[#9AA2B1]">
           <div className="flex flex-wrap items-center gap-3.5">
             <div
@@ -1400,7 +1404,8 @@ export function ChatView({
             </button>
           </div>
         </div>
-      </div>
+        </div>
+      )}
     </>,
   );
 }

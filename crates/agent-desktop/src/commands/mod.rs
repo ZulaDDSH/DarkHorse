@@ -208,7 +208,10 @@ pub async fn upload_logs_github_issue(title: String, body: String) -> Result<Str
     } else {
         clean_title
     };
-    let mut child = tokio::process::Command::new("gh")
+    let mut gh_cmd = tokio::process::Command::new("gh");
+    #[cfg(windows)]
+    gh_cmd.creation_flags(0x0800_0000);
+    let mut child = gh_cmd
         .args([
             "issue",
             "create",
