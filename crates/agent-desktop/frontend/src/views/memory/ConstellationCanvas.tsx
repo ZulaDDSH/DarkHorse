@@ -26,6 +26,7 @@ export function ConstellationCanvas({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({ width: 960, height: 640 });
+  const [cameraTick, setCameraTick] = useState(0);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [tooltipPos, setTooltipPos] = useState<Point2D | null>(null);
 
@@ -219,7 +220,7 @@ export function ConstellationCanvas({
 
     rafId = window.requestAnimationFrame(draw);
     return () => window.cancelAnimationFrame(rafId);
-  }, [snapshot, targetLayout, mode, size, selectedNoteId, hoveredId, highlightedNoteIds]);
+  }, [snapshot, targetLayout, mode, size, cameraTick, selectedNoteId, hoveredId, highlightedNoteIds]);
 
   const screenToWorld = (clientX: number, clientY: number): Point2D => {
     const rect = canvasRef.current?.getBoundingClientRect();
@@ -268,6 +269,7 @@ export function ConstellationCanvas({
             dragRef.current.lastY = e.clientY;
             cameraRef.current.x += dx;
             cameraRef.current.y += dy;
+            setCameraTick((t) => t + 1);
             setHoveredId((prev) => (prev ? null : prev));
             return;
           }
@@ -298,7 +300,7 @@ export function ConstellationCanvas({
           e.preventDefault();
           const factor = e.deltaY < 0 ? 1.12 : 0.89;
           cameraRef.current.zoom = Math.max(0.35, Math.min(4.5, cameraRef.current.zoom * factor));
-          setSize((s) => ({ ...s }));
+          setCameraTick((t) => t + 1);
         }}
       />
 

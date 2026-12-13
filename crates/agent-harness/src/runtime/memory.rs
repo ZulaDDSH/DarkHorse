@@ -24,6 +24,8 @@ use crate::error::HarnessError;
 use crate::policy::PolicyDecision;
 use crate::runtime::HarnessRuntime;
 
+const MAX_VOICE_AUDIO_BYTES: usize = 25 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SttConfig {
     pub whisper_cli: Option<PathBuf>,
@@ -720,6 +722,13 @@ fn materialize_audio_input(
                 "audio file not found: `{raw_path}`"
             ))));
         }
+        let size = std::fs::metadata(&path)?.len();
+        if size > u64::try_from(MAX_VOICE_AUDIO_BYTES).unwrap_or(u64::MAX) {
+            return Err(HarnessError::Memory(MemoryError::ContentTooLarge {
+                size: usize::try_from(size).unwrap_or(usize::MAX),
+                max: MAX_VOICE_AUDIO_BYTES,
+            }));
+        }
         return Ok((path, false));
     }
     if let Some(b64) = params
@@ -728,6 +737,12 @@ fn materialize_audio_input(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if b64.len() > (MAX_VOICE_AUDIO_BYTES / 3 + 2) * 4 {
+            return Err(HarnessError::Memory(MemoryError::ContentTooLarge {
+                size: b64.len(),
+                max: MAX_VOICE_AUDIO_BYTES,
+            }));
+        }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|err| {
@@ -735,6 +750,12 @@ fn materialize_audio_input(
                     "invalid audio_base64 payload: {err}"
                 )))
             })?;
+        if bytes.len() > MAX_VOICE_AUDIO_BYTES {
+            return Err(HarnessError::Memory(MemoryError::ContentTooLarge {
+                size: bytes.len(),
+                max: MAX_VOICE_AUDIO_BYTES,
+            }));
+        }
         let ext = match params.mime_type.as_deref() {
             Some(m) if m.contains("wav") => "wav",
             Some(m) if m.contains("mp3") || m.contains("mpeg") => "mp3",
