@@ -7,22 +7,16 @@ import {
   Download,
   FileCode2,
   Globe,
-  HardDrive,
-  KeyRound,
   Package,
   Power,
   RefreshCw,
   Search,
   Server,
-  Shield,
-  Terminal,
   Trash2,
 } from "lucide-react";
 import type {
   InstalledPluginInfo,
-  PluginCapabilities,
   PluginKind,
-  PluginManifest,
   PluginRegistrySyncResult,
   RegistryPluginEntry,
 } from "../lib/types";
@@ -74,137 +68,6 @@ function kindBadge(kind: PluginKind): {
         icon: <Cpu className="h-3 w-3" />,
       };
   }
-}
-
-interface CapabilityBadgeItem {
-  key: string;
-  label: string;
-  title: string;
-  tone: string;
-  icon: JSX.Element;
-}
-
-function buildCapabilityBadges(caps: PluginCapabilities): CapabilityBadgeItem[] {
-  const items: CapabilityBadgeItem[] = [];
-  if (caps.fs_read.length > 0) {
-    items.push({
-      key: "fs_read",
-      label: `fs_read (${caps.fs_read.length})`,
-      title: `Read paths: ${caps.fs_read.join(", ")}`,
-      tone: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300",
-      icon: <HardDrive className="h-3 w-3" />,
-    });
-  }
-  if (caps.fs_write.length > 0) {
-    items.push({
-      key: "fs_write",
-      label: `fs_write (${caps.fs_write.length})`,
-      title: `Write paths: ${caps.fs_write.join(", ")}`,
-      tone: "border-amber-500/30 bg-amber-500/10 text-amber-300",
-      icon: <HardDrive className="h-3 w-3" />,
-    });
-  }
-  if (caps.network_hosts.length > 0) {
-    items.push({
-      key: "network_hosts",
-      label: `network_hosts (${caps.network_hosts.length})`,
-      title: `Allowed hosts: ${caps.network_hosts.join(", ")}`,
-      tone: "border-sky-500/30 bg-sky-500/10 text-sky-300",
-      icon: <Globe className="h-3 w-3" />,
-    });
-  }
-  if (caps.shell) {
-    items.push({
-      key: "shell",
-      label: "shell",
-      title: "Requires shell execution capability",
-      tone: "border-rose-500/30 bg-rose-500/10 text-rose-300",
-      icon: <Terminal className="h-3 w-3" />,
-    });
-  }
-  if (caps.env_vars.length > 0) {
-    items.push({
-      key: "env_vars",
-      label: `env_vars (${caps.env_vars.length})`,
-      title: `Environment variables: ${caps.env_vars.join(", ")}`,
-      tone: "border-violet-500/30 bg-violet-500/10 text-violet-300",
-      icon: <KeyRound className="h-3 w-3" />,
-    });
-  }
-  return items;
-}
-
-function PluginMetadataBlock({ manifest }: { manifest: PluginManifest }) {
-  const kind = kindBadge(manifest.kind);
-  const capBadges = buildCapabilityBadges(manifest.capabilities);
-
-  return (
-    <div className="space-y-3">
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="truncate text-sm font-semibold text-white">{manifest.name}</h3>
-            <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10.5px] text-slate-300">
-              v{manifest.version}
-            </span>
-          </div>
-          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400">
-            <span>by {manifest.author}</span>
-            <span className="text-slate-600">·</span>
-            <span>{manifest.license}</span>
-            <span className="text-slate-600">·</span>
-            <span className="font-mono text-slate-500">{manifest.id}</span>
-          </div>
-        </div>
-        <span
-          className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${kind.className}`}
-        >
-          {kind.icon}
-          <span>{kind.label}</span>
-        </span>
-      </div>
-
-      <p className="text-xs leading-relaxed text-slate-300">{manifest.description}</p>
-
-      {manifest.tags.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
-          {manifest.tags.map((tag) => (
-            <span
-              key={tag}
-              className="rounded-md border border-white/[0.07] bg-[#0b0c10] px-1.5 py-0.5 text-[10.5px] text-slate-400"
-            >
-              #{tag}
-            </span>
-          ))}
-        </div>
-      )}
-
-      <div className="space-y-1">
-        <div className="flex items-center gap-1 text-[10px] font-medium uppercase tracking-wider text-slate-500">
-          <Shield className="h-3 w-3" />
-          <span>Capabilities</span>
-        </div>
-        {capBadges.length === 0 ? (
-          <span className="inline-flex items-center rounded-md border border-white/[0.06] bg-white/[0.03] px-2 py-0.5 text-[10.5px] text-slate-500">
-            No elevated capabilities
-          </span>
-        ) : (
-          <div className="flex flex-wrap gap-1.5">
-            {capBadges.map((badge) => (
-              <span
-                key={badge.key}
-                title={badge.title}
-                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[10.5px] ${badge.tone}`}
-              >
-                {badge.icon}
-                <span>{badge.label}</span>
-              </span>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
 }
 
 export function PluginsView({
@@ -456,89 +319,84 @@ export function PluginsView({
                 : "No installed plugins match the current search or kind filter."}
             </div>
           ) : (
-            <div className="grid w-full grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+            <div className="w-full divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#141518]">
               {filteredInstalled.map((item) => {
                 const isBusy = busyPluginId === item.manifest.id;
+                const badge = kindBadge(item.manifest.kind);
                 return (
-                  <article
+                  <div
                     key={item.manifest.id}
-                    className="flex flex-col justify-between rounded-xl border border-white/[0.08] bg-[#141720] p-4 transition hover:border-white/[0.14]"
+                    className="flex items-center justify-between gap-4 px-3.5 py-2.5 transition hover:bg-[#202329]"
                   >
-                    <PluginMetadataBlock manifest={item.manifest} />
-
-                    <div className="mt-4 space-y-2.5 border-t border-white/[0.06] pt-3">
-                      <div className="flex items-center justify-between text-[11px]">
-                        <span
-                          className={`inline-flex items-center gap-1 font-medium ${
-                            item.enabled ? "text-emerald-300" : "text-slate-500"
-                          }`}
-                        >
-                          <span
-                            className={`h-1.5 w-1.5 rounded-full ${
-                              item.enabled ? "bg-emerald-400" : "bg-slate-600"
-                            }`}
-                          />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="truncate text-[13px] font-medium text-[#ECEEF2]">
+                          {item.manifest.name}
+                        </span>
+                        <span className="font-mono text-[10.5px] text-[#9AA2B1]">
+                          v{item.manifest.version}
+                        </span>
+                        <span className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${badge.className}`}>
+                          {badge.label}
+                        </span>
+                        <span className={`inline-flex items-center gap-1 text-[10.5px] font-medium ${item.enabled ? "text-emerald-300" : "text-[#9AA2B1]"}`}>
+                          <span className={`h-1.5 w-1.5 rounded-full ${item.enabled ? "bg-emerald-400" : "bg-slate-600"}`} />
                           {item.enabled ? "Enabled" : "Disabled"}
                         </span>
-                        <span
-                          className="max-w-[65%] truncate font-mono text-[10px] text-slate-500"
-                          title={item.install_dir}
-                        >
-                          {item.install_dir}
-                        </span>
                       </div>
-
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void handleToggleEnabled(item.manifest.id, !item.enabled)}
-                          className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
-                            item.enabled
-                              ? "border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
-                              : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
-                          }`}
-                        >
-                          <Power className="h-3.5 w-3.5" />
-                          <span>{item.enabled ? "Disable" : "Enable"}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void handleUninstall(item.manifest.id)}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          <span>Uninstall</span>
-                        </button>
-                      </div>
+                      <p className="mt-0.5 truncate text-[12px] text-[#9AA2B1]">
+                        {item.manifest.description}
+                      </p>
                     </div>
-                  </article>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleToggleEnabled(item.manifest.id, !item.enabled)}
+                        className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-50 ${
+                          item.enabled
+                            ? "border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                            : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
+                        }`}
+                      >
+                        <Power className="h-3 w-3" />
+                        {item.enabled ? "Disable" : "Enable"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleUninstall(item.manifest.id)}
+                        title="Uninstall plugin"
+                        className="inline-flex items-center justify-center rounded-md border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
                 );
               })}
             </div>
           )}
         </section>
 
-        <section className="w-full space-y-3">
+        <section className="w-full space-y-2.5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Boxes className="h-4 w-4 text-indigo-400" />
-              <h2 className="text-sm font-semibold text-white">Available in Registry</h2>
-              <span className="rounded-full bg-white/[0.07] px-2 py-0.5 font-mono text-[10.5px] text-slate-300">
+              <h2 className="text-sm font-semibold text-[#ECEEF2]">Available in Registry</h2>
+              <span className="rounded-full bg-[#262A32] px-2 py-0.5 font-mono text-[10.5px] text-[#9AA2B1]">
                 {available.length}
               </span>
             </div>
           </div>
 
           {available.length === 0 ? (
-            <div className="w-full rounded-xl border border-dashed border-white/[0.08] bg-[#11131a] px-5 py-8 text-center text-xs text-slate-400">
+            <div className="w-full rounded-lg border border-dashed border-[#2D313A] bg-[#141518] px-5 py-6 text-center text-xs text-[#9AA2B1]">
               No registry plugins found. Enter a registry URL above and click{" "}
-              <strong className="text-slate-200">Sync Registry</strong>, or clear your search filter.
+              <strong className="text-[#ECEEF2]">Sync Registry</strong>, or clear your search filter.
             </div>
           ) : (
-            <div className="grid w-full grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+            <div className="w-full divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#141518]">
               {available.map((entry) => {
                 const id = entry.manifest.id;
                 const installedInfo = installedById.get(id);
@@ -546,61 +404,80 @@ export function PluginsView({
                 const isEnabled = installedInfo ? installedInfo.enabled : entry.enabled;
                 const isBusy = busyPluginId === id;
                 const isWasm = entry.manifest.kind === "wasm_tool";
+                const badge = kindBadge(entry.manifest.kind);
 
                 return (
-                  <article
+                  <div
                     key={id}
-                    className="flex flex-col justify-between rounded-xl border border-white/[0.08] bg-[#141720] p-4 transition hover:border-white/[0.14]"
+                    className="flex items-center justify-between gap-4 px-3.5 py-2.5 transition hover:bg-[#202329]"
                   >
-                    <PluginMetadataBlock manifest={entry.manifest} />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="truncate text-[13px] font-medium text-[#ECEEF2]">
+                          {entry.manifest.name}
+                        </span>
+                        <span className="font-mono text-[10.5px] text-[#9AA2B1]">
+                          v{entry.manifest.version}
+                        </span>
+                        <span className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium ${badge.className}`}>
+                          {badge.label}
+                        </span>
+                        {entry.manifest.author && (
+                          <span className="text-[11px] text-[#9AA2B1]">
+                            by {entry.manifest.author}
+                          </span>
+                        )}
+                        {isWasm && (
+                          <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-200">
+                            <AlertTriangle className="h-2.5 w-2.5" />
+                            v1 unsupported
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 truncate text-[12px] text-[#9AA2B1]">
+                        {entry.manifest.description}
+                      </p>
+                    </div>
 
-                    <div className="mt-4 space-y-2.5 border-t border-white/[0.06] pt-3">
-                      {isWasm && (
-                        <div className="flex items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
-                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                          <span>WASM tool runtime is not yet supported in v1.</span>
-                        </div>
-                      )}
-
+                    <div className="flex shrink-0 items-center gap-1.5">
                       {isInstalled ? (
-                        <div className="flex items-center gap-2">
+                        <>
                           <button
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleToggleEnabled(id, !isEnabled)}
-                            className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-50 ${
                               isEnabled
                                 ? "border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
                                 : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20"
                             }`}
                           >
-                            <Power className="h-3.5 w-3.5" />
-                            <span>{isEnabled ? "Disable" : "Enable"}</span>
+                            <Power className="h-3 w-3" />
+                            {isEnabled ? "Disable" : "Enable"}
                           </button>
-
                           <button
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleUninstall(id)}
-                            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+                            title="Uninstall plugin"
+                            className="inline-flex items-center justify-center rounded-md border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
-                            <span>Uninstall</span>
                           </button>
-                        </div>
+                        </>
                       ) : (
                         <button
                           type="button"
                           disabled={isBusy}
                           onClick={() => void handleInstall(id)}
-                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-md bg-indigo-500 px-3 py-1 text-[11.5px] font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-50"
                         >
-                          <Download className="h-3.5 w-3.5" />
-                          <span>{isBusy ? "Installing..." : "Install Plugin"}</span>
+                          <Download className="h-3 w-3" />
+                          {isBusy ? "Installing…" : "Install"}
                         </button>
                       )}
                     </div>
-                  </article>
+                  </div>
                 );
               })}
             </div>

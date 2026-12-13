@@ -181,11 +181,12 @@ export function ConnectorsView({
     try {
       const res = await onStartOAuth({ provider, scopes: ["openid", "profile"] });
       const authorizeUrl = (res as { authorize_url?: string; auth_url?: string } | undefined)?.authorize_url ?? (res as { auth_url?: string } | undefined)?.auth_url ?? null;
-      if (authorizeUrl) {
+      if (authorizeUrl && authorizeUrl.trim().length > 0) {
         setOauthWaitingUrl(authorizeUrl);
       } else {
         setOauthWaitingUrl(null);
         setOauthPendingKey(null);
+        await onRefreshConnectors();
       }
     } catch (err) {
       setOauthPendingKey(null);
@@ -306,23 +307,36 @@ export function ConnectorsView({
                 )}
                 {oauthError && oauthErrorKey === providerKey(c.provider) && <div className="mt-2 text-[12px] text-rose-300">{oauthError}</div>}
                 <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    disabled={oauthPendingKey === providerKey(c.provider)}
-                    onClick={() => void handleDirectOAuth(c.provider)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3 py-1.5 text-[13px] font-semibold text-[#141518] transition hover:bg-white disabled:opacity-50"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    {oauthPendingKey === providerKey(c.provider) ? "Opening…" : "Connect with Browser"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openConfigModal(c.provider)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 py-1.5 text-[13px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
-                  >
-                    <Terminal className="h-3.5 w-3.5" />
-                    API Key / CLI
-                  </button>
+                  {c.provider.kind !== "open_ai_compatible" ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={oauthPendingKey === providerKey(c.provider)}
+                        onClick={() => void handleDirectOAuth(c.provider)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3 py-1.5 text-[13px] font-semibold text-[#141518] transition hover:bg-white disabled:opacity-50"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        {oauthPendingKey === providerKey(c.provider) ? "Opening…" : "Connect with Browser"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openConfigModal(c.provider)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 py-1.5 text-[13px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
+                      >
+                        <Terminal className="h-3.5 w-3.5" />
+                        API Key / CLI
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => openConfigModal(c.provider)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#ECEEF2] px-3 py-1.5 text-[13px] font-semibold text-[#141518] transition hover:bg-white"
+                    >
+                      <Terminal className="h-3.5 w-3.5" />
+                      Configure Endpoint / API Key
+                    </button>
+                  )}
                   {c.connected && (
                     <button
                       type="button"

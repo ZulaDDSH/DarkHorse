@@ -880,8 +880,8 @@ export function App() {
       scopes: string[];
     }) => {
       const res = await runRpcAction("connector/oauth_start", params);
-      const result = res?.result as { authorize_url?: string; auth_url?: string } | undefined;
-      const authorizeUrl = result?.authorize_url ?? result?.auth_url;
+      const result = res?.result as { authorize_url?: string; auth_url?: string; state?: string } | undefined;
+      const authorizeUrl = (result?.authorize_url ?? result?.auth_url ?? "").trim();
       if (authorizeUrl) {
         try {
           await openExternalUrl(authorizeUrl);
@@ -889,6 +889,8 @@ export function App() {
         } catch (err) {
           showToast(err instanceof Error ? err.message : String(err), true);
         }
+      } else if (result?.state === "connected") {
+        showToast("Connected and verified existing CLI session");
       }
       return authorizeUrl ? { authorize_url: authorizeUrl, auth_url: authorizeUrl } : undefined;
     },

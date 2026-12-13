@@ -83,7 +83,8 @@ impl HarnessRuntime {
                             "cli_binary is required when auth_mode is cli".to_owned(),
                         )
                     })?;
-                (bin.to_owned(), "Cli".to_owned(), Some(bin.to_owned()))
+                let verified = verify_cli_connector(bin)?;
+                (bin.to_owned(), "Cli".to_owned(), Some(verified))
             }
             AuthMode::OAuth => {
                 return Err(HarnessError::InvalidState(
@@ -146,10 +147,32 @@ impl HarnessRuntime {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn start_connector_oauth(
         &self,
         params: ConnectorOAuthStartParams,
     ) -> Result<ConnectorOAuthStartResult, HarnessError> {
+        let has_explicit_oauth = params
+            .client_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || params
+                .auth_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+
+        if !has_explicit_oauth {
+            if matches!(params.provider, ProviderKind::Anthropic)
+                || matches!(&params.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("claude") || n.eq_ignore_ascii_case("anthropic"))
+            {
+                return self.start_claude_browser_auth(&params.provider);
+            }
+            if matches!(&params.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("github"))
+            {
+                return self.start_github_browser_auth(&params.provider);
+            }
+        }
+
         let defaults = default_oauth_for(&params.provider);
         let pick = |value: &Option<String>, fallback: Option<&str>| -> Option<String> {
             value
@@ -175,10 +198,21 @@ impl HarnessRuntime {
         let token_url =
             pick(&params.token_url, defaults.as_ref().map(|d| d.token_url)).ok_or_else(missing)?;
 
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let preferred_port = defaults.as_ref().and_then(|d| d.preferred_port);
+        let callback_path = defaults.as_ref().map_or("/callback", |d| d.callback_path);
+        let std_listener = match preferred_port {
+            Some(port) => std::net::TcpListener::bind(("127.0.0.1", port))
+                .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))?,
+            None => std::net::TcpListener::bind("127.0.0.1:0")?,
+        };
         std_listener.set_nonblocking(true)?;
         let port = std_listener.local_addr()?.port();
-        let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+        let redirect_host = if preferred_port.is_some() {
+            "localhost"
+        } else {
+            "127.0.0.1"
+        };
+        let redirect_uri = format!("http://{redirect_host}:{port}{callback_path}");
 
         let scopes = if params.scopes.is_empty() {
             defaults
@@ -287,23 +321,258 @@ struct OAuthDefaults {
     token_url: &'static str,
     scopes: Vec<String>,
     extra_params: BTreeMap<String, String>,
+    preferred_port: Option<u16>,
+    callback_path: &'static str,
+}
+
+impl HarnessRuntime {
+    fn start_claude_browser_auth(
+        &self,
+        provider: &ProviderKind,
+    ) -> Result<ConnectorOAuthStartResult, HarnessError> {
+        let store = self.credential_store()?;
+        if let Ok(label) = probe_claude_cli_account() {
+            store.set(
+                provider,
+                StoredToken {
+                    access_token: "claude".to_owned(),
+                    refresh_token: None,
+                    expires_at: None,
+                    token_type: "Cli".to_owned(),
+                    scope: Some("claude.ai".to_owned()),
+                    account_label: Some(label),
+                    model: None,
+                },
+            )?;
+            return Ok(ConnectorOAuthStartResult {
+                auth_url: String::new(),
+                state: "connected".to_owned(),
+            });
+        }
+        let provider_owned = provider.clone();
+        tokio::spawn(async move {
+            let status = tokio::process::Command::new("claude")
+                .args(["auth", "login"])
+                .status()
+                .await;
+            if matches!(status, Ok(s) if s.success())
+                && let Ok(label) = probe_claude_cli_account()
+            {
+                let _ = store.set(
+                    &provider_owned,
+                    StoredToken {
+                        access_token: "claude".to_owned(),
+                        refresh_token: None,
+                        expires_at: None,
+                        token_type: "Cli".to_owned(),
+                        scope: Some("claude.ai".to_owned()),
+                        account_label: Some(label),
+                        model: None,
+                    },
+                );
+            }
+        });
+        Ok(ConnectorOAuthStartResult {
+            auth_url: "https://claude.ai/login".to_owned(),
+            state: "claude-cli-login".to_owned(),
+        })
+    }
+
+    fn start_github_browser_auth(
+        &self,
+        provider: &ProviderKind,
+    ) -> Result<ConnectorOAuthStartResult, HarnessError> {
+        let store = self.credential_store()?;
+        if let Ok(label) = probe_gh_cli_account() {
+            store.set(
+                provider,
+                StoredToken {
+                    access_token: "gh".to_owned(),
+                    refresh_token: None,
+                    expires_at: None,
+                    token_type: "Cli".to_owned(),
+                    scope: Some("github.com".to_owned()),
+                    account_label: Some(label),
+                    model: None,
+                },
+            )?;
+            return Ok(ConnectorOAuthStartResult {
+                auth_url: String::new(),
+                state: "connected".to_owned(),
+            });
+        }
+        let provider_owned = provider.clone();
+        tokio::spawn(async move {
+            let status = tokio::process::Command::new("gh")
+                .args(["auth", "login", "--web", "-h", "github.com"])
+                .status()
+                .await;
+            if matches!(status, Ok(s) if s.success())
+                && let Ok(label) = probe_gh_cli_account()
+            {
+                let _ = store.set(
+                    &provider_owned,
+                    StoredToken {
+                        access_token: "gh".to_owned(),
+                        refresh_token: None,
+                        expires_at: None,
+                        token_type: "Cli".to_owned(),
+                        scope: Some("github.com".to_owned()),
+                        account_label: Some(label),
+                        model: None,
+                    },
+                );
+            }
+        });
+        Ok(ConnectorOAuthStartResult {
+            auth_url: "https://github.com/login/device".to_owned(),
+            state: "gh-cli-login".to_owned(),
+        })
+    }
+}
+
+fn verify_cli_connector(bin: &str) -> Result<String, HarnessError> {
+    let lower = bin.trim().to_ascii_lowercase();
+    if lower == "claude" || lower.ends_with("\\claude.exe") || lower.ends_with("/claude") {
+        return probe_claude_cli_account();
+    }
+    if lower == "gh" || lower.ends_with("\\gh.exe") || lower.ends_with("/gh") {
+        return probe_gh_cli_account();
+    }
+    let output = std::process::Command::new(bin)
+        .arg("--version")
+        .output()
+        .map_err(|err| {
+            HarnessError::InvalidState(format!("CLI binary `{bin}` could not be executed: {err}"))
+        })?;
+    if !output.status.success() {
+        return Err(HarnessError::InvalidState(format!(
+            "CLI binary `{bin}` exited with status {}",
+            output.status
+        )));
+    }
+    let version = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or(bin)
+        .trim()
+        .to_owned();
+    Ok(if version.is_empty() {
+        bin.to_owned()
+    } else {
+        version
+    })
+}
+
+fn probe_claude_cli_account() -> Result<String, HarnessError> {
+    let output = std::process::Command::new("claude")
+        .args(["auth", "status"])
+        .output()
+        .map_err(|err| {
+            HarnessError::InvalidState(format!(
+                "Claude CLI (`claude`) not found or failed to run: {err}"
+            ))
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).map_err(|_| {
+        HarnessError::InvalidState(
+            "Claude CLI is installed but not signed in; run `claude auth login`".to_owned(),
+        )
+    })?;
+    let logged_in = parsed
+        .get("loggedIn")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if !logged_in {
+        return Err(HarnessError::InvalidState(
+            "Claude CLI is not signed in; click Connect with Browser to sign in on claude.ai"
+                .to_owned(),
+        ));
+    }
+    let email = parsed
+        .get("email")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("claude.ai");
+    let method = parsed
+        .get("authMethod")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("claude.ai");
+    let plan = parsed
+        .get("subscriptionType")
+        .and_then(serde_json::Value::as_str);
+    Ok(match plan {
+        Some(p) if !p.is_empty() => format!("{email} ({method} • {p})"),
+        _ => format!("{email} ({method})"),
+    })
+}
+
+fn probe_gh_cli_account() -> Result<String, HarnessError> {
+    let output = std::process::Command::new("gh")
+        .args(["auth", "status"])
+        .output()
+        .map_err(|err| {
+            HarnessError::InvalidState(format!(
+                "GitHub CLI (`gh`) not found or failed to run: {err}"
+            ))
+        })?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.status.success() {
+        return Err(HarnessError::InvalidState(
+            "GitHub CLI (`gh`) is not signed in; click Connect with Browser to sign in".to_owned(),
+        ));
+    }
+    let mut current_account: Option<String> = None;
+    let mut fallback_account: Option<String> = None;
+    for line in combined.lines() {
+        if let Some((_, rest)) = line.split_once("account ") {
+            let name = rest.split_whitespace().next().unwrap_or("").trim();
+            if !name.is_empty() {
+                current_account = Some(name.to_owned());
+                if fallback_account.is_none() {
+                    fallback_account = Some(name.to_owned());
+                }
+            }
+        } else if line.contains("Active account: true")
+            && let Some(acct) = current_account.clone()
+        {
+            return Ok(format!("@{acct} (github.com)"));
+        }
+    }
+    if let Some(acct) = fallback_account {
+        return Ok(format!("@{acct} (github.com)"));
+    }
+    Ok("github.com (gh CLI)".to_owned())
 }
 
 fn default_oauth_for(provider: &ProviderKind) -> Option<OAuthDefaults> {
     let known = match provider {
         ProviderKind::Anthropic => Some((
             "anthropic",
-            "https://console.anthropic.com/oauth/authorize",
-            "https://console.anthropic.com/oauth/token",
+            "https://claude.ai/oauth/authorize",
+            "https://console.anthropic.com/v1/oauth/token",
             vec!["user:inference"],
             Vec::new(),
+            None,
+            "/callback",
+            None,
         )),
         ProviderKind::OpenAi => Some((
             "openai",
             "https://auth.openai.com/oauth/authorize",
             "https://auth.openai.com/oauth/token",
             vec!["openid", "profile", "email", "offline_access"],
-            vec![("id_token_add_organizations", "true")],
+            vec![
+                ("id_token_add_organizations", "true"),
+                ("codex_cli_simplified_flow", "true"),
+                ("originator", "codex_cli_rs"),
+            ],
+            Some(1455),
+            "/auth/callback",
+            Some("app_EMoamEEZ73f0CkXaXp7hrann"),
         )),
         ProviderKind::Custom(name) => {
             let normalized = name
@@ -314,13 +583,15 @@ fn default_oauth_for(provider: &ProviderKind) -> Option<OAuthDefaults> {
         }
         _ => None,
     };
-    let (id, auth_url, token_url, scopes, extra) = known?;
+    let (id, auth_url, token_url, scopes, extra, preferred_port, callback_path, default_client_id) =
+        known?;
     let client_id = env_value(&format!(
         "DARKHORSE_{}_OAUTH_CLIENT_ID",
         id.to_ascii_uppercase()
     ))
     .or_else(|| env_value(&format!("{}_OAUTH_CLIENT_ID", id.to_ascii_uppercase())))
     .filter(|v| !v.is_empty())
+    .or_else(|| default_client_id.map(str::to_owned))
     .unwrap_or_else(|| id.to_owned());
     let mut extra_params = BTreeMap::new();
     for (key, value) in extra {
@@ -332,6 +603,8 @@ fn default_oauth_for(provider: &ProviderKind) -> Option<OAuthDefaults> {
         token_url,
         scopes: scopes.into_iter().map(str::to_owned).collect(),
         extra_params,
+        preferred_port,
+        callback_path,
     })
 }
 
@@ -341,23 +614,36 @@ type KnownOAuthSpec = (
     &'static str,
     Vec<&'static str>,
     Vec<(&'static str, &'static str)>,
+    Option<u16>,
+    &'static str,
+    Option<&'static str>,
 );
 
 fn known_provider_by_name(name: &str) -> Option<KnownOAuthSpec> {
     match name {
         "anthropic" | "claude" => Some((
             "anthropic",
-            "https://console.anthropic.com/oauth/authorize",
-            "https://console.anthropic.com/oauth/token",
+            "https://claude.ai/oauth/authorize",
+            "https://console.anthropic.com/v1/oauth/token",
             vec!["user:inference"],
             Vec::new(),
+            None,
+            "/callback",
+            None,
         )),
         "openai" | "open_ai" | "chatgpt" => Some((
             "openai",
             "https://auth.openai.com/oauth/authorize",
             "https://auth.openai.com/oauth/token",
             vec!["openid", "profile", "email", "offline_access"],
-            vec![("id_token_add_organizations", "true")],
+            vec![
+                ("id_token_add_organizations", "true"),
+                ("codex_cli_simplified_flow", "true"),
+                ("originator", "codex_cli_rs"),
+            ],
+            Some(1455),
+            "/auth/callback",
+            Some("app_EMoamEEZ73f0CkXaXp7hrann"),
         )),
         "google" | "gemini" => Some((
             "google",
@@ -369,13 +655,19 @@ fn known_provider_by_name(name: &str) -> Option<KnownOAuthSpec> {
                 "https://www.googleapis.com/auth/generative-language.retriever",
             ],
             vec![("access_type", "offline"), ("prompt", "consent")],
+            None,
+            "/callback",
+            None,
         )),
         "github" => Some((
             "github",
-            "https://github.com/login/oauth/authorize",
+            "https://github.com/login/device",
             "https://github.com/login/oauth/access_token",
             vec!["repo", "read:user", "user:email"],
             Vec::new(),
+            None,
+            "/callback",
+            None,
         )),
         _ => None,
     }

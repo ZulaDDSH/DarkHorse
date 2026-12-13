@@ -13,23 +13,19 @@ use crate::policy::PolicyDecision;
 use crate::runtime::HarnessRuntime;
 
 impl HarnessRuntime {
-    pub(crate) fn resolve_memory_store(
-        &self,
-        project_id: Option<&ProjectId>,
-    ) -> Result<MemoryStore, HarnessError> {
+    pub(crate) fn resolve_memory_store(&self, project_id: Option<&ProjectId>) -> MemoryStore {
         let Some(pid) = project_id else {
-            return Ok(self.memory.clone());
+            return self.memory.clone();
         };
-        let hierarchy = self.hierarchy().ok_or_else(|| {
-            HarnessError::InvalidState(format!(
-                "cannot resolve memory project `{pid}`: hierarchy store is not configured"
-            ))
-        })?;
-        let project = hierarchy.store().load_project(pid)?;
-        Ok(MemoryStore::new(
-            self.memory.global_dir().to_path_buf(),
-            Some(project_memory_dir(Path::new(&project.workspace_root))),
-        ))
+        if let Some(hierarchy) = self.hierarchy()
+            && let Ok(project) = hierarchy.store().load_project(pid)
+        {
+            return MemoryStore::new(
+                self.memory.global_dir().to_path_buf(),
+                Some(project_memory_dir(Path::new(&project.workspace_root))),
+            );
+        }
+        self.memory.clone()
     }
 
     pub(crate) fn memory_store_for_thread(&self, thread_id: &ThreadId) -> MemoryStore {
@@ -72,7 +68,7 @@ impl HarnessRuntime {
     }
 
     pub fn memory_list(&self, params: &MemoryListParams) -> Result<MemoryListResult, HarnessError> {
-        let store = self.resolve_memory_store(params.project_id.as_ref())?;
+        let store = self.resolve_memory_store(params.project_id.as_ref());
         let entries = store.list_filtered(
             params.scope,
             params.tag.as_deref(),
@@ -86,7 +82,7 @@ impl HarnessRuntime {
         &self,
         params: &MemorySearchParams,
     ) -> Result<MemorySearchResult, HarnessError> {
-        let store = self.resolve_memory_store(params.project_id.as_ref())?;
+        let store = self.resolve_memory_store(params.project_id.as_ref());
         let limit = params
             .limit
             .unwrap_or(DEFAULT_MAX_SEARCH_RESULTS)
@@ -106,7 +102,7 @@ impl HarnessRuntime {
                 "project_id": params.project_id.as_ref().map(ToString::to_string),
             }),
         )?;
-        let store = self.resolve_memory_store(params.project_id.as_ref())?;
+        let store = self.resolve_memory_store(params.project_id.as_ref());
         let mut req = SaveMemoryRequest::new(params.scope, params.title, params.content)
             .with_tags(params.tags)
             .with_pinned(params.pinned);
@@ -121,7 +117,7 @@ impl HarnessRuntime {
         &self,
         params: &MemoryDeleteParams,
     ) -> Result<MemoryDeleteResult, HarnessError> {
-        let store = self.resolve_memory_store(params.project_id.as_ref())?;
+        let store = self.resolve_memory_store(params.project_id.as_ref());
         let scope = Self::effective_scope(&store, params.scope, &params.id);
         self.ensure_memory_write_allowed(
             "memory_delete",
@@ -137,7 +133,7 @@ impl HarnessRuntime {
     }
 
     pub fn memory_pin(&self, params: &MemoryPinParams) -> Result<MemoryPinResult, HarnessError> {
-        let store = self.resolve_memory_store(params.project_id.as_ref())?;
+        let store = self.resolve_memory_store(params.project_id.as_ref());
         let scope = Self::effective_scope(&store, params.scope, &params.id);
         self.ensure_memory_write_allowed(
             "memory_pin",
