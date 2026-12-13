@@ -737,13 +737,15 @@ function FollowupsCard({
   const handleClickOne = (item: string, idx: number) => {
     if (!onSendFollowup) return;
     setSentIndex(idx);
-    onSendFollowup(item);
+    onSendFollowup(
+      `Follow up on: ${item} — implement and verify this based on your previous summary.`,
+    );
   };
 
   const handleDoAll = () => {
     if (!onSendFollowup || items.length === 0) return;
     setSentIndex("all");
-    const combined = `Please complete all of these suggested follow-ups:\n${items
+    const combined = `Please complete all of these suggested follow-ups based on your previous summary and verify each change:\n${items
       .map((item, idx) => `${idx + 1}. ${item}`)
       .join("\n")}`;
     onSendFollowup(combined);
@@ -774,17 +776,28 @@ function FollowupsCard({
       <div className="flex flex-col gap-1.5 p-2.5">
         {items.map((item, idx) => {
           const isSent = sentIndex === idx || sentIndex === "all";
+          const splitMatch = item.match(/^([^:—–-]{2,48})\s*(?:—|–|:|\s-\s)\s*(.+)$/);
+          const label = splitMatch ? splitMatch[1].trim() : item;
+          const detail = splitMatch ? splitMatch[2].trim() : null;
           return (
             <button
               key={idx}
               type="button"
               disabled={!onSendFollowup || sentIndex !== null}
               onClick={() => handleClickOne(item, idx)}
+              title={`Click to ask the assistant to complete: ${item}`}
               className="group flex w-full items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#11141E] px-3 py-2 text-left text-[13px] text-[#E3E8F2] transition hover:border-indigo-400/40 hover:bg-indigo-500/10 hover:text-white disabled:cursor-default disabled:opacity-65"
             >
-              <span className="flex min-w-0 items-center gap-2">
-                <ArrowRight className="h-3.5 w-3.5 shrink-0 text-indigo-400 transition group-hover:translate-x-0.5" />
-                <span className="min-w-0 truncate">{renderInline(item)}</span>
+              <span className="flex min-w-0 flex-1 items-start gap-2">
+                <ArrowRight className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-400 transition group-hover:translate-x-0.5" />
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium text-[#EEF1F8]">{renderInline(label)}</span>
+                  {detail && (
+                    <span className="mt-0.5 block text-[11.5px] leading-snug text-[#9AA4B8]">
+                      {renderInline(detail)}
+                    </span>
+                  )}
+                </span>
               </span>
               {onSendFollowup && (
                 <span className="shrink-0 rounded-md border border-white/[0.08] bg-[#1A1F2E] px-2 py-0.5 text-[10.5px] font-medium text-[#9DA7BC] transition group-hover:border-indigo-400/40 group-hover:text-indigo-200">

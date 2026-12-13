@@ -232,8 +232,11 @@ impl DesktopApp {
                 }
             });
             app.broadcast_status().await;
-            let _ = app.refresh_from_harness().await;
-            app.hydrate_threads_from_runtime(&runtime2).await;
+            let _ = app.refresh_threads_fast(&runtime2).await;
+            let bg_app = app.clone();
+            tokio::spawn(async move {
+                let _ = bg_app.refresh_connectors_and_mcp().await;
+            });
             loop {
                 match events.recv().await {
                     Ok(event) if !matches!(event, HarnessEvent::SwarmProgress { .. }) => {
@@ -814,6 +817,37 @@ impl DesktopApp {
             }
             _ => {}
         }
+    }
+
+    pub async fn refresh_threads_fast(&self, runtime: &HarnessRuntime) -> Result<(), DesktopError> {
+        let threads = self
+            .request_typed(names::THREAD_LIST, &ThreadListParams::default())
+            .await;
+        let hierarchy = self
+            .request_typed(
+                names::HIERARCHY_SNAPSHOT,
+                &HierarchySnapshotParams::default(),
+            )
+            .await;
+        self.hydrate_threads_from_runtime(runtime).await;
+        self.broadcast_status().await;
+        threads.and(hierarchy)
+    }
+
+    pub async fn refresh_connectors_and_mcp(&self) -> Result<(), DesktopError> {
+        let connectors = self
+            .request_typed(names::CONNECTOR_STATUS, &ConnectorStatusParams::default())
+            .await;
+        let servers = self
+            .request_typed(
+                names::MCP_LIST,
+                &McpListParams {
+                    include_disabled: true,
+                },
+            )
+            .await;
+        self.broadcast_status().await;
+        connectors.and(servers)
     }
 
     pub async fn refresh_from_harness(&self) -> Result<(), DesktopError> {

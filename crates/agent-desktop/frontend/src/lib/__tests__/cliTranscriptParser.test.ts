@@ -146,3 +146,33 @@ test("parses suggested followups, file edits with diffs, and strips leaked promp
   assert.equal(mdText.trim(), "All 20 fixes are complete.");
   assert.ok(tools.some((t) => t.toolName === "Edit"));
 });
+
+test("folds standalone code diff hunks, diff-stat lines, and untagged thinking out of Chat", () => {
+  const sample = [
+    "- if let Some(expected) = state.token.as_deref() {",
+    "- let header_token = headers",
+    "- .get(\"x-darkhorse-token\")",
+    "- return (StatusCode::UNAUTHORIZED, \"missing\").into_response();",
+    "- }",
+    "",
+    "$ cargo test -p agent-harness",
+    "fmt=0 clippy=0 running 9 tests test async_stdio... ok Show 51 more lines",
+    "../agent-harness/tests/checkpoint_rewind_tests.rs | 2 + crates/agent-harness/tests/harness_tests.rs | 14 +++ Show 167 more lines",
+    "",
+    "The studio test target directory includes e2e.rs and integration.rs. Could I avoid the binary build for the test? Actually cargo test --test studio builds the bin too. Wait — clippy with --all-targets passed for agent-desktop. That's enough: say it compiles. Let me also verify no remaining references. Let me do both.",
+    "",
+    "I removed the unauthenticated WebSocket bind.",
+  ].join("\n");
+
+  const { blocks, tools } = parseRichTranscript(sample, "item-4");
+  assert.ok(blocks.some((b) => b.type === "file_edit"));
+  assert.ok(blocks.some((b) => b.type === "thinking"));
+  assert.ok(tools.some((t) => t.toolName === "Edit"));
+  assert.ok(tools.some((t) => t.toolName === "Shell"));
+
+  const mdText = blocks
+    .filter((b) => b.type === "markdown")
+    .map((b) => (b.type === "markdown" ? b.content : ""))
+    .join("\n");
+  assert.equal(mdText.trim(), "I removed the unauthenticated WebSocket bind.");
+});

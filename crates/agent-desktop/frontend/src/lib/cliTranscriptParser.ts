@@ -49,11 +49,44 @@ const TOOL_META_LINE_RE =
   /^(?:path|paths|pattern|cwd|dir|directory|file|files|query|flags|maxResults|offset|limit|glob|include|exclude|caseSensitive|timeout|processId|backgroundProcessStatus|exitCode|exit_code|stdout|stderr):\s*/i;
 
 const EXIT_CODE_RE = /^[A-Za-z0-9_]*exit(?:_code)?=\d+\s*$/i;
-const SHOW_MORE_RE = /^Show\s+\d+\s+more\s+lines?\b/i;
+const SHOW_MORE_RE = /\bShow\s+\d+\s+more\s+lines?\b/i;
 const SHELL_BANNER_RE = /^(?:={3,}|-{3,})\s*[A-Za-z0-9 _/-]+\s*(?:={3,}|-{3,})$/;
 const COMPILER_OR_DIFF_RE =
-  /^(?:warning:|error(?:\[[A-Z0-9]+\])?:|note:|help:|-->\s+\S+:\d+:\d+|diff --git\s+|index\s+[0-9a-f]+\.\.[0-9a-f]+|@@\s+-\d+|\d+\s+files?\s+changed,\s+)/i;
-const WC_OR_GREP_LINE_RE = /^(?:\s*\d+\s+(?:src\/|crates\/|total\b)|\S+:\d+:\s*.*|\S+\s+\(\d+\s+results?\))$/;
+  /^(?:warning:|error(?:\[[A-Z0-9]+\])?:|note:|help:|-->\s+\S+:\d+:\d+|diff --git\s+|index\s+[0-9a-f]+\.\.[0-9a-f]+|@@\s+-\d+|\d+\s+files?\s+changed,\s+|running\s+\d+\s+tests?\b|test\s+\S+\s+\.\.\.\s+(?:ok|FAILED|ignored)\b|fmt=\d+\b)/i;
+const DIFF_STAT_LINE_RE = /\|\s+\d+\s+[+-]+/;
+const WC_OR_GREP_LINE_RE =
+  /^(?:\s*\d+\s+(?:src\/|crates\/|total\b)|\S+:\d+:\s*.*|\S+\s+\(\d+\s+results?\))$/;
+
+const CODE_DIFF_LINE_RE =
+  /^[+-]\s+(?:let\s+|fn\s+|pub\s+|if\s+|else\b|match\s+|return\s+|use\s+|struct\s+|enum\s+|impl\s+|const\s+|for\s+|while\s+|async\s+|await\b|\.[a-z_]+\(|[{}()[\];]|#[a-z[])/;
+
+function isStandaloneCodeDiffLine(rawLine: string): boolean {
+  const t = rawLine.trim();
+  if (t === "+" || t === "-") return true;
+  if (CODE_DIFF_LINE_RE.test(t)) return true;
+  if ((t.startsWith("+ ") || t.startsWith("- ")) && (t.includes("::") || t.includes("=>") || t.includes(");") || t.includes(" + "))) {
+    return true;
+  }
+  return false;
+}
+
+function looksLikeInternalThinkingParagraph(text: string): boolean {
+  if (text.length < 160) return false;
+  const markers = [
+    /\bLet me (?:check|search|read|verify|inspect|batch|run|do both|find|look)\b/i,
+    /\bWait\s*[—-]/i,
+    /\bActually\b/i,
+    /\bCould I avoid\b/i,
+    /\bNot necessary:/i,
+    /\bRisk of timeout\b/i,
+    /\bThat's enough:/i,
+  ];
+  let hits = 0;
+  for (const re of markers) {
+    if (re.test(text)) hits += 1;
+  }
+  return hits >= 2;
+}
 
 function stripLeakedPromptHeader(text: string): string {
   const lines = text.replace(/\r\n/g, "\n").split("\n");
@@ -133,8 +166,10 @@ function isToolOutputContinuation(line: string): boolean {
     SHOW_MORE_RE.test(trimmed) ||
     SHELL_BANNER_RE.test(trimmed) ||
     COMPILER_OR_DIFF_RE.test(trimmed) ||
+    DIFF_STAT_LINE_RE.test(trimmed) ||
     WC_OR_GREP_LINE_RE.test(trimmed) ||
     trimmed.startsWith("./") ||
+    trimmed.startsWith("../") ||
     trimmed.startsWith("/e/") ||
     trimmed.startsWith("E:\\") ||
     trimmed.startsWith("C:\\") ||
@@ -224,10 +259,30 @@ export function parseRichTranscript(
   const flushMarkdown = () => {
     while (mdBuffer.length > 0 && mdBuffer[0].trim() === "") mdBuffer.shift();
     while (mdBuffer.length > 0 && mdBuffer[mdBuffer.length - 1].trim() === "") mdBuffer.pop();
-    if (mdBuffer.length > 0) {
-      blocks.push({ type: "markdown", content: mdBuffer.join("\n") });
-      mdBuffer = [];
+    if (mdBuffer.length === 0) return;
+    const rawContent = mdBuffer.join("\n");
+    mdBuffer = [];
+    if (rawContent.includes("```")) {
+      blocks.push({ type: "markdown", content: rawContent });
+      return;
     }
+    const paragraphs = rawContent.split(/\n{2,}/);
+    let mdGroup: string[] = [];
+    const flushGroup = () => {
+      if (mdGroup.length > 0) {
+        blocks.push({ type: "markdown", content: mdGroup.join("\n\n") });
+        mdGroup = [];
+      }
+    };
+    for (const para of paragraphs) {
+      if (looksLikeInternalThinkingParagraph(para)) {
+        flushGroup();
+        blocks.push({ type: "thinking", content: para.trim() });
+      } else {
+        mdGroup.push(para);
+      }
+    }
+    flushGroup();
   };
 
   const flushTools = () => {
@@ -571,6 +626,59 @@ export function parseRichTranscript(
         });
       }
       continue;
+    }
+
+    if (isStandaloneCodeDiffLine(raw)) {
+      let lookahead = i;
+      const diffLines: string[] = [];
+      while (lookahead < lines.length) {
+        const l = lines[lookahead];
+        const lt = l.trim();
+        if (lt === "") {
+          const nextNonBlank = lines.slice(lookahead + 1).find((x) => x.trim() !== "");
+          if (nextNonBlank && isStandaloneCodeDiffLine(nextNonBlank)) {
+            lookahead += 1;
+            continue;
+          }
+          break;
+        }
+        if (isStandaloneCodeDiffLine(l)) {
+          diffLines.push(l);
+          lookahead += 1;
+          continue;
+        }
+        break;
+      }
+      if (diffLines.length >= 2) {
+        flushMarkdown();
+        const diffText = diffLines.join("\n");
+        const added = diffLines.filter((l) => l.trimStart().startsWith("+")).length;
+        const removed = diffLines.filter((l) => l.trimStart().startsWith("-")).length;
+        const toolRecord = pushTool(
+          {
+            toolName: "Edit",
+            summary: `Patch diff (+${added} / -${removed})`,
+            commandOrArgs: `Patch diff (+${added} / -${removed})`,
+            output: diffText,
+            status: "done",
+          },
+          false,
+        );
+        flushTools();
+        blocks.push({
+          type: "file_edit",
+          edit: {
+            id: toolRecord.id,
+            toolName: "Edit",
+            filePath: "Code diff",
+            added,
+            removed,
+            diff: diffText,
+          },
+        });
+        i = lookahead;
+        continue;
+      }
     }
 
     if (pendingTools.length > 0 && trimmed === "") {

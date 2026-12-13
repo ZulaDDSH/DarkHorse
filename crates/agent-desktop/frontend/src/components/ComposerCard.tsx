@@ -289,6 +289,14 @@ export function ComposerCard({
                     : "h"}{" "}
                   left
                 </span>
+                {freebuffUsage.active_sessions != null && freebuffUsage.active_sessions > 0 && (
+                  <span className="text-sky-300">
+                    · {freebuffUsage.active_sessions} active
+                    {freebuffUsage.active_mins_left != null
+                      ? ` (${freebuffUsage.active_mins_left}m)`
+                      : ""}
+                  </span>
+                )}
                 {freebuffUsage.monthly_left_hours != null && (
                   <span className="text-emerald-300/80">
                     · {freebuffUsage.monthly_left_hours}h mo
