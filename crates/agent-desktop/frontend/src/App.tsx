@@ -72,6 +72,7 @@ import {
   hooksToggle,
   isTauriRuntime,
   listenHarnessEvents,
+  listenHarnessPatches,
   memoryAsk,
   memoryCommitmentsList,
   memoryCommitmentsUpdate,
@@ -391,9 +392,46 @@ export function App() {
     });
 
     let unlisten: (() => void) | null = null;
+    let unlistenPatch: (() => void) | null = null;
     void listenHarnessEvents(applySnapshot).then((fn) => {
       unlisten = fn;
     });
+    void listenHarnessPatches((patch) => {
+      if (patch.kind !== "append_delta") return;
+      setSnapshot((prev) => {
+        const idx = prev.threads.findIndex((t) => t.summary.thread_id === patch.thread_id);
+        if (idx === -1) return prev;
+        const target = prev.threads[idx];
+        const items = [...target.items];
+        const existingIdx = items.findIndex(
+          (it) => it.kind === "assistant_text" && it.item_id === patch.item_id,
+        );
+        if (existingIdx !== -1) {
+          const cur = items[existingIdx];
+          if (cur.kind === "assistant_text") {
+            items[existingIdx] = { ...cur, text: cur.text + patch.delta };
+          }
+        } else {
+          items.push({
+            kind: "assistant_text",
+            item_id: patch.item_id,
+            turn_id: patch.turn_id,
+            text: patch.delta,
+            timestamp: new Date().toISOString(),
+          });
+        }
+        const nextThreads = [...prev.threads];
+        nextThreads[idx] = { ...target, items };
+        return { ...prev, threads: nextThreads };
+      });
+    }).then((fn) => {
+      unlistenPatch = fn;
+    });
+    const onVisChange = () => {
+      document.documentElement.dataset.docHidden = document.hidden ? "true" : "false";
+    };
+    onVisChange();
+    document.addEventListener("visibilitychange", onVisChange);
     if (isTauriRuntime()) {
       void browserListTabs()
         .then(({ tabs: restoredTabs, active_tab_id: restoredActiveId }) => {
@@ -412,6 +450,8 @@ export function App() {
     return () => {
       if (fadeTimer !== null) window.clearTimeout(fadeTimer);
       if (unlisten) unlisten();
+      if (unlistenPatch) unlistenPatch();
+      document.removeEventListener("visibilitychange", onVisChange);
     };
   }, [applySnapshot, refreshSnapshot]);
 

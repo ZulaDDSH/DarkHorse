@@ -10,6 +10,7 @@ const PTY_COLS: u16 = 120;
 const PTY_ROWS: u16 = 40;
 const MAX_SCROLLBACK_LINES: usize = 400;
 const PTY_READ_BUF_BYTES: usize = 4096;
+const PTY_EXTRACT_INTERVAL: Duration = Duration::from_millis(75);
 const STARTUP_MAX_WAIT: Duration = Duration::from_secs(20);
 const STARTUP_QUIET_SETTLE: Duration = Duration::from_millis(500);
 const RESPONSE_IDLE_SETTLE: Duration = Duration::from_millis(2_500);
@@ -1029,6 +1030,28 @@ fn build_freebuff_command(cwd: &Path) -> CommandBuilder {
     cmd
 }
 
+struct PtyProcessGuard {
+    pid: Option<u32>,
+}
+
+impl PtyProcessGuard {
+    const fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            agent_tools::kill_process_tree(pid);
+        }
+    }
+}
+
+impl Drop for PtyProcessGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 #[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
 pub(super) fn stream_freebuff_pty(
     prompt: String,
@@ -1048,13 +1071,16 @@ pub(super) fn stream_freebuff_pty(
     let mut child = pair.slave.spawn_command(cmd).map_err(|err| {
         CoreError::InvalidConfig(format!("failed to launch Freebuff CLI in PTY: {err}"))
     })?;
+    let mut proc_guard = PtyProcessGuard::new(child.process_id());
     drop(pair.slave);
 
     let mut reader = pair.master.try_clone_reader().map_err(|err| {
+        proc_guard.kill_now();
         let _ = child.kill();
         CoreError::InvalidConfig(format!("failed to attach Freebuff PTY reader: {err}"))
     })?;
     let writer = pair.master.take_writer().map_err(|err| {
+        proc_guard.kill_now();
         let _ = child.kill();
         CoreError::InvalidConfig(format!("failed to attach Freebuff PTY writer: {err}"))
     })?;
@@ -1101,6 +1127,7 @@ pub(super) fn stream_freebuff_pty(
     let single_line_prompt = sanitize_pty_prompt(&prompt);
 
     tokio::spawn(async move {
+        let mut proc_guard = proc_guard;
         let _keep_master = master;
         let mut screen = VtScreen::new(usize::from(PTY_ROWS), usize::from(PTY_COLS));
         let startup_deadline = tokio::time::Instant::now() + STARTUP_MAX_WAIT;
@@ -1120,6 +1147,7 @@ pub(super) fn stream_freebuff_pty(
             tokio::select! {
                 biased;
                 () = tx.closed() => {
+                    proc_guard.kill_now();
                     let _ = child.kill();
                     return;
                 }
@@ -1127,6 +1155,11 @@ pub(super) fn stream_freebuff_pty(
                     match chunk {
                         Some(bytes) if !bytes.is_empty() => {
                             screen.feed_bytes(&bytes);
+                            while let Ok(more) = raw_rx.try_recv() {
+                                if !more.is_empty() {
+                                    screen.feed_bytes(&more);
+                                }
+                            }
                             let lines = screen.lines();
                             if screen_has_idle_composer(&lines) {
                                 saw_startup_ui = true;
@@ -1149,6 +1182,7 @@ pub(super) fn stream_freebuff_pty(
         if let Some(notice) = detect_blocking_screen_notice(&startup_lines)
             && !screen_has_idle_composer(&startup_lines)
         {
+            proc_guard.kill_now();
             let _ = child.kill();
             let _ = tx
                 .send(Err(CoreError::InvalidConfig(format!(
@@ -1161,6 +1195,7 @@ pub(super) fn stream_freebuff_pty(
         let prompt_bytes = single_line_prompt.as_bytes();
         for chunk in prompt_bytes.chunks(256) {
             if write_tx.send(chunk.to_vec()).await.is_err() {
+                proc_guard.kill_now();
                 let _ = child.kill();
                 let _ = tx
                     .send(Err(CoreError::InvalidConfig(
@@ -1177,6 +1212,7 @@ pub(super) fn stream_freebuff_pty(
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
         if write_tx.send(b"\r".to_vec()).await.is_err() {
+            proc_guard.kill_now();
             let _ = child.kill();
             let _ = tx
                 .send(Err(CoreError::InvalidConfig(
@@ -1194,6 +1230,9 @@ pub(super) fn stream_freebuff_pty(
         let mut saw_followups = false;
         let mut busy = true;
         let mut last_meaningful_change = tokio::time::Instant::now();
+        let mut screen_dirty = false;
+        let mut extract_tick = tokio::time::interval(PTY_EXTRACT_INTERVAL);
+        extract_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             let stall_dur = if saw_done_footer && saw_followups {
@@ -1212,56 +1251,70 @@ pub(super) fn stream_freebuff_pty(
             tokio::select! {
                 biased;
                 () = tx.closed() => {
+                    proc_guard.kill_now();
                     let _ = child.kill();
                     return;
                 }
                 chunk = raw_rx.recv() => {
                     match chunk {
                         Some(bytes) => {
-                            screen.feed_bytes(&bytes);
-                            let visible_lines = screen.lines();
-                            let full_lines = screen.all_lines();
-                            if prompt_anchor_index(&full_lines, &single_line_prompt).is_some() {
-                                saw_prompt_anchor = true;
+                            if !bytes.is_empty() {
+                                screen.feed_bytes(&bytes);
+                                screen_dirty = true;
                             }
-                            let thinking = screen_is_thinking(&visible_lines);
-                            busy = screen_is_busy(&visible_lines);
-                            let done_footer = screen_has_response_footer(&visible_lines) && !busy;
-                            if done_footer && !saw_done_footer {
-                                saw_done_footer = true;
-                                last_meaningful_change = tokio::time::Instant::now();
-                            }
-                            if visible_lines
-                                .iter()
-                                .any(|l| l.to_ascii_lowercase().contains("suggested followup"))
-                            {
-                                saw_followups = true;
-                            }
-                            let extracted = extract_response_from_screen(
-                                &full_lines,
-                                &single_line_prompt,
-                                saw_prompt_anchor || saw_done_footer,
-                            );
-                            if extracted != last_extracted_snapshot {
-                                last_extracted_snapshot.clone_from(&extracted);
-                                last_meaningful_change = tokio::time::Instant::now();
-                            }
-                            if (!thinking || saw_done_footer)
-                                && !extracted.is_empty()
-                                && let Some(delta) = compute_novel_lines(
-                                    &mut emitted_lines,
-                                    &extracted,
-                                    !saw_done_footer,
-                                )
-                            {
-                                emitted_any = true;
-                                if tx.send(Ok(StreamEvent::TextDelta(delta))).await.is_err() {
-                                    let _ = child.kill();
-                                    return;
+                            while let Ok(more) = raw_rx.try_recv() {
+                                if !more.is_empty() {
+                                    screen.feed_bytes(&more);
+                                    screen_dirty = true;
                                 }
                             }
                         }
                         None => break,
+                    }
+                }
+                _ = extract_tick.tick(), if screen_dirty => {
+                    screen_dirty = false;
+                    let visible_lines = screen.lines();
+                    let full_lines = screen.all_lines();
+                    if prompt_anchor_index(&full_lines, &single_line_prompt).is_some() {
+                        saw_prompt_anchor = true;
+                    }
+                    let thinking = screen_is_thinking(&visible_lines);
+                    busy = screen_is_busy(&visible_lines);
+                    let done_footer = screen_has_response_footer(&visible_lines) && !busy;
+                    if done_footer && !saw_done_footer {
+                        saw_done_footer = true;
+                        last_meaningful_change = tokio::time::Instant::now();
+                    }
+                    if visible_lines
+                        .iter()
+                        .any(|l| l.to_ascii_lowercase().contains("suggested followup"))
+                    {
+                        saw_followups = true;
+                    }
+                    let extracted = extract_response_from_screen(
+                        &full_lines,
+                        &single_line_prompt,
+                        saw_prompt_anchor || saw_done_footer,
+                    );
+                    if extracted != last_extracted_snapshot {
+                        last_extracted_snapshot.clone_from(&extracted);
+                        last_meaningful_change = tokio::time::Instant::now();
+                    }
+                    if (!thinking || saw_done_footer)
+                        && !extracted.is_empty()
+                        && let Some(delta) = compute_novel_lines(
+                            &mut emitted_lines,
+                            &extracted,
+                            !saw_done_footer,
+                        )
+                    {
+                        emitted_any = true;
+                        if tx.send(Ok(StreamEvent::TextDelta(delta))).await.is_err() {
+                            proc_guard.kill_now();
+                            let _ = child.kill();
+                            return;
+                        }
                     }
                 }
                 () = tokio::time::sleep_until(deadline) => {
@@ -1284,6 +1337,7 @@ pub(super) fn stream_freebuff_pty(
             let _ = tx.send(Ok(StreamEvent::TextDelta(delta))).await;
         }
 
+        proc_guard.kill_now();
         let _ = child.kill();
         if emitted_any {
             let _ = tx

@@ -1,5 +1,6 @@
 mod batch;
 mod checkpoint;
+mod coalescer;
 mod connectors;
 mod fork_model;
 mod goal;
@@ -7,6 +8,7 @@ mod memory;
 mod plugins;
 mod recovery;
 
+pub use coalescer::{DEFAULT_COALESCE_INTERVAL, DEFAULT_COALESCE_MAX_BYTES, DeltaCoalescer};
 pub use fork_model::ThreadModelState;
 pub use memory::SttConfig;
 
@@ -1080,11 +1082,20 @@ impl HarnessRuntime {
             let text_item_id = ItemId::new_v4();
             let mut assistant_text = String::new();
             let mut tool_calls: Vec<ToolCallRequest> = Vec::new();
+            let mut coalescer = DeltaCoalescer::default();
 
             loop {
                 let next_item = tokio::select! {
                     biased;
                     () = wait_for_cancel(&mut cancel_rx) => {
+                        if let Some(pending) = coalescer.flush() {
+                            let _ = self.event_tx.send(HarnessEvent::TextDelta {
+                                thread_id: thread_id.clone(),
+                                turn_id: turn_id.clone(),
+                                item_id: text_item_id.clone(),
+                                delta: pending,
+                            });
+                        }
                         return Err(HarnessError::TurnCancelled {
                             turn_id: turn_id.clone(),
                         });
@@ -1097,14 +1108,24 @@ impl HarnessRuntime {
                 match item? {
                     StreamEvent::TextDelta(delta) => {
                         assistant_text.push_str(&delta);
-                        let _ = self.event_tx.send(HarnessEvent::TextDelta {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            item_id: text_item_id.clone(),
-                            delta,
-                        });
+                        if let Some(batch) = coalescer.push(&delta) {
+                            let _ = self.event_tx.send(HarnessEvent::TextDelta {
+                                thread_id: thread_id.clone(),
+                                turn_id: turn_id.clone(),
+                                item_id: text_item_id.clone(),
+                                delta: batch,
+                            });
+                        }
                     }
                     StreamEvent::ToolCall(call) => {
+                        if let Some(pending) = coalescer.flush() {
+                            let _ = self.event_tx.send(HarnessEvent::TextDelta {
+                                thread_id: thread_id.clone(),
+                                turn_id: turn_id.clone(),
+                                item_id: text_item_id.clone(),
+                                delta: pending,
+                            });
+                        }
                         tool_calls.push(call);
                     }
                     StreamEvent::Usage(usage) => {
@@ -1121,6 +1142,14 @@ impl HarnessRuntime {
                     }
                     StreamEvent::Finished { .. } | _ => {}
                 }
+            }
+            if let Some(pending) = coalescer.flush() {
+                let _ = self.event_tx.send(HarnessEvent::TextDelta {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item_id: text_item_id.clone(),
+                    delta: pending,
+                });
             }
 
             let mut assistant_msg = ChatMessage::assistant(assistant_text.clone());

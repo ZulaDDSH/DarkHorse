@@ -522,6 +522,10 @@ fn try_open_and_migrate(db_path: &Path) -> Result<Connection, MemoryError> {
         "PRAGMA journal_mode = WAL;\
          PRAGMA synchronous = NORMAL;\
          PRAGMA busy_timeout = 5000;\
+         PRAGMA cache_size = -4000;\
+         PRAGMA mmap_size = 0;\
+         PRAGMA temp_store = FILE;\
+         PRAGMA wal_autocheckpoint = 500;\
          CREATE TABLE IF NOT EXISTS meta (\
            key TEXT PRIMARY KEY,\
            value TEXT NOT NULL\

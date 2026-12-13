@@ -43,4 +43,7 @@ pub use provider::{
 pub use session::{CheckpointStore, JsonlSessionStore, RewindOutcome, SessionRecord};
 pub use skill::{Skill, SkillLoader, WorkspaceRules};
 pub use tool::{Tool, ToolContext, ToolRegistry};
-pub use truncation::{TruncatedOutput, truncate_head_tail};
+pub use truncation::{
+    DEFAULT_RING_BUFFER_BYTES, OutputRingBuffer, TruncatedOutput, collapse_ansi_and_spinners,
+    truncate_head_tail,
+};

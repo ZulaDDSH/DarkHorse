@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { memo, useMemo, useState, type ReactNode } from "react";
 import {
   ArrowRight,
   ArrowUpRight,
@@ -61,7 +61,7 @@ function parseMarkdownSegments(text: string): Segment[] {
   return segments;
 }
 
-function CodeFence({ lang, content }: { lang: string; content: string }) {
+const CodeFence = memo(function CodeFence({ lang, content }: { lang: string; content: string }) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -98,7 +98,7 @@ function CodeFence({ lang, content }: { lang: string; content: string }) {
       </pre>
     </div>
   );
-}
+});
 
 function renderInline(line: string): ReactNode[] {
   const tokenRe =
@@ -999,7 +999,7 @@ function ActivityTraceDrawer({
   );
 }
 
-export function MarkdownBlock({
+export const MarkdownBlock = memo(function MarkdownBlock({
   text,
   sourceId,
   onOpenToolsTab,
@@ -1060,7 +1060,7 @@ export function MarkdownBlock({
       )}
     </div>
   );
-}
+});
 
 export function renderWithMentions(text: string) {
   const parts = text.split(/(@[a-zA-Z0-9_-]+)/g);

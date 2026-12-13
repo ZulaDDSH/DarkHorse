@@ -114,6 +114,13 @@
   }
 }
 
+html[data-doc-hidden="true"] *,
+html[data-doc-hidden="true"] *::before,
+html[data-doc-hidden="true"] *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+
 .spinner-ring {
   width: 16px;
   height: 16px;

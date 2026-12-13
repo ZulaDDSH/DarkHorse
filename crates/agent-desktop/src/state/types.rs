@@ -9,11 +9,13 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const MAX_BOARD_MESSAGES: usize = 500;
+pub const MAX_BOARD_MESSAGES: usize = 200;
 
-pub const MAX_ITEMS_PER_THREAD: usize = 500;
+pub const MAX_ITEMS_PER_THREAD: usize = 150;
 
-pub const MAX_DIFF_ENTRIES: usize = 200;
+pub(crate) const MAX_WARM_THREADS_IN_SNAPSHOT: usize = 2;
+
+pub const MAX_DIFF_ENTRIES: usize = 100;
 
 pub const EMBEDDED_HARNESS_URL: &str = "embedded://local";
 

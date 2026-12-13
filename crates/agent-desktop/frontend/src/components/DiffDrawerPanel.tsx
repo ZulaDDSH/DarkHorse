@@ -110,13 +110,17 @@ export function DiffDrawerPanel({
 
   const firstSignal = useRef(true);
   useEffect(() => {
+    if (typeof document !== "undefined" && document.hidden) return;
     if (firstSignal.current) {
       firstSignal.current = false;
       void loadDiffs();
       return;
     }
-    const timer = setTimeout(() => void loadDiffs(), 250);
-    return () => clearTimeout(timer);
+    const timer = window.setTimeout(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void loadDiffs();
+    }, 1500);
+    return () => window.clearTimeout(timer);
   }, [loadDiffs, refreshSignal]);
 
   const handleAccept = async (file: WorkspaceDiffFile) => {

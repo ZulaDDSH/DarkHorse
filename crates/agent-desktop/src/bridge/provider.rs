@@ -523,6 +523,7 @@ impl DynamicEmbeddedProvider {
                 "failed to launch {provider_label} CLI (`{bin}`): {err}"
             ))
         })?;
+        let proc_guard = agent_tools::ProcessTreeGuard::new(child.id(), None);
         let stdin_pipe = child.stdin.take();
         let Some(mut stdout) = child.stdout.take() else {
             return Err(CoreError::InvalidConfig(format!(
@@ -534,6 +535,7 @@ impl DynamicEmbeddedProvider {
         let provider_name = provider_label.to_owned();
 
         tokio::spawn(async move {
+            let mut proc_guard = proc_guard;
             if let Some(mut stdin) = stdin_pipe {
                 tokio::spawn(async move {
                     let _ = stdin.write_all(prompt_stdin.as_bytes()).await;
@@ -543,8 +545,11 @@ impl DynamicEmbeddedProvider {
             }
             let stderr_task = tokio::spawn(async move {
                 let mut err_buf = Vec::new();
-                if let Some(mut err_pipe) = stderr {
-                    let _ = err_pipe.read_to_end(&mut err_buf).await;
+                if let Some(err_pipe) = stderr {
+                    let mut limited = err_pipe.take(
+                        u64::try_from(agent_core::DEFAULT_RING_BUFFER_BYTES).unwrap_or(65_536),
+                    );
+                    let _ = limited.read_to_end(&mut err_buf).await;
                 }
                 String::from_utf8_lossy(&err_buf).trim().to_owned()
             });
@@ -649,6 +654,7 @@ impl DynamicEmbeddedProvider {
             }
 
             let status = child.wait().await;
+            proc_guard.disarm();
             let stderr_text = stderr_task.await.unwrap_or_default();
             match status {
                 Ok(exit) if exit.success() => {

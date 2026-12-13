@@ -12,6 +12,10 @@ use tracing::warn;
 
 pub const MAX_BROWSER_TABS: usize = 32;
 
+pub const MAX_LIVE_WEBVIEWS: usize = 2;
+
+pub const DEFAULT_IDLE_SUSPEND_SECS: u64 = 300;
+
 pub const MAX_URL_BYTES: usize = 8 * 1024;
 
 pub const MAX_TITLE_BYTES: usize = 512;
@@ -229,6 +233,7 @@ pub struct BrowserTabList {
 #[derive(Debug, Clone, Default)]
 pub struct BrowserTabManager {
     state: Arc<RwLock<PersistedBrowserState>>,
+    last_active: Arc<RwLock<std::collections::HashMap<String, std::time::Instant>>>,
     storage_path: Option<PathBuf>,
 }
 
@@ -244,8 +249,15 @@ impl BrowserTabManager {
 
     pub fn with_storage_path(path: PathBuf) -> Self {
         let loaded = load_persisted_state(&path);
+        let now = std::time::Instant::now();
+        let last_active = loaded
+            .tabs
+            .iter()
+            .map(|tab| (tab.id.clone(), now))
+            .collect();
         Self {
             state: Arc::new(RwLock::new(loaded)),
+            last_active: Arc::new(RwLock::new(last_active)),
             storage_path: Some(path),
         }
     }
@@ -301,6 +313,7 @@ impl BrowserTabManager {
             (tab, state.clone())
         };
 
+        self.touch_tab(&snapshot.0.id).await;
         self.persist_if_configured(&snapshot.1)?;
         Ok(snapshot.0)
     }
@@ -322,6 +335,7 @@ impl BrowserTabManager {
             (removed, state.clone())
         };
 
+        self.last_active.write().await.remove(id);
         self.persist_if_configured(&snapshot.1)?;
         Ok(snapshot.0)
     }
@@ -336,6 +350,7 @@ impl BrowserTabManager {
             (tab, state.clone())
         };
 
+        self.touch_tab(id).await;
         self.persist_if_configured(&snapshot.1)?;
         Ok(snapshot.0)
     }
@@ -403,6 +418,33 @@ impl BrowserTabManager {
 
     pub async fn active_tab_id(&self) -> Option<String> {
         self.state.read().await.active_tab_id.clone()
+    }
+
+    pub async fn idle_tab_ids(&self, max_idle: std::time::Duration) -> Vec<String> {
+        let (tabs, active_id) = {
+            let state = self.state.read().await;
+            (state.tabs.clone(), state.active_tab_id.clone())
+        };
+        if tabs.is_empty() {
+            return Vec::new();
+        }
+        let timestamps = self.last_active.read().await;
+        tabs.into_iter()
+            .filter(|tab| active_id.as_deref() != Some(tab.id.as_str()))
+            .filter(|tab| {
+                timestamps
+                    .get(&tab.id)
+                    .is_some_and(|seen| seen.elapsed() >= max_idle)
+            })
+            .map(|tab| tab.id)
+            .collect()
+    }
+
+    async fn touch_tab(&self, id: &str) {
+        self.last_active
+            .write()
+            .await
+            .insert(id.to_owned(), std::time::Instant::now());
     }
 
     fn persist_if_configured(&self, state: &PersistedBrowserState) -> Result<(), BrowserError> {
@@ -622,11 +664,65 @@ pub fn ensure_webview_at(
     open_webview_at(app, tab, bounds)
 }
 
+pub fn enforce_live_webview_cap(app: &AppHandle, keep_tab_ids: &[String]) {
+    let mut live_browser_labels: Vec<String> = app
+        .webview_windows()
+        .keys()
+        .filter(|label| label.starts_with(WEBVIEW_LABEL_PREFIX))
+        .cloned()
+        .collect();
+    if live_browser_labels.len() <= MAX_LIVE_WEBVIEWS {
+        return;
+    }
+    let keep_labels: std::collections::HashSet<String> = keep_tab_ids
+        .iter()
+        .take(MAX_LIVE_WEBVIEWS)
+        .map(|id| BrowserTabManager::webview_label(id))
+        .collect();
+    live_browser_labels.sort();
+    let mut remaining = live_browser_labels.len();
+    for label in live_browser_labels {
+        if remaining <= MAX_LIVE_WEBVIEWS {
+            break;
+        }
+        if keep_labels.contains(&label) {
+            continue;
+        }
+        if let Some(win) = app.get_webview_window(&label)
+            && let Err(err) = win.close()
+        {
+            warn!(label = %label, error = %err, "failed to suspend excess browser webview");
+        }
+        remaining = remaining.saturating_sub(1);
+    }
+}
+
+pub async fn suspend_idle_webviews(
+    app: &AppHandle,
+    manager: &BrowserTabManager,
+    max_idle: std::time::Duration,
+) -> usize {
+    let idle_ids = manager.idle_tab_ids(max_idle).await;
+    let mut suspended = 0usize;
+    for tab_id in idle_ids {
+        let label = BrowserTabManager::webview_label(&tab_id);
+        if let Some(win) = app.get_webview_window(&label) {
+            if let Err(err) = win.close() {
+                warn!(label = %label, error = %err, "failed to suspend idle browser webview");
+            } else {
+                suspended = suspended.saturating_add(1);
+            }
+        }
+    }
+    suspended
+}
+
 pub fn dock_webview(
     app: &AppHandle,
     tab_id: &str,
     bounds: BrowserViewportBounds,
 ) -> Result<(), BrowserError> {
+    enforce_live_webview_cap(app, &[tab_id.to_owned()]);
     let label = BrowserTabManager::webview_label(tab_id);
     let win = child_webview(app, &label)?;
     if bounds.width <= 0.0 || bounds.height <= 0.0 {
@@ -948,5 +1044,17 @@ mod tests {
         let unmuted = build_mute_script(false);
         assert!(unmuted.contains("__DARKHORSE_MUTED__=false"));
         assert!(unmuted.contains("__darkhorseSetMuted(false)"));
+    }
+
+    #[tokio::test]
+    async fn idle_tab_ids_excludes_active_and_returns_expired_background_tabs()
+    -> Result<(), BrowserError> {
+        let mgr = BrowserTabManager::new();
+        let tab1 = mgr.open_tab("https://example.com/one", None).await?;
+        let tab2 = mgr.open_tab("https://example.com/two", None).await?;
+        let idle = mgr.idle_tab_ids(std::time::Duration::ZERO).await;
+        assert!(idle.contains(&tab1.id));
+        assert!(!idle.contains(&tab2.id));
+        Ok(())
     }
 }
