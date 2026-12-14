@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish-windows:
+    name: Build & Publish Windows Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build desktop frontend
+        working-directory: crates/agent-desktop/frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Build Tauri installers and upload to GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: crates/agent-desktop
+          tagName: ${{ github.event.inputs.tag || github.ref_name }}
+          releaseName: "DarkHorse ${{ github.event.inputs.tag || github.ref_name }}"
+          releaseBody: |
+            ## DarkHorse Desktop Studio
+
+            ### Downloads (Windows x64)
+            - **`DarkHorse_*_x64-setup.exe`** — Recommended NSIS installer (per-user install, no admin required, auto-installs WebView2 if missing).
+            - **`DarkHorse_*_x64_en-US.msi`** — Standard Windows MSI package.
+
+            ### Highlights
+            - Two-pane ADHD-friendly Model Picker with star favorites, model toggles, and OpenCode Go subscription routing
+            - Agent-driven Kanban Board, Auto lane with isolated git worktrees, daily provider quota budgets, and native OS notifications
+            - `PreToolUse` / `PostToolUse` lifecycle hooks and self-improving `SKILL.md` system
+            - Headless CLI (`stream-json`), Setup Wizard, Isolated Profiles, Local Cron automations, and pluggable `ExecutionBackend`
+            - Embedded interactive Freebuff CLI terminal (`xterm.js` + `portable-pty`) and full sidebar right-click context menu with persistent chat/project pinning
+          releaseDraft: false
+          prerelease: false
+          args: --bundles nsis,msi
