@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use agent_control::{AutoQueueConfig, AutoQueueWorker, ControlConfig, MasterController};
 use agent_core::{
-    BoardStore, ContextCompactor, CredentialStore, DEFAULT_BOARD_PROJECT_ID, HierarchyStore,
-    JsonlSessionStore, LlmProvider, ToolRegistry,
+    BoardStore, ContextCompactor, CredentialStore, HierarchyStore, JsonlSessionStore, LlmProvider,
+    ToolRegistry,
 };
 use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy,
@@ -164,9 +164,11 @@ impl DesktopApp {
             .map(std::path::Path::to_path_buf)
             .or_else(|| self.config.workspace.clone())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let hierarchy_store =
+            HierarchyStore::new(workspace_dir.join(".darkhorse").join("projects"));
         let mut registry = ToolRegistry::new();
         register_builtin_tools(&mut registry);
-        let board_store = Arc::new(BoardStore::for_workspace(&workspace_dir));
+        let board_store = Arc::new(BoardStore::from_hierarchy(&hierarchy_store));
         register_board_tools(&mut registry, Arc::clone(&board_store));
         let shared_registry = Arc::new(registry);
         let policy = Arc::new(
@@ -199,8 +201,7 @@ impl DesktopApp {
             cred_store.clone(),
             Arc::clone(&shared_workspace),
         );
-        let hierarchy_store =
-            HierarchyStore::new(workspace_dir.join(".darkhorse").join("projects"));
+        let auto_model = provider::resolve_default_configured_model(&cred_store);
         let runtime = Arc::new(
             HarnessRuntime::new(
                 Arc::clone(&provider_arc),
@@ -209,7 +210,7 @@ impl DesktopApp {
                 Arc::clone(&approvals),
                 sessions,
                 ContextCompactor::new(1_000_000, 12),
-                HarnessConfig::new(workspace_dir.clone(), ""),
+                HarnessConfig::new(workspace_dir.clone(), auto_model.clone()),
             )
             .with_board_store(Arc::clone(&board_store))
             .with_hierarchy_store(hierarchy_store.clone())
@@ -226,18 +227,13 @@ impl DesktopApp {
         if let Ok(mut guard) = self.auto_queue_cancel.lock() {
             *guard = Some(aq_cancel_tx);
         }
-        let default_project_id = hierarchy_store
-            .list_projects(Some(1))
-            .ok()
-            .and_then(|mut list| list.drain(..).next().map(|p| p.id))
-            .unwrap_or_else(|| agent_protocol::ProjectId::new(DEFAULT_BOARD_PROJECT_ID));
         let auto_coordinator = SwarmCoordinator::new(
             provider_arc,
             shared_registry,
             policy,
             approvals,
             runtime.event_sender().clone(),
-            "",
+            auto_model.clone(),
         )
         .with_budget_store(Arc::clone(runtime.budgets()));
         let auto_controller = Arc::new(MasterController::new(
@@ -245,7 +241,7 @@ impl DesktopApp {
             auto_coordinator,
             runtime.event_sender().clone(),
             workspace_dir.clone(),
-            ControlConfig::new("", &workspace_dir),
+            ControlConfig::new(auto_model, &workspace_dir),
         ));
         let auto_worker = AutoQueueWorker::new(
             auto_controller,
@@ -255,7 +251,7 @@ impl DesktopApp {
         )
         .with_budget_store(Arc::clone(runtime.budgets()));
         tokio::spawn(async move {
-            auto_worker.run_loop(default_project_id, aq_cancel_rx).await;
+            auto_worker.run_loop_all(aq_cancel_rx).await;
         });
         let embedded = EmbeddedHarness { runtime };
         let app = self.clone();
@@ -433,7 +429,8 @@ impl DesktopApp {
             Arc::clone(runtime.approvals()),
             runtime.event_sender().clone(),
             runtime.config().default_model.clone(),
-        );
+        )
+        .with_budget_store(Arc::clone(runtime.budgets()));
 
         let session_id = parsed
             .session_id

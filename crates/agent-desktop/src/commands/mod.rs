@@ -29,6 +29,7 @@ use crate::logs::{AppLogEntry, AppLogStore};
 use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
 
 pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
+pub const BOARD_UPDATED_CHANNEL: &str = "board-updated";
 
 #[derive(Debug, Clone)]
 pub struct TauriState {
@@ -1033,25 +1034,53 @@ pub fn spawn_tauri_event_bridge(bridge: DesktopApp, app_handle: AppHandle) -> Jo
     let mut patch_rx = bridge.subscribe_patches();
     let patch_handle = app_handle.clone();
     tokio::spawn(async move {
-        while let Ok(patch) = patch_rx.recv().await {
-            let _ = patch_handle.emit(HARNESS_PATCH_CHANNEL, &patch);
+        loop {
+            match patch_rx.recv().await {
+                Ok(patch) => {
+                    let _ = patch_handle.emit(HARNESS_PATCH_CHANNEL, &patch);
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    warn!(skipped, "harness patch receiver lagged; continuing");
+                }
+                Err(RecvError::Closed) => break,
+            }
         }
     });
     let mut notif_rx = bridge.subscribe_harness_events();
     let notif_handle = app_handle.clone();
     tokio::spawn(async move {
-        while let Ok(event) = notif_rx.recv().await {
-            let prefs = crate::notifications::load_notification_prefs();
-            if let Some((title, body)) =
-                crate::notifications::evaluate_harness_event_notification(&prefs, &event)
-            {
-                if let Err(err) = crate::notifications::send_native_notification_via_handle(
-                    &notif_handle,
-                    &title,
-                    &body,
-                ) {
-                    warn!(error = %err, "native notification dispatch failed");
+        loop {
+            match notif_rx.recv().await {
+                Ok(event) => {
+                    if let agent_protocol::HarnessEvent::BoardUpdated {
+                        project_id, card, ..
+                    } = &event
+                    {
+                        let _ = notif_handle.emit(
+                            BOARD_UPDATED_CHANNEL,
+                            &serde_json::json!({
+                                "project_id": project_id,
+                                "card": card,
+                            }),
+                        );
+                    }
+                    let prefs = crate::notifications::load_notification_prefs();
+                    if let Some((title, body)) =
+                        crate::notifications::evaluate_harness_event_notification(&prefs, &event)
+                    {
+                        if let Err(err) = crate::notifications::send_native_notification_via_handle(
+                            &notif_handle,
+                            &title,
+                            &body,
+                        ) {
+                            warn!(error = %err, "native notification dispatch failed");
+                        }
+                    }
                 }
+                Err(RecvError::Lagged(skipped)) => {
+                    warn!(skipped, "harness notification receiver lagged; continuing");
+                }
+                Err(RecvError::Closed) => break,
             }
         }
     });

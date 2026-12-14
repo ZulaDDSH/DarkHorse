@@ -94,6 +94,7 @@ pub struct HarnessRuntime {
     thread_workspaces: Mutex<HashMap<ThreadId, PathBuf>>,
     hierarchy: Option<Arc<HierarchyService>>,
     board: Arc<BoardStore>,
+    board_explicit: bool,
     budgets: Arc<ProviderBudgetStore>,
     plugins: PluginStore,
     event_tx: broadcast::Sender<HarnessEvent>,
@@ -149,6 +150,7 @@ impl HarnessRuntime {
             thread_workspaces: Mutex::new(HashMap::new()),
             hierarchy: None,
             board,
+            board_explicit: false,
             budgets,
             plugins: PluginStore::default_home(),
             event_tx,
@@ -166,13 +168,16 @@ impl HarnessRuntime {
     }
 
     pub fn with_hierarchy_store(mut self, store: agent_core::HierarchyStore) -> Self {
-        self.board = Arc::new(BoardStore::from_hierarchy(&store));
+        if !self.board_explicit {
+            self.board = Arc::new(BoardStore::from_hierarchy(&store));
+        }
         self.hierarchy = Some(Arc::new(HierarchyService::new(store)));
         self
     }
 
     pub fn with_board_store(mut self, board: Arc<BoardStore>) -> Self {
         self.board = board;
+        self.board_explicit = true;
         self
     }
 

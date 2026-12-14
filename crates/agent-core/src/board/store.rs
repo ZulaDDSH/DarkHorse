@@ -101,8 +101,7 @@ impl BoardStore {
             )));
         }
         cards.push(card.clone());
-        self.write_project_cards(&card.project_id, &cards)?;
-        self.append_audit(&card.project_id, "create", &card)?;
+        self.commit_project_cards(&card.project_id, &cards, "create", &card)?;
         Ok(card)
     }
 
@@ -132,8 +131,7 @@ impl BoardStore {
         card.assigned_thread_id = Some(thread_id);
         card.updated_at = Utc::now();
         let updated = card.clone();
-        self.write_project_cards(&pid, &cards)?;
-        self.append_audit(&pid, "claim", &updated)?;
+        self.commit_project_cards(&pid, &cards, "claim", &updated)?;
         Ok(updated)
     }
 
@@ -153,8 +151,7 @@ impl BoardStore {
         card.plan = Some(plan);
         card.updated_at = Utc::now();
         let updated = card.clone();
-        self.write_project_cards(&pid, &cards)?;
-        self.append_audit(&pid, "set_plan", &updated)?;
+        self.commit_project_cards(&pid, &cards, "set_plan", &updated)?;
         Ok(updated)
     }
 
@@ -173,8 +170,7 @@ impl BoardStore {
         }
         let child = BoardCard::new_subtask(pid.clone(), parent_card_id.clone(), title, description);
         cards.push(child.clone());
-        self.write_project_cards(&pid, &cards)?;
-        self.append_audit(&pid, "create_subtask", &child)?;
+        self.commit_project_cards(&pid, &cards, "create_subtask", &child)?;
         Ok(child)
     }
 
@@ -196,8 +192,7 @@ impl BoardStore {
         card.rejection_reason = None;
         card.updated_at = Utc::now();
         let updated = card.clone();
-        self.write_project_cards(&pid, &cards)?;
-        self.append_audit(&pid, "submit_for_review", &updated)?;
+        self.commit_project_cards(&pid, &cards, "submit_for_review", &updated)?;
         Ok(updated)
     }
 
@@ -217,8 +212,7 @@ impl BoardStore {
         card.column = column;
         card.updated_at = Utc::now();
         let updated = card.clone();
-        self.write_project_cards(&pid, &cards)?;
-        self.append_audit(&pid, "move", &updated)?;
+        self.commit_project_cards(&pid, &cards, "move", &updated)?;
         Ok(updated)
     }
 
@@ -243,8 +237,7 @@ impl BoardStore {
         }
         card.updated_at = Utc::now();
         let updated = card.clone();
-        self.write_project_cards(project_id, &cards)?;
-        self.append_audit(project_id, "set_worktree", &updated)?;
+        self.commit_project_cards(project_id, &cards, "set_worktree", &updated)?;
         Ok(updated)
     }
 
@@ -271,8 +264,7 @@ impl BoardStore {
         card.rejection_reason = None;
         card.updated_at = Utc::now();
         let updated = card.clone();
-        self.write_project_cards(&pid, &cards)?;
-        self.append_audit(&pid, "approve_merge", &updated)?;
+        self.commit_project_cards(&pid, &cards, "approve_merge", &updated)?;
         Ok(updated)
     }
 
@@ -294,8 +286,7 @@ impl BoardStore {
         card.rejection_reason = reason;
         card.updated_at = Utc::now();
         let updated = card.clone();
-        self.write_project_cards(&pid, &cards)?;
-        self.append_audit(&pid, "reject", &updated)?;
+        self.commit_project_cards(&pid, &cards, "reject", &updated)?;
         Ok(updated)
     }
 
@@ -352,10 +343,12 @@ impl BoardStore {
         Ok(all)
     }
 
-    fn write_project_cards(
+    fn commit_project_cards(
         &self,
         project_id: &ProjectId,
         cards: &[BoardCard],
+        action: &str,
+        card: &BoardCard,
     ) -> Result<(), CoreError> {
         let dir = self.project_board_dir(project_id);
         fs::create_dir_all(&dir)?;
@@ -363,6 +356,10 @@ impl BoardStore {
         let tmp = path.with_extension("json.tmp");
         let body = serde_json::to_vec_pretty(cards)?;
         fs::write(&tmp, body)?;
+        if let Err(err) = self.append_audit(project_id, action, card) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
         fs::rename(&tmp, &path)?;
         Ok(())
     }

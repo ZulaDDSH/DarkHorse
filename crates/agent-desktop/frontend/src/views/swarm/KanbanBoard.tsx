@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   GitBranch,
@@ -14,6 +14,7 @@ import {
   boardCardMove,
   boardCardReject,
   boardList,
+  listenBoardUpdates,
 } from "../../lib/tauri";
 import type { BoardCard, BoardColumn } from "../../lib/types";
 import { CardDetailDrawer } from "./CardDetailDrawer";
@@ -41,23 +42,57 @@ export function KanbanBoard({ projectId }: KanbanBoardProps) {
   const [newTitle, setNewTitle] = useState("");
   const [newDesc, setNewDesc] = useState("");
   const [newLane, setNewLane] = useState<BoardColumn>("pending");
+  const refreshSeqRef = useRef(0);
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const next = await boardList({ project_id: projectId });
+      if (refreshSeqRef.current !== seq) return;
       setCards(next);
     } catch (err) {
+      if (refreshSeqRef.current !== seq) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (refreshSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [projectId]);
 
   useEffect(() => {
     void refresh();
+    return () => {
+      refreshSeqRef.current += 1;
+    };
   }, [refresh]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void listenBoardUpdates((payload) => {
+      if (!active) return;
+      if (projectId && payload.project_id !== projectId) return;
+      setCards((prev) => {
+        const exists = prev.some((c) => c.id === payload.card.id);
+        return exists
+          ? prev.map((c) => (c.id === payload.card.id ? payload.card : c))
+          : [...prev, payload.card];
+      });
+    }).then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [projectId]);
 
   const byLane = useMemo(() => {
     const grouped: Record<BoardColumn, BoardCard[]> = {
@@ -208,7 +243,10 @@ export function KanbanBoard({ projectId }: KanbanBoardProps) {
                 const droppedId = e.dataTransfer.getData("text/plain") || draggedCardId;
                 setDraggedCardId(null);
                 if (droppedId) {
-                  void handleMove(droppedId, lane.id);
+                  setError(null);
+                  void handleMove(droppedId, lane.id).catch((err) => {
+                    setError(err instanceof Error ? err.message : String(err));
+                  });
                 }
               }}
               className={`flex min-h-[340px] flex-col rounded-xl border-t-2 border bg-[#13151b] p-3 transition ${

@@ -80,13 +80,14 @@ impl HarnessRuntime {
             if trimmed.is_empty() {
                 (false, None)
             } else {
+                let merge_dir = self.resolve_project_workspace(&existing.project_id);
                 let merge_was_in_progress = Command::new("git")
-                    .current_dir(&self.config.workspace_dir)
+                    .current_dir(&merge_dir)
                     .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
                     .output()
                     .is_ok_and(|out| out.status.success());
                 let output = Command::new("git")
-                    .current_dir(&self.config.workspace_dir)
+                    .current_dir(&merge_dir)
                     .args(["merge", "--no-ff", "--no-edit", trimmed])
                     .output()
                     .map_err(|err| {
@@ -104,7 +105,7 @@ impl HarnessRuntime {
                 if !output.status.success() {
                     if !merge_was_in_progress {
                         let _ = Command::new("git")
-                            .current_dir(&self.config.workspace_dir)
+                            .current_dir(&merge_dir)
                             .args(["merge", "--abort"])
                             .output();
                     }
@@ -165,6 +166,18 @@ impl HarnessRuntime {
                 }
             }
         }
+    }
+
+    fn resolve_project_workspace(&self, project_id: &ProjectId) -> std::path::PathBuf {
+        if let Some(hierarchy) = &self.hierarchy
+            && let Ok(project) = hierarchy.store().load_project(project_id)
+        {
+            let path = std::path::PathBuf::from(&project.workspace_root);
+            if path.is_dir() {
+                return path;
+            }
+        }
+        self.config.workspace_dir.clone()
     }
 
     fn default_board_project_id(&self) -> ProjectId {

@@ -99,10 +99,21 @@ impl ProviderBudgetStore {
         if limit.warn_pct == 0 || limit.warn_pct > 100 {
             limit.warn_pct = DEFAULT_BUDGET_WARN_PCT;
         }
+        let date = today_utc();
         let mut guard = self.lock_state()?;
+        if let Some(usage) = guard.daily.get_mut(&date).and_then(|day| day.get_mut(&key)) {
+            let pct = compute_pct_used(usage.used_tokens, usage.used_micro_usd, &limit);
+            if limit.mode != BudgetEnforcementMode::Pause || pct < 100 {
+                usage.paused = false;
+                usage.paused_acknowledged = false;
+            }
+            if pct < limit.warn_pct {
+                usage.warning_emitted = false;
+            }
+        }
         guard.limits.insert(key.clone(), limit);
         self.persist_locked(&guard)?;
-        Ok(build_snapshot(&guard, &key, &today_utc()))
+        Ok(build_snapshot(&guard, &key, &date))
     }
 
     pub fn check_call_allowed(&self, provider: &str) -> Result<(), CoreError> {

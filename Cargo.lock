@@ -150,6 +150,7 @@ dependencies = [
  "agent-harness",
  "agent-protocol",
  "async-trait",
+ "chrono",
  "futures-util",
  "serde",
  "serde_json",

@@ -85,13 +85,18 @@ impl AutoQueueWorker {
         &self,
         project_id: &ProjectId,
     ) -> Result<Vec<BoardCard>, ControlError> {
+        self.process_once_for(Some(project_id)).await
+    }
+
+    pub async fn process_once_for(
+        &self,
+        project_id: Option<&ProjectId>,
+    ) -> Result<Vec<BoardCard>, ControlError> {
         if self.is_paused() {
             return Ok(Vec::new());
         }
 
-        let candidates = self
-            .board
-            .list_cards(Some(project_id), Some(BoardColumn::Auto))?;
+        let candidates = self.board.list_cards(project_id, Some(BoardColumn::Auto))?;
         let limit = self.config.max_concurrency.max(1);
         let batch: Vec<BoardCard> = candidates.into_iter().take(limit).collect();
         if batch.is_empty() {
@@ -120,14 +125,22 @@ impl AutoQueueWorker {
         Ok(finished)
     }
 
-    pub async fn run_loop(&self, project_id: ProjectId, mut cancel: watch::Receiver<bool>) {
+    pub async fn run_loop(&self, project_id: ProjectId, cancel: watch::Receiver<bool>) {
+        self.run_loop_for(Some(project_id), cancel).await;
+    }
+
+    pub async fn run_loop_all(&self, cancel: watch::Receiver<bool>) {
+        self.run_loop_for(None, cancel).await;
+    }
+
+    async fn run_loop_for(&self, project_id: Option<ProjectId>, mut cancel: watch::Receiver<bool>) {
         let interval = Duration::from_millis(self.config.poll_interval_ms.max(100));
         loop {
             if *cancel.borrow() {
                 break;
             }
-            if let Err(err) = self.process_once(&project_id).await {
-                warn!(error = %err, project_id = %project_id, "auto queue poll failed");
+            if let Err(err) = self.process_once_for(project_id.as_ref()).await {
+                warn!(error = %err, project_id = ?project_id, "auto queue poll failed");
             }
             tokio::select! {
                 () = tokio::time::sleep(interval) => {}
@@ -141,6 +154,7 @@ impl AutoQueueWorker {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn execute_auto_card(
     controller: Arc<MasterController>,
     board: Arc<BoardStore>,
@@ -152,18 +166,42 @@ async fn execute_auto_card(
     let claimed = board.claim_card(Some(&card.project_id), &card.id, thread_id)?;
     emit_board_event(&event_tx, &claimed);
 
-    let workspace_root = controller.workspace_root().to_path_buf();
+    let workspace_root = controller
+        .store()
+        .load_project(&claimed.project_id)
+        .ok()
+        .map(|project| PathBuf::from(project.workspace_root))
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| controller.workspace_root().to_path_buf());
     let is_git_repo = workspace_root.join(".git").exists();
-    let (exec_dir, worktree_branch) = if is_git_repo {
-        let manager = WorktreeManager::new(
-            workspace_root.clone(),
-            controller.config().worktree_root.clone(),
-        );
+    let (exec_dir, worktree_branch, worktree_ctx, base_rev) = if is_git_repo {
+        let worktree_root = if workspace_root == controller.workspace_root() {
+            controller.config().worktree_root.clone()
+        } else {
+            workspace_root.join(".darkhorse").join("worktrees")
+        };
+        let manager = WorktreeManager::new(workspace_root.clone(), worktree_root);
         let task_node = TaskNodeId::new(format!("card-{}", card.id.as_str()));
-        let mapping = manager.create(&task_node).await?;
-        (PathBuf::from(&mapping.path), Some(mapping.branch))
+        let mapping = match manager.create(&task_node).await {
+            Ok(mapping) => mapping,
+            Err(err) => {
+                recover_failed_card(
+                    &board,
+                    &event_tx,
+                    &claimed,
+                    None,
+                    None,
+                    &format!("Worktree creation failed: {err}"),
+                );
+                return Err(err);
+            }
+        };
+        let dir = PathBuf::from(&mapping.path);
+        let base_rev = git_head_rev(&dir).await;
+        let branch = mapping.branch.clone();
+        (dir, Some(branch), Some((manager, mapping)), base_rev)
     } else {
-        (workspace_root.clone(), None)
+        (workspace_root.clone(), None, None, None)
     };
 
     let card_controller = controller.scoped_for_worktree(exec_dir.clone(), budgets);
@@ -171,13 +209,68 @@ async fn execute_auto_card(
     let session = match card_controller.create_session(&claimed.project_id, &claimed.title) {
         Ok(session) => session,
         Err(ControlError::ProjectNotFound(_)) => {
-            let project = card_controller.ensure_project(claimed.project_id.as_str(), &exec_dir)?;
-            card_controller.create_session(&project.id, &claimed.title)?
+            let project =
+                match card_controller.ensure_project(claimed.project_id.as_str(), &exec_dir) {
+                    Ok(project) => project,
+                    Err(err) => {
+                        recover_failed_card(
+                            &board,
+                            &event_tx,
+                            &claimed,
+                            worktree_branch,
+                            None,
+                            &format!("Project setup failed: {err}"),
+                        );
+                        return Err(err);
+                    }
+                };
+            match card_controller.create_session(&project.id, &claimed.title) {
+                Ok(session) => session,
+                Err(err) => {
+                    recover_failed_card(
+                        &board,
+                        &event_tx,
+                        &claimed,
+                        worktree_branch,
+                        None,
+                        &format!("Session creation failed: {err}"),
+                    );
+                    return Err(err);
+                }
+            }
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            recover_failed_card(
+                &board,
+                &event_tx,
+                &claimed,
+                worktree_branch,
+                None,
+                &format!("Session creation failed: {err}"),
+            );
+            return Err(err);
+        }
     };
 
-    let outcome = card_controller.run(session, Some(&prompt), None).await?;
+    let outcome = match card_controller.run(session, Some(&prompt), None).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let (_, partial_diff) = if is_git_repo {
+                capture_git_changes(&exec_dir, base_rev.as_deref()).await
+            } else {
+                (Vec::new(), None)
+            };
+            recover_failed_card(
+                &board,
+                &event_tx,
+                &claimed,
+                worktree_branch,
+                partial_diff,
+                &format!("Auto execution failed: {err}"),
+            );
+            return Err(err);
+        }
+    };
     let gate_report = if let Some(report) = outcome.gate {
         report
     } else if !card_controller.config().gate.is_empty() {
@@ -189,8 +282,24 @@ async fn execute_auto_card(
         }
     };
 
+    if let Some((manager, mapping)) = worktree_ctx.as_ref() {
+        let commit_msg = format!("Auto card {}: {}", claimed.id.as_str(), claimed.title);
+        if let Err(err) = manager.commit_all(mapping, &commit_msg).await {
+            let (_, partial_diff) = capture_git_changes(&exec_dir, base_rev.as_deref()).await;
+            recover_failed_card(
+                &board,
+                &event_tx,
+                &claimed,
+                worktree_branch,
+                partial_diff,
+                &format!("Failed to commit worktree changes: {err}"),
+            );
+            return Err(err);
+        }
+    }
+
     let (files_touched, worktree_diff) = if is_git_repo {
-        capture_git_changes(&exec_dir).await
+        capture_git_changes(&exec_dir, base_rev.as_deref()).await
     } else {
         (Vec::new(), None)
     };
@@ -225,6 +334,48 @@ async fn execute_auto_card(
     let finished = board.submit_for_review(Some(&claimed.project_id), &claimed.id, summary)?;
     emit_board_event(&event_tx, &finished);
     Ok(finished)
+}
+
+fn recover_failed_card(
+    board: &BoardStore,
+    event_tx: &broadcast::Sender<HarnessEvent>,
+    claimed: &BoardCard,
+    worktree_branch: Option<String>,
+    worktree_diff: Option<String>,
+    reason: &str,
+) {
+    if worktree_branch.is_some() || worktree_diff.is_some() {
+        let _ = board.set_worktree_info(
+            &claimed.project_id,
+            &claimed.id,
+            worktree_branch,
+            worktree_diff,
+        );
+    }
+    if let Ok(updated) = board.reject_card(
+        Some(&claimed.project_id),
+        &claimed.id,
+        Some(reason.to_owned()),
+        Some(BoardColumn::Pending),
+    ) {
+        emit_board_event(event_tx, &updated);
+    }
+}
+
+async fn git_head_rev(dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "HEAD"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let rev = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if rev.is_empty() { None } else { Some(rev) }
 }
 
 fn build_card_prompt(card: &BoardCard) -> String {
@@ -266,7 +417,28 @@ fn gate_report_to_protocol(report: &GateReport) -> Vec<VerificationGateResult> {
         .collect()
 }
 
-async fn capture_git_changes(dir: &Path) -> (Vec<String>, Option<String>) {
+async fn capture_git_changes(dir: &Path, base_rev: Option<&str>) -> (Vec<String>, Option<String>) {
+    let mut files: Vec<String> = Vec::new();
+    if let Some(rev) = base_rev {
+        let diff_names = Command::new("git")
+            .current_dir(dir)
+            .args(["diff", "--name-only", rev])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .await;
+        if let Ok(out) = diff_names
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && !files.iter().any(|existing| existing == trimmed) {
+                    files.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+
     let status_out = Command::new("git")
         .current_dir(dir)
         .args(["status", "--porcelain"])
@@ -274,18 +446,23 @@ async fn capture_git_changes(dir: &Path) -> (Vec<String>, Option<String>) {
         .stderr(Stdio::null())
         .output()
         .await;
-    let files = match status_out {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|line| line.get(3..).map(|p| p.trim().to_owned()))
-            .filter(|p| !p.is_empty())
-            .collect(),
-        _ => Vec::new(),
-    };
+    if let Ok(out) = status_out
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(path) = line.get(3..).map(str::trim)
+                && !path.is_empty()
+                && !files.iter().any(|existing| existing == path)
+            {
+                files.push(path.to_owned());
+            }
+        }
+    }
 
+    let diff_target = base_rev.unwrap_or("HEAD");
     let diff_out = Command::new("git")
         .current_dir(dir)
-        .args(["diff", "HEAD"])
+        .args(["diff", diff_target])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()

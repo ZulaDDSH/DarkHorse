@@ -34,6 +34,7 @@ import type {
 
 export const HARNESS_EVENT_CHANNEL = "harness-event";
 export const HARNESS_PATCH_CHANNEL = "harness-patch";
+export const BOARD_UPDATED_CHANNEL = "board-updated";
 
 export type DesktopPatch =
   | {
@@ -237,6 +238,24 @@ export async function listenHarnessEvents(
   return listen<StudioSnapshot>(HARNESS_EVENT_CHANNEL, (event) => {
     if (event.payload) {
       onSnapshot(event.payload);
+    }
+  });
+}
+
+export interface BoardUpdatedPayload {
+  project_id: string;
+  card: import("./types").BoardCard;
+}
+
+export async function listenBoardUpdates(
+  onUpdate: (payload: BoardUpdatedPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<BoardUpdatedPayload>(BOARD_UPDATED_CHANNEL, (event) => {
+    if (event.payload?.card) {
+      onUpdate(event.payload);
     }
   });
 }
