@@ -831,11 +831,11 @@ export function App() {
     [showToast],
   );
 
+  const [updaterLoaded, setUpdaterLoaded] = useState(false);
+
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | null = null;
-    let startupTimer: number | null = null;
-    let intervalTimer: number | null = null;
 
     void listenUpdaterProgress((ev) => {
       if (!active) return;
@@ -857,40 +857,54 @@ export function App() {
         setUpdaterCurrentVersion(state.current_version);
         setUpdaterPrefs(state.preferences);
         if (state.last_check) setUpdaterLastCheck(state.last_check);
-        if (state.preferences.auto_check) {
-          const runBackgroundCheck = () => {
-            void updaterCheck(false)
-              .then((res) => {
-                if (!active) return;
-                setUpdaterCurrentVersion(res.current_version);
-                setUpdaterLastCheck(res);
-                setUpdaterPrefs((prev) => ({ ...prev, last_checked_at: res.checked_at }));
-                if (
-                  state.preferences.auto_download &&
-                  res.available &&
-                  res.can_auto_install
-                ) {
-                  setUpdaterInstalling(true);
-                  void updaterDownloadAndInstall(false).catch(() => {
-                    if (active) setUpdaterInstalling(false);
-                  });
-                }
-              })
-              .catch(() => {});
-          };
-          startupTimer = window.setTimeout(runBackgroundCheck, 5000);
-          intervalTimer = window.setInterval(runBackgroundCheck, 6 * 60 * 60 * 1000);
-        }
+        setUpdaterLoaded(true);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) setUpdaterLoaded(true);
+      });
 
     return () => {
       active = false;
       if (unlisten) unlisten();
-      if (startupTimer !== null) window.clearTimeout(startupTimer);
-      if (intervalTimer !== null) window.clearInterval(intervalTimer);
     };
   }, []);
+
+  useEffect(() => {
+    if (!updaterLoaded || !updaterPrefs.auto_check) return;
+    let active = true;
+
+    const runBackgroundCheck = () => {
+      void updaterCheck(false)
+        .then((res) => {
+          if (!active) return;
+          setUpdaterCurrentVersion(res.current_version);
+          setUpdaterLastCheck(res);
+          setUpdaterPrefs((prev) => ({ ...prev, last_checked_at: res.checked_at }));
+          if (updaterPrefs.auto_download && res.available && res.can_auto_install) {
+            setUpdaterInstalling(true);
+            void updaterDownloadAndInstall(false, true).catch(() => {
+              if (active) setUpdaterInstalling(false);
+            });
+          }
+        })
+        .catch(() => {});
+    };
+
+    const startupTimer = window.setTimeout(runBackgroundCheck, 5000);
+    const intervalTimer = window.setInterval(runBackgroundCheck, 6 * 60 * 60 * 1000);
+
+    return () => {
+      active = false;
+      window.clearTimeout(startupTimer);
+      window.clearInterval(intervalTimer);
+    };
+  }, [
+    updaterLoaded,
+    updaterPrefs.auto_check,
+    updaterPrefs.auto_download,
+    updaterPrefs.channel,
+    updaterPrefs.skipped_version,
+  ]);
 
   const handleModelChange = useCallback(
     (nextModel: string) => {

@@ -285,10 +285,11 @@ export function UpdatesSettingsPanel({
           <label className="flex cursor-pointer items-center justify-between gap-3">
             <div>
               <div className="text-sm font-medium text-[#ECEEF2]">
-                Auto-download updates in background
+                Auto-install updates when idle
               </div>
               <div className="text-xs text-[#8E96A5]">
-                When off, DarkHorse only notifies you and waits for your click.
+                Automatically downloads, installs, and restarts DarkHorse when a signed update is
+                available and no AI agent turn is running.
               </div>
             </div>
             <input

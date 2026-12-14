@@ -45,8 +45,10 @@ jobs:
 
       - name: Verify release tag matches tauri.conf.json version
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           $expected = $tag.TrimStart("v")
           $conf = Get-Content "crates/agent-desktop/tauri.conf.json" -Raw | ConvertFrom-Json
           if ($conf.version -ne $expected) {

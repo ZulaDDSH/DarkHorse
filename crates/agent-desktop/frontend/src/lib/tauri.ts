@@ -1513,9 +1513,12 @@ export async function updaterCheck(manual = true): Promise<UpdateCheckResult> {
   return invoke<UpdateCheckResult>("updater_check", { manual });
 }
 
-export async function updaterDownloadAndInstall(force = false): Promise<void> {
+export async function updaterDownloadAndInstall(
+  force = false,
+  automatic = false,
+): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke<void>("updater_download_and_install", { force });
+  await invoke<void>("updater_download_and_install", { force, automatic });
 }
 
 export async function listenUpdaterProgress(

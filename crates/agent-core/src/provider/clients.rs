@@ -109,19 +109,29 @@ impl AnthropicProvider {
             }
         }
 
+        let has_assistant_tool_history = request
+            .messages
+            .iter()
+            .any(|msg| msg.role == MessageRole::Assistant && !msg.tool_calls.is_empty());
+        let model_lower = request.model.trim().to_ascii_lowercase();
+        let supports_fast_mode = !model_lower.contains("haiku");
         let effort = request
             .reasoning_effort
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
-        let thinking_budget: Option<u32> = match effort.as_deref() {
-            Some("low") => Some(2048),
-            Some("medium") => Some(8192),
-            Some("high") => Some(16384),
-            Some("xhigh") => Some(24576),
-            Some("max" | "ultracode" | "ultrathink") => Some(32000),
-            _ => None,
+        let thinking_budget: Option<u32> = if has_assistant_tool_history {
+            None
+        } else {
+            match effort.as_deref() {
+                Some("low") => Some(2048),
+                Some("medium") => Some(8192),
+                Some("high") => Some(16384),
+                Some("xhigh") => Some(24576),
+                Some("max" | "ultracode" | "ultrathink") => Some(32000),
+                _ => None,
+            }
         };
         let min_max_tokens = thinking_budget.map_or(4096, |budget| budget.saturating_add(8192));
         let max_tokens = request
@@ -136,7 +146,7 @@ impl AnthropicProvider {
             "messages": messages,
         });
 
-        if effort.as_deref() == Some("fast") {
+        if effort.as_deref() == Some("fast") && supports_fast_mode {
             body["speed"] = json!("fast");
         } else if let Some(budget) = thinking_budget {
             body["thinking"] = json!({

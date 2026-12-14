@@ -136,7 +136,14 @@ export function getReasoningSpecForModel(modelId: string | null | undefined): Mo
   const normalized = lower.includes("/") ? lower.slice(lower.lastIndexOf("/") + 1) : lower;
 
   if (normalized.startsWith("claude")) {
-    if (normalized.includes("haiku") || normalized.endsWith("-fast")) {
+    if (normalized.includes("haiku")) {
+      return {
+        systemLabel: "Claude Effort",
+        levels: [OPT_OFF, OPT_LOW, OPT_MEDIUM, OPT_HIGH],
+        defaultLevel: "low",
+      };
+    }
+    if (normalized.endsWith("-fast")) {
       return {
         systemLabel: "Claude Speed & Effort",
         levels: [OPT_FAST, OPT_LOW, OPT_MEDIUM, OPT_HIGH],

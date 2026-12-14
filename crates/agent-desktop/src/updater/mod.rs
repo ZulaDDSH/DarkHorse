@@ -83,6 +83,7 @@ struct UpdaterInner {
     preferences: UpdatePreferences,
     last_check: Option<UpdateCheckResult>,
     pending_update: Option<tauri_plugin_updater::Update>,
+    channel_epoch: u64,
 }
 
 impl std::fmt::Debug for UpdaterInner {
@@ -92,6 +93,7 @@ impl std::fmt::Debug for UpdaterInner {
             .field("preferences", &self.preferences)
             .field("last_check", &self.last_check)
             .field("has_pending_update", &self.pending_update.is_some())
+            .field("channel_epoch", &self.channel_epoch)
             .finish()
     }
 }
@@ -117,6 +119,7 @@ impl UpdaterManager {
                 preferences,
                 last_check: None,
                 pending_update: None,
+                channel_epoch: 0,
             })),
         }
     }
@@ -140,8 +143,14 @@ impl UpdaterManager {
         prefs: UpdatePreferences,
     ) -> Result<UpdatePreferences, String> {
         let mut guard = self.inner.write().await;
+        let channel_changed = guard.preferences.channel != prefs.channel;
         save_preferences_at(&guard.prefs_path, &prefs)?;
         guard.preferences = prefs.clone();
+        if channel_changed {
+            guard.channel_epoch = guard.channel_epoch.saturating_add(1);
+            guard.last_check = None;
+            guard.pending_update = None;
+        }
         Ok(prefs)
     }
 
@@ -152,26 +161,17 @@ impl UpdaterManager {
         manual: bool,
     ) -> Result<UpdateCheckResult, String> {
         let current_version = app.package_info().version.to_string();
-        let (channel, skipped_version) = {
+        let (channel, start_epoch) = {
             let guard = self.inner.read().await;
-            (
-                guard.preferences.channel,
-                guard.preferences.skipped_version.clone(),
-            )
+            (guard.preferences.channel, guard.channel_epoch)
         };
         let checked_at = Utc::now().to_rfc3339();
 
-        let (result, pending) = match check_via_tauri_updater(app, channel).await {
+        let (mut result, mut pending) = match check_via_tauri_updater(app, channel).await {
             Ok(Some(update)) => {
                 let latest = update.version.clone();
                 let notes = update.body.clone();
                 let published = update.date.map(|d| d.to_string());
-                let available = should_report_update(
-                    &current_version,
-                    &latest,
-                    skipped_version.as_deref(),
-                    manual,
-                );
                 let url = Some(format!(
                     "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tag/v{}",
                     latest.trim_start_matches('v')
@@ -179,7 +179,7 @@ impl UpdaterManager {
                 (
                     UpdateCheckResult {
                         current_version: current_version.clone(),
-                        available,
+                        available: is_newer_version(&current_version, &latest),
                         latest_version: Some(latest),
                         release_notes: notes,
                         published_at: published,
@@ -189,7 +189,7 @@ impl UpdaterManager {
                         checked_at: checked_at.clone(),
                         error: None,
                     },
-                    if available { Some(update) } else { None },
+                    Some(update),
                 )
             }
             Ok(None) => (
@@ -211,14 +211,6 @@ impl UpdaterManager {
             ),
             Err(updater_err) => match check_via_github_releases(&current_version, channel).await {
                 Ok(mut fallback) => {
-                    if let Some(ref latest) = fallback.latest_version {
-                        fallback.available = should_report_update(
-                            &current_version,
-                            latest,
-                            skipped_version.as_deref(),
-                            manual,
-                        );
-                    }
                     fallback.checked_at.clone_from(&checked_at);
                     (fallback, None)
                 }
@@ -246,6 +238,31 @@ impl UpdaterManager {
 
         {
             let mut guard = self.inner.write().await;
+            if guard.channel_epoch != start_epoch {
+                return Ok(UpdateCheckResult {
+                    current_version,
+                    available: false,
+                    latest_version: None,
+                    release_notes: None,
+                    published_at: None,
+                    download_url: None,
+                    can_auto_install: false,
+                    channel: guard.preferences.channel,
+                    checked_at,
+                    error: None,
+                });
+            }
+            if let Some(ref latest) = result.latest_version {
+                result.available = should_report_update(
+                    &current_version,
+                    latest,
+                    guard.preferences.skipped_version.as_deref(),
+                    manual,
+                );
+            }
+            if !result.available {
+                pending = None;
+            }
             guard.preferences.last_checked_at = Some(checked_at);
             let _ = save_preferences_at(&guard.prefs_path, &guard.preferences);
             guard.last_check = Some(result.clone());
@@ -255,28 +272,40 @@ impl UpdaterManager {
         Ok(result)
     }
 
-    pub async fn download_and_install(
+    #[allow(clippy::too_many_lines)]
+    pub async fn download_update(
         &self,
         app: &AppHandle,
-        active_turns: bool,
-        force: bool,
-    ) -> Result<(), String> {
-        validate_restart_guard(active_turns, force)?;
-
-        let pending = {
+        automatic: bool,
+    ) -> Result<(tauri_plugin_updater::Update, Vec<u8>), String> {
+        let (pending, channel, skipped_version) = {
             let mut guard = self.inner.write().await;
-            guard.pending_update.take()
+            if automatic && !guard.preferences.auto_download {
+                return Err("Automatic update installation is disabled.".to_owned());
+            }
+            (
+                guard.pending_update.take(),
+                guard.preferences.channel,
+                guard.preferences.skipped_version.clone(),
+            )
         };
 
         let update = if let Some(u) = pending {
             u
         } else {
-            let channel = { self.inner.read().await.preferences.channel };
             let Some(u) = check_via_tauri_updater(app, channel).await? else {
                 return Err("No signed update package is currently available.".to_owned());
             };
             u
         };
+
+        if automatic
+            && let Some(ref skipped) = skipped_version
+            && skipped.trim().trim_start_matches('v')
+                == update.version.trim().trim_start_matches('v')
+        {
+            return Err(format!("Update v{} was skipped by user.", update.version));
+        }
 
         emit_progress(
             app,
@@ -293,45 +322,92 @@ impl UpdaterManager {
         let app_for_finish = app.clone();
         let mut downloaded_total: u64 = 0;
 
-        let install_res = update
-            .download_and_install(
-                move |chunk_len, content_len| {
-                    downloaded_total = downloaded_total.saturating_add(chunk_len as u64);
-                    let percent = content_len.and_then(|total| {
-                        downloaded_total
-                            .saturating_mul(100)
-                            .checked_div(total)
-                            .and_then(|v| u8::try_from(v).ok())
-                    });
-                    emit_progress(
-                        &app_for_chunk,
-                        UpdateProgressEvent {
-                            stage: "downloading".to_owned(),
-                            downloaded_bytes: downloaded_total,
-                            total_bytes: content_len,
-                            percent: percent.map(|p| p.min(100)),
-                            message: None,
-                        },
-                    );
-                },
-                move || {
-                    emit_progress(
-                        &app_for_finish,
-                        UpdateProgressEvent {
-                            stage: "installing".to_owned(),
-                            downloaded_bytes: 0,
-                            total_bytes: None,
-                            percent: Some(100),
-                            message: Some(
-                                "Verifying signature and installing update...".to_owned(),
-                            ),
-                        },
-                    );
-                },
-            )
-            .await;
+        let download_fut = update.download(
+            move |chunk_len, content_len| {
+                downloaded_total = downloaded_total.saturating_add(chunk_len as u64);
+                let percent = content_len.and_then(|total| {
+                    downloaded_total
+                        .saturating_mul(100)
+                        .checked_div(total)
+                        .and_then(|v| u8::try_from(v).ok())
+                });
+                emit_progress(
+                    &app_for_chunk,
+                    UpdateProgressEvent {
+                        stage: "downloading".to_owned(),
+                        downloaded_bytes: downloaded_total,
+                        total_bytes: content_len,
+                        percent: percent.map(|p| p.min(100)),
+                        message: None,
+                    },
+                );
+            },
+            move || {
+                emit_progress(
+                    &app_for_finish,
+                    UpdateProgressEvent {
+                        stage: "verifying".to_owned(),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        percent: Some(100),
+                        message: Some("Verifying signature...".to_owned()),
+                    },
+                );
+            },
+        );
 
-        if let Err(err) = install_res {
+        let bytes = match tokio::time::timeout(Duration::from_secs(300), download_fut).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) => {
+                emit_progress(
+                    app,
+                    UpdateProgressEvent {
+                        stage: "error".to_owned(),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        percent: None,
+                        message: Some(err.to_string()),
+                    },
+                );
+                return Err(format!("Update download failed: {err}"));
+            }
+            Err(_) => {
+                let msg = "Update download timed out after 5 minutes. Please retry.".to_owned();
+                emit_progress(
+                    app,
+                    UpdateProgressEvent {
+                        stage: "error".to_owned(),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        percent: None,
+                        message: Some(msg.clone()),
+                    },
+                );
+                return Err(msg);
+            }
+        };
+
+        Ok((update, bytes))
+    }
+
+    pub fn install_downloaded_update(
+        &self,
+        app: &AppHandle,
+        update: &tauri_plugin_updater::Update,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        emit_progress(
+            app,
+            UpdateProgressEvent {
+                stage: "installing".to_owned(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                percent: Some(100),
+                message: Some("Installing verified update and restarting DarkHorse...".to_owned()),
+            },
+        );
+
+        if let Err(err) = update.install(bytes) {
             emit_progress(
                 app,
                 UpdateProgressEvent {

@@ -1513,19 +1513,29 @@ pub async fn updater_check(
 pub async fn updater_download_and_install(
     app: AppHandle,
     force: Option<bool>,
+    automatic: Option<bool>,
     state: State<'_, TauriState>,
 ) -> Result<(), String> {
+    let force_restart = force.unwrap_or(false);
+    let is_automatic = automatic.unwrap_or(false);
     let active_turns = state.bridge.has_active_turns().await;
-    state
-        .updater
-        .download_and_install(&app, active_turns, force.unwrap_or(false))
-        .await?;
+    crate::updater::validate_restart_guard(active_turns, force_restart)?;
+
+    let (update, bytes) = state.updater.download_update(&app, is_automatic).await?;
+
+    let active_after_download = state.bridge.has_active_turns().await;
+    crate::updater::validate_restart_guard(active_after_download, force_restart)?;
+
     state.bridge.stop_auto_queue();
     let terminal = state.terminal.clone();
     let _ = tokio::task::spawn_blocking(move || {
         terminal.kill_all();
     })
     .await;
+
+    state
+        .updater
+        .install_downloaded_update(&app, &update, &bytes)?;
     app.restart();
 }
 

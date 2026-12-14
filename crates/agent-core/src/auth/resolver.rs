@@ -437,6 +437,14 @@ impl AuthResolver {
             ProviderKind::Custom("opencode".to_owned()),
             ProviderKind::Custom("github".to_owned()),
         ];
+        for name in ["deepseek", "gemini", "openrouter", "xai"] {
+            if self.custom_env_api_key(name).is_some() {
+                let provider = ProviderKind::Custom(name.to_owned());
+                if !providers.contains(&provider) {
+                    providers.push(provider);
+                }
+            }
+        }
         if let Ok(stored) = self.store.list() {
             for key in stored.keys() {
                 let extra = match key.as_str() {

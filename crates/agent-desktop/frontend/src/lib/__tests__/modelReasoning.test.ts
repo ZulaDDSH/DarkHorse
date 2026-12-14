@@ -15,10 +15,10 @@ test("Claude models expose Fast and Ultracode (Max) reasoning levels", () => {
 
   const haiku = getReasoningSpecForModel("claude-haiku-4-5");
   assert.ok(haiku);
-  assert.equal(haiku.defaultLevel, "fast");
+  assert.equal(haiku.defaultLevel, "low");
   assert.deepEqual(
     haiku.levels.map((l) => l.id),
-    ["fast", "low", "medium", "high"],
+    ["off", "low", "medium", "high"],
   );
 });
 
