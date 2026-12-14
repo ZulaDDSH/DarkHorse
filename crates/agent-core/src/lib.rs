@@ -17,6 +17,7 @@ pub mod session;
 pub mod skill;
 pub mod tool;
 pub mod truncation;
+pub mod voice;
 
 pub use auth::{
     AuthOverrides, AuthResolver, CredentialFile, CredentialStore, DeviceCodeResponse, OAuthConfig,
@@ -65,4 +66,12 @@ pub use tool::{Tool, ToolContext, ToolRegistry};
 pub use truncation::{
     DEFAULT_RING_BUFFER_BYTES, OutputRingBuffer, TruncatedOutput, collapse_ansi_and_spinners,
     truncate_head_tail,
+};
+pub use voice::{
+    AudioFormat, DEFAULT_HEARTBEAT_MAX_AGE_SECS, DEFAULT_NEURAL_VOICE_ID, DesktopHeartbeat,
+    EdgeNeuralTtsProvider, ExternalCommandTtsProvider, LocalFallbackTtsProvider,
+    MAX_INBOX_FILE_BYTES, MAX_INBOX_MESSAGE_BYTES, SparkyInboxEntry, SparkyInboxStore,
+    SparkyPriority, TtsProvider, VoiceDescriptor, VoiceEngine, VoiceError, VoiceProviderKind,
+    VoiceSynthesisOutput, VoiceSynthesisRequest, clean_for_speech, curated_neural_voices,
+    default_heartbeat_path, default_inbox_path, play_audio_bytes_blocking, split_sentences,
 };

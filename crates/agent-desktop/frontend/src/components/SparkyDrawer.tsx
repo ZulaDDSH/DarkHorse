@@ -5,15 +5,21 @@ import {
   Check,
   Eye,
   EyeOff,
+  FileText,
   FolderGit2,
   Loader2,
   MessageSquare,
+  Mic,
+  MicOff,
   Radar,
   RotateCcw,
   Send,
   ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
   Square,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { MarkdownBlock } from "./MarkdownBlock";
@@ -25,9 +31,16 @@ import {
   type MonitoredThreadEntry,
   type SparkyRadarSummary,
 } from "../lib/sparkyMonitor";
+import type {
+  AntigravitySessionSummary,
+  SparkyInboxEntry,
+  SparkyPersonaFile,
+  SparkyVoicePreferences,
+  VoiceDescriptor,
+} from "../lib/sparkyVoice";
 import type { ApprovalDecision, ThreadView } from "../lib/types";
 
-type SparkyTab = "radar" | "ask";
+type SparkyTab = "radar" | "ask" | "mind";
 
 interface SparkyDrawerProps {
   open: boolean;
@@ -54,6 +67,20 @@ interface SparkyDrawerProps {
   };
   onOpenWorktreeLogger?: () => void;
   onOpenControlCenter?: () => void;
+  voicePrefs?: SparkyVoicePreferences;
+  availableVoices?: VoiceDescriptor[];
+  voiceSpeaking?: boolean;
+  voiceListening?: boolean;
+  voiceInterimText?: string;
+  onUpdateVoicePrefs?: (next: SparkyVoicePreferences) => void;
+  onToggleListening?: () => void;
+  onStopSpeaking?: () => void;
+  onTestVoice?: () => void;
+  antigravitySessions?: AntigravitySessionSummary[];
+  inboxMessages?: SparkyInboxEntry[];
+  personaFiles?: SparkyPersonaFile[];
+  onSavePersonaFile?: (id: string, content: string) => Promise<void>;
+  onResetPersonaFile?: (id: string) => Promise<void>;
   onClose: () => void;
 }
 
@@ -94,9 +121,27 @@ export function SparkyDrawer({
   worktreeSummary,
   onOpenWorktreeLogger,
   onOpenControlCenter,
+  voicePrefs,
+  availableVoices = [],
+  voiceSpeaking = false,
+  voiceListening = false,
+  voiceInterimText = "",
+  onUpdateVoicePrefs,
+  onToggleListening,
+  onStopSpeaking,
+  onTestVoice,
+  antigravitySessions = [],
+  inboxMessages = [],
+  personaFiles = [],
+  onSavePersonaFile,
+  onResetPersonaFile,
   onClose,
 }: SparkyDrawerProps) {
   const [tab, setTab] = useState<SparkyTab>("radar");
+  const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
+  const [selectedPersonaId, setSelectedPersonaId] = useState<string>("soul");
+  const [personaDraft, setPersonaDraft] = useState<string>("");
+  const [savingPersona, setSavingPersona] = useState(false);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [relayingId, setRelayingId] = useState<string | null>(null);
@@ -123,6 +168,15 @@ export function SparkyDrawer({
     if (!open || tab !== "ask" || !scrollRef.current) return;
     scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [open, tab, items.length, sparkyStreaming]);
+
+  const activePersonaFile =
+    personaFiles.find((f) => f.id === selectedPersonaId) ?? personaFiles[0] ?? null;
+
+  useEffect(() => {
+    if (activePersonaFile) {
+      setPersonaDraft(activePersonaFile.content);
+    }
+  }, [activePersonaFile?.id, activePersonaFile?.content]);
 
   if (!open) return null;
 
@@ -271,7 +325,7 @@ export function SparkyDrawer({
       <div className="flex items-center justify-between gap-2 border-b border-[#2D313A] px-3 py-2.5">
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#2D313A] bg-[#1F232B]">
-            <SparkyAvatar mood={radar.mood} className="h-9 w-9" enableGlow trackCursor />
+            <SparkyAvatar mood={radar.mood} className="h-9 w-9" enableGlow={false} trackCursor />
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
@@ -285,6 +339,48 @@ export function SparkyDrawer({
         </div>
 
         <div className="flex items-center gap-1">
+          {voiceSpeaking && onStopSpeaking && (
+            <button
+              type="button"
+              onClick={onStopSpeaking}
+              title="Stop Sparky speaking"
+              className="rounded-md bg-rose-500/20 p-1.5 text-rose-300 transition hover:bg-rose-500/30"
+            >
+              <Square className="h-3.5 w-3.5" />
+            </button>
+          )}
+          {voicePrefs && onUpdateVoicePrefs && (
+            <button
+              type="button"
+              onClick={() => onUpdateVoicePrefs({ ...voicePrefs, muted: !voicePrefs.muted })}
+              title={voicePrefs.muted ? "Unmute Sparky voice" : "Mute Sparky voice"}
+              className={`rounded-md p-1.5 transition ${
+                voicePrefs.muted
+                  ? "text-rose-300 hover:bg-[#262A32]"
+                  : "text-emerald-300 hover:bg-[#262A32]"
+              }`}
+            >
+              {voicePrefs.muted ? (
+                <VolumeX className="h-3.5 w-3.5" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+          {voicePrefs && onUpdateVoicePrefs && (
+            <button
+              type="button"
+              onClick={() => setVoiceSettingsOpen((v) => !v)}
+              title="Sparky Voice Settings"
+              className={`rounded-md p-1.5 transition ${
+                voiceSettingsOpen
+                  ? "bg-[#262A32] text-sky-300"
+                  : "text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={onToggleFloating}
@@ -318,6 +414,81 @@ export function SparkyDrawer({
         </div>
       </div>
 
+      {voiceSettingsOpen && voicePrefs && onUpdateVoicePrefs && (
+        <div className="space-y-2.5 border-b border-[#2D313A] bg-[#14161C] px-3 py-2.5 text-[12px]">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-[#ECEEF2]">Sparky Neural Voice</span>
+            <span className="font-mono text-[10px] text-[#9AA2B1]">
+              Push-to-talk: {voicePrefs.push_to_talk_hotkey || "Alt+V"}
+            </span>
+          </div>
+          <div className="space-y-1">
+            <label className="block text-[11px] text-[#9AA2B1]">Voice</label>
+            <select
+              value={voicePrefs.voice_id}
+              onChange={(e) => onUpdateVoicePrefs({ ...voicePrefs, voice_id: e.target.value })}
+              className="w-full rounded-lg border border-[#2D313A] bg-[#1C1F26] px-2 py-1.5 text-[12px] text-[#ECEEF2] outline-none"
+            >
+              {availableVoices.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.name} ({v.locale})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px] text-[#9AA2B1]">
+              <span>Speech Speed</span>
+              <span className="font-mono text-[#ECEEF2]">
+                {((100 + voicePrefs.rate_percent) / 100).toFixed(2)}x
+              </span>
+            </div>
+            <input
+              type="range"
+              min={-25}
+              max={50}
+              step={5}
+              value={voicePrefs.rate_percent}
+              onChange={(e) =>
+                onUpdateVoicePrefs({ ...voicePrefs, rate_percent: Number(e.target.value) })
+              }
+              className="w-full accent-sky-400"
+            />
+          </div>
+          <label className="flex cursor-pointer items-center justify-between gap-2 text-[11.5px] text-[#D5DAE3]">
+            <span>Speak proactive alerts</span>
+            <input
+              type="checkbox"
+              checked={voicePrefs.speak_proactive_alerts}
+              onChange={(e) =>
+                onUpdateVoicePrefs({ ...voicePrefs, speak_proactive_alerts: e.target.checked })
+              }
+              className="h-3.5 w-3.5 accent-sky-400"
+            />
+          </label>
+          <label className="flex cursor-pointer items-center justify-between gap-2 text-[11.5px] text-[#D5DAE3]">
+            <span>Voice Conversation Mode (auto-listen)</span>
+            <input
+              type="checkbox"
+              checked={voicePrefs.conversation_mode}
+              onChange={(e) =>
+                onUpdateVoicePrefs({ ...voicePrefs, conversation_mode: e.target.checked })
+              }
+              className="h-3.5 w-3.5 accent-sky-400"
+            />
+          </label>
+          {onTestVoice && (
+            <button
+              type="button"
+              onClick={onTestVoice}
+              className="w-full rounded-lg border border-sky-500/35 bg-sky-500/15 py-1.5 text-[11.5px] font-medium text-sky-200 transition hover:bg-sky-500/25"
+            >
+              Test Voice
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="flex items-center gap-1 border-b border-[#2D313A] bg-[#141518] px-3 py-1.5">
         <button
           type="button"
@@ -339,14 +510,26 @@ export function SparkyDrawer({
         <button
           type="button"
           onClick={() => setTab("ask")}
-          className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition ${
+          className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[12px] font-medium transition ${
             tab === "ask"
               ? "bg-[#262A32] text-[#ECEEF2]"
               : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
           }`}
         >
           <Sparkles className="h-3.5 w-3.5" />
-          <span>Ask Sparky</span>
+          <span>Ask</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab("mind")}
+          className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[12px] font-medium transition ${
+            tab === "mind"
+              ? "bg-[#262A32] text-amber-200"
+              : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
+          }`}
+        >
+          <FileText className="h-3.5 w-3.5" />
+          <span>Mind (.md)</span>
         </button>
       </div>
 
@@ -429,6 +612,98 @@ export function SparkyDrawer({
             </div>
           )}
 
+          {antigravitySessions.length > 0 && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between px-0.5 text-[11px] font-semibold uppercase tracking-wider text-violet-300">
+                <span>Antigravity Sessions</span>
+                <span className="font-mono text-[10px] text-[#9AA2B1]">
+                  {antigravitySessions.length}
+                </span>
+              </div>
+              {antigravitySessions.slice(0, 6).map((session) => (
+                <div
+                  key={session.conversation_id}
+                  className={`rounded-xl border p-2.5 transition ${
+                    session.status === "stalled"
+                      ? "border-amber-500/35 bg-amber-500/[0.06]"
+                      : session.status === "active"
+                        ? "border-violet-500/35 bg-violet-500/[0.06]"
+                        : "border-[#2D313A] bg-[#1C1F26]"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
+                          Antigravity
+                        </span>
+                        <span className="truncate text-[12.5px] font-medium text-[#ECEEF2]">
+                          {session.title}
+                        </span>
+                      </div>
+                      <p className="mt-1 truncate text-[11px] text-[#9AA2B1]">
+                        {session.last_event_summary}
+                      </p>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium capitalize ${
+                        session.status === "active"
+                          ? "bg-sky-500/15 text-sky-300"
+                          : session.status === "stalled"
+                            ? "bg-amber-500/15 text-amber-300"
+                            : session.status === "finished"
+                              ? "bg-emerald-500/15 text-emerald-300"
+                              : "bg-[#262A32] text-[#9AA2B1]"
+                      }`}
+                    >
+                      {session.status}
+                    </span>
+                  </div>
+                  <div className="mt-2 flex items-center justify-between text-[10.5px] text-[#687080]">
+                    <span>{formatShortTime(session.last_activity_at)}</span>
+                    <button
+                      type="button"
+                      disabled={!hasRealModels || sending}
+                      onClick={() => {
+                        setTab("ask");
+                        void handleSend(
+                          `Give me a quick update on Antigravity session "${session.title}" (${session.status}): ${session.last_event_summary}`,
+                        );
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-[#2D313A] bg-[#202329] px-2 py-0.5 text-[11px] text-[#C5CBD6] transition hover:text-[#ECEEF2] disabled:opacity-50"
+                    >
+                      <span>Discuss</span>
+                      <ArrowRight className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {inboxMessages.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="px-0.5 text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                Recent Voice Inbox
+              </div>
+              {inboxMessages.slice(0, 4).map((msg) => (
+                <div
+                  key={msg.id}
+                  className="rounded-lg border border-sky-500/25 bg-sky-500/[0.06] px-2.5 py-2 text-[11.5px] text-[#DCE4F0]"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-sky-300">
+                    <span className="font-semibold uppercase">
+                      {msg.source}
+                      {msg.title ? ` · ${msg.title}` : ""}
+                    </span>
+                    <span>{formatShortTime(msg.created_at)}</span>
+                  </div>
+                  <div className="mt-0.5 leading-snug">{msg.message}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
           {radar.entries.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[#2D313A] px-4 py-8 text-center">
               <MessageSquare className="mb-2 h-5 w-5 text-[#687080]" />
@@ -441,13 +716,116 @@ export function SparkyDrawer({
             <div className="space-y-2">{radar.entries.map(renderEntryCard)}</div>
           )}
         </div>
+      ) : tab === "mind" ? (
+        <div className="flex min-h-0 flex-1 flex-col space-y-2.5 p-3">
+          <div className="flex items-center gap-1.5">
+            {personaFiles.map((file) => {
+              const isSelected = activePersonaFile?.id === file.id;
+              return (
+                <button
+                  key={file.id}
+                  type="button"
+                  onClick={() => setSelectedPersonaId(file.id)}
+                  className={`flex-1 rounded-lg border px-2 py-1.5 font-mono text-[11px] font-medium transition ${
+                    isSelected
+                      ? "border-amber-500/45 bg-amber-500/15 text-amber-200"
+                      : "border-[#2D313A] bg-[#1C1F26] text-[#9AA2B1] hover:text-[#ECEEF2]"
+                  }`}
+                >
+                  {file.filename}
+                </button>
+              );
+            })}
+          </div>
+          {activePersonaFile ? (
+            <>
+              <div className="space-y-0.5 px-0.5">
+                <div className="text-[12px] font-medium text-[#ECEEF2]">
+                  {activePersonaFile.title}
+                </div>
+                <div className="text-[11px] text-[#8E96A5]">
+                  {activePersonaFile.description}
+                </div>
+                <div className="truncate font-mono text-[10px] text-[#687080]">
+                  {activePersonaFile.path}
+                </div>
+              </div>
+              <textarea
+                value={personaDraft}
+                onChange={(e) => setPersonaDraft(e.target.value)}
+                spellCheck={false}
+                className="min-h-0 flex-1 resize-none rounded-xl border border-[#2D313A] bg-[#14161C] p-2.5 font-mono text-[12px] leading-relaxed text-[#E2E6EE] outline-none focus:border-amber-500/45"
+              />
+              <div className="flex items-center justify-between gap-2">
+                {onResetPersonaFile && (
+                  <button
+                    type="button"
+                    disabled={savingPersona}
+                    onClick={async () => {
+                      setSavingPersona(true);
+                      try {
+                        await onResetPersonaFile(activePersonaFile.id);
+                      } finally {
+                        setSavingPersona(false);
+                      }
+                    }}
+                    className="rounded-lg border border-[#2D313A] bg-[#1C1F26] px-2.5 py-1.5 text-[11.5px] text-[#9AA2B1] transition hover:text-[#ECEEF2] disabled:opacity-50"
+                  >
+                    Reset Default
+                  </button>
+                )}
+                {onSavePersonaFile && (
+                  <button
+                    type="button"
+                    disabled={savingPersona || personaDraft === activePersonaFile.content}
+                    onClick={async () => {
+                      setSavingPersona(true);
+                      try {
+                        await onSavePersonaFile(activePersonaFile.id, personaDraft);
+                      } finally {
+                        setSavingPersona(false);
+                      }
+                    }}
+                    className="ml-auto rounded-lg bg-amber-500/85 px-3 py-1.5 text-[11.5px] font-semibold text-[#141518] transition hover:bg-amber-400 disabled:opacity-40"
+                  >
+                    {savingPersona ? "Saving…" : `Save ${activePersonaFile.filename}`}
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="rounded-xl border border-dashed border-[#2D313A] p-4 text-center text-[12px] text-[#9AA2B1]">
+              Sparky markdown files load automatically in the desktop app.
+            </div>
+          )}
+        </div>
       ) : (
         <>
           <div ref={scrollRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
+            {inboxMessages.length > 0 && (
+              <div className="space-y-1.5">
+                {inboxMessages.slice(0, 3).map((msg) => (
+                  <div
+                    key={`ask-inbox-${msg.id}`}
+                    className="rounded-xl border border-violet-500/30 bg-violet-500/[0.08] px-3 py-2 text-[12px] text-[#ECEEF2]"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[10.5px] text-violet-300">
+                      <span className="font-semibold uppercase">
+                        {msg.source}
+                        {msg.title ? ` · ${msg.title}` : ""}
+                        {msg.session_id ? ` (${msg.session_id.slice(0, 8)})` : ""}
+                      </span>
+                      <span>{formatShortTime(msg.created_at)}</span>
+                    </div>
+                    <div className="mt-1 leading-snug">{msg.message}</div>
+                  </div>
+                ))}
+              </div>
+            )}
             {items.length === 0 ? (
               <div className="space-y-3 py-4">
                 <div className="flex flex-col items-center text-center">
-                  <SparkyAvatar mood={radar.mood} className="h-20 w-20" enableGlow trackCursor />
+                  <SparkyAvatar mood={radar.mood} className="h-20 w-20" enableGlow={false} trackCursor />
                   <div className="mt-2 text-[13px] font-medium text-[#ECEEF2]">
                     Ask Sparky across all your chats
                   </div>
@@ -572,6 +950,22 @@ export function SparkyDrawer({
                 <span className="font-mono text-[#687080]">No model connected</span>
               )}
             </div>
+            {voiceListening && (
+              <div className="mb-1.5 flex items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11.5px] text-emerald-200">
+                <span className="truncate">
+                  {voiceInterimText ? `Listening: "${voiceInterimText}"` : "Listening… speak now"}
+                </span>
+                {onToggleListening && (
+                  <button
+                    type="button"
+                    onClick={onToggleListening}
+                    className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium hover:bg-emerald-500/30"
+                  >
+                    Stop
+                  </button>
+                )}
+              </div>
+            )}
             <div className="flex items-end gap-2 rounded-xl border border-[#2D313A] bg-[#1C1F26] p-2">
               <textarea
                 ref={inputRef}
@@ -586,12 +980,30 @@ export function SparkyDrawer({
                 }}
                 placeholder={
                   hasRealModels
-                    ? "Ask Sparky about any chat…"
+                    ? "Ask Sparky by typing or press Alt+V to speak…"
                     : "Connect a model in Settings to chat with Sparky"
                 }
                 disabled={!hasRealModels}
                 className="max-h-28 min-h-[38px] flex-1 resize-none bg-transparent text-[13px] text-[#ECEEF2] outline-none placeholder:text-[#687080]"
               />
+              {onToggleListening && (
+                <button
+                  type="button"
+                  onClick={onToggleListening}
+                  title={
+                    voiceListening
+                      ? "Stop listening"
+                      : `Talk to Sparky (${voicePrefs?.push_to_talk_hotkey || "Alt+V"})`
+                  }
+                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition ${
+                    voiceListening
+                      ? "animate-pulse bg-emerald-500 text-white"
+                      : "border border-[#2D313A] bg-[#202329] text-[#C5CBD6] hover:text-[#ECEEF2]"
+                  }`}
+                >
+                  {voiceListening ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                </button>
+              )}
               {sparkyStreaming || sending ? (
                 <button
                   type="button"

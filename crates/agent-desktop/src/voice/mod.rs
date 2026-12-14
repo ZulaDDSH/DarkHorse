@@ -1,0 +1,243 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_core::{
+    DEFAULT_NEURAL_VOICE_ID, DesktopHeartbeat, SparkyInboxStore, VoiceDescriptor, VoiceEngine,
+    VoiceProviderKind, clean_for_speech, curated_neural_voices, default_heartbeat_path,
+    default_inbox_path, split_sentences,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{RwLock, watch};
+use tracing::debug;
+
+pub const SPARKY_INBOX_EVENT: &str = "sparky-inbox-message";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparkyVoicePreferences {
+    pub muted: bool,
+    pub speak_proactive_alerts: bool,
+    pub voice_id: String,
+    pub rate_percent: i16,
+    pub conversation_mode: bool,
+    pub push_to_talk_hotkey: String,
+}
+
+impl Default for SparkyVoicePreferences {
+    fn default() -> Self {
+        Self {
+            muted: false,
+            speak_proactive_alerts: true,
+            voice_id: DEFAULT_NEURAL_VOICE_ID.to_owned(),
+            rate_percent: -8,
+            conversation_mode: false,
+            push_to_talk_hotkey: "Alt+V".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparkySynthesizedAudio {
+    pub audio_base64: String,
+    pub mime_type: String,
+    pub provider_used: VoiceProviderKind,
+    pub cleaned_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparkyCleanedSpeech {
+    pub cleaned: String,
+    pub sentences: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SparkyVoiceManager {
+    engine: Arc<VoiceEngine>,
+    prefs_path: PathBuf,
+    prefs: Arc<RwLock<SparkyVoicePreferences>>,
+    inbox: SparkyInboxStore,
+    heartbeat: DesktopHeartbeat,
+}
+
+impl Default for SparkyVoiceManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SparkyVoiceManager {
+    pub fn new() -> Self {
+        let prefs_path = default_voice_prefs_path();
+        let loaded = load_voice_prefs_at(&prefs_path);
+        Self {
+            engine: Arc::new(VoiceEngine::new()),
+            prefs_path,
+            prefs: Arc::new(RwLock::new(loaded)),
+            inbox: SparkyInboxStore::new(default_inbox_path()),
+            heartbeat: DesktopHeartbeat::new(default_heartbeat_path()),
+        }
+    }
+
+    pub async fn get_preferences(&self) -> SparkyVoicePreferences {
+        self.prefs.read().await.clone()
+    }
+
+    pub async fn set_preferences(
+        &self,
+        mut next: SparkyVoicePreferences,
+    ) -> Result<SparkyVoicePreferences, String> {
+        next.rate_percent = next.rate_percent.clamp(-50, 100);
+        if next.voice_id.trim().is_empty() {
+            DEFAULT_NEURAL_VOICE_ID.clone_into(&mut next.voice_id);
+        }
+        if next.push_to_talk_hotkey.trim().is_empty() {
+            "Alt+V".clone_into(&mut next.push_to_talk_hotkey);
+        }
+        save_voice_prefs_at(&self.prefs_path, &next)?;
+        let mut guard = self.prefs.write().await;
+        *guard = next.clone();
+        Ok(next)
+    }
+
+    pub fn list_voices(&self) -> Vec<VoiceDescriptor> {
+        curated_neural_voices()
+    }
+
+    pub fn clean_text(&self, raw: &str) -> SparkyCleanedSpeech {
+        let cleaned = clean_for_speech(raw);
+        let sentences = split_sentences(&cleaned);
+        SparkyCleanedSpeech { cleaned, sentences }
+    }
+
+    pub async fn synthesize(
+        &self,
+        text: &str,
+        voice_id: Option<&str>,
+        rate_percent: Option<i16>,
+    ) -> Result<SparkySynthesizedAudio, String> {
+        let prefs = self.prefs.read().await.clone();
+        let effective_voice = voice_id
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&prefs.voice_id);
+        let effective_rate = rate_percent.unwrap_or(prefs.rate_percent).clamp(-50, 100);
+        let output = self
+            .engine
+            .synthesize(text, Some(effective_voice), effective_rate)
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(SparkySynthesizedAudio {
+            audio_base64: STANDARD.encode(&output.audio_bytes),
+            mime_type: output.format.mime_type().to_owned(),
+            provider_used: output.provider_used,
+            cleaned_text: output.cleaned_text,
+        })
+    }
+
+    pub fn remove_heartbeat(&self) {
+        self.heartbeat.remove();
+    }
+
+    pub fn spawn_inbox_watcher(
+        &self,
+        app: AppHandle,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let inbox = self.inbox.clone();
+        let heartbeat = self.heartbeat.clone();
+        tokio::spawn(async move {
+            let _ = heartbeat.touch();
+            let mut offset = inbox.current_end_offset();
+            let mut poll_tick = tokio::time::interval(Duration::from_millis(500));
+            poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut ticks: u64 = 0;
+
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = poll_tick.tick() => {
+                        ticks = ticks.saturating_add(1);
+                        if ticks % 10 == 0 {
+                            let _ = heartbeat.touch();
+                        }
+                        match inbox.read_since(offset) {
+                            Ok((entries, new_offset)) => {
+                                offset = new_offset;
+                                for entry in entries {
+                                    let _ = app.emit(SPARKY_INBOX_EVENT, &entry);
+                                }
+                            }
+                            Err(err) => {
+                                debug!(error = %err, "sparky inbox poll skipped");
+                            }
+                        }
+                    }
+                }
+            }
+            heartbeat.remove();
+        })
+    }
+}
+
+fn default_voice_prefs_path() -> PathBuf {
+    if let Some(dirs) = ProjectDirs::from("dev", "darkhorse", "DarkHorse") {
+        return dirs.config_dir().join("sparky-voice.json");
+    }
+    PathBuf::from(".darkhorse").join("sparky-voice.json")
+}
+
+pub fn load_voice_prefs_at(path: &Path) -> SparkyVoicePreferences {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return SparkyVoicePreferences::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_voice_prefs_at(path: &Path, prefs: &SparkyVoicePreferences) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create voice config dir: {err}"))?;
+    }
+    let payload = serde_json::to_string_pretty(prefs)
+        .map_err(|err| format!("failed to serialize voice preferences: {err}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, payload).map_err(|err| format!("failed to write voice config: {err}"))?;
+    fs::rename(&tmp, path).map_err(|err| format!("failed to commit voice config: {err}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_preferences_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sparky-voice.json");
+        assert_eq!(
+            load_voice_prefs_at(&path),
+            SparkyVoicePreferences::default()
+        );
+
+        let custom = SparkyVoicePreferences {
+            muted: true,
+            speak_proactive_alerts: false,
+            voice_id: "en-US-AndrewMultilingualNeural".to_owned(),
+            rate_percent: 15,
+            conversation_mode: true,
+            push_to_talk_hotkey: "Alt+V".to_owned(),
+        };
+        save_voice_prefs_at(&path, &custom)?;
+        assert_eq!(load_voice_prefs_at(&path), custom);
+        Ok(())
+    }
+}

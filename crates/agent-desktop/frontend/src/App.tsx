@@ -85,6 +85,20 @@ import {
 import { deriveThreadTitle, Sidebar } from "./components/Sidebar";
 import { installGlobalLogCapture, logAppEvent } from "./lib/appLogger";
 import {
+  DEFAULT_SPARKY_VOICE_PREFS,
+  FALLBACK_NEURAL_VOICES,
+  SparkyVoicePlayer,
+  isWebSpeechSupported,
+  matchesHotkey,
+  startWebSpeechCapture,
+  type AntigravitySessionSummary,
+  type SparkyInboxEntry,
+  type SparkyPersonaFile,
+  type SparkyVoicePreferences,
+  type SpeechSessionHandle,
+  type VoiceDescriptor,
+} from "./lib/sparkyVoice";
+import {
   DEFAULT_UPDATE_PREFERENCES,
   normalizeVersionTag,
   shouldShowUpdatePill,
@@ -93,6 +107,7 @@ import {
   type UpdateProgressEvent,
 } from "./lib/updater";
 import {
+  antigravityListSessions,
   browserListTabs,
   createOfflineSnapshot,
   getSnapshot,
@@ -103,8 +118,11 @@ import {
   hooksSave,
   hooksToggle,
   isTauriRuntime,
+  listenAntigravityAlerts,
+  listenAntigravitySessions,
   listenHarnessEvents,
   listenHarnessPatches,
+  listenSparkyInbox,
   listenUpdaterProgress,
   memoryAsk,
   memoryCommitmentsList,
@@ -125,6 +143,14 @@ import {
   pluginSetEnabled,
   pluginUninstall,
   sendRpc,
+  sparkyPersonaContext,
+  sparkyPersonaList,
+  sparkyPersonaReset,
+  sparkyPersonaSave,
+  sparkyVoiceGetPrefs,
+  sparkyVoiceListVoices,
+  sparkyVoiceSetPrefs,
+  sparkyVoiceSynthesize,
   threadFork,
   threadRewind,
   ThreadRewindConflictError,
@@ -832,6 +858,7 @@ export function App() {
   );
 
   const [updaterLoaded, setUpdaterLoaded] = useState(false);
+  const notifiedUpdateVersionRef = useRef<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -880,6 +907,36 @@ export function App() {
           setUpdaterCurrentVersion(res.current_version);
           setUpdaterLastCheck(res);
           setUpdaterPrefs((prev) => ({ ...prev, last_checked_at: res.checked_at }));
+          if (shouldShowUpdatePill(res, updaterPrefs) && res.latest_version) {
+            const ver = normalizeVersionTag(res.latest_version);
+            if (notifiedUpdateVersionRef.current !== ver) {
+              notifiedUpdateVersionRef.current = ver;
+              const notice = `DarkHorse v${ver} is available — open Settings -> Updates to install.`;
+              showToast(notice);
+              setSparkySpeechBubble({
+                id: `update-${ver}`,
+                text: notice,
+                threadId: null,
+              });
+              if (
+                typeof Notification !== "undefined" &&
+                Notification.permission === "granted"
+              ) {
+                try {
+                  new Notification(`DarkHorse v${ver} Available`, { body: notice });
+                } catch {
+                  void 0;
+                }
+              }
+              const vPrefs = voicePrefsRef.current;
+              if (!vPrefs.muted && vPrefs.speak_proactive_alerts) {
+                void voicePlayerRef.current?.speak(
+                  `DarkHorse version ${ver} is ready to install in Settings.`,
+                  vPrefs,
+                );
+              }
+            }
+          }
           if (updaterPrefs.auto_download && res.available && res.can_auto_install) {
             setUpdaterInstalling(true);
             void updaterDownloadAndInstall(false, true).catch(() => {
@@ -1977,9 +2034,13 @@ export function App() {
         }
         setSparkyThreadId(tid);
       }
-      const contextPrefix = shouldAttachAllChatsContext(prompt)
+      const personaBlock = await sparkyPersonaContext().catch(() => "");
+      const baseContext = shouldAttachAllChatsContext(prompt)
         ? buildAllChatsContextSnapshot(snapshot, sparkyRadar, selectedThreadId)
         : buildSimpleSparkyContext();
+      const contextPrefix = personaBlock.trim()
+        ? `[SPARKY_SIMPLE_CHAT]\n${personaBlock.trim()}\n[/SPARKY_SIMPLE_CHAT]\n\n${baseContext}`
+        : baseContext;
       const wrappedInput = applyAdhdPromptPrefix(`${contextPrefix}\n\n${prompt}`, adhdPrefs);
       await runRpcAction("turn/start", {
         thread_id: tid,
@@ -2001,6 +2062,247 @@ export function App() {
       sparkyThreadId,
     ],
   );
+
+  const [voicePrefs, setVoicePrefs] = useState<SparkyVoicePreferences>(DEFAULT_SPARKY_VOICE_PREFS);
+  const [availableVoices, setAvailableVoices] = useState<VoiceDescriptor[]>(FALLBACK_NEURAL_VOICES);
+  const [voiceSpeaking, setVoiceSpeaking] = useState(false);
+  const [voiceListening, setVoiceListening] = useState(false);
+  const [voiceInterimText, setVoiceInterimText] = useState("");
+  const [antigravitySessions, setAntigravitySessions] = useState<AntigravitySessionSummary[]>([]);
+  const [sparkyInboxMessages, setSparkyInboxMessages] = useState<SparkyInboxEntry[]>([]);
+  const [sparkyPersonaFiles, setSparkyPersonaFiles] = useState<SparkyPersonaFile[]>([]);
+
+  const voicePrefsRef = useRef<SparkyVoicePreferences>(voicePrefs);
+  voicePrefsRef.current = voicePrefs;
+  const speechSessionRef = useRef<SpeechSessionHandle | null>(null);
+  const lastSpokenSparkyItemIdRef = useRef<string | null>(null);
+  const handleSendSparkyPromptRef = useRef(handleSendSparkyPrompt);
+  handleSendSparkyPromptRef.current = handleSendSparkyPrompt;
+  const startListeningRef = useRef<() => void>(() => {});
+
+  const voicePlayerRef = useRef<SparkyVoicePlayer | null>(null);
+  if (!voicePlayerRef.current) {
+    voicePlayerRef.current = new SparkyVoicePlayer({
+      synthesize: sparkyVoiceSynthesize,
+      onSpeakingChange: setVoiceSpeaking,
+      onNaturalFinish: () => {
+        if (voicePrefsRef.current.conversation_mode && !voicePrefsRef.current.muted) {
+          window.setTimeout(() => startListeningRef.current(), 250);
+        }
+      },
+    });
+  }
+
+  const handleStopSparkySpeaking = useCallback(() => {
+    voicePlayerRef.current?.stop();
+  }, []);
+
+  const handleUpdateVoicePrefs = useCallback(
+    (next: SparkyVoicePreferences) => {
+      setVoicePrefs(next);
+      if (next.muted) {
+        voicePlayerRef.current?.stop();
+      }
+      void sparkyVoiceSetPrefs(next)
+        .then((saved) => setVoicePrefs(saved))
+        .catch(() => {});
+    },
+    [],
+  );
+
+  const handleTestSparkyVoice = useCallback(() => {
+    const prefs = voicePrefsRef.current;
+    void voicePlayerRef.current?.speak(
+      "Systems steady, Nomad. Sparky is online and tracking your sessions.",
+      prefs,
+    );
+  }, []);
+
+  const handleSaveSparkyPersonaFile = useCallback(
+    async (id: string, content: string) => {
+      try {
+        const updated = await sparkyPersonaSave(id, content);
+        setSparkyPersonaFiles((prev) =>
+          prev.map((f) => (f.id === updated.id ? updated : f)),
+        );
+        showToast(`Saved ${updated.filename}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleResetSparkyPersonaFile = useCallback(
+    async (id: string) => {
+      try {
+        const updated = await sparkyPersonaReset(id);
+        setSparkyPersonaFiles((prev) =>
+          prev.map((f) => (f.id === updated.id ? updated : f)),
+        );
+        showToast(`Reset ${updated.filename} to default`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleToggleSparkyListening = useCallback(() => {
+    voicePlayerRef.current?.stop();
+    if (speechSessionRef.current) {
+      speechSessionRef.current.stop();
+      speechSessionRef.current = null;
+      setVoiceListening(false);
+      setVoiceInterimText("");
+      return;
+    }
+    if (!isWebSpeechSupported()) {
+      showToast("Live speech recognition is unavailable in this webview; type or use Memory voice capture.", true);
+      return;
+    }
+    setVoiceListening(true);
+    setVoiceInterimText("");
+    const session = startWebSpeechCapture({
+      onInterim: (text) => setVoiceInterimText(text),
+      onFinal: (text) => {
+        setVoiceInterimText("");
+        setVoiceListening(false);
+        speechSessionRef.current = null;
+        if (text.trim()) {
+          setSparkyDrawerOpen(true);
+          void handleSendSparkyPromptRef.current(text.trim());
+        }
+      },
+      onError: (msg) => {
+        setVoiceListening(false);
+        setVoiceInterimText("");
+        speechSessionRef.current = null;
+        if (msg !== "no-speech" && msg !== "aborted") {
+          showToast(`Voice input error: ${msg}`, true);
+        }
+      },
+      onEnd: () => {
+        setVoiceListening(false);
+        setVoiceInterimText("");
+        speechSessionRef.current = null;
+      },
+    });
+    if (!session) {
+      setVoiceListening(false);
+      return;
+    }
+    speechSessionRef.current = session;
+  }, [showToast]);
+
+  startListeningRef.current = () => {
+    if (!speechSessionRef.current && isWebSpeechSupported()) {
+      handleToggleSparkyListening();
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    void sparkyVoiceGetPrefs()
+      .then((prefs) => {
+        if (active) setVoicePrefs(prefs);
+      })
+      .catch(() => {});
+    void sparkyVoiceListVoices()
+      .then((voices) => {
+        if (active && voices.length > 0) setAvailableVoices(voices);
+      })
+      .catch(() => {});
+    void antigravityListSessions()
+      .then((sessions) => {
+        if (active) setAntigravitySessions(sessions);
+      })
+      .catch(() => {});
+    void sparkyPersonaList()
+      .then((files) => {
+        if (active) setSparkyPersonaFiles(files);
+      })
+      .catch(() => {});
+
+    const cleanups: Array<() => void> = [];
+    void listenSparkyInbox((entry) => {
+      if (!active) return;
+      setSparkyInboxMessages((prev) => [entry, ...prev].slice(0, 20));
+      const label = entry.title ? `${entry.source} (${entry.title})` : entry.source;
+      setSparkySpeechBubble({
+        id: entry.id,
+        text: `${label}: ${entry.message}`,
+        threadId: null,
+      });
+      const prefs = voicePrefsRef.current;
+      if (!prefs.muted && (prefs.speak_proactive_alerts || entry.priority === "urgent")) {
+        void voicePlayerRef.current?.speak(entry.message, prefs);
+      }
+    }).then((unlisten) => {
+      if (active) cleanups.push(unlisten);
+      else unlisten();
+    });
+
+    void listenAntigravitySessions((sessions) => {
+      if (active) setAntigravitySessions(sessions);
+    }).then((unlisten) => {
+      if (active) cleanups.push(unlisten);
+      else unlisten();
+    });
+
+    void listenAntigravityAlerts((alert) => {
+      if (!active) return;
+      setSparkySpeechBubble({
+        id: `agy-${alert.conversation_id}-${alert.detected_at}`,
+        text: alert.message,
+        threadId: null,
+      });
+      const prefs = voicePrefsRef.current;
+      if (!prefs.muted && prefs.speak_proactive_alerts) {
+        void voicePlayerRef.current?.speak(alert.message, prefs);
+      }
+    }).then((unlisten) => {
+      if (active) cleanups.push(unlisten);
+      else unlisten();
+    });
+
+    return () => {
+      active = false;
+      for (const fn of cleanups) fn();
+      voicePlayerRef.current?.stop();
+      speechSessionRef.current?.stop();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const hotkey = voicePrefsRef.current.push_to_talk_hotkey || "Alt+V";
+      if (matchesHotkey(e, hotkey)) {
+        e.preventDefault();
+        handleToggleSparkyListening();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleToggleSparkyListening]);
+
+  useEffect(() => {
+    if (!sparkyThread || sparkyThread.active_turn_id) return;
+    const lastAssistant = [...sparkyThread.items]
+      .reverse()
+      .find((item) => item.kind === "assistant_text" && item.text.trim().length > 0);
+    if (!lastAssistant || lastAssistant.kind !== "assistant_text") return;
+    if (lastSpokenSparkyItemIdRef.current === lastAssistant.item_id) return;
+    if (lastSpokenSparkyItemIdRef.current === null) {
+      lastSpokenSparkyItemIdRef.current = lastAssistant.item_id;
+      return;
+    }
+    lastSpokenSparkyItemIdRef.current = lastAssistant.item_id;
+    const prefs = voicePrefsRef.current;
+    if (!prefs.muted) {
+      void voicePlayerRef.current?.speak(lastAssistant.text, prefs);
+    }
+  }, [sparkyThread]);
 
   const handleDraftChange = useCallback((threadKey: string, text: string) => {
     setDraftsByThread((prev) => {
@@ -3314,6 +3616,20 @@ export function App() {
           setSparkyDrawerOpen(false);
           navigateView("sparky");
         }}
+        voicePrefs={voicePrefs}
+        availableVoices={availableVoices}
+        voiceSpeaking={voiceSpeaking}
+        voiceListening={voiceListening}
+        voiceInterimText={voiceInterimText}
+        onUpdateVoicePrefs={handleUpdateVoicePrefs}
+        onToggleListening={handleToggleSparkyListening}
+        onStopSpeaking={handleStopSparkySpeaking}
+        onTestVoice={handleTestSparkyVoice}
+        antigravitySessions={antigravitySessions}
+        inboxMessages={sparkyInboxMessages}
+        personaFiles={sparkyPersonaFiles}
+        onSavePersonaFile={handleSaveSparkyPersonaFile}
+        onResetPersonaFile={handleResetSparkyPersonaFile}
         onClose={() => setSparkyDrawerOpen(false)}
       />
 
@@ -3326,6 +3642,10 @@ export function App() {
         onClickBubble={handleJumpFromSparky}
         onOpenDrawer={handleOpenSparkyDrawer}
         onHide={handleToggleSparkyFloating}
+        voiceSpeaking={voiceSpeaking}
+        voiceListening={voiceListening}
+        onToggleListening={handleToggleSparkyListening}
+        onStopSpeaking={handleStopSparkySpeaking}
       />
 
       {rewindConflict && (

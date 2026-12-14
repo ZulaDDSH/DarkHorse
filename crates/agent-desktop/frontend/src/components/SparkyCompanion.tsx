@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { EyeOff, GripHorizontal, X } from "lucide-react";
+import { EyeOff, GripHorizontal, Mic, MicOff, Square, X } from "lucide-react";
 import { SparkyAvatar } from "./SparkyAvatar";
 import type { SparkyRadarSummary } from "../lib/sparkyMonitor";
 
@@ -69,6 +69,10 @@ interface SparkyCompanionProps {
   onClickBubble?: (threadId: string) => void;
   onOpenDrawer: () => void;
   onHide: () => void;
+  voiceSpeaking?: boolean;
+  voiceListening?: boolean;
+  onToggleListening?: () => void;
+  onStopSpeaking?: () => void;
 }
 
 export function SparkyCompanion({
@@ -80,6 +84,10 @@ export function SparkyCompanion({
   onClickBubble,
   onOpenDrawer,
   onHide,
+  voiceSpeaking = false,
+  voiceListening = false,
+  onToggleListening,
+  onStopSpeaking,
 }: SparkyCompanionProps) {
   const [pos, setPos] = useState<SparkyPosition>(() => loadSavedPosition());
   const [dragging, setDragging] = useState(false);
@@ -193,14 +201,26 @@ export function SparkyCompanion({
             >
               {speechBubble.text}
             </button>
-            <button
-              type="button"
-              onClick={onDismissBubble}
-              title="Dismiss"
-              className="shrink-0 rounded p-0.5 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
-            >
-              <X className="h-3 w-3" />
-            </button>
+            <div className="flex shrink-0 items-center gap-0.5">
+              {voiceSpeaking && onStopSpeaking && (
+                <button
+                  type="button"
+                  onClick={onStopSpeaking}
+                  title="Stop speaking"
+                  className="rounded p-0.5 text-rose-300 transition hover:bg-rose-500/20"
+                >
+                  <Square className="h-3 w-3" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onDismissBubble}
+                title="Dismiss"
+                className="rounded p-0.5 text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -219,8 +239,8 @@ export function SparkyCompanion({
       >
         <SparkyAvatar
           mood={radar.mood}
-          className="h-24 w-24 drop-shadow-[0_6px_14px_rgba(0,0,0,0.45)]"
-          enableGlow
+          className="h-24 w-24"
+          enableGlow={false}
           trackCursor={!dragging}
           showShadow={false}
         />
@@ -250,6 +270,25 @@ export function SparkyCompanion({
         >
           <EyeOff className="h-3.5 w-3.5" />
         </button>
+
+        {onToggleListening && (
+          <button
+            type="button"
+            data-sparky-no-drag="true"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleListening();
+            }}
+            title={voiceListening ? "Stop listening" : "Talk to Sparky (Alt+V)"}
+            className={`absolute right-0 bottom-0 flex h-7 w-7 items-center justify-center rounded-full border shadow transition ${
+              voiceListening
+                ? "animate-pulse border-emerald-400 bg-emerald-500 text-white opacity-100"
+                : "border-[#2D313A] bg-[#141518]/95 text-sky-300 opacity-0 hover:bg-[#262A32] group-hover:opacity-100"
+            }`}
+          >
+            {voiceListening ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+          </button>
+        )}
       </div>
     </div>
   );

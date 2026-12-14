@@ -1,6 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
+  DEFAULT_SPARKY_VOICE_PREFS,
+  FALLBACK_NEURAL_VOICES,
+  type AntigravitySessionAlert,
+  type AntigravitySessionSummary,
+  type SparkyInboxEntry,
+  type SparkyPersonaFile,
+  type SparkySynthesizedAudio,
+  type SparkyVoicePreferences,
+  type VoiceDescriptor,
+} from "./sparkyVoice";
+import {
   DEFAULT_UPDATE_PREFERENCES,
   type UpdateCheckResult,
   type UpdatePreferences,
@@ -1528,4 +1539,95 @@ export async function listenUpdaterProgress(
   return listen<UpdateProgressEvent>("updater-progress", (event) => {
     onProgress(event.payload);
   });
+}
+
+export async function sparkyVoiceGetPrefs(): Promise<SparkyVoicePreferences> {
+  if (!isTauriRuntime()) return DEFAULT_SPARKY_VOICE_PREFS;
+  return invoke<SparkyVoicePreferences>("sparky_voice_get_prefs");
+}
+
+export async function sparkyVoiceSetPrefs(
+  preferences: SparkyVoicePreferences,
+): Promise<SparkyVoicePreferences> {
+  if (!isTauriRuntime()) return preferences;
+  return invoke<SparkyVoicePreferences>("sparky_voice_set_prefs", { preferences });
+}
+
+export async function sparkyVoiceListVoices(): Promise<VoiceDescriptor[]> {
+  if (!isTauriRuntime()) return FALLBACK_NEURAL_VOICES;
+  return invoke<VoiceDescriptor[]>("sparky_voice_list_voices");
+}
+
+export async function sparkyVoiceSynthesize(
+  text: string,
+  voiceId?: string,
+  ratePercent?: number,
+): Promise<SparkySynthesizedAudio> {
+  if (!isTauriRuntime()) {
+    throw new Error("Neural voice synthesis requires the DarkHorse desktop app.");
+  }
+  return invoke<SparkySynthesizedAudio>("sparky_voice_synthesize", {
+    text,
+    voiceId: voiceId ?? null,
+    ratePercent: ratePercent ?? null,
+  });
+}
+
+export async function antigravityListSessions(): Promise<AntigravitySessionSummary[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<AntigravitySessionSummary[]>("antigravity_list_sessions");
+}
+
+export async function listenSparkyInbox(
+  onEntry: (entry: SparkyInboxEntry) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<SparkyInboxEntry>("sparky-inbox-message", (event) => {
+    onEntry(event.payload);
+  });
+}
+
+export async function listenAntigravitySessions(
+  onSessions: (sessions: AntigravitySessionSummary[]) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<AntigravitySessionSummary[]>("antigravity-sessions-updated", (event) => {
+    onSessions(event.payload);
+  });
+}
+
+export async function listenAntigravityAlerts(
+  onAlert: (alert: AntigravitySessionAlert) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<AntigravitySessionAlert>("antigravity-session-alert", (event) => {
+    onAlert(event.payload);
+  });
+}
+
+export async function sparkyPersonaList(): Promise<SparkyPersonaFile[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SparkyPersonaFile[]>("sparky_persona_list");
+}
+
+export async function sparkyPersonaSave(
+  id: string,
+  content: string,
+): Promise<SparkyPersonaFile> {
+  if (!isTauriRuntime()) {
+    return { id, filename: `${id.toUpperCase()}.md`, title: id, description: "", path: "", content };
+  }
+  return invoke<SparkyPersonaFile>("sparky_persona_save", { id, content });
+}
+
+export async function sparkyPersonaReset(id: string): Promise<SparkyPersonaFile> {
+  if (!isTauriRuntime()) {
+    return { id, filename: `${id.toUpperCase()}.md`, title: id, description: "", path: "", content: "" };
+  }
+  return invoke<SparkyPersonaFile>("sparky_persona_reset", { id });
+}
+
+export async function sparkyPersonaContext(): Promise<string> {
+  if (!isTauriRuntime()) return "";
+  return invoke<string>("sparky_persona_context");
 }

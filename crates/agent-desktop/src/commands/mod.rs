@@ -21,6 +21,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
+use crate::antigravity::{AntigravitySessionSummary, AntigravityWatcher};
 use crate::bridge::DesktopApp;
 use crate::browser::{self, BrowserTab, BrowserTabList, BrowserTabManager, BrowserViewportBounds};
 use crate::computer_use::{
@@ -37,9 +38,16 @@ use crate::instructions::{
     save_instruction_file_at,
 };
 use crate::logs::{AppLogEntry, AppLogStore};
+use crate::sparky_persona::{
+    SparkyPersonaFile, build_persona_prompt_context_at, default_sparky_persona_dir,
+    list_persona_files_at, reset_persona_file_at, save_persona_file_at,
+};
 use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
 use crate::terminal::{TerminalManager, TerminalSpawnResult};
 use crate::updater::{UpdateCheckResult, UpdatePreferences, UpdateStateSnapshot, UpdaterManager};
+use crate::voice::{
+    SparkyCleanedSpeech, SparkySynthesizedAudio, SparkyVoiceManager, SparkyVoicePreferences,
+};
 
 pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
 pub const BOARD_UPDATED_CHANNEL: &str = "board-updated";
@@ -51,6 +59,8 @@ pub struct TauriState {
     pub logs: AppLogStore,
     pub terminal: TerminalManager,
     pub updater: UpdaterManager,
+    pub voice: SparkyVoiceManager,
+    pub antigravity: AntigravityWatcher,
 }
 
 #[tauri::command]
@@ -1537,6 +1547,82 @@ pub async fn updater_download_and_install(
         .updater
         .install_downloaded_update(&app, &update, &bytes)?;
     app.restart();
+}
+
+#[tauri::command]
+pub async fn sparky_voice_get_prefs(
+    state: State<'_, TauriState>,
+) -> Result<SparkyVoicePreferences, String> {
+    Ok(state.voice.get_preferences().await)
+}
+
+#[tauri::command]
+pub async fn sparky_voice_set_prefs(
+    preferences: SparkyVoicePreferences,
+    state: State<'_, TauriState>,
+) -> Result<SparkyVoicePreferences, String> {
+    state.voice.set_preferences(preferences).await
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_voice_list_voices(
+    state: State<'_, TauriState>,
+) -> Result<Vec<agent_core::VoiceDescriptor>, String> {
+    Ok(state.voice.list_voices())
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_voice_clean_text(
+    text: String,
+    state: State<'_, TauriState>,
+) -> Result<SparkyCleanedSpeech, String> {
+    Ok(state.voice.clean_text(&text))
+}
+
+#[tauri::command]
+pub async fn sparky_voice_synthesize(
+    text: String,
+    voice_id: Option<String>,
+    rate_percent: Option<i16>,
+    state: State<'_, TauriState>,
+) -> Result<SparkySynthesizedAudio, String> {
+    state
+        .voice
+        .synthesize(&text, voice_id.as_deref(), rate_percent)
+        .await
+}
+
+#[tauri::command]
+pub async fn antigravity_list_sessions(
+    state: State<'_, TauriState>,
+) -> Result<Vec<AntigravitySessionSummary>, String> {
+    Ok(state.antigravity.list_sessions().await)
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_persona_list() -> Result<Vec<SparkyPersonaFile>, String> {
+    list_persona_files_at(&default_sparky_persona_dir())
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_persona_save(id: String, content: String) -> Result<SparkyPersonaFile, String> {
+    save_persona_file_at(&default_sparky_persona_dir(), &id, &content)
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_persona_reset(id: String) -> Result<SparkyPersonaFile, String> {
+    reset_persona_file_at(&default_sparky_persona_dir(), &id)
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_persona_context() -> Result<String, String> {
+    build_persona_prompt_context_at(&default_sparky_persona_dir())
 }
 
 #[cfg(test)]
