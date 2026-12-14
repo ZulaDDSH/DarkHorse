@@ -214,6 +214,7 @@ fn main() -> anyhow::Result<()> {
             main_win.set_title("DarkHorse Studio")?;
             let _ = main_win.unminimize();
             let _ = main_win.center();
+            let _ = main_win.maximize();
             main_win.show()?;
             let _ = main_win.set_always_on_top(true);
             main_win.set_focus()?;

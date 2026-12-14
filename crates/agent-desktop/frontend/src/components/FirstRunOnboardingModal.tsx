@@ -6,7 +6,6 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
-  Cpu,
   ExternalLink,
   KeyRound,
   LayoutGrid,
@@ -17,7 +16,6 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal,
-  X,
 } from "lucide-react";
 import { SparkyAvatar, type SparkyMood } from "./SparkyAvatar";
 import { SparkyModelPicker } from "./SparkyModelPicker";
@@ -57,10 +55,10 @@ export interface FirstRunOnboardingModalProps {
   }) => void;
 }
 
-interface PrimaryProviderCardDef {
+interface PrimaryProviderDef {
   id: string;
   name: string;
-  subtitle: string;
+  shortDesc: string;
   provider: ProviderKind;
   supportsOAuth: boolean;
   supportsCli?: boolean;
@@ -69,11 +67,11 @@ interface PrimaryProviderCardDef {
   defaultBaseUrl?: string;
 }
 
-const PRIMARY_PROVIDERS: PrimaryProviderCardDef[] = [
+const PRIMARY_PROVIDERS: PrimaryProviderDef[] = [
   {
     id: "anthropic",
     name: "Claude (Anthropic)",
-    subtitle: "Sign in with your Claude account or paste an Anthropic API key.",
+    shortDesc: "Claude sign-in or API key",
     provider: { kind: "anthropic" },
     supportsOAuth: true,
     apiPlaceholder: "sk-ant-...",
@@ -81,7 +79,7 @@ const PRIMARY_PROVIDERS: PrimaryProviderCardDef[] = [
   {
     id: "open_ai",
     name: "OpenAI (Codex & GPT)",
-    subtitle: "Connect with Codex CLI sign-in or an OpenAI API key.",
+    shortDesc: "Codex sign-in or OpenAI API key",
     provider: { kind: "open_ai" },
     supportsOAuth: true,
     apiPlaceholder: "sk-...",
@@ -89,7 +87,7 @@ const PRIMARY_PROVIDERS: PrimaryProviderCardDef[] = [
   {
     id: "opencode",
     name: "OpenCode (Go & Zen)",
-    subtitle: "Use your OpenCode subscription key or local OpenCode CLI.",
+    shortDesc: "OpenCode subscription key or CLI",
     provider: { kind: "custom", name: "opencode" },
     supportsOAuth: false,
     supportsCli: true,
@@ -100,7 +98,7 @@ const PRIMARY_PROVIDERS: PrimaryProviderCardDef[] = [
   {
     id: "freebuff",
     name: "Freebuff CLI",
-    subtitle: "Runs as a real embedded interactive terminal right inside your chat.",
+    shortDesc: "Embedded live terminal inside your chat",
     provider: { kind: "custom", name: "freebuff" },
     supportsOAuth: false,
     supportsCli: true,
@@ -141,89 +139,61 @@ const EXTRA_PROVIDERS: ExtraProviderDef[] = [
   },
   {
     id: "ollama",
-    name: "Local Ollama / OpenAI-Compatible",
+    name: "Local Ollama",
     provider: { kind: "open_ai_compatible" },
     defaultBaseUrl: "http://localhost:11434/v1",
-    placeholder: "Optional API key (leave blank for local Ollama)",
+    placeholder: "Optional API key (leave blank for Ollama)",
   },
 ];
 
-interface TourStop {
+interface TourSlide {
   id: string;
   title: string;
-  shortLabel: string;
-  destination: StudioViewId;
   icon: ReactNode;
   summary: string;
-  tips: string[];
+  tip: string;
 }
 
-const TOUR_STOPS: TourStop[] = [
+const TOUR_SLIDES: TourSlide[] = [
   {
     id: "chat",
-    title: "Chat & Two-Pane Model Picker",
-    shortLabel: "Chat & Models",
-    destination: "chat",
-    icon: <MessageSquare className="h-5 w-5 text-sky-400" />,
+    title: "Chat & Starred Models",
+    icon: <MessageSquare className="h-7 w-7 text-sky-400" />,
     summary:
-      "Talk to any connected model in a clean workspace. Star your favorites, hide models you never use, and switch models mid-thread without losing context.",
-    tips: [
-      "Click the model pill in the composer to star favorites or filter by provider.",
-      "Pick Freebuff to launch a live interactive terminal right inside the chat.",
-      "Use Settings → Models anytime to customize which models appear.",
-    ],
+      "Pick any connected model in a clean workspace. Star your favorites and hide models you never use so the menu stays calm.",
+    tip: "Tip: Pick Freebuff to open a real interactive terminal right inside your chat.",
   },
   {
     id: "swarm",
-    title: "Kanban Swarm Board & Auto Lane",
-    shortLabel: "Kanban Board",
-    destination: "swarm",
-    icon: <LayoutGrid className="h-5 w-5 text-indigo-400" />,
+    title: "Kanban Board & Auto Worktrees",
+    icon: <LayoutGrid className="h-7 w-7 text-indigo-400" />,
     summary:
-      "Track tasks visually across columns. Move a card into the Auto lane and DarkHorse spins up an isolated git worktree so agents can build without touching your main branch.",
-    tips: [
-      "Keep multiple agents working in parallel on separate tasks safely.",
-      "Set daily provider quota budgets and native OS alerts for completed work.",
-    ],
+      "Drop a task card into the Auto lane and DarkHorse runs an agent in its own isolated git worktree without touching your main branch.",
+    tip: "Tip: Clean up finished or dirty worktrees anytime in Settings → Worktree Logger.",
   },
   {
     id: "sidebar",
-    title: "Right-Click Sidebar & Pinning",
-    shortLabel: "Pin & Organize",
-    destination: "chat",
-    icon: <Pin className="h-5 w-5 text-amber-400" />,
+    title: "Right-Click Pinning & Organization",
+    icon: <Pin className="h-7 w-7 text-amber-400" />,
     summary:
-      "Right-click any project or conversation in the sidebar to pin it to the top, rename it, mark unread, fork a branch of the chat, or export to Markdown.",
-    tips: [
-      "Pinned projects and chats stay anchored at the top across restarts.",
-      "Use Fork when you want to try a different approach without losing the original thread.",
-    ],
+      "Right-click any project or chat in the sidebar to pin it to the top, rename it, fork a new branch of the chat, or export Markdown.",
+    tip: "Tip: Pinned chats and projects stay anchored at the top every time you reopen the app.",
   },
   {
     id: "safety",
-    title: "Approvals, Hooks & Self-Improving Skills",
-    shortLabel: "Safety & Hooks",
-    destination: "settings",
-    icon: <ShieldCheck className="h-5 w-5 text-emerald-400" />,
+    title: "Approvals, Hooks & Instructions",
+    icon: <ShieldCheck className="h-7 w-7 text-emerald-400" />,
     summary:
-      "You stay in control of every risky edit or shell command. Add PreToolUse / PostToolUse hooks and reusable SKILL.md playbooks so agents follow your exact rules.",
-    tips: [
-      "Pending approvals pop up clearly so you can Allow Once, Always Allow, or Deny.",
-      "Inspect diffs before merging anything back to your main branch.",
-    ],
+      "You stay in charge of risky edits and shell commands. Edit your project and global AGENTS.md, CLAUDE.md, or GEMINI.md files right in Settings.",
+    tip: "Tip: Ask Chat or Sparky directly about any instruction file from Settings → Instructions (.md).",
   },
   {
     id: "memory",
-    title: "Second Brain Memory & Cron Automations",
-    shortLabel: "Memory & Cron",
-    destination: "memory",
-    icon: <Brain className="h-5 w-5 text-violet-400" />,
+    title: "Second Brain Memory & Automations",
+    icon: <Brain className="h-7 w-7 text-violet-400" />,
     summary:
-      "Pin durable project decisions into your visual Memory constellation and schedule local recurring automations to run checks or briefings automatically.",
-    tips: [
-      "Ask your Second Brain questions across past sessions and pinned notes.",
-      "Manage isolated profiles and local cron jobs in Settings.",
-    ],
+      "Pin key project decisions into your visual Memory graph and schedule recurring local automations to check your repos automatically.",
+    tip: "Tip: Replay this setup tour anytime from Settings → Setup & Tour.",
   },
 ];
 
@@ -235,29 +205,29 @@ const SPARKY_MOOD_PREVIEWS: {
   {
     mood: "idle",
     label: "Chill",
-    line: "Hey! I'm Sparky — your studio co-pilot. I hang out in the corner and stay out of your way until you need me.",
+    line: "Hey! I'm Sparky — your Master Control co-pilot. I stay quiet in the corner until you need me.",
   },
   {
     mood: "monitoring",
     label: "Watching",
-    line: "I keep an eye on every running chat and Kanban agent at once so you never have to tab-hunt to see what's moving.",
+    line: "I watch all your active chats and background agents so you never have to hunt through tabs.",
   },
   {
     mood: "approval",
     label: "Needs Approval",
-    line: "If an agent pauses for your permission or hits a snag, I'll light up amber and take you straight to that thread in one click.",
+    line: "When an agent needs your approval or a worktree gets dirty, I light up amber and take you straight there.",
   },
   {
     mood: "done",
     label: "Task Done",
-    line: "When a long build or coding task finishes, I'll pop a quick speech bubble so you know right away.",
+    line: "When a long task finishes, I'll pop a quick speech bubble so you know right away.",
   },
 ];
 
 const STEP_LABELS: Record<OnboardingStepId, string> = {
   welcome: "Welcome",
   accounts: "Accounts",
-  tour: "Studio Tour",
+  tour: "Quick Tour",
   sparky: "Meet Sparky",
 };
 
@@ -277,11 +247,10 @@ export function FirstRunOnboardingModal({
   const [stepIndex, setStepIndex] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [busyProviderId, setBusyProviderId] = useState<string | null>(null);
-  const [expandedKeyId, setExpandedKeyId] = useState<string | null>(null);
+  const [expandedProviderId, setExpandedProviderId] = useState<string | null>(null);
   const [apiKeys, setApiKeys] = useState<Record<string, string>>({});
   const [showMoreProviders, setShowMoreProviders] = useState(false);
   const [tourIndex, setTourIndex] = useState(0);
-  const [destinationView, setDestinationView] = useState<StudioViewId>("chat");
   const [sparkyMoodIndex, setSparkyMoodIndex] = useState(0);
 
   useEffect(() => {
@@ -289,7 +258,8 @@ export function FirstRunOnboardingModal({
     setStepIndex(0);
     setTourIndex(0);
     setSparkyMoodIndex(0);
-    setExpandedKeyId(null);
+    setExpandedProviderId(null);
+    setShowMoreProviders(false);
   }, [open]);
 
   useEffect(() => {
@@ -307,7 +277,7 @@ export function FirstRunOnboardingModal({
 
   const currentStep = ONBOARDING_STEPS[stepIndex] ?? "welcome";
   const connectedCount = countConnectedAccounts(connectors);
-  const activeTourStop = TOUR_STOPS[tourIndex] ?? TOUR_STOPS[0];
+  const activeSlide = TOUR_SLIDES[tourIndex] ?? TOUR_SLIDES[0];
   const activeSparkyPreview = SPARKY_MOOD_PREVIEWS[sparkyMoodIndex] ?? SPARKY_MOOD_PREVIEWS[0];
 
   const handleRefresh = async () => {
@@ -319,17 +289,18 @@ export function FirstRunOnboardingModal({
     }
   };
 
-  const handleOAuthConnect = async (card: PrimaryProviderCardDef) => {
+  const handleOAuthConnect = async (card: PrimaryProviderDef) => {
     setBusyProviderId(card.id);
     try {
       await onStartOAuth({ provider: card.provider, scopes: [] });
       await onRefreshConnectors();
+      setExpandedProviderId(null);
     } finally {
       setBusyProviderId(null);
     }
   };
 
-  const handleCliConnect = async (card: PrimaryProviderCardDef) => {
+  const handleCliConnect = async (card: PrimaryProviderDef) => {
     setBusyProviderId(card.id);
     try {
       await onConfigureConnector({
@@ -338,6 +309,7 @@ export function FirstRunOnboardingModal({
         cli_binary: card.cliBinary,
       });
       await onRefreshConnectors();
+      setExpandedProviderId(null);
     } finally {
       setBusyProviderId(null);
     }
@@ -361,7 +333,7 @@ export function FirstRunOnboardingModal({
       });
       await onRefreshConnectors();
       setApiKeys((prev) => ({ ...prev, [id]: "" }));
-      setExpandedKeyId(null);
+      setExpandedProviderId(null);
     } finally {
       setBusyProviderId(null);
     }
@@ -372,280 +344,204 @@ export function FirstRunOnboardingModal({
       role="dialog"
       aria-modal="true"
       aria-label="DarkHorse First-Run Setup"
-      className="fixed inset-0 z-[90] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-[110] flex flex-col bg-[#111318] text-[#ECEEF2]"
     >
-      <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[#2D313A] bg-[#141518] shadow-2xl">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#2D313A] bg-[#191B1F] px-6 py-4">
-          <div className="flex items-center gap-3">
-            <img
-              src="/darkhorse-logo.jpeg"
-              alt="DarkHorse"
-              className="h-8 w-8 rounded-lg border border-[#2D313A] object-cover"
-            />
-            <div>
-              <h1 className="text-[15px] font-semibold tracking-tight text-[#ECEEF2]">
-                DarkHorse Setup
-              </h1>
-              <p className="text-[11.5px] text-[#9AA2B1]">
-                Step {stepIndex + 1} of {ONBOARDING_STEPS.length} · {STEP_LABELS[currentStep]}
-              </p>
-            </div>
-          </div>
-
-          <nav aria-label="Setup steps" className="flex items-center gap-1.5">
-            {ONBOARDING_STEPS.map((stepId, idx) => {
-              const isActive = idx === stepIndex;
-              const isPast = idx < stepIndex;
-              return (
-                <button
-                  key={stepId}
-                  type="button"
-                  onClick={() => setStepIndex(idx)}
-                  className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] font-medium transition ${
-                    isActive
-                      ? "bg-indigo-500/20 text-indigo-200 ring-1 ring-indigo-400/50"
-                      : isPast
-                        ? "bg-[#202329] text-[#ECEEF2] hover:bg-[#262A32]"
-                        : "bg-transparent text-[#687080] hover:bg-[#202329] hover:text-[#9AA2B1]"
-                  }`}
-                >
-                  <span
-                    className={`flex h-4 w-4 items-center justify-center rounded-full text-[10px] ${
-                      isPast
-                        ? "bg-emerald-500/20 text-emerald-300"
-                        : isActive
-                          ? "bg-indigo-500 text-white"
-                          : "bg-[#262A32] text-[#9AA2B1]"
-                    }`}
-                  >
-                    {isPast ? <Check className="h-2.5 w-2.5" /> : idx + 1}
-                  </span>
-                  <span className="hidden sm:inline">{STEP_LABELS[stepId]}</span>
-                </button>
-              );
-            })}
-          </nav>
-
-          <button
-            type="button"
-            onClick={() =>
-              onComplete({ skipped: true, destinationView: "chat", greetFromSparky: false })
-            }
-            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[12px] text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2]"
-          >
-            <span>Skip</span>
-            <X className="h-3.5 w-3.5" />
-          </button>
+      <header className="flex shrink-0 items-center justify-between border-b border-[#232730] px-8 py-4">
+        <div className="flex items-center gap-3">
+          <img
+            src="/darkhorse-logo.jpeg"
+            alt="DarkHorse"
+            className="h-8 w-8 rounded-lg border border-[#2D313A] object-cover"
+          />
+          <span className="text-[15px] font-semibold tracking-tight text-[#ECEEF2]">
+            DarkHorse
+          </span>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-6 py-6">
-          {currentStep === "welcome" && (
-            <div className="mx-auto max-w-3xl space-y-6">
-              <div className="flex flex-col items-center gap-5 rounded-2xl border border-[#2D313A] bg-[#191B1F] p-6 text-center sm:flex-row sm:text-left">
-                <div className="flex shrink-0 items-center gap-3">
-                  <img
-                    src="/darkhorse-logo.jpeg"
-                    alt="DarkHorse Studio"
-                    className="h-16 w-16 rounded-2xl border border-[#2D313A] object-cover shadow-lg"
-                  />
-                  <div className="-ml-4 mt-6 rounded-full border border-[#2D313A] bg-[#141518] p-1 shadow-lg">
-                    <SparkyAvatar mood="idle" variant="default" className="h-11 w-11" enableGlow />
-                  </div>
-                </div>
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <div className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/15 px-2.5 py-0.5 text-[11px] font-medium text-indigo-300">
-                    <Sparkles className="h-3 w-3" />
-                    <span>Welcome to DarkHorse Studio</span>
-                  </div>
-                  <h2 className="text-xl font-semibold tracking-tight text-[#ECEEF2]">
-                    Your local-first workspace for coding with AI agents
-                  </h2>
-                  <p className="text-[13px] leading-relaxed text-[#9AA2B1]">
-                    Let&apos;s take one minute to get your AI accounts connected, show you where
-                    everything lives, and introduce you to Sparky.
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <button
-                  type="button"
-                  onClick={() => setStepIndex(1)}
-                  className="group rounded-xl border border-[#2D313A] bg-[#191B1F] p-4 text-left transition hover:border-indigo-400/50 hover:bg-[#202329]"
+        <nav aria-label="Setup progress" className="flex items-center gap-2">
+          {ONBOARDING_STEPS.map((stepId, idx) => {
+            const active = idx === stepIndex;
+            const past = idx < stepIndex;
+            return (
+              <button
+                key={stepId}
+                type="button"
+                onClick={() => setStepIndex(idx)}
+                className={`flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[13px] font-medium transition ${
+                  active
+                    ? "bg-indigo-500/20 text-indigo-200 ring-1 ring-indigo-400/50"
+                    : past
+                      ? "text-[#D0D5DF] hover:bg-[#1C1F27]"
+                      : "text-[#687080] hover:bg-[#1C1F27] hover:text-[#9AA2B1]"
+                }`}
+              >
+                <span
+                  className={`flex h-5 w-5 items-center justify-center rounded-full text-[11px] ${
+                    past
+                      ? "bg-emerald-500/20 text-emerald-300"
+                      : active
+                        ? "bg-indigo-500 text-white"
+                        : "bg-[#202329] text-[#9AA2B1]"
+                  }`}
                 >
-                  <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-lg bg-sky-500/15 text-sky-300">
-                    <KeyRound className="h-4.5 w-4.5" />
-                  </div>
-                  <h3 className="text-[13.5px] font-semibold text-[#ECEEF2]">
-                    1. Connect Accounts
-                  </h3>
-                  <p className="mt-1 text-[12px] leading-relaxed text-[#9AA2B1]">
-                    Sign in to Claude, OpenAI, OpenCode, or Freebuff so your models are ready to go.
-                  </p>
-                </button>
+                  {past ? <Check className="h-3 w-3" /> : idx + 1}
+                </span>
+                <span className="hidden md:inline">{STEP_LABELS[stepId]}</span>
+              </button>
+            );
+          })}
+        </nav>
 
-                <button
-                  type="button"
-                  onClick={() => setStepIndex(2)}
-                  className="group rounded-xl border border-[#2D313A] bg-[#191B1F] p-4 text-left transition hover:border-indigo-400/50 hover:bg-[#202329]"
-                >
-                  <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-500/15 text-indigo-300">
-                    <LayoutGrid className="h-4.5 w-4.5" />
-                  </div>
-                  <h3 className="text-[13.5px] font-semibold text-[#ECEEF2]">
-                    2. Quick Studio Tour
-                  </h3>
-                  <p className="mt-1 text-[12px] leading-relaxed text-[#9AA2B1]">
-                    See how Chat, Kanban Auto-mode, sidebar pinning, hooks, and Memory fit together.
-                  </p>
-                </button>
+        <button
+          type="button"
+          onClick={() =>
+            onComplete({ skipped: true, destinationView: "chat", greetFromSparky: false })
+          }
+          className="rounded-lg px-3 py-1.5 text-[13px] text-[#9AA2B1] transition hover:bg-[#1C1F27] hover:text-[#ECEEF2]"
+        >
+          Skip setup
+        </button>
+      </header>
 
-                <button
-                  type="button"
-                  onClick={() => setStepIndex(3)}
-                  className="group rounded-xl border border-[#2D313A] bg-[#191B1F] p-4 text-left transition hover:border-indigo-400/50 hover:bg-[#202329]"
-                >
-                  <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-lg bg-amber-500/15 text-amber-300">
-                    <Sparkles className="h-4.5 w-4.5" />
-                  </div>
-                  <h3 className="text-[13.5px] font-semibold text-[#ECEEF2]">
-                    3. Meet Sparky
-                  </h3>
-                  <p className="mt-1 text-[12px] leading-relaxed text-[#9AA2B1]">
-                    Meet your floating co-pilot who watches all your chats and flags approvals.
-                  </p>
-                </button>
+      <main className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-8 py-10">
+        {currentStep === "welcome" && (
+          <div className="mx-auto flex w-full max-w-xl flex-col items-center text-center">
+            <div className="mb-8 flex items-center justify-center">
+              <img
+                src="/darkhorse-logo.jpeg"
+                alt="DarkHorse Studio"
+                className="h-24 w-24 rounded-3xl border border-[#2D313A] object-cover shadow-2xl"
+              />
+              <div className="-ml-5 mt-10 rounded-full border border-[#2D313A] bg-[#141518] p-1.5 shadow-xl">
+                <SparkyAvatar mood="idle" variant="default" className="h-14 w-14" enableGlow />
               </div>
             </div>
-          )}
 
-          {currentStep === "accounts" && (
-            <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-[16px] font-semibold text-[#ECEEF2]">
-                    Connect your AI accounts
-                  </h2>
-                  <p className="mt-0.5 text-[12.5px] text-[#9AA2B1]">
-                    Connect at least one provider now, or skip and set them up later in Settings →
-                    Connectors &amp; MCP.
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`rounded-full px-3 py-1 text-[11.5px] font-medium ${
-                      connectedCount > 0
-                        ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30"
-                        : "bg-[#202329] text-[#9AA2B1]"
-                    }`}
-                  >
-                    {connectedCount === 0
-                      ? "No accounts connected yet"
-                      : `${connectedCount} account${connectedCount === 1 ? "" : "s"} connected`}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={refreshing}
-                    onClick={() => void handleRefresh()}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 py-1.5 text-[12px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32] disabled:opacity-50"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
-                    <span>Refresh</span>
-                  </button>
-                </div>
+            <h1 className="text-3xl font-semibold tracking-tight text-[#ECEEF2]">
+              Welcome to DarkHorse
+            </h1>
+            <p className="mt-4 max-w-md text-[15.5px] leading-relaxed text-[#9AA2B1]">
+              A calm, local-first workspace for coding with AI agents. Let&apos;s check your
+              accounts, show you around, and introduce Sparky.
+            </p>
+
+            <button
+              type="button"
+              onClick={() => setStepIndex(1)}
+              className="mt-9 inline-flex items-center gap-2 rounded-xl bg-indigo-500 px-7 py-3.5 text-[15px] font-semibold text-white shadow-lg transition hover:bg-indigo-400"
+            >
+              <span>Start Setup</span>
+              <ArrowRight className="h-4 w-4" />
+            </button>
+
+            <p className="mt-4 text-[12.5px] text-[#687080]">Takes less than a minute</p>
+          </div>
+        )}
+
+        {currentStep === "accounts" && (
+          <div className="mx-auto w-full max-w-2xl space-y-6">
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <div>
+                <h1 className="text-2xl font-semibold tracking-tight text-[#ECEEF2]">
+                  {connectedCount > 0
+                    ? `You have ${connectedCount} account${connectedCount === 1 ? "" : "s"} ready`
+                    : "Connect your AI accounts"}
+                </h1>
+                <p className="mt-1.5 text-[14px] text-[#9AA2B1]">
+                  {connectedCount > 0
+                    ? "You're already good to go — click Next, or connect another provider below."
+                    : "Pick one provider to connect now. You can add more anytime in Settings."}
+                </p>
               </div>
+              <button
+                type="button"
+                disabled={refreshing}
+                onClick={() => void handleRefresh()}
+                className="inline-flex items-center gap-2 rounded-lg border border-[#2D313A] bg-[#191B1F] px-3.5 py-2 text-[13px] font-medium text-[#ECEEF2] transition hover:bg-[#232730] disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} />
+                <span>Refresh</span>
+              </button>
+            </div>
 
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                {PRIMARY_PROVIDERS.map((card) => {
-                  const connected = isProviderConnected(connectors, card.provider);
-                  const isBusy = busyProviderId === card.id;
-                  const keyOpen = expandedKeyId === card.id;
-                  return (
-                    <div
-                      key={card.id}
-                      className={`flex flex-col justify-between gap-3 rounded-xl border p-4 transition ${
-                        connected
-                          ? "border-emerald-500/40 bg-emerald-950/15"
-                          : "border-[#2D313A] bg-[#191B1F]"
-                      }`}
-                    >
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <h3 className="text-[13.5px] font-semibold text-[#ECEEF2]">
-                            {card.name}
-                          </h3>
-                          {connected ? (
-                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
-                              <Check className="h-3 w-3" />
-                              Connected
-                            </span>
-                          ) : (
-                            <span className="rounded-full bg-[#262A32] px-2 py-0.5 text-[11px] text-[#9AA2B1]">
-                              Not connected
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[12px] leading-relaxed text-[#9AA2B1]">
-                          {card.subtitle}
-                        </p>
+            <div className="divide-y divide-[#232730] overflow-hidden rounded-2xl border border-[#232730] bg-[#161920]">
+              {PRIMARY_PROVIDERS.map((card) => {
+                const connected = isProviderConnected(connectors, card.provider);
+                const expanded = expandedProviderId === card.id;
+                const isBusy = busyProviderId === card.id;
+                return (
+                  <div key={card.id} className="px-5 py-4">
+                    <div className="flex items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <div className="text-[15px] font-medium text-[#ECEEF2]">{card.name}</div>
+                        <div className="mt-0.5 text-[13px] text-[#9AA2B1]">{card.shortDesc}</div>
                       </div>
 
-                      <div className="space-y-2">
-                        <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex shrink-0 items-center gap-3">
+                        {connected && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-3 py-1 text-[12.5px] font-medium text-emerald-300">
+                            <Check className="h-3.5 w-3.5" />
+                            Connected
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedProviderId((prev) => (prev === card.id ? null : card.id))
+                          }
+                          className={`rounded-lg px-3.5 py-2 text-[13px] font-medium transition ${
+                            connected
+                              ? "text-[#9AA2B1] hover:bg-[#232730] hover:text-[#ECEEF2]"
+                              : "bg-indigo-500 text-white hover:bg-indigo-400"
+                          }`}
+                        >
+                          {expanded ? "Close" : connected ? "Manage" : "Connect"}
+                        </button>
+                      </div>
+                    </div>
+
+                    {expanded && (
+                      <div className="mt-4 space-y-3 rounded-xl border border-[#232730] bg-[#111318] p-4">
+                        <div className="flex flex-wrap items-center gap-2.5">
                           {card.supportsOAuth && (
                             <button
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handleOAuthConnect(card)}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-[12px] font-medium text-white transition hover:bg-indigo-400 disabled:opacity-50"
+                              className="inline-flex items-center gap-2 rounded-lg bg-indigo-500 px-4 py-2 text-[13px] font-medium text-white transition hover:bg-indigo-400 disabled:opacity-50"
                             >
                               {isBusy ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                <Loader2 className="h-4 w-4 animate-spin" />
                               ) : (
-                                <ExternalLink className="h-3.5 w-3.5" />
+                                <ExternalLink className="h-4 w-4" />
                               )}
-                              <span>{connected ? "Reconnect" : "Sign in"}</span>
+                              <span>Sign in via browser / CLI</span>
                             </button>
                           )}
-
                           {card.supportsCli && (
                             <button
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handleCliConnect(card)}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-[12px] font-medium text-white transition hover:bg-indigo-400 disabled:opacity-50"
+                              className="inline-flex items-center gap-2 rounded-lg bg-indigo-500 px-4 py-2 text-[13px] font-medium text-white transition hover:bg-indigo-400 disabled:opacity-50"
                             >
                               {isBusy ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                <Loader2 className="h-4 w-4 animate-spin" />
                               ) : (
-                                <Terminal className="h-3.5 w-3.5" />
+                                <Terminal className="h-4 w-4" />
                               )}
                               <span>
                                 {card.id === "freebuff"
-                                  ? connected
-                                    ? "Enabled"
-                                    : "Enable Freebuff CLI"
-                                  : "Use Local CLI"}
+                                  ? "Enable Freebuff Terminal"
+                                  : "Detect Local CLI"}
                               </span>
-                            </button>
-                          )}
-
-                          {card.apiPlaceholder && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedKeyId((prev) => (prev === card.id ? null : card.id))
-                              }
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-1.5 text-[12px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32]"
-                            >
-                              <KeyRound className="h-3.5 w-3.5 text-[#9AA2B1]" />
-                              <span>{keyOpen ? "Hide key box" : "Paste API key"}</span>
                             </button>
                           )}
                         </div>
 
-                        {keyOpen && (
-                          <div className="flex items-center gap-2 pt-1">
+                        {card.apiPlaceholder && (
+                          <div className="flex items-center gap-2">
+                            <KeyRound className="h-4 w-4 shrink-0 text-[#687080]" />
                             <input
                               type="password"
                               value={apiKeys[card.id] ?? ""}
@@ -662,7 +558,7 @@ export function FirstRunOnboardingModal({
                                 }
                               }}
                               placeholder={card.apiPlaceholder}
-                              className="min-w-0 flex-1 rounded-lg border border-[#2D313A] bg-[#0e1014] px-3 py-1.5 font-mono text-[12px] text-[#ECEEF2] outline-none placeholder:text-[#687080] focus:border-indigo-400"
+                              className="min-w-0 flex-1 rounded-lg border border-[#2D313A] bg-[#161920] px-3 py-2 font-mono text-[13px] text-[#ECEEF2] outline-none placeholder:text-[#687080] focus:border-indigo-400"
                             />
                             <button
                               type="button"
@@ -670,277 +566,196 @@ export function FirstRunOnboardingModal({
                               onClick={() =>
                                 void handleSaveApiKey(card.id, card.provider, card.defaultBaseUrl)
                               }
-                              className="rounded-lg bg-emerald-500 px-3 py-1.5 text-[12px] font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-40"
+                              className="rounded-lg bg-emerald-500 px-4 py-2 text-[13px] font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-40"
                             >
-                              Save
+                              Save Key
                             </button>
                           </div>
                         )}
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="rounded-xl border border-[#2D313A] bg-[#191B1F]">
-                <button
-                  type="button"
-                  onClick={() => setShowMoreProviders((prev) => !prev)}
-                  className="flex w-full items-center justify-between px-4 py-3 text-left text-[12.5px] font-medium text-[#ECEEF2] hover:bg-[#202329]"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <Cpu className="h-4 w-4 text-[#9AA2B1]" />
-                    <span>More providers (DeepSeek, Google Gemini, OpenRouter, Local Ollama)</span>
-                  </span>
-                  {showMoreProviders ? (
-                    <ChevronUp className="h-4 w-4 text-[#9AA2B1]" />
-                  ) : (
-                    <ChevronDown className="h-4 w-4 text-[#9AA2B1]" />
-                  )}
-                </button>
-                {showMoreProviders && (
-                  <div className="grid grid-cols-1 gap-3 border-t border-[#2D313A] p-4 sm:grid-cols-2">
-                    {EXTRA_PROVIDERS.map((extra) => {
-                      const connected = isProviderConnected(connectors, extra.provider);
-                      const isBusy = busyProviderId === extra.id;
-                      const allowEmpty = extra.id === "ollama";
-                      return (
-                        <div
-                          key={extra.id}
-                          className="space-y-2 rounded-lg border border-[#2D313A] bg-[#141518] p-3"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[12.5px] font-medium text-[#ECEEF2]">
-                              {extra.name}
-                            </span>
-                            {connected && (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10.5px] font-medium text-emerald-300">
-                                <Check className="h-3 w-3" />
-                                Connected
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <input
-                              type="password"
-                              value={apiKeys[extra.id] ?? ""}
-                              onChange={(e) =>
-                                setApiKeys((prev) => ({ ...prev, [extra.id]: e.target.value }))
-                              }
-                              placeholder={extra.placeholder}
-                              className="min-w-0 flex-1 rounded-lg border border-[#2D313A] bg-[#0e1014] px-2.5 py-1.5 font-mono text-[11.5px] text-[#ECEEF2] outline-none placeholder:text-[#687080] focus:border-indigo-400"
-                            />
-                            <button
-                              type="button"
-                              disabled={
-                                isBusy || (!allowEmpty && !(apiKeys[extra.id] ?? "").trim())
-                              }
-                              onClick={() =>
-                                void handleSaveApiKey(
-                                  extra.id,
-                                  extra.provider,
-                                  extra.defaultBaseUrl,
-                                  allowEmpty,
-                                )
-                              }
-                              className="rounded-lg bg-[#262A32] px-2.5 py-1.5 text-[11.5px] font-medium text-[#ECEEF2] transition hover:bg-indigo-500 hover:text-white disabled:opacity-40"
-                            >
-                              {allowEmpty ? "Enable" : "Save"}
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
+                    )}
                   </div>
-                )}
-              </div>
+                );
+              })}
             </div>
-          )}
 
-          {currentStep === "tour" && (
-            <div className="space-y-4">
-              <div>
-                <h2 className="text-[16px] font-semibold text-[#ECEEF2]">
-                  Quick tour of DarkHorse Studio
-                </h2>
-                <p className="mt-0.5 text-[12.5px] text-[#9AA2B1]">
-                  Click through the 5 core spaces so you know right where to go.
-                </p>
-              </div>
+            <div>
+              <button
+                type="button"
+                onClick={() => setShowMoreProviders((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 text-[13px] text-[#9AA2B1] transition hover:text-[#ECEEF2]"
+              >
+                {showMoreProviders ? (
+                  <ChevronUp className="h-4 w-4" />
+                ) : (
+                  <ChevronDown className="h-4 w-4" />
+                )}
+                <span>Other providers (DeepSeek, Gemini, OpenRouter, Ollama)</span>
+              </button>
 
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-[240px_1fr]">
-                <div className="space-y-1.5">
-                  {TOUR_STOPS.map((stop, idx) => {
-                    const active = idx === tourIndex;
+              {showMoreProviders && (
+                <div className="mt-3 divide-y divide-[#232730] overflow-hidden rounded-2xl border border-[#232730] bg-[#161920]">
+                  {EXTRA_PROVIDERS.map((extra) => {
+                    const connected = isProviderConnected(connectors, extra.provider);
+                    const isBusy = busyProviderId === extra.id;
+                    const allowEmpty = extra.id === "ollama";
                     return (
-                      <button
-                        key={stop.id}
-                        type="button"
-                        onClick={() => setTourIndex(idx)}
-                        className={`flex w-full items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition ${
-                          active
-                            ? "border-indigo-400/50 bg-indigo-500/15 text-[#ECEEF2]"
-                            : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
-                        }`}
+                      <div
+                        key={extra.id}
+                        className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
                       >
-                        <span className="shrink-0">{stop.icon}</span>
-                        <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">
-                          {stop.shortLabel}
-                        </span>
-                        <span className="font-mono text-[10.5px] text-[#687080]">
-                          {idx + 1}/{TOUR_STOPS.length}
-                        </span>
-                      </button>
+                        <div className="flex items-center gap-2.5">
+                          <span className="text-[14px] font-medium text-[#ECEEF2]">
+                            {extra.name}
+                          </span>
+                          {connected && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11.5px] font-medium text-emerald-300">
+                              <Check className="h-3 w-3" />
+                              Connected
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex min-w-[260px] flex-1 items-center gap-2 sm:max-w-sm">
+                          <input
+                            type="password"
+                            value={apiKeys[extra.id] ?? ""}
+                            onChange={(e) =>
+                              setApiKeys((prev) => ({ ...prev, [extra.id]: e.target.value }))
+                            }
+                            placeholder={extra.placeholder}
+                            className="min-w-0 flex-1 rounded-lg border border-[#2D313A] bg-[#111318] px-3 py-1.5 font-mono text-[12.5px] text-[#ECEEF2] outline-none placeholder:text-[#687080] focus:border-indigo-400"
+                          />
+                          <button
+                            type="button"
+                            disabled={
+                              isBusy || (!allowEmpty && !(apiKeys[extra.id] ?? "").trim())
+                            }
+                            onClick={() =>
+                              void handleSaveApiKey(
+                                extra.id,
+                                extra.provider,
+                                extra.defaultBaseUrl,
+                                allowEmpty,
+                              )
+                            }
+                            className="rounded-lg bg-[#232730] px-3.5 py-1.5 text-[12.5px] font-medium text-[#ECEEF2] transition hover:bg-indigo-500 hover:text-white disabled:opacity-40"
+                          >
+                            {allowEmpty ? "Enable" : "Save"}
+                          </button>
+                        </div>
+                      </div>
                     );
                   })}
                 </div>
-
-                <div className="flex flex-col justify-between rounded-2xl border border-[#2D313A] bg-[#191B1F] p-5">
-                  <div className="space-y-4">
-                    <div className="flex items-center gap-3">
-                      <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#2D313A] bg-[#141518]">
-                        {activeTourStop.icon}
-                      </div>
-                      <div>
-                        <p className="text-[11px] font-medium uppercase tracking-wider text-indigo-300">
-                          Tour Stop {tourIndex + 1} of {TOUR_STOPS.length}
-                        </p>
-                        <h3 className="text-[16px] font-semibold text-[#ECEEF2]">
-                          {activeTourStop.title}
-                        </h3>
-                      </div>
-                    </div>
-
-                    <p className="text-[13.5px] leading-relaxed text-[#D0D5DF]">
-                      {activeTourStop.summary}
-                    </p>
-
-                    <ul className="space-y-2 rounded-xl border border-[#2D313A] bg-[#141518] p-4">
-                      {activeTourStop.tips.map((tip) => (
-                        <li
-                          key={tip}
-                          className="flex items-start gap-2.5 text-[12.5px] leading-relaxed text-[#9AA2B1]"
-                        >
-                          <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                          <span>{tip}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-
-                  <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-[#2D313A] pt-4">
-                    <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] text-[#9AA2B1]">
-                      <input
-                        type="checkbox"
-                        checked={destinationView === activeTourStop.destination}
-                        onChange={(e) =>
-                          setDestinationView(
-                            e.target.checked ? activeTourStop.destination : "chat",
-                          )
-                        }
-                        className="h-3.5 w-3.5 rounded border-[#2D313A] bg-[#141518] accent-indigo-500"
-                      />
-                      <span>Start in {activeTourStop.shortLabel} when setup finishes</span>
-                    </label>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={tourIndex === 0}
-                        onClick={() => setTourIndex((prev) => Math.max(0, prev - 1))}
-                        className="rounded-lg border border-[#2D313A] bg-[#141518] px-2.5 py-1 text-[11.5px] text-[#ECEEF2] transition hover:bg-[#262A32] disabled:opacity-35"
-                      >
-                        Prev tip
-                      </button>
-                      <button
-                        type="button"
-                        disabled={tourIndex === TOUR_STOPS.length - 1}
-                        onClick={() =>
-                          setTourIndex((prev) => Math.min(TOUR_STOPS.length - 1, prev + 1))
-                        }
-                        className="rounded-lg border border-[#2D313A] bg-[#141518] px-2.5 py-1 text-[11.5px] text-[#ECEEF2] transition hover:bg-[#262A32] disabled:opacity-35"
-                      >
-                        Next tip
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
+              )}
             </div>
-          )}
+          </div>
+        )}
 
-          {currentStep === "sparky" && (
-            <div className="mx-auto max-w-3xl space-y-5">
-              <div className="flex flex-col items-center gap-6 rounded-2xl border border-[#2D313A] bg-[#191B1F] p-6 sm:flex-row">
-                <div className="flex shrink-0 flex-col items-center gap-3">
-                  <div className="flex h-32 w-32 items-center justify-center rounded-2xl border border-sky-500/30 bg-[#11151d] shadow-inner">
-                    <SparkyAvatar
-                      mood={activeSparkyPreview.mood}
-                      variant="default"
-                      className="h-24 w-24"
-                      enableGlow
-                      trackCursor
-                      showShadow
-                    />
-                  </div>
-                  <div className="flex flex-wrap justify-center gap-1">
-                    {SPARKY_MOOD_PREVIEWS.map((item, idx) => (
-                      <button
-                        key={item.mood}
-                        type="button"
-                        onClick={() => setSparkyMoodIndex(idx)}
-                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
-                          idx === sparkyMoodIndex
-                            ? "bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/50"
-                            : "bg-[#202329] text-[#9AA2B1] hover:text-[#ECEEF2]"
-                        }`}
-                      >
-                        {item.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+        {currentStep === "tour" && (
+          <div className="mx-auto flex w-full max-w-2xl flex-col items-center text-center">
+            <div className="mb-5 flex h-16 w-16 items-center justify-center rounded-2xl border border-[#2D313A] bg-[#161920] shadow-lg">
+              {activeSlide.icon}
+            </div>
 
-                <div className="min-w-0 flex-1 space-y-3">
-                  <div className="inline-flex items-center gap-1.5 rounded-full bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-medium text-sky-300">
-                    <Sparkles className="h-3 w-3" />
-                    <span>Meet Sparky · Your Studio Co-Pilot</span>
-                  </div>
-                  <h2 className="text-lg font-semibold text-[#ECEEF2]">
-                    &ldquo;I watch your agents so you don&apos;t have to.&rdquo;
-                  </h2>
-                  <div className="rounded-xl border border-sky-500/25 bg-[#12161f] p-3.5 text-[13px] leading-relaxed text-[#D8E6F5]">
-                    {activeSparkyPreview.line}
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 pt-1 text-[12px] text-[#9AA2B1] sm:grid-cols-2">
-                    <div className="flex items-center gap-2">
-                      <Check className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-                      <span>Click Sparky anytime to open his quick drawer</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Check className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-                      <span>Drag him to any corner of the window</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Check className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-                      <span>Ask him to brief all open chats at once</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Check className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-                      <span>Jump straight to blocked approvals in 1 click</span>
-                    </div>
-                  </div>
-                </div>
+            <p className="text-[12.5px] font-medium uppercase tracking-wider text-indigo-300">
+              Quick Tour · {tourIndex + 1} of {TOUR_SLIDES.length}
+            </p>
+            <h1 className="mt-2 text-2xl font-semibold tracking-tight text-[#ECEEF2]">
+              {activeSlide.title}
+            </h1>
+            <p className="mt-4 max-w-lg text-[15.5px] leading-relaxed text-[#C8CFDC]">
+              {activeSlide.summary}
+            </p>
+
+            <div className="mt-6 w-full max-w-lg rounded-xl border border-[#232730] bg-[#161920] px-5 py-3.5 text-[13.5px] text-[#9AA2B1]">
+              {activeSlide.tip}
+            </div>
+
+            <div className="mt-8 flex items-center gap-4">
+              <button
+                type="button"
+                disabled={tourIndex === 0}
+                onClick={() => setTourIndex((prev) => Math.max(0, prev - 1))}
+                className="rounded-lg border border-[#2D313A] bg-[#161920] px-4 py-2 text-[13px] font-medium text-[#ECEEF2] transition hover:bg-[#232730] disabled:opacity-30"
+              >
+                Previous
+              </button>
+
+              <div className="flex items-center gap-2">
+                {TOUR_SLIDES.map((slide, idx) => (
+                  <button
+                    key={slide.id}
+                    type="button"
+                    aria-label={slide.title}
+                    onClick={() => setTourIndex(idx)}
+                    className={`h-2.5 rounded-full transition-all ${
+                      idx === tourIndex
+                        ? "w-7 bg-indigo-400"
+                        : "w-2.5 bg-[#2D313A] hover:bg-[#495061]"
+                    }`}
+                  />
+                ))}
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#2D313A] bg-[#191B1F] px-4 py-3">
+              <button
+                type="button"
+                disabled={tourIndex === TOUR_SLIDES.length - 1}
+                onClick={() => setTourIndex((prev) => Math.min(TOUR_SLIDES.length - 1, prev + 1))}
+                className="rounded-lg border border-[#2D313A] bg-[#161920] px-4 py-2 text-[13px] font-medium text-[#ECEEF2] transition hover:bg-[#232730] disabled:opacity-30"
+              >
+                Next tip
+              </button>
+            </div>
+          </div>
+        )}
+
+        {currentStep === "sparky" && (
+          <div className="mx-auto flex w-full max-w-xl flex-col items-center text-center">
+            <div className="flex h-36 w-36 items-center justify-center rounded-3xl border border-sky-500/30 bg-[#141923] shadow-xl">
+              <SparkyAvatar
+                mood={activeSparkyPreview.mood}
+                variant="default"
+                className="h-28 w-28"
+                enableGlow
+                trackCursor
+                showShadow
+              />
+            </div>
+
+            <div className="mt-4 flex flex-wrap justify-center gap-1.5">
+              {SPARKY_MOOD_PREVIEWS.map((item, idx) => (
+                <button
+                  key={item.mood}
+                  type="button"
+                  onClick={() => setSparkyMoodIndex(idx)}
+                  className={`rounded-full px-3 py-1 text-[12px] font-medium transition ${
+                    idx === sparkyMoodIndex
+                      ? "bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/50"
+                      : "bg-[#191B1F] text-[#9AA2B1] hover:text-[#ECEEF2]"
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+
+            <h1 className="mt-6 text-2xl font-semibold tracking-tight text-[#ECEEF2]">
+              Meet Sparky
+            </h1>
+            <p className="mt-3 max-w-lg rounded-2xl border border-sky-500/25 bg-[#141923] px-5 py-3.5 text-[14.5px] leading-relaxed text-[#D8E6F5]">
+              &ldquo;{activeSparkyPreview.line}&rdquo;
+            </p>
+
+            <div className="mt-7 w-full divide-y divide-[#232730] rounded-2xl border border-[#232730] bg-[#161920] text-left">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
                 <div>
-                  <h3 className="text-[13px] font-medium text-[#ECEEF2]">
+                  <div className="text-[14px] font-medium text-[#ECEEF2]">
                     Sparky&apos;s Default Model
-                  </h3>
-                  <p className="text-[11.5px] text-[#9AA2B1]">
-                    Pick which model powers Sparky&apos;s briefings, focus checks, and Master
-                    Control assistance.
-                  </p>
+                  </div>
+                  <div className="text-[12.5px] text-[#9AA2B1]">
+                    Powers Sparky&apos;s briefings and Master Control checks.
+                  </div>
                 </div>
                 {availableSparkyModels.length > 0 ? (
                   <SparkyModelPicker
@@ -955,21 +770,21 @@ export function FirstRunOnboardingModal({
                   <button
                     type="button"
                     onClick={() => setStepIndex(1)}
-                    className="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-[12px] font-medium text-indigo-200 transition hover:bg-indigo-500/25"
+                    className="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3.5 py-2 text-[12.5px] font-medium text-indigo-200 hover:bg-indigo-500/25"
                   >
-                    Connect an account first
+                    Connect account first
                   </button>
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#2D313A] bg-[#191B1F] px-4 py-3">
+              <div className="flex items-center justify-between gap-4 px-5 py-4">
                 <div>
-                  <h3 className="text-[13px] font-medium text-[#ECEEF2]">
-                    Show Sparky floating in the corner
-                  </h3>
-                  <p className="text-[11.5px] text-[#9AA2B1]">
-                    You can hide or bring Sparky back anytime from Sparky Master Control.
-                  </p>
+                  <div className="text-[14px] font-medium text-[#ECEEF2]">
+                    Keep Sparky floating in the corner
+                  </div>
+                  <div className="text-[12.5px] text-[#9AA2B1]">
+                    You can also reach Sparky anytime from the top bar.
+                  </div>
                 </div>
                 <button
                   type="button"
@@ -988,73 +803,67 @@ export function FirstRunOnboardingModal({
                 </button>
               </div>
             </div>
-          )}
-        </div>
+          </div>
+        )}
+      </main>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#2D313A] bg-[#191B1F] px-6 py-4">
-          <button
-            type="button"
-            disabled={stepIndex === 0}
-            onClick={() => setStepIndex((prev) => Math.max(0, prev - 1))}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#141518] px-3.5 py-2 text-[12.5px] font-medium text-[#ECEEF2] transition hover:bg-[#262A32] disabled:pointer-events-none disabled:opacity-35"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            <span>Back</span>
-          </button>
+      <footer className="flex shrink-0 items-center justify-between border-t border-[#232730] px-8 py-4">
+        <button
+          type="button"
+          disabled={stepIndex === 0}
+          onClick={() => setStepIndex((prev) => Math.max(0, prev - 1))}
+          className="inline-flex items-center gap-2 rounded-xl border border-[#2D313A] bg-[#161920] px-4 py-2.5 text-[13.5px] font-medium text-[#ECEEF2] transition hover:bg-[#232730] disabled:pointer-events-none disabled:opacity-30"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          <span>Back</span>
+        </button>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {currentStep !== "sparky" ? (
+        <div className="flex items-center gap-3">
+          {currentStep !== "sparky" ? (
+            <button
+              type="button"
+              onClick={() =>
+                setStepIndex((prev) => Math.min(ONBOARDING_STEPS.length - 1, prev + 1))
+              }
+              className="inline-flex items-center gap-2 rounded-xl bg-indigo-500 px-6 py-2.5 text-[14px] font-semibold text-white transition hover:bg-indigo-400"
+            >
+              <span>{currentStep === "welcome" ? "Start Setup" : "Continue"}</span>
+              <ArrowRight className="h-4 w-4" />
+            </button>
+          ) : (
+            <>
               <button
                 type="button"
                 onClick={() =>
-                  setStepIndex((prev) => Math.min(ONBOARDING_STEPS.length - 1, prev + 1))
+                  onComplete({
+                    skipped: false,
+                    destinationView: "sparky",
+                    greetFromSparky: true,
+                  })
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-4 py-2 text-[12.5px] font-semibold text-white transition hover:bg-indigo-400"
+                className="inline-flex items-center gap-2 rounded-xl border border-sky-500/40 bg-sky-500/15 px-4 py-2.5 text-[13.5px] font-medium text-sky-200 transition hover:bg-sky-500/25"
               >
-                <span>
-                  {currentStep === "welcome"
-                    ? "Get Started"
-                    : currentStep === "accounts" && connectedCount === 0
-                      ? "Continue for now"
-                      : "Next"}
-                </span>
-                <ArrowRight className="h-3.5 w-3.5" />
+                <Sparkles className="h-4 w-4" />
+                <span>Open Sparky Control Center</span>
               </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onComplete({
-                      skipped: false,
-                      destinationView: "sparky",
-                      greetFromSparky: true,
-                    })
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3.5 py-2 text-[12.5px] font-medium text-sky-200 transition hover:bg-sky-500/25"
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span>Open Sparky Control Center</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onComplete({
-                      skipped: false,
-                      destinationView,
-                      greetFromSparky: true,
-                    })
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-4 py-2 text-[12.5px] font-semibold text-white transition hover:bg-indigo-400"
-                >
-                  <span>Start Using DarkHorse</span>
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </button>
-              </>
-            )}
-          </div>
+              <button
+                type="button"
+                onClick={() =>
+                  onComplete({
+                    skipped: false,
+                    destinationView: "chat",
+                    greetFromSparky: true,
+                  })
+                }
+                className="inline-flex items-center gap-2 rounded-xl bg-indigo-500 px-6 py-2.5 text-[14px] font-semibold text-white transition hover:bg-indigo-400"
+              >
+                <span>Start Using DarkHorse</span>
+                <ArrowRight className="h-4 w-4" />
+              </button>
+            </>
+          )}
         </div>
-      </div>
+      </footer>
     </div>
   );
 }

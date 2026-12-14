@@ -35,6 +35,82 @@ struct InstructionCandidate {
     path: PathBuf,
 }
 
+const PROJECT_SPECS: &[(&str, &str, &str, &str)] = &[
+    ("project:agents", "Agents", "AGENTS.md", "AGENTS.md"),
+    (
+        "project:agents_local",
+        "Agents",
+        "AGENTS.local.md",
+        "AGENTS.local.md",
+    ),
+    ("project:claude", "Claude", "CLAUDE.md", "CLAUDE.md"),
+    (
+        "project:claude_local",
+        "Claude",
+        "CLAUDE.local.md",
+        "CLAUDE.local.md",
+    ),
+    ("project:gemini", "Gemini", "GEMINI.md", "GEMINI.md"),
+    ("project:codex", "Codex", "CODEX.md", "CODEX.md"),
+    (
+        "project:claude_dir",
+        "Claude",
+        ".claude/CLAUDE.md",
+        ".claude/CLAUDE.md",
+    ),
+    (
+        "project:gemini_dir",
+        "Gemini",
+        ".gemini/GEMINI.md",
+        ".gemini/GEMINI.md",
+    ),
+    (
+        "project:cursorrules",
+        "Cursor",
+        ".cursorrules",
+        ".cursorrules",
+    ),
+    (
+        "project:copilot",
+        "Copilot",
+        ".github/copilot-instructions.md",
+        ".github/copilot-instructions.md",
+    ),
+];
+
+const GLOBAL_SPECS: &[(&str, &str, &str, &[&str])] = &[
+    (
+        "global:darkhorse",
+        "DarkHorse",
+        "~/.darkhorse/AGENTS.md",
+        &[".darkhorse", "AGENTS.md"],
+    ),
+    (
+        "global:claude",
+        "Claude",
+        "~/.claude/CLAUDE.md",
+        &[".claude", "CLAUDE.md"],
+    ),
+    (
+        "global:gemini",
+        "Gemini",
+        "~/.gemini/GEMINI.md",
+        &[".gemini", "GEMINI.md"],
+    ),
+    (
+        "global:codex",
+        "Codex",
+        "~/.codex/AGENTS.md",
+        &[".codex", "AGENTS.md"],
+    ),
+    (
+        "global:agents",
+        "Agents",
+        "~/.agents/AGENTS.md",
+        &[".agents", "AGENTS.md"],
+    ),
+];
+
 fn build_candidates(
     workspace_root: Option<&Path>,
     home_dir: Option<&Path>,
@@ -42,49 +118,7 @@ fn build_candidates(
     let mut list = Vec::new();
 
     if let Some(root) = workspace_root {
-        let project_specs: &[(&str, &str, &str, &str)] = &[
-            ("project:agents", "Agents", "AGENTS.md", "AGENTS.md"),
-            (
-                "project:agents_local",
-                "Agents",
-                "AGENTS.local.md",
-                "AGENTS.local.md",
-            ),
-            ("project:claude", "Claude", "CLAUDE.md", "CLAUDE.md"),
-            (
-                "project:claude_local",
-                "Claude",
-                "CLAUDE.local.md",
-                "CLAUDE.local.md",
-            ),
-            ("project:gemini", "Gemini", "GEMINI.md", "GEMINI.md"),
-            ("project:codex", "Codex", "CODEX.md", "CODEX.md"),
-            (
-                "project:claude_dir",
-                "Claude",
-                ".claude/CLAUDE.md",
-                ".claude/CLAUDE.md",
-            ),
-            (
-                "project:gemini_dir",
-                "Gemini",
-                ".gemini/GEMINI.md",
-                ".gemini/GEMINI.md",
-            ),
-            (
-                "project:cursorrules",
-                "Cursor",
-                ".cursorrules",
-                ".cursorrules",
-            ),
-            (
-                "project:copilot",
-                "Copilot",
-                ".github/copilot-instructions.md",
-                ".github/copilot-instructions.md",
-            ),
-        ];
-        for (id, tool, label, rel) in project_specs {
+        for (id, tool, label, rel) in PROJECT_SPECS {
             list.push(InstructionCandidate {
                 id,
                 scope: "project",
@@ -96,39 +130,7 @@ fn build_candidates(
     }
 
     if let Some(home) = home_dir {
-        let global_specs: &[(&str, &str, &str, &[&str])] = &[
-            (
-                "global:darkhorse",
-                "DarkHorse",
-                "~/.darkhorse/AGENTS.md",
-                &[".darkhorse", "AGENTS.md"],
-            ),
-            (
-                "global:claude",
-                "Claude",
-                "~/.claude/CLAUDE.md",
-                &[".claude", "CLAUDE.md"],
-            ),
-            (
-                "global:gemini",
-                "Gemini",
-                "~/.gemini/GEMINI.md",
-                &[".gemini", "GEMINI.md"],
-            ),
-            (
-                "global:codex",
-                "Codex",
-                "~/.codex/AGENTS.md",
-                &[".codex", "AGENTS.md"],
-            ),
-            (
-                "global:agents",
-                "Agents",
-                "~/.agents/AGENTS.md",
-                &[".agents", "AGENTS.md"],
-            ),
-        ];
-        for (id, tool, label, parts) in global_specs {
+        for (id, tool, label, parts) in GLOBAL_SPECS {
             let mut full = home.to_path_buf();
             for part in *parts {
                 full.push(part);
@@ -249,6 +251,7 @@ pub fn delete_instruction_file_at(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

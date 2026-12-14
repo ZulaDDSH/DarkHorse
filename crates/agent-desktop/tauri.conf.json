@@ -17,6 +17,7 @@
         "minWidth": 960,
         "minHeight": 640,
         "center": true,
+        "maximized": true,
         "visible": true,
         "decorations": false,
         "backgroundColor": "#141518"
