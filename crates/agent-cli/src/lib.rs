@@ -12,7 +12,8 @@ pub use cli::{
     AuthCommands, AuthLoginArgs, AuthModeArg, ChatArgs, Cli, Commands, ControlCommands,
     ControlPlanArgs, ControlRunArgs, McpAddArgs, McpCommands, MemoryCommands, ProjectCommands,
     ProjectCreateArgs, ProviderArg, ProviderFlags, RunArgs, ServeArgs, SessionCommands,
-    SessionCreateArgs, SwarmCommands, SwarmRunArgs, ThreadCommands, ThreadsCommands,
+    SessionCreateArgs, SkillCommands, SkillScopeArg, SwarmCommands, SwarmRunArgs, ThreadCommands,
+    ThreadsCommands,
 };
 pub use config::CliPaths;
 
@@ -40,5 +41,6 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         Commands::Memory { command } => {
             commands::execute_memory(&command, &paths, &mut stdout).await
         }
+        Commands::Skill { command } => commands::execute_skill(&command, &paths, &mut stdout),
     }
 }

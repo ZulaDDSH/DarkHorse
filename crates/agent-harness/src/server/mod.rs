@@ -24,10 +24,12 @@ use agent_protocol::{
     PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
     PolicySetAccessModeParams, PolicySetAccessModeResult, ProjectCreateParams, ProjectCreateResult,
     ProjectListParams, ProjectListResult, PromptEnhanceParams, PromptEnhanceResult, RpcMessage,
-    SessionCreateParams, SessionCreateResult, SessionListParams, SessionListResult, StdioCodec,
-    ThreadCompactParams, ThreadCreateParams, ThreadCreateResult, ThreadForkParams,
-    ThreadImportMessagesParams, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
-    ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
+    SessionCreateParams, SessionCreateResult, SessionListParams, SessionListResult,
+    SkillDraftFromThreadParams, SkillDraftFromThreadResult, SkillListParams, SkillListResult,
+    SkillReadParams, SkillSaveParams, SkillSaveResult, SkillSetEnabledParams,
+    SkillSetEnabledResult, StdioCodec, ThreadCompactParams, ThreadCreateParams, ThreadCreateResult,
+    ThreadForkParams, ThreadImportMessagesParams, ThreadInfoParams, ThreadInfoResult,
+    ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
     ThreadSetModelParams, TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams,
     TurnStartResult,
 };
@@ -679,6 +681,54 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             Ok(params) => match runtime.set_plugin_enabled(&params.plugin_id, params.enabled) {
                 Ok(plugin) => ok_response(id, &PluginSetEnabledResult { plugin }),
                 Err(err) => plugin_error_response(id, &err),
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::SKILL_LIST => match parse_params::<SkillListParams>(params_val) {
+            Ok(params) => match runtime.skill_list(&params) {
+                Ok(skills) => ok_response(id, &SkillListResult { skills }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::SKILL_READ => match parse_params::<SkillReadParams>(params_val) {
+            Ok(params) => match runtime.skill_read(&params) {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::SKILL_DRAFT_FROM_THREAD => {
+            match parse_params::<SkillDraftFromThreadParams>(params_val) {
+                Ok(params) => match runtime.skill_draft_from_thread(&params) {
+                    Ok(draft) => ok_response(id, &SkillDraftFromThreadResult { draft }),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
+        names::SKILL_SAVE => match parse_params::<SkillSaveParams>(params_val) {
+            Ok(params) => match runtime.skill_save(&params) {
+                Ok(skill) => ok_response(id, &SkillSaveResult { skill }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::SKILL_SET_ENABLED => match parse_params::<SkillSetEnabledParams>(params_val) {
+            Ok(params) => match runtime.skill_set_enabled(&params) {
+                Ok(skill) => ok_response(id, &SkillSetEnabledResult { skill }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },

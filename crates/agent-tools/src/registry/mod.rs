@@ -11,6 +11,7 @@ use crate::memory::{
     MemoryCommitmentsTool, MemoryDeleteTool, MemoryPinTool, MemoryReadTool, MemorySaveTool,
     MemorySearchTool,
 };
+use crate::plugins::SkillReadTool;
 use crate::shell::ShellExecTool;
 
 pub fn register_builtin_tools(registry: &mut ToolRegistry) {
@@ -28,6 +29,7 @@ pub fn register_builtin_tools(registry: &mut ToolRegistry) {
     registry.register(Arc::new(MemorySaveTool::new()));
     registry.register(Arc::new(MemoryDeleteTool::new()));
     registry.register(Arc::new(MemoryPinTool::new()));
+    registry.register(Arc::new(SkillReadTool::new()));
     registry.register(Arc::new(TaskClaimTool::new()));
     registry.register(Arc::new(TaskSetPlanTool::new()));
     registry.register(Arc::new(TaskCreateSubtaskTool::new()));

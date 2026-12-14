@@ -709,6 +709,28 @@ export interface HookConfig {
   description?: string | null;
 }
 
+export type SkillScope = "global" | "project" | "plugin";
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  scope: SkillScope;
+  triggers: string[];
+  tags: string[];
+  allowed_tools: string[];
+  enabled: boolean;
+  path: string;
+}
+
+export interface SkillDraft {
+  name: string;
+  description: string;
+  triggers: string[];
+  tags: string[];
+  allowed_tools: string[];
+  markdown: string;
+}
+
 export type BoardColumn = "pending" | "auto" | "in_progress" | "in_testing" | "completed";
 
 export interface VerificationGateResult {

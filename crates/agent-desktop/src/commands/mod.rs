@@ -10,8 +10,9 @@ use agent_protocol::{
     PluginListAvailableResult, PluginListInstalledParams, PluginListInstalledResult,
     PluginRegistrySyncParams, PluginRegistrySyncResult, PluginSetEnabledParams,
     PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult, ProjectId,
-    ProviderBudgetLimit, RequestId, ThreadForkParams, ThreadId, ThreadRewindParams,
-    ThreadSetModelParams,
+    ProviderBudgetLimit, RequestId, SkillDraftFromThreadParams, SkillListParams, SkillReadParams,
+    SkillSaveParams, SkillScope, SkillSetEnabledParams, ThreadForkParams, ThreadId,
+    ThreadRewindParams, ThreadSetModelParams,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
@@ -935,6 +936,65 @@ pub async fn memory_voice_ingest(
 #[tauri::command]
 pub fn set_git_commit_user_only(user_only: bool) {
     crate::bridge::provider::set_git_commit_user_only(user_only);
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn skill_list(
+    include_disabled: Option<bool>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = SkillListParams {
+        include_disabled: include_disabled.unwrap_or(true),
+    };
+    forward_typed_rpc(&state, names::SKILL_LIST, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn skill_read(
+    name: String,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = SkillReadParams { name };
+    forward_typed_rpc(&state, names::SKILL_READ, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn skill_draft_from_thread(
+    thread_id: ThreadId,
+    name: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = SkillDraftFromThreadParams { thread_id, name };
+    forward_typed_rpc(&state, names::SKILL_DRAFT_FROM_THREAD, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn skill_save(
+    name: String,
+    scope: SkillScope,
+    markdown: String,
+    thread_id: Option<ThreadId>,
+    project_id: Option<ProjectId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = SkillSaveParams {
+        name,
+        scope,
+        markdown,
+        thread_id,
+        project_id,
+    };
+    forward_typed_rpc(&state, names::SKILL_SAVE, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn skill_set_enabled(
+    name: String,
+    enabled: bool,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = SkillSetEnabledParams { name, enabled };
+    forward_typed_rpc(&state, names::SKILL_SET_ENABLED, &params).await
 }
 
 #[tauri::command(rename_all = "snake_case")]

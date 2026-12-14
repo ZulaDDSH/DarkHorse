@@ -6,6 +6,7 @@ use crate::approval::{ApprovalDecision, ApprovalRequest};
 use crate::board::BoardCard;
 use crate::budget::BudgetEnforcementMode;
 use crate::hierarchy::{SessionStatus, TaskDag};
+use crate::hooks::HookExecutionRecord;
 use crate::ids::{ApprovalId, ItemId, ProjectId, SessionId, SubAgentId, ThreadId, TurnId};
 use crate::recovery::{FrameStatus, SessionRecoverySummary};
 
@@ -245,6 +246,14 @@ pub enum HarnessEvent {
         iterations: u32,
         reason: String,
         stopped_at: DateTime<Utc>,
+    },
+
+    HookExecuted {
+        thread_id: ThreadId,
+        turn_id: TurnId,
+        item_id: ItemId,
+        record: HookExecutionRecord,
+        timestamp: DateTime<Utc>,
     },
 
     BoardUpdated {

@@ -31,6 +31,9 @@ pub(crate) async fn build_runtime(
     let provider = build_provider(flags, paths, mock_turns).await?;
     let mut registry = ToolRegistry::new();
     register_builtin_tools(&mut registry);
+    registry.register(Arc::new(agent_tools::SkillReadTool::with_global_dir(
+        paths.config_dir().to_path_buf(),
+    )));
     let board_store = Arc::new(BoardStore::for_workspace(&workspace_dir));
     register_board_tools(&mut registry, Arc::clone(&board_store));
 
@@ -71,6 +74,7 @@ pub(crate) async fn build_runtime(
     .with_board_store(board_store)
     .with_auth_resolver(auth_resolver)
     .with_mcp_servers(mcp_servers)
+    .with_global_dir(paths.config_dir().to_path_buf())
     .with_hierarchy_store(paths.hierarchy_store());
 
     Ok(Arc::new(runtime))

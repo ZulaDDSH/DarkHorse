@@ -50,7 +50,9 @@ import {
   parseRichTranscript,
 } from "../lib/cliTranscriptParser";
 import { ModelPicker } from "../components/ModelPicker";
+import { SkillDraftModal } from "../components/SkillDraftModal";
 import { ThreadHooksButton, ThreadMcpButton } from "../components/ThreadToolsPopover";
+import { skillDraftFromThread } from "../lib/tauri";
 import { VirtualMessageList } from "../components/VirtualMessageList";
 import {
   getEntityColorDef,
@@ -81,6 +83,7 @@ import type {
   McpServerConfig,
   ProviderKind,
   SessionView,
+  SkillDraft,
   ThreadItem,
   ThreadView,
 } from "../lib/types";
@@ -955,6 +958,10 @@ export function ChatView({
   const [activeAtIndex, setActiveAtIndex] = useState(0);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [goalMode, setGoalMode] = useState(false);
+  const [skillDraft, setSkillDraft] = useState<{ draft: SkillDraft; threadId: string } | null>(
+    null,
+  );
+  const [draftingSkill, setDraftingSkill] = useState(false);
   const [stoppingGoal, setStoppingGoal] = useState(false);
   const [autoResponder, setAutoResponder] = useState(false);
   const [showAutoResponderModal, setShowAutoResponderModal] = useState(false);
@@ -2957,6 +2964,32 @@ export function ChatView({
                   compact
                 />
               )}
+              {thread && thread.items.length > 0 && !thread.active_turn_id && (
+                <button
+                  type="button"
+                  disabled={draftingSkill}
+                  onClick={() => {
+                    const originatingThreadId = thread.summary.thread_id;
+                    setDraftingSkill(true);
+                    void skillDraftFromThread(originatingThreadId)
+                      .then((draft) =>
+                        setSkillDraft({ draft, threadId: originatingThreadId }),
+                      )
+                      .catch((err) => {
+                        setSlashNotice({
+                          title: "Failed to draft skill",
+                          body: err instanceof Error ? err.message : String(err),
+                        });
+                      })
+                      .finally(() => setDraftingSkill(false));
+                  }}
+                  title="Distill this thread into a reusable SKILL.md draft"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#2D313A] bg-[#202329] px-2 py-1 text-[11.5px] font-medium text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2] disabled:opacity-40"
+                >
+                  <Wand2 className="h-3 w-3 text-indigo-400" />
+                  <span>{draftingSkill ? "Drafting…" : "Save as Skill"}</span>
+                </button>
+              )}
               {onStartGoal && (
                 <button
                   type="button"
@@ -3175,6 +3208,13 @@ export function ChatView({
             </div>
           </div>
         </div>
+      )}
+      {skillDraft && (
+        <SkillDraftModal
+          draft={skillDraft.draft}
+          threadId={skillDraft.threadId}
+          onClose={() => setSkillDraft(null)}
+        />
       )}
     </>,
   );

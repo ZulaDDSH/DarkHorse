@@ -61,6 +61,7 @@ fn register_builtin_tools_populates_registry() {
         "memory_save",
         "memory_delete",
         "memory_pin",
+        "skill_read",
         "task_claim",
         "task_set_plan",
         "task_create_subtask",
@@ -71,7 +72,7 @@ fn register_builtin_tools_populates_registry() {
             "missing built-in tool: {expected}"
         );
     }
-    assert_eq!(registry.len(), 18);
+    assert_eq!(registry.len(), 19);
 }
 
 #[tokio::test]

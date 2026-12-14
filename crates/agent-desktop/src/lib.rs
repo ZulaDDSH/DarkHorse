@@ -33,7 +33,8 @@ pub use commands::{
     memory_search, memory_voice_ingest, open_external_url, pick_folder, plugin_install,
     plugin_list_available, plugin_list_installed, plugin_registry_sync, plugin_set_enabled,
     plugin_uninstall, read_external_chat, send_native_notification, send_rpc,
-    set_notification_prefs, spawn_event_forwarder, spawn_tauri_event_bridge, terminal_kill,
+    set_notification_prefs, skill_draft_from_thread, skill_list, skill_read, skill_save,
+    skill_set_enabled, spawn_event_forwarder, spawn_tauri_event_bridge, terminal_kill,
     terminal_resize, terminal_spawn, terminal_write, thread_fork, thread_rewind,
     thread_session_path, thread_set_model, upload_logs_github_issue, workspace_list_files,
 };
