@@ -24,7 +24,12 @@ import {
 } from "lucide-react";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { SparkyAvatar } from "./SparkyAvatar";
+import {
+  SparkyBrainSetupWizard,
+  type SparkyConnectPresetInput,
+} from "./SparkyBrainSetupWizard";
 import { SparkyModelPicker } from "./SparkyModelPicker";
+import type { SparkyBrainSetupPath } from "../lib/sparkyBrainSetup";
 import {
   SPARKY_CONTEXT_OPEN,
   stripSparkyContext,
@@ -50,8 +55,15 @@ interface SparkyDrawerProps {
   activeThreadId: string | null;
   sparkyModel: string;
   availableModels: string[];
-  onChangeSparkyModel: (model: string) => void;
+  onChangeSparkyModel: (model: string, speakConfirmation?: boolean) => void;
   hasRealModels: boolean;
+  brainSetupOpen?: boolean;
+  brainSetupPath?: SparkyBrainSetupPath;
+  onSetBrainSetup?: (open: boolean, path?: SparkyBrainSetupPath) => void;
+  onOpenExternalUrl?: (url: string) => Promise<void>;
+  onConnectAndSwitchSparky?: (input: SparkyConnectPresetInput) => Promise<void>;
+  onOpenConnectorsView?: () => void;
+  onSpeakGuidance?: (text: string) => void;
   floatingVisible: boolean;
   onToggleFloating: () => void;
   onResetPosition: () => void;
@@ -114,6 +126,13 @@ export function SparkyDrawer({
   availableModels,
   onChangeSparkyModel,
   hasRealModels,
+  brainSetupOpen = false,
+  brainSetupPath = "choose",
+  onSetBrainSetup,
+  onOpenExternalUrl,
+  onConnectAndSwitchSparky,
+  onOpenConnectorsView,
+  onSpeakGuidance,
   floatingVisible,
   onToggleFloating,
   onResetPosition,
@@ -145,6 +164,9 @@ export function SparkyDrawer({
   onClose,
 }: SparkyDrawerProps) {
   const [tab, setTab] = useState<SparkyTab>("radar");
+  useEffect(() => {
+    if (brainSetupOpen) setTab("ask");
+  }, [brainSetupOpen]);
   const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>("soul");
   const [personaDraft, setPersonaDraft] = useState<string>("");
@@ -173,8 +195,12 @@ export function SparkyDrawer({
 
   useEffect(() => {
     if (!open || tab !== "ask" || !scrollRef.current) return;
+    if (brainSetupOpen || (!hasRealModels && items.length === 0)) {
+      scrollRef.current.scrollTop = 0;
+      return;
+    }
     scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [open, tab, items.length, sparkyStreaming]);
+  }, [open, tab, items.length, sparkyStreaming, brainSetupOpen, hasRealModels]);
 
   const activePersonaFile =
     personaFiles.find((f) => f.id === selectedPersonaId) ?? personaFiles[0] ?? null;
@@ -836,6 +862,23 @@ export function SparkyDrawer({
       ) : (
         <>
           <div ref={scrollRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
+            {(!hasRealModels || brainSetupOpen) &&
+              onOpenExternalUrl &&
+              onConnectAndSwitchSparky && (
+                <SparkyBrainSetupWizard
+                  initialPath={brainSetupPath}
+                  currentModel={sparkyModel}
+                  availableModels={availableModels}
+                  compact
+                  canDismiss={hasRealModels}
+                  onClose={() => onSetBrainSetup?.(false)}
+                  onOpenExternalUrl={onOpenExternalUrl}
+                  onConnectAndSwitch={onConnectAndSwitchSparky}
+                  onSwitchModel={onChangeSparkyModel}
+                  onOpenConnectors={onOpenConnectorsView}
+                  onSpeakGuidance={onSpeakGuidance}
+                />
+              )}
             {inboxMessages.length > 0 && (
               <div className="space-y-1.5">
                 {inboxMessages.slice(0, 3).map((msg) => (
@@ -970,12 +1013,23 @@ export function SparkyDrawer({
 
           <div className="border-t border-[#2D313A] bg-[#141518] p-2.5">
             <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5 text-[11px]">
-              <span className="text-[#9AA2B1]">Sparky Agent</span>
+              <div className="flex items-center gap-1.5">
+                <span className="text-[#9AA2B1]">Sparky Agent</span>
+                {onSetBrainSetup && (
+                  <button
+                    type="button"
+                    onClick={() => onSetBrainSetup(!brainSetupOpen, "choose")}
+                    className="rounded border border-[#2D313A] bg-[#1C1F26] px-1.5 py-0.5 text-[10px] font-medium text-sky-300 transition hover:border-sky-500/45 hover:bg-[#202329]"
+                  >
+                    {brainSetupOpen ? "Hide setup" : "Setup / Switch"}
+                  </button>
+                )}
+              </div>
               {availableModels.length > 0 ? (
                 <SparkyModelPicker
                   model={sparkyModel}
                   availableModels={availableModels}
-                  onChange={onChangeSparkyModel}
+                  onChange={(m) => onChangeSparkyModel(m, true)}
                   placement="top"
                   align="right"
                   ariaLabel="Sparky default model"

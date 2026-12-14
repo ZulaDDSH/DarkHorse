@@ -12,10 +12,11 @@ export interface SparkyModelPickerProps {
 }
 
 const SPARKY_PROVIDER_ORDER = [
+  "Gemini",
   "Anthropic",
   "OpenAI",
+  "Groq",
   "DeepSeek",
-  "Gemini",
   "Meta",
   "xAI",
   "OpenCode",
@@ -25,7 +26,7 @@ const SPARKY_PROVIDER_ORDER = [
 type SparkyProviderGroup = (typeof SPARKY_PROVIDER_ORDER)[number];
 type SparkyProviderFilter = "All" | SparkyProviderGroup;
 
-const RECOMMENDED_RE = /haiku|flash|mini|sonnet|deepseek-chat/i;
+const RECOMMENDED_RE = /haiku|flash|mini|sonnet|deepseek-chat|llama-3\.3-70b|openrouter\/free/i;
 
 function classifySparkyProvider(model: string): SparkyProviderGroup {
   const m = model.trim().toLowerCase();
@@ -50,6 +51,9 @@ function classifySparkyProvider(model: string): SparkyProviderGroup {
   if (m.includes("deepseek")) {
     return "DeepSeek";
   }
+  if (m.startsWith("groq/")) {
+    return "Groq";
+  }
   if (m.includes("gemini") || m.startsWith("google/")) {
     return "Gemini";
   }
@@ -72,6 +76,8 @@ function providerTagClass(provider: SparkyProviderGroup): string {
       return "border-sky-400/25 bg-sky-500/10 text-sky-200";
     case "Gemini":
       return "border-blue-400/25 bg-blue-500/10 text-blue-200";
+    case "Groq":
+      return "border-teal-400/25 bg-teal-500/10 text-teal-200";
     case "Meta":
       return "border-indigo-400/25 bg-indigo-500/10 text-indigo-200";
     case "xAI":
