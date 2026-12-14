@@ -93,59 +93,75 @@ export interface SparkyPersonaFile {
 export const DEFAULT_SPARKY_VOICE_PREFS: SparkyVoicePreferences = {
   muted: false,
   speak_proactive_alerts: false,
-  voice_id: "kokoro:bm_george",
-  rate_percent: -6,
+  voice_id: "kokoro:am_michael",
+  rate_percent: 0,
   conversation_mode: false,
   push_to_talk_hotkey: "Alt+V",
 };
 
 export const FALLBACK_NEURAL_VOICES: VoiceDescriptor[] = [
   {
-    id: "kokoro:bm_george",
-    name: "The Vault (George — Deep, Clinical, Measured)",
-    locale: "en-GB",
+    id: "kokoro:am_michael",
+    name: "Michael (Deep, Calm American)",
+    locale: "en-US",
     gender: "Male",
-    style: "Vault",
+    style: "Natural",
     provider: "kokoro_local",
   },
   {
-    id: "kokoro:bm_lewis",
-    name: "Control Room (Lewis — Low, Calm, Steady)",
-    locale: "en-GB",
+    id: "kokoro:am_adam",
+    name: "Adam (Low, Measured American)",
+    locale: "en-US",
     gender: "Male",
     style: "Measured",
     provider: "kokoro_local",
   },
   {
     id: "kokoro:am_fenrir",
-    name: "Deep Bass (Fenrir — Heavy, Authoritative)",
+    name: "Fenrir (Heavy Bass American)",
     locale: "en-US",
     gender: "Male",
-    style: "Authoritative",
-    provider: "kokoro_local",
-  },
-  {
-    id: "kokoro:am_michael",
-    name: "Operator (Michael — Clear, Grounded)",
-    locale: "en-US",
-    gender: "Male",
-    style: "Clear",
-    provider: "kokoro_local",
-  },
-  {
-    id: "kokoro:bf_emma",
-    name: "Archive (Emma — Cool, Composed)",
-    locale: "en-GB",
-    gender: "Female",
-    style: "Composed",
+    style: "Deep",
     provider: "kokoro_local",
   },
   {
     id: "kokoro:af_heart",
-    name: "Warm (Heart — Natural, Calm)",
+    name: "Heart (Warm, Natural American)",
     locale: "en-US",
     gender: "Female",
     style: "Natural",
+    provider: "kokoro_local",
+  },
+  {
+    id: "kokoro:af_sarah",
+    name: "Sarah (Clear, Calm American)",
+    locale: "en-US",
+    gender: "Female",
+    style: "Clear",
+    provider: "kokoro_local",
+  },
+  {
+    id: "kokoro:af_bella",
+    name: "Bella (Smooth American)",
+    locale: "en-US",
+    gender: "Female",
+    style: "Smooth",
+    provider: "kokoro_local",
+  },
+  {
+    id: "kokoro:bm_lewis",
+    name: "Lewis (Low British)",
+    locale: "en-GB",
+    gender: "Male",
+    style: "British",
+    provider: "kokoro_local",
+  },
+  {
+    id: "kokoro:bm_george",
+    name: "George (Formal British)",
+    locale: "en-GB",
+    gender: "Male",
+    style: "British",
     provider: "kokoro_local",
   },
 ];
@@ -358,62 +374,15 @@ export class SparkyVoicePlayer {
           const source = ctx.createBufferSource();
           source.buffer = decoded;
 
-          const highpass = ctx.createBiquadFilter();
-          highpass.type = "highpass";
-          highpass.frequency.value = 150;
-
-          const body = ctx.createBiquadFilter();
-          body.type = "peaking";
-          body.frequency.value = 240;
-          body.Q.value = 1.2;
-          body.gain.value = 2.8;
-
-          const presence = ctx.createBiquadFilter();
-          presence.type = "peaking";
-          presence.frequency.value = 2150;
-          presence.Q.value = 1.4;
-          presence.gain.value = 2.5;
-
-          const lowpass = ctx.createBiquadFilter();
-          lowpass.type = "lowpass";
-          lowpass.frequency.value = 3750;
-          lowpass.Q.value = 0.8;
-
           const comp = ctx.createDynamicsCompressor();
-          comp.threshold.value = -22;
-          comp.knee.value = 10;
-          comp.ratio.value = 3.8;
-          comp.attack.value = 0.006;
-          comp.release.value = 0.14;
+          comp.threshold.value = -14;
+          comp.knee.value = 18;
+          comp.ratio.value = 2.0;
+          comp.attack.value = 0.01;
+          comp.release.value = 0.2;
 
-          const dryGain = ctx.createGain();
-          dryGain.gain.value = 0.88;
-
-          const wetGain = ctx.createGain();
-          wetGain.gain.value = 0.16;
-
-          const irLen = Math.max(1, Math.floor(ctx.sampleRate * 0.17));
-          const irBuf = ctx.createBuffer(2, irLen, ctx.sampleRate);
-          for (let ch = 0; ch < 2; ch += 1) {
-            const data = irBuf.getChannelData(ch);
-            for (let idx = 0; idx < irLen; idx += 1) {
-              const decay = Math.pow(1 - idx / irLen, 2.8);
-              data[idx] = (Math.random() * 2 - 1) * decay;
-            }
-          }
-          const convolver = ctx.createConvolver();
-          convolver.buffer = irBuf;
-
-          source.connect(highpass);
-          highpass.connect(body);
-          body.connect(presence);
-          presence.connect(lowpass);
-          lowpass.connect(comp);
-          comp.connect(dryGain);
-          dryGain.connect(ctx.destination);
-          comp.connect(convolver);
-          convolver.connect(wetGain);
-          wetGain.connect(ctx.destination);
+          source.connect(comp);
+          comp.connect(ctx.destination);
 
           this.activeSource = source;
           source.onended = () => {

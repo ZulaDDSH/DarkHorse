@@ -16,7 +16,7 @@ use super::{
     VoiceSynthesisRequest,
 };
 
-pub const DEFAULT_LOCAL_VOICE_ID: &str = "kokoro:bm_george";
+pub const DEFAULT_LOCAL_VOICE_ID: &str = "kokoro:am_michael";
 
 pub const SHERPA_WIN_X64_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-win-x64-shared-MT-Release.tar.bz2";
 pub const KOKORO_EN_MODEL_URL: &str =
@@ -74,51 +74,67 @@ pub fn default_voice_pack_dir() -> PathBuf {
 pub fn curated_local_kokoro_voices() -> Vec<VoiceDescriptor> {
     vec![
         VoiceDescriptor {
-            id: "kokoro:bm_george".to_owned(),
-            name: "The Vault (George — Deep, Clinical, Measured)".to_owned(),
-            locale: "en-GB".to_owned(),
+            id: "kokoro:am_michael".to_owned(),
+            name: "Michael (Deep, Calm American)".to_owned(),
+            locale: "en-US".to_owned(),
             gender: "Male".to_owned(),
-            style: "Vault".to_owned(),
+            style: "Natural".to_owned(),
             provider: VoiceProviderKind::KokoroLocal,
         },
         VoiceDescriptor {
-            id: "kokoro:bm_lewis".to_owned(),
-            name: "Control Room (Lewis — Low, Calm, Steady)".to_owned(),
-            locale: "en-GB".to_owned(),
+            id: "kokoro:am_adam".to_owned(),
+            name: "Adam (Low, Measured American)".to_owned(),
+            locale: "en-US".to_owned(),
             gender: "Male".to_owned(),
             style: "Measured".to_owned(),
             provider: VoiceProviderKind::KokoroLocal,
         },
         VoiceDescriptor {
             id: "kokoro:am_fenrir".to_owned(),
-            name: "Deep Bass (Fenrir — Heavy, Authoritative)".to_owned(),
+            name: "Fenrir (Heavy Bass American)".to_owned(),
             locale: "en-US".to_owned(),
             gender: "Male".to_owned(),
-            style: "Authoritative".to_owned(),
-            provider: VoiceProviderKind::KokoroLocal,
-        },
-        VoiceDescriptor {
-            id: "kokoro:am_michael".to_owned(),
-            name: "Operator (Michael — Clear, Grounded)".to_owned(),
-            locale: "en-US".to_owned(),
-            gender: "Male".to_owned(),
-            style: "Clear".to_owned(),
-            provider: VoiceProviderKind::KokoroLocal,
-        },
-        VoiceDescriptor {
-            id: "kokoro:bf_emma".to_owned(),
-            name: "Archive (Emma — Cool, Composed)".to_owned(),
-            locale: "en-GB".to_owned(),
-            gender: "Female".to_owned(),
-            style: "Composed".to_owned(),
+            style: "Deep".to_owned(),
             provider: VoiceProviderKind::KokoroLocal,
         },
         VoiceDescriptor {
             id: "kokoro:af_heart".to_owned(),
-            name: "Warm (Heart — Natural, Calm)".to_owned(),
+            name: "Heart (Warm, Natural American)".to_owned(),
             locale: "en-US".to_owned(),
             gender: "Female".to_owned(),
             style: "Natural".to_owned(),
+            provider: VoiceProviderKind::KokoroLocal,
+        },
+        VoiceDescriptor {
+            id: "kokoro:af_sarah".to_owned(),
+            name: "Sarah (Clear, Calm American)".to_owned(),
+            locale: "en-US".to_owned(),
+            gender: "Female".to_owned(),
+            style: "Clear".to_owned(),
+            provider: VoiceProviderKind::KokoroLocal,
+        },
+        VoiceDescriptor {
+            id: "kokoro:af_bella".to_owned(),
+            name: "Bella (Smooth American)".to_owned(),
+            locale: "en-US".to_owned(),
+            gender: "Female".to_owned(),
+            style: "Smooth".to_owned(),
+            provider: VoiceProviderKind::KokoroLocal,
+        },
+        VoiceDescriptor {
+            id: "kokoro:bm_lewis".to_owned(),
+            name: "Lewis (Low British)".to_owned(),
+            locale: "en-GB".to_owned(),
+            gender: "Male".to_owned(),
+            style: "British".to_owned(),
+            provider: VoiceProviderKind::KokoroLocal,
+        },
+        VoiceDescriptor {
+            id: "kokoro:bm_george".to_owned(),
+            name: "George (Formal British)".to_owned(),
+            locale: "en-GB".to_owned(),
+            gender: "Male".to_owned(),
+            style: "British".to_owned(),
             provider: VoiceProviderKind::KokoroLocal,
         },
     ]
@@ -127,11 +143,14 @@ pub fn curated_local_kokoro_voices() -> Vec<VoiceDescriptor> {
 pub fn kokoro_speaker_id(voice_id: &str) -> u32 {
     match voice_id.trim() {
         "kokoro:af_heart" => 0,
+        "kokoro:af_bella" => 1,
+        "kokoro:af_sarah" => 3,
+        "kokoro:am_adam" => 4,
         "kokoro:am_fenrir" => 5,
-        "kokoro:am_michael" => 6,
         "kokoro:bf_emma" => 8,
+        "kokoro:bm_george" => 9,
         "kokoro:bm_lewis" => 10,
-        _ => 9,
+        _ => 6,
     }
 }
 
@@ -561,10 +580,10 @@ mod tests {
 
     #[test]
     fn kokoro_speaker_ids_map_cleanly() {
-        assert_eq!(kokoro_speaker_id("kokoro:bm_george"), 9);
-        assert_eq!(kokoro_speaker_id("kokoro:bm_lewis"), 10);
+        assert_eq!(kokoro_speaker_id("kokoro:am_michael"), 6);
+        assert_eq!(kokoro_speaker_id("kokoro:am_adam"), 4);
         assert_eq!(kokoro_speaker_id("kokoro:am_fenrir"), 5);
-        assert_eq!(kokoro_speaker_id("unknown"), 9);
+        assert_eq!(kokoro_speaker_id("unknown"), 6);
     }
 
     #[test]

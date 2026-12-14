@@ -36,7 +36,7 @@ impl Default for SparkyVoicePreferences {
             muted: false,
             speak_proactive_alerts: false,
             voice_id: DEFAULT_NEURAL_VOICE_ID.to_owned(),
-            rate_percent: -6,
+            rate_percent: 0,
             conversation_mode: false,
             push_to_talk_hotkey: "Alt+V".to_owned(),
         }
