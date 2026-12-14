@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   cleanTextForSpeech,
   encodeMonoPcm16Wav,
+  extractReadyStreamingSentences,
   matchesHotkey,
   splitSpeechSentences,
 } from "../sparkyVoice.ts";
@@ -62,4 +63,17 @@ test("encodeMonoPcm16Wav builds valid 16kHz RIFF/WAVE bytes", () => {
   assert.equal(view.getUint32(24, true), 16000);
   assert.equal(view.getUint16(34, true), 16);
   assert.equal(wav.length, 44 + 160 * 2);
+});
+
+test("extractReadyStreamingSentences yields completed sentences incrementally without duplicating", () => {
+  assert.deepEqual(extractReadyStreamingSentences("Hello there", 0, false), []);
+  assert.deepEqual(extractReadyStreamingSentences("Hello there. How are", 0, false), [
+    "Hello there.",
+  ]);
+  assert.deepEqual(extractReadyStreamingSentences("Hello there. How are you?", 1, false), [
+    "How are you?",
+  ]);
+  assert.deepEqual(extractReadyStreamingSentences("Hello there. How are you? Almost done", 2, true), [
+    "Almost done",
+  ]);
 });

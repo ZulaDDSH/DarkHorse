@@ -1,3 +1,5 @@
+pub mod gemini_live;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,8 +20,21 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::{RwLock, watch};
 use tracing::debug;
 
+use self::gemini_live::{
+    DEFAULT_LIVE_VOICE_NAME, GeminiLiveSessionManager, SparkyLiveStatePayload,
+    resolve_gemini_api_key, sanitize_live_voice_name,
+};
+
 pub const SPARKY_INBOX_EVENT: &str = "sparky-inbox-message";
 pub const SPARKY_VOICE_PACK_PROGRESS_EVENT: &str = "sparky-voice-pack-progress";
+
+fn default_voice_engine() -> String {
+    "auto".to_owned()
+}
+
+fn default_live_voice_name() -> String {
+    DEFAULT_LIVE_VOICE_NAME.to_owned()
+}
 
 fn default_response_mode() -> String {
     "talk".to_owned()
@@ -64,6 +79,10 @@ pub struct SparkyVoicePreferences {
     pub auto_tune_audio: bool,
     #[serde(default)]
     pub monitor_external_agents: bool,
+    #[serde(default = "default_voice_engine")]
+    pub voice_engine: String,
+    #[serde(default = "default_live_voice_name")]
+    pub live_voice_name: String,
 }
 
 impl Default for SparkyVoicePreferences {
@@ -84,6 +103,8 @@ impl Default for SparkyVoicePreferences {
             auto_learn: true,
             auto_tune_audio: true,
             monitor_external_agents: false,
+            voice_engine: default_voice_engine(),
+            live_voice_name: default_live_voice_name(),
         }
     }
 }
@@ -109,6 +130,7 @@ pub struct SparkyTranscribedSpeech {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SparkyVoiceStatus {
     pub installed: bool,
     pub tts_installed: bool,
@@ -119,6 +141,8 @@ pub struct SparkyVoiceStatus {
     pub stt_label: String,
     #[serde(default)]
     pub installed_piper_voices: Vec<String>,
+    #[serde(default)]
+    pub has_gemini_key: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +153,7 @@ pub struct SparkyVoiceManager {
     prefs: Arc<RwLock<SparkyVoicePreferences>>,
     inbox: SparkyInboxStore,
     heartbeat: DesktopHeartbeat,
+    live: GeminiLiveSessionManager,
 }
 
 impl Default for SparkyVoiceManager {
@@ -148,6 +173,7 @@ impl SparkyVoiceManager {
             prefs: Arc::new(RwLock::new(loaded)),
             inbox: SparkyInboxStore::new(default_inbox_path()),
             heartbeat: DesktopHeartbeat::new(default_heartbeat_path()),
+            live: GeminiLiveSessionManager::default(),
         }
     }
 
@@ -179,6 +205,13 @@ impl SparkyVoiceManager {
         if next.push_to_talk_hotkey.trim().is_empty() {
             "Alt+V".clone_into(&mut next.push_to_talk_hotkey);
         }
+        if !matches!(
+            next.voice_engine.as_str(),
+            "auto" | "gemini_live" | "local_only"
+        ) {
+            "auto".clone_into(&mut next.voice_engine);
+        }
+        next.live_voice_name = sanitize_live_voice_name(Some(&next.live_voice_name));
         save_voice_prefs_at(&self.prefs_path, &next)?;
         let mut guard = self.prefs.write().await;
         *guard = next.clone();
@@ -201,7 +234,32 @@ impl SparkyVoiceManager {
             stt_provider,
             stt_label,
             installed_piper_voices: pack.installed_piper_voices,
+            has_gemini_key: resolve_gemini_api_key().is_some(),
         }
+    }
+
+    pub async fn live_start(
+        &self,
+        app: AppHandle,
+        voice_name: Option<String>,
+        system_instruction: String,
+    ) -> Result<SparkyLiveStatePayload, String> {
+        let fallback_voice = self.prefs.read().await.live_voice_name.clone();
+        self.live
+            .start(app, voice_name.or(Some(fallback_voice)), system_instruction)
+            .await
+    }
+
+    pub async fn live_send_audio(&self, pcm16_base64: String) -> Result<(), String> {
+        self.live.send_audio(pcm16_base64).await
+    }
+
+    pub async fn live_send_text(&self, text: String) -> Result<(), String> {
+        self.live.send_text(text).await
+    }
+
+    pub async fn live_stop(&self) {
+        self.live.stop().await;
     }
 
     pub async fn install_local_pack(&self, app: AppHandle) -> Result<SparkyVoiceStatus, String> {
@@ -388,6 +446,8 @@ mod tests {
             auto_learn: true,
             auto_tune_audio: true,
             monitor_external_agents: true,
+            voice_engine: "gemini_live".to_owned(),
+            live_voice_name: "Charon".to_owned(),
         };
         save_voice_prefs_at(&path, &custom)?;
         assert_eq!(load_voice_prefs_at(&path), custom);

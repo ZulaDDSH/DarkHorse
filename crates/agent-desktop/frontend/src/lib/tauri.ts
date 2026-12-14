@@ -1617,6 +1617,79 @@ export async function sparkyVoiceInstallPiper(voiceId: string): Promise<SparkyVo
   return invoke<SparkyVoiceStatus>("sparky_voice_install_piper", { voice_id: voiceId });
 }
 
+export interface SparkyLiveStateEvent {
+  state: "connecting" | "listening" | "thinking" | "speaking" | "interrupted" | "closed";
+  model: string;
+  voice_name: string;
+  detail?: string | null;
+}
+
+export interface SparkyLiveAudioEvent {
+  pcm24_base64: string;
+  sample_rate: number;
+}
+
+export interface SparkyLiveTranscriptEvent {
+  role: "user" | "assistant";
+  text: string;
+  finished: boolean;
+}
+
+export async function sparkyLiveStart(
+  voiceName?: string,
+  systemInstruction?: string,
+): Promise<SparkyLiveStateEvent> {
+  if (!isTauriRuntime()) {
+    throw new Error("Gemini Live voice requires the DarkHorse desktop app.");
+  }
+  return invoke<SparkyLiveStateEvent>("sparky_live_start", {
+    voice_name: voiceName ?? null,
+    system_instruction: systemInstruction ?? null,
+  });
+}
+
+export async function sparkyLiveSendAudio(pcm16Base64: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("sparky_live_send_audio", { pcm16_base64: pcm16Base64 });
+}
+
+export async function sparkyLiveSendText(text: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("sparky_live_send_text", { text });
+}
+
+export async function sparkyLiveStop(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("sparky_live_stop");
+}
+
+export async function listenSparkyLiveAudio(
+  onAudio: (payload: SparkyLiveAudioEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<SparkyLiveAudioEvent>("sparky-live-audio", (event) => {
+    onAudio(event.payload);
+  });
+}
+
+export async function listenSparkyLiveTranscript(
+  onTranscript: (payload: SparkyLiveTranscriptEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<SparkyLiveTranscriptEvent>("sparky-live-transcript", (event) => {
+    onTranscript(event.payload);
+  });
+}
+
+export async function listenSparkyLiveState(
+  onState: (payload: SparkyLiveStateEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<SparkyLiveStateEvent>("sparky-live-state", (event) => {
+    onState(event.payload);
+  });
+}
+
 export async function listenSparkyVoicePackProgress(
   onProgress: (progress: LocalVoicePackProgress) => void,
 ): Promise<UnlistenFn> {

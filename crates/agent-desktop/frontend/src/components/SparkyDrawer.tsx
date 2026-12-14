@@ -11,6 +11,8 @@ import {
   MessageSquare,
   Mic,
   MicOff,
+  PhoneCall,
+  PhoneOff,
   Radar,
   RotateCcw,
   Send,
@@ -24,6 +26,8 @@ import {
 } from "lucide-react";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { SparkyAvatar } from "./SparkyAvatar";
+import { SparkyVoiceOrb } from "./SparkyVoiceOrb";
+import type { LiveCallState } from "../lib/sparkyLiveClient";
 import {
   SparkyBrainSetupWizard,
   type SparkyConnectPresetInput,
@@ -89,6 +93,16 @@ interface SparkyDrawerProps {
   onDismissFinishedBriefing?: (threadId: string) => void;
   onNewSparkyChat?: () => void;
   onSpeakMessage?: (text: string) => void;
+  liveCallActive?: boolean;
+  liveCallState?: LiveCallState;
+  liveCallEngineLabel?: string;
+  liveCallVoiceLabel?: string;
+  liveInputLevel?: number;
+  liveOutputLevel?: number;
+  liveMicMuted?: boolean;
+  liveTranscripts?: Array<{ id: string; role: "user" | "assistant"; text: string }>;
+  onToggleLiveCall?: () => void;
+  onToggleLiveMicMute?: () => void;
   voicePrefs?: SparkyVoicePreferences;
   availableVoices?: VoiceDescriptor[];
   voiceSpeaking?: boolean;
@@ -163,6 +177,16 @@ export function SparkyDrawer({
   onDismissFinishedBriefing,
   onNewSparkyChat,
   onSpeakMessage,
+  liveCallActive = false,
+  liveCallState = "idle",
+  liveCallEngineLabel = "Gemini Live",
+  liveCallVoiceLabel = "Fenrir",
+  liveInputLevel = 0,
+  liveOutputLevel = 0,
+  liveMicMuted = false,
+  liveTranscripts = [],
+  onToggleLiveCall,
+  onToggleLiveMicMute,
   voicePrefs,
   availableVoices = [],
   voiceSpeaking = false,
@@ -397,6 +421,28 @@ export function SparkyDrawer({
         </div>
 
         <div className="flex items-center gap-1">
+          {onToggleLiveCall && (
+            <button
+              type="button"
+              onClick={() => {
+                setTab("ask");
+                onToggleLiveCall();
+              }}
+              title={liveCallActive ? "End Live Voice Call" : "Start Live Voice Call with Sparky"}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition ${
+                liveCallActive
+                  ? "bg-rose-500/25 text-rose-200 hover:bg-rose-500/35"
+                  : "bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
+              }`}
+            >
+              {liveCallActive ? (
+                <PhoneOff className="h-3.5 w-3.5" />
+              ) : (
+                <PhoneCall className="h-3.5 w-3.5" />
+              )}
+              <span>{liveCallActive ? "End" : "Live"}</span>
+            </button>
+          )}
           {voiceSpeaking && onStopSpeaking && (
             <button
               type="button"
@@ -1116,6 +1162,38 @@ export function SparkyDrawer({
       ) : (
         <>
           <div ref={scrollRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
+            {liveCallActive && onToggleLiveCall && onToggleLiveMicMute && (
+              <SparkyVoiceOrb
+                state={liveCallState}
+                engineLabel={liveCallEngineLabel}
+                voiceLabel={liveCallVoiceLabel}
+                inputLevel={liveInputLevel}
+                outputLevel={liveOutputLevel}
+                micMuted={liveMicMuted}
+                onToggleMicMute={onToggleLiveMicMute}
+                onEndCall={onToggleLiveCall}
+              />
+            )}
+            {liveTranscripts.length > 0 && (
+              <div className="space-y-2">
+                {liveTranscripts.map((tr) =>
+                  tr.role === "user" ? (
+                    <div key={tr.id} className="flex justify-end">
+                      <div className="max-w-[88%] rounded-xl border border-emerald-500/25 bg-emerald-500/15 px-3 py-2 text-[13px] text-[#ECEEF2]">
+                        {tr.text}
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      key={tr.id}
+                      className="rounded-xl border border-sky-500/25 bg-[#1B202C] p-3 text-[13px] text-[#ECEEF2]"
+                    >
+                      <MarkdownBlock text={tr.text} />
+                    </div>
+                  ),
+                )}
+              </div>
+            )}
             {(!hasRealModels || brainSetupOpen) &&
               onOpenExternalUrl &&
               onConnectAndSwitchSparky && (

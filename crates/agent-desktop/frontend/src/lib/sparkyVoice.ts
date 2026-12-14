@@ -11,6 +11,24 @@ export interface VoiceDescriptor {
 
 export type SparkyResponseMode = "talk" | "chat";
 export type SparkyAudioProfile = "clean" | "warm_radio" | "deep_broadcast" | "vault_clean";
+export type SparkyVoiceEngineMode = "auto" | "gemini_live" | "local_only";
+
+export interface GeminiLiveVoiceOption {
+  id: string;
+  name: string;
+  vibe: string;
+  gender: "Male" | "Female";
+}
+
+export const GEMINI_LIVE_VOICES: GeminiLiveVoiceOption[] = [
+  { id: "Fenrir", name: "Fenrir", vibe: "Warm, grounded conversational male (Default)", gender: "Male" },
+  { id: "Puck", name: "Puck", vibe: "Upbeat, lively, expressive male", gender: "Male" },
+  { id: "Charon", name: "Charon", vibe: "Deep, calm control-room male", gender: "Male" },
+  { id: "Orus", name: "Orus", vibe: "Steady, resonant studio male", gender: "Male" },
+  { id: "Aoede", name: "Aoede", vibe: "Warm, natural expressive female", gender: "Female" },
+  { id: "Kore", name: "Kore", vibe: "Clear, crisp, friendly female", gender: "Female" },
+  { id: "Zephyr", name: "Zephyr", vibe: "Bright, relaxed conversational female", gender: "Female" },
+];
 
 export interface SparkyVoicePreferences {
   muted: boolean;
@@ -28,6 +46,8 @@ export interface SparkyVoicePreferences {
   auto_learn: boolean;
   auto_tune_audio: boolean;
   monitor_external_agents: boolean;
+  voice_engine: SparkyVoiceEngineMode;
+  live_voice_name: string;
 }
 
 export interface SparkySynthesizedAudio {
@@ -53,6 +73,7 @@ export interface SparkyVoiceStatus {
   stt_provider: SttProviderKind;
   stt_label: string;
   installed_piper_voices: string[];
+  has_gemini_key?: boolean;
 }
 
 export interface LocalVoicePackProgress {
@@ -120,6 +141,8 @@ export const DEFAULT_SPARKY_VOICE_PREFS: SparkyVoicePreferences = {
   auto_learn: true,
   auto_tune_audio: true,
   monitor_external_agents: false,
+  voice_engine: "auto",
+  live_voice_name: "Fenrir",
 };
 
 export const FALLBACK_NEURAL_VOICES: VoiceDescriptor[] = [
@@ -317,6 +340,24 @@ export function matchesHotkey(
   );
 }
 
+export function extractReadyStreamingSentences(
+  rawText: string,
+  alreadyQueuedCount: number,
+  flushAll: boolean,
+): string[] {
+  const cleaned = cleanTextForSpeech(rawText);
+  if (!cleaned) return [];
+  const all = splitSpeechSentences(cleaned);
+  if (all.length === 0) return [];
+  const completeCount = flushAll
+    ? all.length
+    : /[.!?]["')\]]*$/.test(cleaned)
+      ? all.length
+      : Math.max(0, all.length - 1);
+  if (completeCount <= alreadyQueuedCount) return [];
+  return all.slice(alreadyQueuedCount, completeCount);
+}
+
 export type SynthesizeFn = (
   text: string,
   voiceId?: string,
@@ -330,15 +371,23 @@ export class SparkyVoicePlayer {
   private readonly synthesize: SynthesizeFn;
   private readonly onSpeakingChange?: (speaking: boolean) => void;
   private readonly onNaturalFinish?: () => void;
+  private readonly onOutputLevel?: (level: number) => void;
+  private streamQueue: string[] = [];
+  private streamQueuedCount = 0;
+  private streamFinalized = false;
+  private streamRunning = false;
+  private streamPrefs: (Partial<SparkyVoicePreferences> & Pick<SparkyVoicePreferences, "voice_id" | "rate_percent">) | null = null;
 
   constructor(opts: {
     synthesize: SynthesizeFn;
     onSpeakingChange?: (speaking: boolean) => void;
     onNaturalFinish?: () => void;
+    onOutputLevel?: (level: number) => void;
   }) {
     this.synthesize = opts.synthesize;
     this.onSpeakingChange = opts.onSpeakingChange;
     this.onNaturalFinish = opts.onNaturalFinish;
+    this.onOutputLevel = opts.onOutputLevel;
   }
 
   isSpeaking(): boolean {
@@ -350,6 +399,11 @@ export class SparkyVoicePlayer {
 
   stop(): void {
     this.generation += 1;
+    this.streamQueue = [];
+    this.streamQueuedCount = 0;
+    this.streamFinalized = false;
+    this.streamRunning = false;
+    this.onOutputLevel?.(0);
     if (this.activeSource) {
       try {
         this.activeSource.stop();
@@ -371,6 +425,73 @@ export class SparkyVoicePlayer {
     if (this.speaking) {
       this.speaking = false;
       this.onSpeakingChange?.(false);
+    }
+  }
+
+  startStreamingTurn(): void {
+    this.stop();
+    this.streamQueue = [];
+    this.streamQueuedCount = 0;
+    this.streamFinalized = false;
+    this.streamRunning = false;
+  }
+
+  enqueueStreamingText(
+    fullRawText: string,
+    prefs: Partial<SparkyVoicePreferences> & Pick<SparkyVoicePreferences, "voice_id" | "rate_percent">,
+    flushAll = false,
+  ): void {
+    this.streamPrefs = prefs;
+    const ready = extractReadyStreamingSentences(fullRawText, this.streamQueuedCount, flushAll);
+    if (ready.length > 0) {
+      this.streamQueuedCount += ready.length;
+      this.streamQueue.push(...ready);
+    }
+    if (flushAll) {
+      this.streamFinalized = true;
+    }
+    if (!this.streamRunning && this.streamQueue.length > 0) {
+      void this.drainStreamQueue(this.generation);
+    } else if (flushAll && !this.streamRunning && this.streamQueue.length === 0 && this.speaking) {
+      this.speaking = false;
+      this.onSpeakingChange?.(false);
+      this.onNaturalFinish?.();
+    }
+  }
+
+  private async drainStreamQueue(myGen: number): Promise<void> {
+    this.streamRunning = true;
+    if (!this.speaking) {
+      this.speaking = true;
+      this.onSpeakingChange?.(true);
+    }
+    try {
+      while (this.generation === myGen) {
+        const nextSentence = this.streamQueue.shift();
+        if (!nextSentence) {
+          if (this.streamFinalized) break;
+          await new Promise((r) => setTimeout(r, 45));
+          continue;
+        }
+        const prefs = this.streamPrefs ?? { voice_id: DEFAULT_SPARKY_VOICE_PREFS.voice_id, rate_percent: 0 };
+        const audioPayload = await this.synthesize(nextSentence, prefs.voice_id, prefs.rate_percent);
+        if (this.generation !== myGen) return;
+        await this.playAudioData(audioPayload, myGen, prefs);
+      }
+      if (this.generation === myGen) {
+        this.streamRunning = false;
+        this.speaking = false;
+        this.onOutputLevel?.(0);
+        this.onSpeakingChange?.(false);
+        this.onNaturalFinish?.();
+      }
+    } catch {
+      if (this.generation === myGen) {
+        this.streamRunning = false;
+        this.speaking = false;
+        this.onOutputLevel?.(0);
+        this.onSpeakingChange?.(false);
+      }
     }
   }
 

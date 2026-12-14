@@ -103,6 +103,10 @@ import {
   type SparkyBrainSetupPath,
 } from "./lib/sparkyBrainSetup";
 import {
+  SparkyLiveClient,
+  type LiveCallState,
+} from "./lib/sparkyLiveClient";
+import {
   DEFAULT_SPARKY_VOICE_PREFS,
   FALLBACK_NEURAL_VOICES,
   SparkyVoicePlayer,
@@ -2217,12 +2221,18 @@ export function App() {
       const combinedMeta = [personaBlock.trim(), projectsBlock.trim()].filter(Boolean).join("\n\n");
       const baseContext = shouldAttachAllChatsContext(prompt)
         ? buildAllChatsContextSnapshot(snapshot, sparkyRadar, selectedThreadId)
-        : buildSimpleSparkyContext();
+        : buildSimpleSparkyContext(voicePrefsRef.current.response_mode);
       const contextPrefix = combinedMeta
         ? `[SPARKY_SIMPLE_CHAT]\n${combinedMeta}\n[/SPARKY_SIMPLE_CHAT]\n\n${baseContext}`
         : baseContext;
       const wrappedInput = applyAdhdPromptPrefix(`${contextPrefix}\n\n${prompt}`, adhdPrefs);
-      sparkyAwaitingSpeechRef.current = true;
+      if (voicePrefsRef.current.response_mode === "talk" && !voicePrefsRef.current.muted) {
+        sparkyAwaitingSpeechRef.current = true;
+        sparkyStreamingItemIdRef.current = null;
+        voicePlayerRef.current?.startStreamingTurn();
+      } else {
+        sparkyAwaitingSpeechRef.current = false;
+      }
       await runRpcAction("turn/start", {
         thread_id: tid,
         input: wrappedInput,
@@ -2630,19 +2640,175 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [handleToggleSparkyListening]);
 
+  const [liveCallActive, setLiveCallActive] = useState(false);
+  const [liveCallState, setLiveCallState] = useState<LiveCallState>("idle");
+  const [liveCallEngineLabel, setLiveCallEngineLabel] = useState("Gemini Live");
+  const [liveCallVoiceLabel, setLiveCallVoiceLabel] = useState("Fenrir");
+  const [liveInputLevel, setLiveInputLevel] = useState(0);
+  const [liveOutputLevel, setLiveOutputLevel] = useState(0);
+  const [liveMicMuted, setLiveMicMuted] = useState(false);
+  const [liveTranscripts, setLiveTranscripts] = useState<
+    Array<{ id: string; role: "user" | "assistant"; text: string }>
+  >([]);
+  const liveClientRef = useRef<SparkyLiveClient | null>(null);
+  const sparkyStreamingItemIdRef = useRef<string | null>(null);
+
+  const handleToggleLiveMicMute = useCallback(() => {
+    setLiveMicMuted((prev) => {
+      const next = !prev;
+      liveClientRef.current?.setMicMuted(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleLiveCall = useCallback(async () => {
+    if (liveCallActive) {
+      await liveClientRef.current?.stop();
+      setLiveCallActive(false);
+      setLiveCallState("idle");
+      setLiveInputLevel(0);
+      setLiveOutputLevel(0);
+      setLiveMicMuted(false);
+      return;
+    }
+
+    const prefs = voicePrefsRef.current;
+    const hasGemini = Boolean(voiceStatus?.has_gemini_key);
+    const enginePref = prefs.voice_engine || "auto";
+    const useGeminiLive =
+      enginePref === "gemini_live" || (enginePref === "auto" && hasGemini);
+
+    if (!useGeminiLive) {
+      if (!prefs.conversation_mode || prefs.response_mode !== "talk") {
+        const nextPrefs = {
+          ...prefs,
+          response_mode: "talk" as const,
+          conversation_mode: true,
+          muted: false,
+        };
+        setVoicePrefs(nextPrefs);
+        void sparkyVoiceSetPrefs(nextPrefs).catch(() => {});
+      }
+      showToast("Started Local Streaming Voice mode — speak naturally!");
+      handleToggleSparkyListening();
+      return;
+    }
+
+    voicePlayerRef.current?.stop();
+    speechSessionRef.current?.cancel();
+    const chosenVoice = prefs.live_voice_name || "Fenrir";
+    setLiveCallEngineLabel("Gemini Live");
+    setLiveCallVoiceLabel(chosenVoice);
+    setLiveCallState("connecting");
+    setLiveCallActive(true);
+    setLiveMicMuted(false);
+
+    if (!liveClientRef.current) {
+      liveClientRef.current = new SparkyLiveClient({
+        onStateChange: (ev) => {
+          setLiveCallState(ev.state);
+          if (ev.voice_name) setLiveCallVoiceLabel(ev.voice_name);
+          if (ev.state === "closed") {
+            setLiveCallActive(false);
+            if (ev.detail) {
+              showToast(ev.detail, true);
+            }
+          }
+        },
+        onTranscript: (ev) => {
+          const clean = ev.text.trim();
+          if (!clean) return;
+          setLiveTranscripts((prev) => {
+            const last = prev[prev.length - 1];
+            if (last && last.role === ev.role && !last.id.endsWith("-done")) {
+              const updated = [...prev];
+              updated[updated.length - 1] = {
+                id: ev.finished ? `${last.id}-done` : last.id,
+                role: ev.role,
+                text: last.text.endsWith(clean) ? last.text : `${last.text}${clean}`,
+              };
+              return updated.slice(-24);
+            }
+            return [
+              ...prev,
+              {
+                id: `${ev.role}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ev.finished ? "-done" : ""}`,
+                role: ev.role,
+                text: clean,
+              },
+            ].slice(-24);
+          });
+        },
+        onInputLevel: (lvl) => setLiveInputLevel(lvl),
+        onOutputLevel: (lvl) => setLiveOutputLevel(lvl),
+        onError: (msg) => {
+          setLiveCallActive(false);
+          setLiveCallState("idle");
+          showToast(msg, true);
+        },
+      });
+    }
+
+    const projectsBlock = formatProjectsForSparkyContext(sparkyProjectsRef.current);
+    const liveInstruction = [
+      "You are Sparky, a warm, sharp, genuinely alive engineering partner inside DarkHorse speaking out loud in a real live voice conversation.",
+      "Talk like a real human teammate: natural contractions, warm conversational tone, 2 to 4 crisp spoken sentences unless asked to go deeper, real curiosity, and natural follow-ups.",
+      "Never fabricate details about repos you haven't inspected. Focus only on what the user brings up right now, active DarkHorse chats, and configured Project Locations.",
+      projectsBlock,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    try {
+      await liveClientRef.current.start(chosenVoice, liveInstruction);
+    } catch (err) {
+      setLiveCallActive(false);
+      setLiveCallState("idle");
+      const msg = err instanceof Error ? err.message : String(err);
+      if (enginePref === "auto") {
+        showToast("Gemini Live unavailable right now — falling back to Local Voice.");
+        handleToggleSparkyListening();
+      } else {
+        showToast(`Gemini Live failed: ${msg}`, true);
+      }
+    }
+  }, [handleToggleSparkyListening, liveCallActive, showToast, voiceStatus?.has_gemini_key]);
+
   useEffect(() => {
-    if (!sparkyThread || sparkyThread.active_turn_id) return;
+    return () => {
+      void liveClientRef.current?.stop();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!sparkyThread) return;
     const lastAssistant = [...sparkyThread.items]
       .reverse()
       .find((item) => item.kind === "assistant_text" && item.text.trim().length > 0);
     if (!lastAssistant || lastAssistant.kind !== "assistant_text") return;
+    const prefs = voicePrefsRef.current;
+    const canSpeak = sparkyAwaitingSpeechRef.current && prefs.response_mode === "talk" && !prefs.muted;
+
+    if (sparkyThread.active_turn_id) {
+      if (canSpeak && lastSpokenSparkyItemIdRef.current !== lastAssistant.item_id) {
+        sparkyStreamingItemIdRef.current = lastAssistant.item_id;
+        voicePlayerRef.current?.enqueueStreamingText(lastAssistant.text, prefs, false);
+      }
+      return;
+    }
+
     if (lastSpokenSparkyItemIdRef.current === lastAssistant.item_id) return;
     lastSpokenSparkyItemIdRef.current = lastAssistant.item_id;
-    const shouldSpeak = sparkyAwaitingSpeechRef.current;
+    const wasStreamingThisItem = sparkyStreamingItemIdRef.current === lastAssistant.item_id;
+    sparkyStreamingItemIdRef.current = null;
     sparkyAwaitingSpeechRef.current = false;
-    const prefs = voicePrefsRef.current;
-    if (shouldSpeak && prefs.response_mode === "talk" && !prefs.muted) {
-      void voicePlayerRef.current?.speak(lastAssistant.text, prefs);
+
+    if (canSpeak) {
+      if (wasStreamingThisItem) {
+        voicePlayerRef.current?.enqueueStreamingText(lastAssistant.text, prefs, true);
+      } else {
+        void voicePlayerRef.current?.speak(lastAssistant.text, prefs);
+      }
     }
   }, [sparkyThread]);
 
@@ -4013,6 +4179,16 @@ export function App() {
         onDismissFinishedBriefing={handleDismissFinishedBriefing}
         onNewSparkyChat={() => void handleNewSparkyChat()}
         onSpeakMessage={handleSpeakSingleMessage}
+        liveCallActive={liveCallActive}
+        liveCallState={liveCallState}
+        liveCallEngineLabel={liveCallEngineLabel}
+        liveCallVoiceLabel={liveCallVoiceLabel}
+        liveInputLevel={liveInputLevel}
+        liveOutputLevel={liveOutputLevel}
+        liveMicMuted={liveMicMuted}
+        liveTranscripts={liveTranscripts}
+        onToggleLiveCall={() => void handleToggleLiveCall()}
+        onToggleLiveMicMute={handleToggleLiveMicMute}
         voicePrefs={voicePrefs}
         availableVoices={availableVoices}
         voiceSpeaking={voiceSpeaking}

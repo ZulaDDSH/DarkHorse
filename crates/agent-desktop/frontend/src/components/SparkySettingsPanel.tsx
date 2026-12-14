@@ -20,13 +20,15 @@ import { SparkyAvatar } from "./SparkyAvatar";
 import { SparkyModelPicker } from "./SparkyModelPicker";
 import { extractLearnedBullets, removeLearnedBullet } from "../lib/sparkyLearning";
 import type { SparkyProjectLocation } from "../lib/sparkyProjects";
-import type {
-  LocalVoicePackProgress,
-  SparkyAudioProfile,
-  SparkyPersonaFile,
-  SparkyVoicePreferences,
-  SparkyVoiceStatus,
-  VoiceDescriptor,
+import {
+  GEMINI_LIVE_VOICES,
+  type LocalVoicePackProgress,
+  type SparkyAudioProfile,
+  type SparkyPersonaFile,
+  type SparkyVoiceEngineMode,
+  type SparkyVoicePreferences,
+  type SparkyVoiceStatus,
+  type VoiceDescriptor,
 } from "../lib/sparkyVoice";
 
 interface SparkySettingsPanelProps {
@@ -205,6 +207,106 @@ export function SparkySettingsPanel({
             <span>{voiceListening ? "Stop & Send" : "Test Mic"}</span>
           </button>
         </div>
+      </div>
+
+      <div className="space-y-3 rounded-2xl border border-sky-500/30 bg-[#181B22] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[#ECEEF2]">
+              <Sparkles className="h-4 w-4 text-sky-400" />
+              <span>Live Voice Engine (Flagship Native Audio + Local Fallback)</span>
+            </div>
+            <p className="mt-0.5 text-[11.5px] text-[#9AA2B1]">
+              Auto uses Gemini Live native speech-to-speech when your free Google Gemini key is
+              connected (sub-second human voice + instant interruption), and falls back to 100%
+              Local Offline streaming otherwise.
+            </p>
+          </div>
+          <span
+            className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+              voiceStatus?.has_gemini_key
+                ? "bg-emerald-500/20 text-emerald-300"
+                : "bg-[#262A32] text-[#9AA2B1]"
+            }`}
+          >
+            {voiceStatus?.has_gemini_key
+              ? "Gemini Live Key Ready"
+              : "Local Offline Mode (No Gemini Key)"}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
+          {(
+            [
+              {
+                id: "auto" as SparkyVoiceEngineMode,
+                title: "Auto (Recommended)",
+                desc: "Gemini Live when key is connected; 100% Local Offline streaming fallback.",
+              },
+              {
+                id: "gemini_live" as SparkyVoiceEngineMode,
+                title: "Gemini Live Native Audio",
+                desc: "Flagship real-time human voice & barge-in via your Google AI Studio key.",
+              },
+              {
+                id: "local_only" as SparkyVoiceEngineMode,
+                title: "100% Local Offline Only",
+                desc: "Strict local Kokoro-82M / Piper HD + Whisper.cpp with zero network calls.",
+              },
+            ]
+          ).map((opt) => {
+            const active = (voicePrefs.voice_engine || "auto") === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onUpdateVoicePrefs({ ...voicePrefs, voice_engine: opt.id })}
+                className={`rounded-xl border p-3 text-left transition ${
+                  active
+                    ? "border-sky-500/60 bg-sky-500/15"
+                    : "border-[#2D313A] bg-[#141518] hover:border-[#3D4350]"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-[12.5px] font-semibold text-[#ECEEF2]">
+                  <span>{opt.title}</span>
+                  {active && <Check className="h-3.5 w-3.5 text-sky-300" />}
+                </div>
+                <div className="mt-1 text-[11px] text-[#9AA2B1]">{opt.desc}</div>
+              </button>
+            );
+          })}
+        </div>
+
+        {(voicePrefs.voice_engine || "auto") !== "local_only" && (
+          <div className="space-y-1.5 pt-1">
+            <div className="text-[11.5px] font-medium text-[#C5CBD6]">
+              Gemini Live Native Voice
+            </div>
+            <div className="grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-7">
+              {GEMINI_LIVE_VOICES.map((gv) => {
+                const selected = (voicePrefs.live_voice_name || "Fenrir") === gv.id;
+                return (
+                  <button
+                    key={gv.id}
+                    type="button"
+                    onClick={() => onUpdateVoicePrefs({ ...voicePrefs, live_voice_name: gv.id })}
+                    className={`rounded-xl border px-2.5 py-2 text-left transition ${
+                      selected
+                        ? "border-emerald-500/55 bg-emerald-500/15 text-emerald-100"
+                        : "border-[#2D313A] bg-[#141518] text-[#C5CBD6] hover:border-[#3D4350]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 text-[12px] font-semibold">
+                      <span>{gv.name}</span>
+                      <span className="text-[9.5px] text-[#9AA2B1]">{gv.gender}</span>
+                    </div>
+                    <div className="mt-0.5 line-clamp-2 text-[10px] text-[#8E96A5]">{gv.vibe}</div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="space-y-3 rounded-2xl border border-[#2D313A] bg-[#181B22] p-4">
