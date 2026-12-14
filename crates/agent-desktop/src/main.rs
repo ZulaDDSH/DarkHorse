@@ -16,6 +16,8 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+const _FRONTEND_STAMP: &str = env!("DARKHORSE_FRONTEND_STAMP");
+
 #[derive(Debug, Parser)]
 #[command(
     name = "darkhorse-desktop",
