@@ -194,6 +194,15 @@ function formatResetTime(iso?: string | null): string | null {
   });
 }
 
+function generateAccountId(): string {
+  const bytes = new Uint8Array(6);
+  if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(bytes);
+  }
+  const suffix = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `acct-${Date.now()}-${suffix}`;
+}
+
 export function ConnectorsView({
   connectors,
   mcpServers,
@@ -332,9 +341,7 @@ export function ConnectorsView({
     setConfigError(null);
     setSubmitting(true);
     try {
-      const freshAccountId = addingNewAccount
-        ? `acct-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-        : undefined;
+      const freshAccountId = addingNewAccount ? generateAccountId() : undefined;
       if (configTab === "api_key") {
         await onConfigureConnector({
           provider: configTarget,

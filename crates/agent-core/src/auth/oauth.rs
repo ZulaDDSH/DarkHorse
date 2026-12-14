@@ -251,7 +251,8 @@ impl OAuthFlow {
             form.push(("scope", scope.as_str()));
         }
 
-        let resp = self.http.post(endpoint).form(&form).send().await?;
+        let endpoint_url = validate_oauth_endpoint(endpoint)?;
+        let resp = self.http.post(endpoint_url).form(&form).send().await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -274,12 +275,8 @@ impl OAuthFlow {
     }
 
     async fn post_token_form(&self, form: &[(&str, &str)]) -> Result<StoredToken, CoreError> {
-        let resp = self
-            .http
-            .post(&self.config.token_url)
-            .form(form)
-            .send()
-            .await?;
+        let token_url = validate_oauth_endpoint(&self.config.token_url)?;
+        let resp = self.http.post(token_url).form(form).send().await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -318,4 +315,34 @@ async fn write_http_response(
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
+}
+
+fn validate_oauth_endpoint(raw: &str) -> Result<Url, CoreError> {
+    let parsed = Url::parse(raw.trim())
+        .map_err(|err| CoreError::OAuth(format!("invalid OAuth endpoint URL `{raw}`: {err}")))?;
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if is_loopback_host(parsed.host_str()) => Ok(parsed),
+        scheme => Err(CoreError::OAuth(format!(
+            "refusing insecure `{scheme}` OAuth endpoint `{raw}`; HTTPS is required"
+        ))),
+    }
+}
+
+fn is_loopback_host(host: Option<&str>) -> bool {
+    matches!(host, Some("127.0.0.1" | "localhost" | "::1" | "[::1]"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_oauth_endpoint;
+
+    #[test]
+    fn oauth_endpoint_requires_https_for_remote_hosts() {
+        assert!(validate_oauth_endpoint("https://auth.example.com/oauth/token").is_ok());
+        assert!(validate_oauth_endpoint("http://127.0.0.1:8080/token").is_ok());
+        assert!(validate_oauth_endpoint("http://localhost:8080/token").is_ok());
+        assert!(validate_oauth_endpoint("http://auth.example.com/oauth/token").is_err());
+        assert!(validate_oauth_endpoint("ftp://auth.example.com/oauth/token").is_err());
+    }
 }
