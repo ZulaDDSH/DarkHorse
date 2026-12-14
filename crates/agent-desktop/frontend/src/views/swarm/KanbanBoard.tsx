@@ -42,6 +42,7 @@ export function KanbanBoard({ projectId }: KanbanBoardProps) {
   const [newTitle, setNewTitle] = useState("");
   const [newDesc, setNewDesc] = useState("");
   const [newLane, setNewLane] = useState<BoardColumn>("pending");
+  const [creating, setCreating] = useState(false);
   const refreshSeqRef = useRef(0);
 
   const refresh = useCallback(async () => {
@@ -120,7 +121,8 @@ export function KanbanBoard({ projectId }: KanbanBoardProps) {
 
   const handleCreate = async () => {
     const title = newTitle.trim();
-    if (!title) return;
+    if (!title || creating) return;
+    setCreating(true);
     setError(null);
     try {
       const created = await boardCardCreate({
@@ -129,11 +131,17 @@ export function KanbanBoard({ projectId }: KanbanBoardProps) {
         project_id: projectId,
         column: newLane,
       });
-      setCards((prev) => [...prev, created]);
+      setCards((prev) =>
+        prev.some((c) => c.id === created.id)
+          ? prev.map((c) => (c.id === created.id ? created : c))
+          : [...prev, created],
+      );
       setNewTitle("");
       setNewDesc("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreating(false);
     }
   };
 
@@ -164,7 +172,11 @@ export function KanbanBoard({ projectId }: KanbanBoardProps) {
       project_id: projectId,
       column: "pending",
     });
-    setCards((prev) => [...prev, created]);
+    setCards((prev) =>
+      prev.some((c) => c.id === created.id)
+        ? prev.map((c) => (c.id === created.id ? created : c))
+        : [...prev, created],
+    );
   };
 
   return (
@@ -200,12 +212,12 @@ export function KanbanBoard({ projectId }: KanbanBoardProps) {
         </select>
         <button
           type="button"
-          disabled={!newTitle.trim()}
+          disabled={!newTitle.trim() || creating}
           onClick={() => void handleCreate()}
           className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-[12.5px] font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-40"
         >
           <Plus className="h-3.5 w-3.5" />
-          Add Card
+          {creating ? "Adding…" : "Add Card"}
         </button>
         <button
           type="button"
@@ -223,7 +235,7 @@ export function KanbanBoard({ projectId }: KanbanBoardProps) {
         </div>
       )}
 
-      <div className="grid w-full grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-5">
+      <div className="flex w-full gap-3 overflow-x-auto pb-2">
         {LANES.map((lane) => {
           const laneCards = byLane[lane.id];
           const isDropTarget = dragOverLane === lane.id;
@@ -249,7 +261,7 @@ export function KanbanBoard({ projectId }: KanbanBoardProps) {
                   });
                 }
               }}
-              className={`flex min-h-[340px] flex-col rounded-xl border-t-2 border bg-[#13151b] p-3 transition ${
+              className={`flex min-h-[360px] min-w-[260px] flex-1 flex-col rounded-xl border-t-2 border bg-[#13151b] p-3 transition ${
                 lane.accent
               } ${isDropTarget ? "border-indigo-400/70 bg-indigo-950/20" : "border-white/[0.08]"}`}
             >

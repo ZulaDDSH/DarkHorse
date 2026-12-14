@@ -147,6 +147,10 @@ pub enum Commands {
         #[command(subcommand)]
         command: SkillCommands,
     },
+    Sparky {
+        #[command(subcommand)]
+        command: SparkyCommands,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -212,6 +216,40 @@ pub enum ScheduleCommands {
         #[command(flatten)]
         flags: ProviderFlags,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SparkyPriorityArg {
+    Normal,
+    Urgent,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SparkySayArgs {
+    pub message: String,
+
+    #[arg(long, default_value = "external")]
+    pub source: String,
+
+    #[arg(long)]
+    pub session: Option<String>,
+
+    #[arg(long)]
+    pub title: Option<String>,
+
+    #[arg(long, value_enum, default_value_t = SparkyPriorityArg::Normal)]
+    pub priority: SparkyPriorityArg,
+
+    #[arg(long, default_value_t = false)]
+    pub speak_if_closed: bool,
+
+    #[arg(long)]
+    pub voice: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SparkyCommands {
+    Say(SparkySayArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

@@ -4,8 +4,9 @@
 use std::path::PathBuf;
 
 use agent_desktop::{
-    AppLogLayer, AppLogStore, BrowserTabManager, DesktopApp, DesktopConfig, LocalHarness,
-    TauriState, TerminalManager, UpdaterManager, commands, spawn_tauri_event_bridge,
+    AntigravityWatcher, AppLogLayer, AppLogStore, BrowserTabManager, DesktopApp, DesktopConfig,
+    LocalHarness, SparkyVoiceManager, TauriState, TerminalManager, UpdaterManager, commands,
+    spawn_tauri_event_bridge,
 };
 use clap::Parser;
 use tauri::Manager;
@@ -14,6 +15,8 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+
+const _FRONTEND_STAMP: &str = env!("DARKHORSE_FRONTEND_STAMP");
 
 #[derive(Debug, Parser)]
 #[command(
@@ -91,6 +94,11 @@ fn main() -> anyhow::Result<()> {
     let setup_browser = browser_manager.clone();
     let terminal_manager = TerminalManager::new();
     let updater_manager = UpdaterManager::new();
+    let voice_manager = SparkyVoiceManager::new();
+    let setup_voice = voice_manager.clone();
+    let cleanup_voice = voice_manager.clone();
+    let antigravity_watcher = AntigravityWatcher::new();
+    let setup_antigravity = antigravity_watcher.clone();
     let reaper_terminal = terminal_manager.clone();
     let cleanup_terminal = terminal_manager.clone();
     let exit_shutdown_tx = shutdown_tx.clone();
@@ -104,6 +112,8 @@ fn main() -> anyhow::Result<()> {
             logs: log_store,
             terminal: terminal_manager,
             updater: updater_manager,
+            voice: voice_manager,
+            antigravity: antigravity_watcher,
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
@@ -204,7 +214,37 @@ fn main() -> anyhow::Result<()> {
             commands::updater_get_state,
             commands::updater_set_preferences,
             commands::updater_check,
-            commands::updater_download_and_install
+            commands::updater_download_and_install,
+            commands::sparky_voice_get_prefs,
+            commands::sparky_voice_set_prefs,
+            commands::sparky_voice_list_voices,
+            commands::sparky_voice_clean_text,
+            commands::sparky_voice_synthesize,
+            commands::sparky_voice_transcribe,
+            commands::sparky_voice_status,
+            commands::sparky_voice_install_pack,
+            commands::sparky_voice_install_piper,
+            commands::sparky_live_start,
+            commands::sparky_live_send_audio,
+            commands::sparky_live_send_text,
+            commands::sparky_live_send_tool_response,
+            commands::sparky_live_stop,
+            commands::antigravity_list_sessions,
+            commands::sparky_persona_list,
+            commands::sparky_persona_save,
+            commands::sparky_persona_reset,
+            commands::sparky_persona_context,
+            commands::sparky_history_load,
+            commands::sparky_history_append,
+            commands::sparky_history_clear,
+            commands::sparky_learning_get_prefs,
+            commands::sparky_learning_set_prefs,
+            commands::sparky_learning_list,
+            commands::sparky_learning_delete,
+            commands::sparky_learning_reflect_now,
+            commands::sparky_projects_scan,
+            commands::sparky_projects_list_briefs,
+            commands::window_ready_show
         ])
         .setup(move |app| {
             let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
@@ -221,24 +261,28 @@ fn main() -> anyhow::Result<()> {
                 .inner_size(1400.0, 900.0)
                 .min_inner_size(960.0, 640.0)
                 .center()
-                .visible(true)
+                .visible(false)
                 .decorations(false)
                 .build()?,
             };
             main_win.set_title("DarkHorse Studio")?;
-            let _ = main_win.unminimize();
-            let _ = main_win.center();
-            let _ = main_win.maximize();
-            main_win.show()?;
-            let _ = main_win.set_always_on_top(true);
-            main_win.set_focus()?;
-            let _ = main_win.set_always_on_top(false);
+            let fallback_win = main_win.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                if !fallback_win.is_visible().unwrap_or(false) {
+                    let _ = fallback_win.unminimize();
+                    let _ = fallback_win.maximize();
+                    let _ = fallback_win.show();
+                    let _ = fallback_win.set_focus();
+                    info!("main window shown via startup fallback timer");
+                }
+            });
             info!(
                 title = ?main_win.title(),
                 visible = ?main_win.is_visible(),
                 size = ?main_win.inner_size(),
                 url = ?main_win.url(),
-                "main window ready"
+                "main window initialized (awaiting frontend mount)"
             );
 
             let app_handle = app.handle().clone();
@@ -268,8 +312,14 @@ fn main() -> anyhow::Result<()> {
                 }
             });
             let bridge_for_ws = setup_bridge.clone();
+            let inbox_shutdown = shutdown_rx.clone();
+            let agy_shutdown = shutdown_rx.clone();
+            let inbox_app = app_handle.clone();
+            let agy_app = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 bridge_for_ws.spawn_upstream_bridge(shutdown_rx);
+                drop(setup_voice.spawn_inbox_watcher(inbox_app, inbox_shutdown));
+                drop(setup_antigravity.spawn_poller(agy_app, agy_shutdown));
                 drop(spawn_tauri_event_bridge(setup_bridge, app_handle));
             });
             Ok(())
@@ -280,6 +330,7 @@ fn main() -> anyhow::Result<()> {
             app.run(move |_handle, event| {
                 if matches!(event, tauri::RunEvent::Exit) {
                     cleanup_terminal.kill_all();
+                    cleanup_voice.remove_heartbeat();
                     let _ = exit_shutdown_tx.send(true);
                 }
             });

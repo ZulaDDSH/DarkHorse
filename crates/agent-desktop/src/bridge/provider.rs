@@ -51,6 +51,7 @@ enum ModelRoute {
     DeepSeek,
     Meta,
     Gemini,
+    Groq,
     Xai,
     Freebuff,
     GenericCompat,
@@ -66,6 +67,9 @@ fn classify_model_route(model: &str, has_openrouter: bool) -> ModelRoute {
     }
     if super::freebuff_pty::is_freebuff_model(&lower) {
         return ModelRoute::Freebuff;
+    }
+    if lower.starts_with("groq/") {
+        return ModelRoute::Groq;
     }
     if lower.starts_with("claude") {
         return ModelRoute::Anthropic;
@@ -1066,6 +1070,27 @@ impl LlmProvider for DynamicEmbeddedProvider {
                         .await;
                 }
             }
+            ModelRoute::Groq => {
+                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
+                    "groq",
+                    "https://api.groq.com/openai/v1",
+                    Some("GROQ_API_KEY"),
+                ) {
+                    let normalized_base = normalize_openai_compat_base_url(&base_url);
+                    let mut groq_req = request;
+                    if let Some(stripped) = groq_req
+                        .model
+                        .trim()
+                        .strip_prefix("groq/")
+                        .or_else(|| groq_req.model.trim().strip_prefix("GROQ/"))
+                    {
+                        groq_req.model = stripped.to_owned();
+                    }
+                    return OpenAiCompatibleProvider::new(normalized_base, secret)
+                        .stream_completion(groq_req)
+                        .await;
+                }
+            }
             ModelRoute::Xai => {
                 if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
                     "xai",
@@ -1198,7 +1223,10 @@ pub(super) fn resolve_default_configured_model(cred_store: &CredentialStore) -> 
         return "gpt-5.4".to_owned();
     }
     if has_env("GEMINI_API_KEY") || has_cred(&ProviderKind::Custom("gemini".to_owned())) {
-        return "gemini-2.5-pro".to_owned();
+        return "gemini-3.5-flash-lite".to_owned();
+    }
+    if has_env("GROQ_API_KEY") || has_cred(&ProviderKind::Custom("groq".to_owned())) {
+        return "groq/llama-3.3-70b-versatile".to_owned();
     }
     if has_env("DEEPSEEK_API_KEY") || has_cred(&ProviderKind::Custom("deepseek".to_owned())) {
         return "deepseek-chat".to_owned();
@@ -1404,5 +1432,25 @@ mod tests {
         );
         assert_eq!(normalize_openai_compat_base_url("/v1"), "");
         assert_eq!(normalize_openai_compat_base_url("é"), "é");
+    }
+
+    #[test]
+    fn gemini_groq_and_openrouter_free_route_cleanly() {
+        assert_eq!(
+            classify_model_route("gemini-2.5-flash", true),
+            ModelRoute::Gemini
+        );
+        assert_eq!(
+            classify_model_route("gemini-2.5-flash-lite", false),
+            ModelRoute::Gemini
+        );
+        assert_eq!(
+            classify_model_route("groq/llama-3.3-70b-versatile", true),
+            ModelRoute::Groq
+        );
+        assert_eq!(
+            classify_model_route("openrouter/free", true),
+            ModelRoute::OpenRouter
+        );
     }
 }

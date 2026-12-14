@@ -10,6 +10,7 @@ import {
   scheduleRunNow,
   scheduleSetEnabled,
 } from "../lib/tauri";
+import { formatSchedulePlainEnglish } from "./SparkyAutomationsPanel";
 import type {
   ExecutionBackendConfig,
   ProfileStatusSummary,
@@ -17,12 +18,21 @@ import type {
   ScheduledJob,
 } from "../lib/types";
 
+const JOB_SCHEDULE_PRESETS = [
+  { cron: "0 9 * * 1-5", label: "Weekdays at 9:00 AM" },
+  { cron: "0 8 * * *", label: "Every morning at 8:00 AM" },
+  { cron: "0 * * * *", label: "Every hour" },
+  { cron: "0 18 * * *", label: "Every evening at 6:00 PM" },
+  { cron: "0 9 * * 1", label: "Every Monday at 9:00 AM" },
+] as const;
+
 export function AutomationsAndProfilesPanel() {
   const [profile, setProfile] = useState<ProfileStatusSummary | null>(null);
   const [newProfile, setNewProfile] = useState("");
   const [jobs, setJobs] = useState<ScheduledJob[]>([]);
   const [jobName, setJobName] = useState("");
   const [jobCron, setJobCron] = useState("0 9 * * 1-5");
+  const [customCronMode, setCustomCronMode] = useState(false);
   const [jobPrompt, setJobPrompt] = useState("");
   const [jobTarget, setJobTarget] = useState<ScheduleTarget>("thread");
   const [backendKind, setBackendKind] = useState<"local" | "container" | "ssh">("local");
@@ -210,13 +220,47 @@ export function AutomationsAndProfilesPanel() {
             placeholder="Job name"
             className="rounded-lg border border-[#2D313A] bg-[#0f1116] px-2.5 py-1.5 text-[12px] text-white"
           />
-          <input
-            type="text"
-            value={jobCron}
-            onChange={(e) => setJobCron(e.target.value)}
-            placeholder="Cron (e.g. 0 9 * * 1-5)"
-            className="rounded-lg border border-[#2D313A] bg-[#0f1116] px-2.5 py-1.5 font-mono text-[12px] text-white"
-          />
+          {customCronMode ? (
+            <div className="flex items-center gap-1">
+              <input
+                type="text"
+                value={jobCron}
+                onChange={(e) => setJobCron(e.target.value)}
+                placeholder="Custom cron"
+                className="min-w-0 flex-1 rounded-lg border border-[#2D313A] bg-[#0f1116] px-2.5 py-1.5 font-mono text-[12px] text-white"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomCronMode(false);
+                  setJobCron("0 9 * * 1-5");
+                }}
+                className="rounded-lg border border-[#2D313A] px-2 py-1.5 text-[11px] text-slate-300"
+              >
+                Presets
+              </button>
+            </div>
+          ) : (
+            <select
+              value={jobCron}
+              onChange={(e) => {
+                if (e.target.value === "__custom__") {
+                  setCustomCronMode(true);
+                } else {
+                  setJobCron(e.target.value);
+                }
+              }}
+              aria-label="Job schedule frequency"
+              className="rounded-lg border border-[#2D313A] bg-[#0f1116] px-2.5 py-1.5 text-[12px] text-white"
+            >
+              {JOB_SCHEDULE_PRESETS.map((p) => (
+                <option key={p.cron} value={p.cron}>
+                  {p.label}
+                </option>
+              ))}
+              <option value="__custom__">Custom schedule (advanced)…</option>
+            </select>
+          )}
           <input
             type="text"
             value={jobPrompt}
@@ -249,8 +293,8 @@ export function AutomationsAndProfilesPanel() {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <span className="font-semibold text-[12.5px] text-white">{job.name}</span>
-                    <span className="rounded bg-white/[0.08] px-1.5 py-0.5 font-mono text-[10.5px] text-indigo-300">
-                      {job.cron}
+                    <span className="rounded bg-white/[0.08] px-1.5 py-0.5 text-[10.5px] font-medium text-indigo-300">
+                      {formatSchedulePlainEnglish(job.cron)}
                     </span>
                     <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
                       {job.target}

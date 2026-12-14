@@ -18,8 +18,10 @@ import {
   Layers,
   Loader2,
   MessageSquare,
+  Mic,
   Network,
   Paperclip,
+  PhoneOff,
   Play,
   Plus,
   RotateCcw,
@@ -170,6 +172,9 @@ interface ChatViewProps {
   onSnoozeCommitment?: (commitment: Commitment) => void;
   onOpenMemoryNote?: (noteId: string) => void;
   onOpenMemoryView?: () => void;
+  liveVoiceActive?: boolean;
+  onToggleLiveVoice?: () => void;
+  liveVoiceBanner?: ReactNode;
 }
 
 const STARTER_PROMPTS = [
@@ -936,6 +941,9 @@ export function ChatView({
   onSnoozeCommitment,
   onOpenMemoryNote,
   onOpenMemoryView,
+  liveVoiceActive = false,
+  onToggleLiveVoice,
+  liveVoiceBanner,
 }: ChatViewProps) {
   const [chatSubtab, setChatSubtab] = useState<"chat" | "tools">("chat");
   const [followChat, setFollowChat] = useState<boolean>(() => {
@@ -2017,6 +2025,9 @@ export function ChatView({
             mcpServers={mcpServers}
             onToggleMcp={onToggleMcp}
             onRefreshMcp={onRefreshMcp}
+            liveVoiceActive={liveVoiceActive}
+            onToggleLiveVoice={onToggleLiveVoice}
+            liveVoiceBanner={liveVoiceBanner}
           />
           <div className="mt-4 flex w-full flex-wrap items-center justify-center gap-2">
             {STARTER_PROMPTS.map((starter) => (
@@ -2076,7 +2087,7 @@ export function ChatView({
         </aside>
       )}
       {swarmPanel && swarmOpen && !browserOpen && (
-        <aside key={activeSession?.session.id ?? "no-session"} className="flex w-[46%] min-w-[340px] max-w-[640px] shrink-0 flex-col overflow-hidden border-l border-[#2D313A] bg-[#141518]">
+        <aside key={activeSession?.session.id ?? "no-session"} className="flex w-[60%] min-w-[520px] max-w-[1100px] shrink-0 flex-col overflow-hidden border-l border-[#2D313A] bg-[#141518]">
           <div className="flex shrink-0 items-center justify-between border-b border-[#2D313A] px-4 py-2.5">
             <span className="inline-flex items-center gap-2 text-[13px] font-semibold text-[#ECEEF2]">
               <Network className="h-4 w-4 text-violet-300" /> Swarm
@@ -2543,6 +2554,9 @@ export function ChatView({
               mcpServers={mcpServers}
               onToggleMcp={onToggleMcp}
               onRefreshMcp={onRefreshMcp}
+              liveVoiceActive={liveVoiceActive}
+              onToggleLiveVoice={onToggleLiveVoice}
+              liveVoiceBanner={liveVoiceBanner}
             />
             <div className="mt-4 flex w-full flex-wrap items-center justify-center gap-2">
               {STARTER_PROMPTS.map((starter) => (
@@ -2867,6 +2881,7 @@ export function ChatView({
               onSelect={applyActiveAt}
             />
           )}
+          {liveVoiceBanner && <div className="mb-2">{liveVoiceBanner}</div>}
           <AttachmentStrip
             attachments={attachments}
             onRemove={handleRemoveAttachment}
@@ -3162,6 +3177,29 @@ export function ChatView({
                     <Square className="h-3 w-3" />
                   )}
                   <span>{stoppingGoal ? "Stopping…" : isGoalActive ? "Stop Goal" : "Stop"}</span>
+                </button>
+              )}
+              {onToggleLiveVoice && (
+                <button
+                  type="button"
+                  onClick={onToggleLiveVoice}
+                  title={
+                    liveVoiceActive
+                      ? "End Live Voice Call in this chat"
+                      : "Talk live with this chat via Sparky (voice dictation + live reply)"
+                  }
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                    liveVoiceActive
+                      ? "border-emerald-400/60 bg-emerald-500/25 text-emerald-100 hover:bg-rose-500/25 hover:text-rose-200"
+                      : "border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
+                  }`}
+                >
+                  {liveVoiceActive ? (
+                    <PhoneOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Mic className="h-3.5 w-3.5" />
+                  )}
+                  <span>{liveVoiceActive ? "Live" : "Talk"}</span>
                 </button>
               )}
               <button

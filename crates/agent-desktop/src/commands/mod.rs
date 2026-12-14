@@ -21,6 +21,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
+use crate::antigravity::{AntigravitySessionSummary, AntigravityWatcher};
 use crate::bridge::DesktopApp;
 use crate::browser::{self, BrowserTab, BrowserTabList, BrowserTabManager, BrowserViewportBounds};
 use crate::computer_use::{
@@ -37,9 +38,18 @@ use crate::instructions::{
     save_instruction_file_at,
 };
 use crate::logs::{AppLogEntry, AppLogStore};
+use crate::sparky_persona::{
+    SparkyPersonaFile, build_persona_prompt_context_at, default_sparky_persona_dir,
+    list_persona_files_at, reset_persona_file_at, save_persona_file_at,
+};
 use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
 use crate::terminal::{TerminalManager, TerminalSpawnResult};
 use crate::updater::{UpdateCheckResult, UpdatePreferences, UpdateStateSnapshot, UpdaterManager};
+use crate::voice::gemini_live::{SparkyLiveProjectRef, SparkyLiveStatePayload};
+use crate::voice::{
+    SparkyCleanedSpeech, SparkySynthesizedAudio, SparkyTranscribedSpeech, SparkyVoiceManager,
+    SparkyVoicePreferences, SparkyVoiceStatus,
+};
 
 pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
 pub const BOARD_UPDATED_CHANNEL: &str = "board-updated";
@@ -51,6 +61,8 @@ pub struct TauriState {
     pub logs: AppLogStore,
     pub terminal: TerminalManager,
     pub updater: UpdaterManager,
+    pub voice: SparkyVoiceManager,
+    pub antigravity: AntigravityWatcher,
 }
 
 #[tauri::command]
@@ -1537,6 +1549,281 @@ pub async fn updater_download_and_install(
         .updater
         .install_downloaded_update(&app, &update, &bytes)?;
     app.restart();
+}
+
+#[tauri::command]
+pub async fn sparky_voice_get_prefs(
+    state: State<'_, TauriState>,
+) -> Result<SparkyVoicePreferences, String> {
+    Ok(state.voice.get_preferences().await)
+}
+
+#[tauri::command]
+pub async fn sparky_voice_set_prefs(
+    preferences: SparkyVoicePreferences,
+    state: State<'_, TauriState>,
+) -> Result<SparkyVoicePreferences, String> {
+    state.voice.set_preferences(preferences).await
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_voice_list_voices(
+    state: State<'_, TauriState>,
+) -> Result<Vec<agent_core::VoiceDescriptor>, String> {
+    Ok(state.voice.list_voices())
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_voice_clean_text(
+    text: String,
+    state: State<'_, TauriState>,
+) -> Result<SparkyCleanedSpeech, String> {
+    Ok(state.voice.clean_text(&text))
+}
+
+#[tauri::command]
+pub async fn sparky_voice_synthesize(
+    text: String,
+    voice_id: Option<String>,
+    rate_percent: Option<i16>,
+    state: State<'_, TauriState>,
+) -> Result<SparkySynthesizedAudio, String> {
+    state
+        .voice
+        .synthesize(&text, voice_id.as_deref(), rate_percent)
+        .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sparky_voice_transcribe(
+    audio_base64: String,
+    state: State<'_, TauriState>,
+) -> Result<SparkyTranscribedSpeech, String> {
+    state.voice.transcribe_wav_base64(&audio_base64).await
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_voice_status(
+    state: State<'_, TauriState>,
+) -> Result<SparkyVoiceStatus, String> {
+    Ok(state.voice.status())
+}
+
+#[tauri::command]
+pub async fn sparky_voice_install_pack(
+    app: tauri::AppHandle,
+    state: State<'_, TauriState>,
+) -> Result<SparkyVoiceStatus, String> {
+    state.voice.install_local_pack(app).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sparky_voice_install_piper(
+    voice_id: String,
+    app: tauri::AppHandle,
+    state: State<'_, TauriState>,
+) -> Result<SparkyVoiceStatus, String> {
+    state.voice.install_piper_voice(app, &voice_id).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sparky_live_start(
+    voice_name: Option<String>,
+    system_instruction: Option<String>,
+    known_projects: Option<Vec<SparkyLiveProjectRef>>,
+    app: tauri::AppHandle,
+    state: State<'_, TauriState>,
+) -> Result<SparkyLiveStatePayload, String> {
+    let persona =
+        build_persona_prompt_context_at(&default_sparky_persona_dir()).unwrap_or_default();
+    let extra = system_instruction.unwrap_or_default();
+    let combined = [persona.trim(), extra.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    state
+        .voice
+        .live_start(
+            app,
+            voice_name,
+            combined,
+            known_projects.unwrap_or_default(),
+        )
+        .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sparky_live_send_audio(
+    pcm16_base64: String,
+    state: State<'_, TauriState>,
+) -> Result<(), String> {
+    state.voice.live_send_audio(pcm16_base64).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sparky_live_send_text(
+    text: String,
+    state: State<'_, TauriState>,
+) -> Result<(), String> {
+    state.voice.live_send_text(text).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sparky_live_send_tool_response(
+    id: String,
+    name: String,
+    response: Value,
+    state: State<'_, TauriState>,
+) -> Result<(), String> {
+    state
+        .voice
+        .live_send_tool_response(id, name, response)
+        .await
+}
+
+#[tauri::command]
+pub async fn sparky_live_stop(state: State<'_, TauriState>) -> Result<(), String> {
+    state.voice.live_stop().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn antigravity_list_sessions(
+    state: State<'_, TauriState>,
+) -> Result<Vec<AntigravitySessionSummary>, String> {
+    Ok(state.antigravity.list_sessions().await)
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_persona_list() -> Result<Vec<SparkyPersonaFile>, String> {
+    list_persona_files_at(&default_sparky_persona_dir())
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_persona_save(id: String, content: String) -> Result<SparkyPersonaFile, String> {
+    save_persona_file_at(&default_sparky_persona_dir(), &id, &content)
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_persona_reset(id: String) -> Result<SparkyPersonaFile, String> {
+    reset_persona_file_at(&default_sparky_persona_dir(), &id)
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn window_ready_show(window: tauri::WebviewWindow) -> Result<(), String> {
+    let _ = window.unminimize();
+    let _ = window.maximize();
+    window.show().map_err(|err| err.to_string())?;
+    let _ = window.set_focus();
+    tracing::info!(label = %window.label(), "frontend mounted; main window shown");
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_persona_context() -> Result<String, String> {
+    build_persona_prompt_context_at(&default_sparky_persona_dir())
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_history_load(
+    limit: Option<usize>,
+) -> Result<Vec<crate::sparky_memory::SparkyAskMessage>, String> {
+    crate::sparky_memory::load_ask_history_at(&default_sparky_persona_dir(), limit.unwrap_or(200))
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_history_append(
+    message: crate::sparky_memory::SparkyAskMessage,
+) -> Result<crate::sparky_memory::SparkyAskMessage, String> {
+    crate::sparky_memory::append_ask_message_at(&default_sparky_persona_dir(), message)
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_history_clear() -> Result<(), String> {
+    crate::sparky_memory::clear_ask_history_at(&default_sparky_persona_dir())
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_learning_get_prefs() -> Result<crate::sparky_memory::SparkyLearningPrefs, String>
+{
+    Ok(crate::sparky_memory::load_learning_prefs_at(
+        &default_sparky_persona_dir(),
+    ))
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_learning_set_prefs(
+    prefs: crate::sparky_memory::SparkyLearningPrefs,
+) -> Result<crate::sparky_memory::SparkyLearningPrefs, String> {
+    crate::sparky_memory::save_learning_prefs_at(&default_sparky_persona_dir(), &prefs)
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_learning_list() -> Result<Vec<crate::sparky_memory::SparkyLearningEntry>, String>
+{
+    crate::sparky_memory::list_learning_log_at(&default_sparky_persona_dir())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::unused_async)]
+pub async fn sparky_learning_delete(entry_id: String) -> Result<bool, String> {
+    crate::sparky_memory::delete_learning_entry_at(
+        &default_sparky_persona_dir(),
+        &agent_core::default_global_memory_dir(),
+        &entry_id,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_learning_reflect_now()
+-> Result<crate::sparky_memory::SparkyReflectResult, String> {
+    let dir = default_sparky_persona_dir();
+    let prefs = crate::sparky_memory::load_learning_prefs_at(&dir);
+    crate::sparky_memory::reflect_and_learn_at(
+        &dir,
+        &agent_core::default_global_memory_dir(),
+        prefs.sync_second_brain,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_projects_scan(
+    projects: Vec<crate::sparky_memory::SparkyProjectTarget>,
+) -> Result<Vec<crate::sparky_memory::SparkyProjectBrief>, String> {
+    let dir = default_sparky_persona_dir();
+    let prefs = crate::sparky_memory::load_learning_prefs_at(&dir);
+    Ok(crate::sparky_memory::scan_projects_at(
+        &dir,
+        &agent_core::default_global_memory_dir(),
+        &projects,
+        prefs.sync_second_brain,
+    ))
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_projects_list_briefs()
+-> Result<Vec<crate::sparky_memory::SparkyProjectBrief>, String> {
+    Ok(crate::sparky_memory::list_project_briefs_at(
+        &default_sparky_persona_dir(),
+    ))
 }
 
 #[cfg(test)]

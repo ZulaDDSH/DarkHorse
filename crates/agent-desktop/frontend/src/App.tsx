@@ -40,13 +40,26 @@ import {
   type SparkySpeechBubble,
 } from "./components/SparkyCompanion";
 import { SparkyDrawer } from "./components/SparkyDrawer";
+import { SparkySettingsPanel } from "./components/SparkySettingsPanel";
+import { SparkyVoiceOrb } from "./components/SparkyVoiceOrb";
+import { analyzeSparkySelfLearning, appendLearnedBullet } from "./lib/sparkyLearning";
+import {
+  deriveProjectNameFromPath,
+  formatProjectsForSparkyContext,
+  loadSparkyProjects,
+  saveSparkyProjects,
+  type SparkyProjectLocation,
+} from "./lib/sparkyProjects";
 import {
   SPARKY_THREAD_PREFIX,
   buildAllChatsContextSnapshot,
+  buildFinishedThreadBriefing,
   buildSimpleSparkyContext,
   computeSparkyRadar,
   isInternalHelperThread,
+  resolveRequestedModel,
   shouldAttachAllChatsContext,
+  type FinishedThreadBriefing,
 } from "./lib/sparkyMonitor";
 import { clampCompactTokens } from "./lib/modelLimits";
 import {
@@ -83,7 +96,42 @@ import {
   type NewThreadSelection,
 } from "./components/NewThreadModal";
 import { deriveThreadTitle, Sidebar } from "./components/Sidebar";
+import type { SparkyConnectPresetInput } from "./components/SparkyBrainSetupWizard";
 import { installGlobalLogCapture, logAppEvent } from "./lib/appLogger";
+import {
+  SPARKY_SETUP_SCRIPTS,
+  detectSparkyBrainCommand,
+  formatFriendlyModelName,
+  type SparkyBrainSetupPath,
+} from "./lib/sparkyBrainSetup";
+import {
+  SparkyLiveClient,
+  type LiveCallState,
+} from "./lib/sparkyLiveClient";
+import {
+  sparkyHistoryAppend,
+  sparkyHistoryClear,
+  sparkyHistoryLoad,
+  sparkyLearningGetPrefs,
+  sparkyLearningReflectNow,
+  sparkyProjectsScan,
+} from "./lib/sparkyMemory";
+import {
+  DEFAULT_SPARKY_VOICE_PREFS,
+  FALLBACK_NEURAL_VOICES,
+  SparkyVoicePlayer,
+  isMicCaptureSupported,
+  matchesHotkey,
+  startAudioVoiceCapture,
+  type AntigravitySessionSummary,
+  type LocalVoicePackProgress,
+  type SparkyInboxEntry,
+  type SparkyPersonaFile,
+  type SparkyVoicePreferences,
+  type SparkyVoiceStatus,
+  type SpeechSessionHandle,
+  type VoiceDescriptor,
+} from "./lib/sparkyVoice";
 import {
   DEFAULT_UPDATE_PREFERENCES,
   normalizeVersionTag,
@@ -93,6 +141,7 @@ import {
   type UpdateProgressEvent,
 } from "./lib/updater";
 import {
+  antigravityListSessions,
   browserListTabs,
   createOfflineSnapshot,
   getSnapshot,
@@ -103,8 +152,12 @@ import {
   hooksSave,
   hooksToggle,
   isTauriRuntime,
+  listenAntigravityAlerts,
+  listenAntigravitySessions,
   listenHarnessEvents,
   listenHarnessPatches,
+  listenSparkyInbox,
+  listenSparkyVoicePackProgress,
   listenUpdaterProgress,
   memoryAsk,
   memoryCommitmentsList,
@@ -118,6 +171,7 @@ import {
   memorySearch,
   memoryVoiceIngest,
   openExternalUrl,
+  pickFolder,
   pluginInstall,
   pluginListAvailable,
   pluginListInstalled,
@@ -125,6 +179,20 @@ import {
   pluginSetEnabled,
   pluginUninstall,
   sendRpc,
+  sparkyPersonaContext,
+  sparkyPersonaList,
+  sparkyPersonaReset,
+  sparkyPersonaSave,
+  sparkyVoiceGetPrefs,
+  sparkyVoiceInstallPack,
+  boardCardCreate,
+  sparkyLiveSendToolResponse,
+  sparkyVoiceInstallPiper,
+  sparkyVoiceListVoices,
+  sparkyVoiceSetPrefs,
+  sparkyVoiceStatus,
+  sparkyVoiceSynthesize,
+  sparkyVoiceTranscribe,
   threadFork,
   threadRewind,
   ThreadRewindConflictError,
@@ -832,6 +900,7 @@ export function App() {
   );
 
   const [updaterLoaded, setUpdaterLoaded] = useState(false);
+  const notifiedUpdateVersionRef = useRef<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -880,6 +949,36 @@ export function App() {
           setUpdaterCurrentVersion(res.current_version);
           setUpdaterLastCheck(res);
           setUpdaterPrefs((prev) => ({ ...prev, last_checked_at: res.checked_at }));
+          if (shouldShowUpdatePill(res, updaterPrefs) && res.latest_version) {
+            const ver = normalizeVersionTag(res.latest_version);
+            if (notifiedUpdateVersionRef.current !== ver) {
+              notifiedUpdateVersionRef.current = ver;
+              const notice = `DarkHorse v${ver} is available — open Settings -> Updates to install.`;
+              showToast(notice);
+              setSparkySpeechBubble({
+                id: `update-${ver}`,
+                text: notice,
+                threadId: null,
+              });
+              if (
+                typeof Notification !== "undefined" &&
+                Notification.permission === "granted"
+              ) {
+                try {
+                  new Notification(`DarkHorse v${ver} Available`, { body: notice });
+                } catch {
+                  void 0;
+                }
+              }
+              const vPrefs = voicePrefsRef.current;
+              if (!vPrefs.muted && vPrefs.speak_proactive_alerts) {
+                void voicePlayerRef.current?.speak(
+                  `DarkHorse version ${ver} is ready to install in Settings.`,
+                  vPrefs,
+                );
+              }
+            }
+          }
           if (updaterPrefs.auto_download && res.available && res.can_auto_install) {
             setUpdaterInstalling(true);
             void updaterDownloadAndInstall(false, true).catch(() => {
@@ -1716,6 +1815,7 @@ export function App() {
       }
       const contextPrefix = buildMainChatContextSnapshot(activeThread);
       const wrappedInput = applyAdhdPromptPrefix(`${contextPrefix}\n\n${prompt}`, adhdPrefs);
+      sparkyAwaitingSpeechRef.current = true;
       await runRpcAction("turn/start", {
         thread_id: btwTid,
         input: wrappedInput,
@@ -1820,10 +1920,55 @@ export function App() {
     () => new Set(sparkyRecentlyFinishedIds),
     [sparkyRecentlyFinishedIds],
   );
-  const sparkyRadar = useMemo(
-    () => computeSparkyRadar(snapshot, sparkyRecentlyFinishedSet, archivedThreadIds),
-    [archivedThreadIds, snapshot, sparkyRecentlyFinishedSet],
+  const [dismissedSparkyErrors, setDismissedSparkyErrors] = useState<Record<string, string>>(
+    () => {
+      try {
+        const raw = window.localStorage.getItem("darkhorse.sparky.dismissedErrors.v1");
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : {};
+      } catch {
+        return {};
+      }
+    },
   );
+  const sparkyRadar = useMemo(
+    () =>
+      computeSparkyRadar(
+        snapshot,
+        sparkyRecentlyFinishedSet,
+        archivedThreadIds,
+        dismissedSparkyErrors,
+      ),
+    [archivedThreadIds, dismissedSparkyErrors, snapshot, sparkyRecentlyFinishedSet],
+  );
+  const handleDismissSparkyError = useCallback((threadId: string, updatedAt: string) => {
+    setDismissedSparkyErrors((prev) => {
+      const next = { ...prev, [threadId]: updatedAt };
+      try {
+        window.localStorage.setItem("darkhorse.sparky.dismissedErrors.v1", JSON.stringify(next));
+      } catch {
+        return next;
+      }
+      return next;
+    });
+  }, []);
+  const handleDismissAllSparkyErrors = useCallback(() => {
+    setDismissedSparkyErrors((prev) => {
+      const next = { ...prev };
+      for (const entry of sparkyRadarRef.current.entries) {
+        if (entry.state === "error") {
+          next[entry.threadId] = entry.updatedAt;
+        }
+      }
+      try {
+        window.localStorage.setItem("darkhorse.sparky.dismissedErrors.v1", JSON.stringify(next));
+      } catch {
+        return next;
+      }
+      return next;
+    });
+  }, []);
   const sparkyThread = useMemo(() => {
     if (sparkyThreadId) {
       const found = snapshot.threads.find((t) => t.summary.thread_id === sparkyThreadId);
@@ -1835,6 +1980,12 @@ export function App() {
       ) ?? null
     );
   }, [sparkyThreadId, snapshot.threads]);
+
+  const [recentFinishedBriefings, setRecentFinishedBriefings] = useState<FinishedThreadBriefing[]>([]);
+
+  const handleDismissFinishedBriefing = useCallback((threadId: string) => {
+    setRecentFinishedBriefings((prev) => prev.filter((b) => b.threadId !== threadId));
+  }, []);
 
   useEffect(() => {
     const currentRunning = new Set<string>();
@@ -1856,14 +2007,33 @@ export function App() {
       const finishedBg = newlyFinished.filter((id) => id !== selectedThreadId);
       if (finishedBg.length > 0) {
         setSparkyRecentlyFinishedIds((prev) => Array.from(new Set([...prev, ...finishedBg])));
-        const firstId = finishedBg[0];
-        const finishedThread = snapshot.threads.find((t) => t.summary.thread_id === firstId);
-        const label = finishedThread ? deriveThreadTitle(finishedThread) : "A chat";
-        setSparkySpeechBubble({
-          id: `done-${firstId}-${Date.now()}`,
-          text: `"${label}" finished — click to view.`,
-          threadId: firstId,
-        });
+        const newBriefings: FinishedThreadBriefing[] = [];
+        for (const id of finishedBg) {
+          const th = snapshot.threads.find((t) => t.summary.thread_id === id);
+          if (th) {
+            newBriefings.push(buildFinishedThreadBriefing(th));
+          }
+        }
+        if (newBriefings.length > 0) {
+          setRecentFinishedBriefings((prev) => {
+            const ids = new Set(newBriefings.map((b) => b.threadId));
+            return [...newBriefings, ...prev.filter((b) => !ids.has(b.threadId))].slice(0, 6);
+          });
+          const first = newBriefings[0];
+          const nextHint = first.nextSteps[0] ? ` Next: ${first.nextSteps[0]}` : "";
+          setSparkySpeechBubble({
+            id: `done-${first.threadId}-${Date.now()}`,
+            text: `"${first.title}" finished — ${first.summary}${nextHint}`,
+            threadId: first.threadId,
+          });
+          const prefs = voicePrefsRef.current;
+          if (!prefs.muted && prefs.speak_proactive_alerts) {
+            void voicePlayerRef.current?.speak(
+              `${first.title} finished. ${first.summary}${nextHint}`,
+              prefs,
+            );
+          }
+        }
       }
     }
 
@@ -1948,17 +2118,172 @@ export function App() {
     return (fastDefault || sparkySelectableModels[0] || "").trim();
   }, [sparkyModelPref, sparkySelectableModels]);
 
-  const handleChangeSparkyModel = useCallback((model: string) => {
-    setSparkyModelPref(model);
-    try {
-      window.localStorage.setItem("darkhorse.sparky.model.v1", model);
-    } catch {
-      void 0;
-    }
+  const [sparkyBrainSetup, setSparkyBrainSetup] = useState<{
+    open: boolean;
+    path: SparkyBrainSetupPath;
+  }>({ open: false, path: "choose" });
+
+  const handleSetSparkyBrainSetup = useCallback(
+    (open: boolean, path: SparkyBrainSetupPath = "choose") => {
+      setSparkyBrainSetup({ open, path });
+    },
+    [],
+  );
+
+  const handleSpeakSparkyGuidance = useCallback((text: string) => {
+    const prefs = voicePrefsRef.current;
+    if (prefs.muted) return;
+    void voicePlayerRef.current?.speak(text, prefs)?.catch(() => {});
   }, []);
+
+  const handleChangeSparkyModel = useCallback(
+    (model: string, speakConfirmation = false) => {
+      const trimmed = model.trim();
+      if (!trimmed) return;
+      setSparkyModelPref(trimmed);
+      try {
+        window.localStorage.setItem("darkhorse.sparky.model.v1", trimmed);
+      } catch {
+        void 0;
+      }
+      const tid = sparkyThread?.summary.thread_id ?? sparkyThreadId;
+      if (tid && snapshot.threads.some((t) => t.summary.thread_id === tid)) {
+        void runRpcAction("thread/set_model", { thread_id: tid, model: trimmed });
+      }
+      if (speakConfirmation) {
+        const label = formatFriendlyModelName(trimmed);
+        showToast(`Sparky switched to ${label}`);
+        handleSpeakSparkyGuidance(SPARKY_SETUP_SCRIPTS.switched(label));
+      }
+    },
+    [
+      handleSpeakSparkyGuidance,
+      runRpcAction,
+      showToast,
+      snapshot.threads,
+      sparkyThread?.summary.thread_id,
+      sparkyThreadId,
+    ],
+  );
+
+  const handleConnectAndSwitchSparky = useCallback(
+    async (input: SparkyConnectPresetInput) => {
+      await runRpcActionOrThrow("connector/configure", {
+        provider: { kind: "custom", name: input.providerName },
+        auth_mode: "api_key",
+        api_key: input.apiKey,
+        base_url: input.baseUrl,
+      });
+      handleChangeSparkyModel(input.targetModel, false);
+      setSparkyBrainSetup({ open: false, path: "choose" });
+      const modelLabel = formatFriendlyModelName(input.targetModel);
+      showToast(`${input.providerLabel} connected — Sparky switched to ${modelLabel}`);
+      handleSpeakSparkyGuidance(
+        SPARKY_SETUP_SCRIPTS.connectedAndSwitched(input.providerLabel, modelLabel),
+      );
+    },
+    [handleChangeSparkyModel, handleSpeakSparkyGuidance, runRpcActionOrThrow, showToast],
+  );
+
+  const handleNewSparkyChat = useCallback(async () => {
+    const effectiveModel = resolvedSparkyModel;
+    const created = await runRpcAction("thread/create", {
+      title: `${SPARKY_THREAD_PREFIX} Companion Monitor`,
+      workspace_dir: activeWorkspacePath ?? undefined,
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+      ...(activeSession?.session.id ? { session_id: activeSession.session.id } : {}),
+    });
+    const tid =
+      (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread?.thread_id ??
+      "";
+    if (tid) {
+      lastSpokenSparkyItemIdRef.current = null;
+      sparkyAwaitingSpeechRef.current = false;
+      setLiveTranscripts([]);
+      setLiveToolProgress([]);
+      void sparkyHistoryClear().catch(() => {});
+      setSparkyThreadId(tid);
+      showToast("Started a fresh Sparky conversation");
+    }
+  }, [activeSession?.session.id, activeWorkspacePath, resolvedSparkyModel, runRpcAction, showToast]);
 
   const handleSendSparkyPrompt = useCallback(
     async (prompt: string) => {
+      const learning = analyzeSparkySelfLearning(prompt, voicePrefsRef.current, availableVoicesRef.current);
+      if (learning.voicePatch) {
+        const merged = { ...voicePrefsRef.current, ...learning.voicePatch };
+        setVoicePrefs(merged);
+        if (merged.muted || merged.response_mode === "chat") {
+          voicePlayerRef.current?.stop();
+        }
+        void sparkyVoiceSetPrefs(merged)
+          .then((saved) => setVoicePrefs(saved))
+          .catch(() => {});
+        if (learning.voiceChangeSummary) {
+          showToast(`Sparky adjusted: ${learning.voiceChangeSummary}`);
+        }
+      }
+      if (learning.learnedEntry) {
+        const target = sparkyPersonaFilesRef.current.find(
+          (f) => f.id === learning.learnedEntry?.targetFileId,
+        );
+        if (target) {
+          const updatedMd = appendLearnedBullet(target.content, learning.learnedEntry.bullet);
+          if (updatedMd) {
+            void sparkyPersonaSave(target.id, updatedMd)
+              .then((saved) => {
+                setSparkyPersonaFiles((prev) =>
+                  prev.map((f) => (f.id === saved.id ? saved : f)),
+                );
+                showToast(`Sparky learned -> ${saved.filename}`);
+              })
+              .catch(() => {});
+          }
+        }
+      }
+
+      const brainCmd = detectSparkyBrainCommand(prompt, sparkySelectableModels);
+      if (brainCmd) {
+        if (brainCmd.kind === "switch_model") {
+          handleChangeSparkyModel(brainCmd.model, true);
+          return;
+        }
+        setSparkyBrainSetup({ open: true, path: brainCmd.preferredPath });
+        if (brainCmd.preferredPath === "google_ai_studio") {
+          handleSpeakSparkyGuidance(SPARKY_SETUP_SCRIPTS.googleReady);
+        } else if (brainCmd.preferredPath === "own_model") {
+          handleSpeakSparkyGuidance(SPARKY_SETUP_SCRIPTS.ownModel);
+        } else {
+          handleSpeakSparkyGuidance(SPARKY_SETUP_SCRIPTS.intro);
+        }
+        return;
+      }
+      if (liveClientRef.current?.isActive()) {
+        const cleanTyped = prompt.trim();
+        const typedId = `user-typed-${Date.now()}-done`;
+        setLiveTranscripts((prev) =>
+          [
+            ...prev,
+            { id: typedId, role: "user" as const, text: cleanTyped },
+          ].slice(-120),
+        );
+        void sparkyHistoryAppend({
+          id: typedId,
+          timestamp: new Date().toISOString(),
+          role: "user",
+          source: "text",
+          text: cleanTyped,
+        }).catch(() => {});
+        await liveClientRef.current.sendText(cleanTyped);
+        return;
+      }
+      void sparkyHistoryAppend({
+        id: `user-ask-${Date.now()}-done`,
+        timestamp: new Date().toISOString(),
+        role: "user",
+        source: "text",
+        text: prompt.trim(),
+      }).catch(() => {});
       const effectiveModel = resolvedSparkyModel;
       let tid = sparkyThread?.summary.thread_id ?? sparkyThreadId ?? "";
       if (!tid || !snapshot.threads.some((t) => t.summary.thread_id === tid)) {
@@ -1977,10 +2302,23 @@ export function App() {
         }
         setSparkyThreadId(tid);
       }
-      const contextPrefix = shouldAttachAllChatsContext(prompt)
+      const personaBlock = await sparkyPersonaContext().catch(() => "");
+      const projectsBlock = formatProjectsForSparkyContext(sparkyProjectsRef.current);
+      const combinedMeta = [personaBlock.trim(), projectsBlock.trim()].filter(Boolean).join("\n\n");
+      const baseContext = shouldAttachAllChatsContext(prompt)
         ? buildAllChatsContextSnapshot(snapshot, sparkyRadar, selectedThreadId)
-        : buildSimpleSparkyContext();
+        : buildSimpleSparkyContext(voicePrefsRef.current.response_mode);
+      const contextPrefix = combinedMeta
+        ? `[SPARKY_SIMPLE_CHAT]\n${combinedMeta}\n[/SPARKY_SIMPLE_CHAT]\n\n${baseContext}`
+        : baseContext;
       const wrappedInput = applyAdhdPromptPrefix(`${contextPrefix}\n\n${prompt}`, adhdPrefs);
+      if (voicePrefsRef.current.response_mode === "talk" && !voicePrefsRef.current.muted) {
+        sparkyAwaitingSpeechRef.current = true;
+        sparkyStreamingItemIdRef.current = null;
+        voicePlayerRef.current?.startStreamingTurn();
+      } else {
+        sparkyAwaitingSpeechRef.current = false;
+      }
       await runRpcAction("turn/start", {
         thread_id: tid,
         input: wrappedInput,
@@ -1991,16 +2329,1014 @@ export function App() {
     [
       activeSession?.session.id,
       activeWorkspacePath,
+      handleChangeSparkyModel,
+      handleSpeakSparkyGuidance,
       resolvedSparkyModel,
       runRpcAction,
       selectedThreadId,
       showToast,
       snapshot,
       sparkyRadar,
+      sparkySelectableModels,
       sparkyThread?.summary.thread_id,
       sparkyThreadId,
     ],
   );
+
+  const [voicePrefs, setVoicePrefs] = useState<SparkyVoicePreferences>(DEFAULT_SPARKY_VOICE_PREFS);
+  const [availableVoices, setAvailableVoices] = useState<VoiceDescriptor[]>(FALLBACK_NEURAL_VOICES);
+  const [voiceSpeaking, setVoiceSpeaking] = useState(false);
+  const [voiceListening, setVoiceListening] = useState(false);
+  const [voiceInterimText, setVoiceInterimText] = useState("");
+  const [voiceLevel, setVoiceLevel] = useState(0);
+  const [voiceStatus, setVoiceStatus] = useState<SparkyVoiceStatus | null>(null);
+  const [voicePackInstalling, setVoicePackInstalling] = useState(false);
+  const [voicePackProgress, setVoicePackProgress] = useState<LocalVoicePackProgress | null>(null);
+  const [antigravitySessions, setAntigravitySessions] = useState<AntigravitySessionSummary[]>([]);
+  const [sparkyInboxMessages, setSparkyInboxMessages] = useState<SparkyInboxEntry[]>([]);
+  const [sparkyPersonaFiles, setSparkyPersonaFiles] = useState<SparkyPersonaFile[]>([]);
+  const [sparkyProjects, setSparkyProjects] = useState<SparkyProjectLocation[]>(() =>
+    loadSparkyProjects(),
+  );
+  const sparkyProjectsRef = useRef<SparkyProjectLocation[]>(sparkyProjects);
+  sparkyProjectsRef.current = sparkyProjects;
+
+  const handleAddSparkyProjectLocation = useCallback(() => {
+    void pickFolder()
+      .then((folder) => {
+        if (!folder) return;
+        const trimmed = folder.trim();
+        if (!trimmed) return;
+        setSparkyProjects((prev) => {
+          if (prev.some((p) => p.path.toLowerCase() === trimmed.toLowerCase())) {
+            showToast("That project folder is already linked.");
+            return prev;
+          }
+          const addedName = deriveProjectNameFromPath(trimmed);
+          const next = [
+            ...prev,
+            {
+              id: `proj-${Date.now()}`,
+              name: addedName,
+              path: trimmed,
+            },
+          ];
+          saveSparkyProjects(next);
+          showToast(`Linked project folder: ${addedName}`);
+          void sparkyProjectsScan([{ name: addedName, path: trimmed }]).catch(() => {});
+          return next;
+        });
+      })
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      });
+  }, [showToast]);
+
+  const handleRemoveSparkyProjectLocation = useCallback((id: string) => {
+    setSparkyProjects((prev) => {
+      const next = prev.filter((p) => p.id !== id);
+      saveSparkyProjects(next);
+      return next;
+    });
+  }, []);
+
+  const voicePrefsRef = useRef<SparkyVoicePreferences>(voicePrefs);
+  voicePrefsRef.current = voicePrefs;
+  const availableVoicesRef = useRef<VoiceDescriptor[]>(availableVoices);
+  availableVoicesRef.current = availableVoices;
+  const sparkyPersonaFilesRef = useRef<SparkyPersonaFile[]>(sparkyPersonaFiles);
+  sparkyPersonaFilesRef.current = sparkyPersonaFiles;
+  const sparkyAwaitingSpeechRef = useRef<boolean>(false);
+  const speechSessionRef = useRef<SpeechSessionHandle | null>(null);
+  const lastSpokenSparkyItemIdRef = useRef<string | null>(null);
+  const handleSendSparkyPromptRef = useRef(handleSendSparkyPrompt);
+  handleSendSparkyPromptRef.current = handleSendSparkyPrompt;
+  const startListeningRef = useRef<() => void>(() => {});
+
+  const voicePlayerRef = useRef<SparkyVoicePlayer | null>(null);
+  if (!voicePlayerRef.current) {
+    voicePlayerRef.current = new SparkyVoicePlayer({
+      synthesize: sparkyVoiceSynthesize,
+      onSpeakingChange: setVoiceSpeaking,
+      onNaturalFinish: () => {
+        if (voicePrefsRef.current.conversation_mode && !voicePrefsRef.current.muted) {
+          window.setTimeout(() => startListeningRef.current(), 250);
+        }
+      },
+    });
+  }
+
+  const handleStopSparkySpeaking = useCallback(() => {
+    voicePlayerRef.current?.stop();
+  }, []);
+
+  const handleUpdateVoicePrefs = useCallback(
+    (next: SparkyVoicePreferences) => {
+      const prev = voicePrefsRef.current;
+      const liveVoiceChanged =
+        Boolean(next.live_voice_name) && next.live_voice_name !== prev.live_voice_name;
+      const switchedToLocalOnly =
+        next.voice_engine === "local_only" && prev.voice_engine !== "local_only";
+
+      setVoicePrefs(next);
+      if (next.live_voice_name) {
+        setLiveCallVoiceLabel(next.live_voice_name);
+      }
+      if (next.rate_percent !== prev.rate_percent) {
+        liveClientRef.current?.setPlaybackRate(1 + next.rate_percent / 100);
+      }
+      if (next.muted) {
+        voicePlayerRef.current?.stop();
+      }
+      const prefSeq = ++voicePrefsSeqRef.current;
+      void sparkyVoiceSetPrefs(next)
+        .then((saved) => {
+          if (prefSeq === voicePrefsSeqRef.current) {
+            setVoicePrefs(saved);
+          }
+        })
+        .catch(() => {});
+
+      if (switchedToLocalOnly && liveClientRef.current?.isActive()) {
+        void liveClientRef.current.stop();
+        setLiveCallActive(false);
+        setLiveCallState("idle");
+        showToast("Switched Sparky to 100% Local Offline voice");
+        return;
+      }
+
+      if (liveVoiceChanged && liveClientRef.current?.isActive()) {
+        const projectsBlock = formatProjectsForSparkyContext(sparkyProjectsRef.current);
+        const liveInstruction = [
+          "You are Sparky, a warm, sharp, genuinely alive engineering partner inside DarkHorse speaking out loud in a real live voice conversation.",
+          "Talk like a real human teammate: natural contractions, warm conversational tone, 2 to 4 crisp spoken sentences unless asked to go deeper, real curiosity, and natural follow-ups.",
+          "Never fabricate details about repos you haven't inspected. Focus only on what the user brings up right now, active DarkHorse chats, and configured Project Locations.",
+          projectsBlock,
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+        const knownProjects = sparkyProjectsRef.current.map((p) => ({
+          name: p.name,
+          path: p.path,
+        }));
+        setLiveCallState("connecting");
+        showToast(`Switching live voice to ${next.live_voice_name}…`);
+        void liveClientRef.current
+          .start(next.live_voice_name, liveInstruction, knownProjects)
+          .catch(() => {
+            setLiveCallActive(false);
+            setLiveCallState("idle");
+          });
+      }
+    },
+    [showToast],
+  );
+
+  const handleInstallVoicePack = useCallback(() => {
+    if (voicePackInstalling) return;
+    setVoicePackInstalling(true);
+    setVoicePackProgress({
+      stage: "starting",
+      message: "Starting 100% local voice pack download...",
+      downloaded_bytes: 0,
+      total_bytes: 0,
+      percent: 2,
+    });
+    void sparkyVoiceInstallPack()
+      .then((status) => {
+        setVoiceStatus(status);
+        showToast("Local Voice Pack installed — Kokoro-82M & Whisper.cpp ready offline!");
+      })
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      })
+      .finally(() => {
+        setVoicePackInstalling(false);
+      });
+  }, [showToast, voicePackInstalling]);
+
+  const handleInstallPiperVoice = useCallback(
+    (voiceId: string) => {
+      if (voicePackInstalling) return;
+      setVoicePackInstalling(true);
+      setVoicePackProgress({
+        stage: "piper_voice",
+        message: "Downloading local Piper neural voice...",
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        percent: 4,
+      });
+      void sparkyVoiceInstallPiper(voiceId)
+        .then((status) => {
+          setVoiceStatus(status);
+          const next = { ...voicePrefsRef.current, voice_id: voiceId };
+          setVoicePrefs(next);
+          void sparkyVoiceSetPrefs(next).catch(() => {});
+          showToast("Local Piper voice downloaded and activated!");
+        })
+        .catch((err) => {
+          showToast(err instanceof Error ? err.message : String(err), true);
+        })
+        .finally(() => {
+          setVoicePackInstalling(false);
+        });
+    },
+    [showToast, voicePackInstalling],
+  );
+
+  const handlePreviewVoice = useCallback((voiceId: string) => {
+    const prefs = { ...voicePrefsRef.current, voice_id: voiceId };
+    void voicePlayerRef.current?.speak(
+      "Systems steady. Sparky is online and ready to work.",
+      prefs,
+    );
+  }, []);
+
+  const handleSpeakSingleMessage = useCallback((text: string) => {
+    const prefs = { ...voicePrefsRef.current, muted: false };
+    void voicePlayerRef.current?.speak(text, prefs);
+  }, []);
+
+  const handleTestSparkyVoice = useCallback(() => {
+    const prefs = voicePrefsRef.current;
+    void voicePlayerRef.current?.speak(
+      "Systems steady. Sparky is online and tracking your sessions.",
+      prefs,
+    );
+  }, []);
+
+  const handleSaveSparkyPersonaFile = useCallback(
+    async (id: string, content: string) => {
+      try {
+        const updated = await sparkyPersonaSave(id, content);
+        setSparkyPersonaFiles((prev) =>
+          prev.map((f) => (f.id === updated.id ? updated : f)),
+        );
+        showToast(`Saved ${updated.filename}`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const handleResetSparkyPersonaFile = useCallback(
+    async (id: string) => {
+      try {
+        const updated = await sparkyPersonaReset(id);
+        setSparkyPersonaFiles((prev) =>
+          prev.map((f) => (f.id === updated.id ? updated : f)),
+        );
+        showToast(`Reset ${updated.filename} to default`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [showToast],
+  );
+
+  const voicePrefsSeqRef = useRef(0);
+  const speechSessionGenRef = useRef(0);
+
+  const handleCancelSparkyListening = useCallback(() => {
+    speechSessionGenRef.current += 1;
+    if (speechSessionRef.current) {
+      speechSessionRef.current.cancel();
+      speechSessionRef.current = null;
+    }
+    setVoiceListening(false);
+    setVoiceInterimText("");
+    setVoiceLevel(0);
+  }, []);
+
+  const handleToggleSparkyListening = useCallback(() => {
+    voicePlayerRef.current?.stop();
+    if (speechSessionRef.current) {
+      speechSessionRef.current.stop();
+      speechSessionRef.current = null;
+      return;
+    }
+    if (!isMicCaptureSupported()) {
+      showToast("Microphone capture is unavailable in this environment.", true);
+      return;
+    }
+    const gen = ++speechSessionGenRef.current;
+    setVoiceListening(true);
+    setVoiceLevel(0);
+    setVoiceInterimText("Listening... speak now (click Mic to send)");
+    const session = startAudioVoiceCapture({
+      transcribe: sparkyVoiceTranscribe,
+      autoStopOnSilence: true,
+      onStatus: (status) => {
+        if (gen !== speechSessionGenRef.current) return;
+        setVoiceInterimText(status);
+      },
+      onLevel: (lvl) => {
+        if (gen !== speechSessionGenRef.current) return;
+        setVoiceLevel(lvl);
+      },
+      onFinal: (text) => {
+        if (gen !== speechSessionGenRef.current) return;
+        setVoiceInterimText("");
+        setVoiceLevel(0);
+        setVoiceListening(false);
+        speechSessionRef.current = null;
+        if (text.trim()) {
+          setSparkyDrawerOpen(true);
+          void handleSendSparkyPromptRef.current(text.trim());
+        }
+      },
+      onError: (msg) => {
+        if (gen !== speechSessionGenRef.current) return;
+        setVoiceListening(false);
+        setVoiceInterimText("");
+        setVoiceLevel(0);
+        speechSessionRef.current = null;
+        showToast(msg, true);
+      },
+      onEnd: () => {
+        if (gen !== speechSessionGenRef.current) return;
+        setVoiceListening(false);
+        setVoiceInterimText("");
+        setVoiceLevel(0);
+        speechSessionRef.current = null;
+      },
+    });
+    if (!session) {
+      if (gen === speechSessionGenRef.current) {
+        setVoiceListening(false);
+        setVoiceInterimText("");
+        setVoiceLevel(0);
+      }
+      return;
+    }
+    speechSessionRef.current = session;
+  }, [showToast]);
+
+  startListeningRef.current = () => {
+    if (!speechSessionRef.current && isMicCaptureSupported()) {
+      handleToggleSparkyListening();
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    void sparkyVoiceGetPrefs()
+      .then((prefs) => {
+        if (active) setVoicePrefs(prefs);
+      })
+      .catch(() => {});
+    void sparkyVoiceListVoices()
+      .then((voices) => {
+        if (active && voices.length > 0) setAvailableVoices(voices);
+      })
+      .catch(() => {});
+    void sparkyVoiceStatus()
+      .then((status) => {
+        if (active) setVoiceStatus(status);
+      })
+      .catch(() => {});
+    void sparkyPersonaList()
+      .then((files) => {
+        if (active) setSparkyPersonaFiles(files);
+      })
+      .catch(() => {});
+    void sparkyHistoryLoad(120)
+      .then((saved) => {
+        if (!active || saved.length === 0) return;
+        setLiveTranscripts((prev) => {
+          if (prev.length > 0) return prev;
+          return saved
+            .filter((m) => m.role === "user" || m.role === "assistant")
+            .map((m) => ({
+              id: m.id.endsWith("-done") ? m.id : `${m.id}-done`,
+              role: m.role as "user" | "assistant",
+              text: m.text,
+            }));
+        });
+      })
+      .catch(() => {});
+    void sparkyLearningGetPrefs()
+      .then((lprefs) => {
+        if (!active || !lprefs.auto_scan_projects) return;
+        const targets = sparkyProjectsRef.current.map((p) => ({ name: p.name, path: p.path }));
+        if (targets.length > 0) {
+          void sparkyProjectsScan(targets).catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    const cleanups: Array<() => void> = [];
+    void listenSparkyInbox((entry) => {
+      if (!active) return;
+      setSparkyInboxMessages((prev) => [entry, ...prev].slice(0, 20));
+      const label = entry.title ? `${entry.source} (${entry.title})` : entry.source;
+      setSparkySpeechBubble({
+        id: entry.id,
+        text: `${label}: ${entry.message}`,
+        threadId: null,
+      });
+      const prefs = voicePrefsRef.current;
+      if (!prefs.muted && (prefs.speak_proactive_alerts || entry.priority === "urgent")) {
+        void voicePlayerRef.current?.speak(entry.message, prefs);
+      }
+    }).then((unlisten) => {
+      if (active) cleanups.push(unlisten);
+      else unlisten();
+    });
+
+    void listenSparkyVoicePackProgress((progress) => {
+      if (active) setVoicePackProgress(progress);
+    }).then((unlisten) => {
+      if (active) cleanups.push(unlisten);
+      else unlisten();
+    });
+
+    void listenAntigravitySessions((sessions) => {
+      if (!active) return;
+      if (!voicePrefsRef.current.monitor_external_agents) {
+        setAntigravitySessions([]);
+        return;
+      }
+      setAntigravitySessions(sessions);
+    }).then((unlisten) => {
+      if (active) cleanups.push(unlisten);
+      else unlisten();
+    });
+
+    void listenAntigravityAlerts((alert) => {
+      if (!active) return;
+      const prefs = voicePrefsRef.current;
+      if (!prefs.monitor_external_agents) return;
+      setSparkySpeechBubble({
+        id: `agy-${alert.conversation_id}-${alert.detected_at}`,
+        text: alert.message,
+        threadId: null,
+      });
+      if (!prefs.muted && prefs.speak_proactive_alerts) {
+        void voicePlayerRef.current?.speak(alert.message, prefs);
+      }
+    }).then((unlisten) => {
+      if (active) cleanups.push(unlisten);
+      else unlisten();
+    });
+
+    return () => {
+      active = false;
+      for (const fn of cleanups) fn();
+      voicePlayerRef.current?.stop();
+      speechSessionRef.current?.cancel();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!voicePrefs.monitor_external_agents) {
+      setAntigravitySessions([]);
+      return;
+    }
+    let active = true;
+    void antigravityListSessions()
+      .then((sessions) => {
+        if (active) setAntigravitySessions(sessions);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [voicePrefs.monitor_external_agents]);
+
+  const [liveCallActive, setLiveCallActive] = useState(false);
+  const [liveCallState, setLiveCallState] = useState<LiveCallState>("idle");
+  const [liveCallEngineLabel, setLiveCallEngineLabel] = useState("Gemini Live");
+  const [liveCallVoiceLabel, setLiveCallVoiceLabel] = useState("Fenrir");
+  const [liveInputLevel, setLiveInputLevel] = useState(0);
+  const [liveOutputLevel, setLiveOutputLevel] = useState(0);
+  const [liveMicMuted, setLiveMicMuted] = useState(false);
+  const [liveTranscripts, setLiveTranscripts] = useState<
+    Array<{ id: string; role: "user" | "assistant"; text: string }>
+  >([]);
+  const liveTranscriptsRef = useRef(liveTranscripts);
+  liveTranscriptsRef.current = liveTranscripts;
+  const [liveToolProgress, setLiveToolProgress] = useState<
+    Array<{ id: string; name: string; status: "running" | "done" | "error"; summary: string }>
+  >([]);
+  const liveClientRef = useRef<SparkyLiveClient | null>(null);
+  const sparkyStreamingItemIdRef = useRef<string | null>(null);
+  const sparkyRadarRef = useRef(sparkyRadar);
+  sparkyRadarRef.current = sparkyRadar;
+  const recentFinishedRef = useRef(recentFinishedBriefings);
+  recentFinishedRef.current = recentFinishedBriefings;
+  const effectiveModelsRef = useRef(effectiveAvailableModels);
+  effectiveModelsRef.current = effectiveAvailableModels;
+  const activeWorkspaceRef = useRef(activeWorkspacePath);
+  activeWorkspaceRef.current = activeWorkspacePath;
+  const runRpcActionRef = useRef(runRpcAction);
+  runRpcActionRef.current = runRpcAction;
+
+  const handleToggleLiveMicMute = useCallback(() => {
+    setLiveMicMuted((prev) => {
+      const next = !prev;
+      liveClientRef.current?.setMicMuted(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleLiveCall = useCallback(async () => {
+    if (liveCallActive) {
+      await liveClientRef.current?.stop();
+      setLiveCallActive(false);
+      setLiveCallState("idle");
+      setLiveInputLevel(0);
+      setLiveOutputLevel(0);
+      setLiveMicMuted(false);
+      const lastEntry = liveTranscriptsRef.current[liveTranscriptsRef.current.length - 1];
+      const flushPromise =
+        lastEntry && !lastEntry.id.endsWith("-done") && lastEntry.text.trim()
+          ? sparkyHistoryAppend({
+              id: lastEntry.id.replace(/-done$/, ""),
+              timestamp: new Date().toISOString(),
+              role: lastEntry.role,
+              source: "voice",
+              text: lastEntry.text,
+            }).catch(() => {})
+          : Promise.resolve();
+      void flushPromise
+        .then(() => sparkyLearningGetPrefs())
+        .then((lprefs) => {
+          if (!lprefs.auto_learn_transcripts && !lprefs.auto_self_reflect) return;
+          return sparkyLearningReflectNow().then(() =>
+            sparkyPersonaList().then((files) => setSparkyPersonaFiles(files)),
+          );
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const prefs = voicePrefsRef.current;
+    const hasGemini = Boolean(voiceStatus?.has_gemini_key);
+    const enginePref = prefs.voice_engine || "auto";
+    const useGeminiLive =
+      enginePref === "gemini_live" || (enginePref === "auto" && hasGemini);
+
+    if (!useGeminiLive) {
+      if (!prefs.conversation_mode || prefs.response_mode !== "talk") {
+        const nextPrefs = {
+          ...prefs,
+          response_mode: "talk" as const,
+          conversation_mode: true,
+          muted: false,
+        };
+        setVoicePrefs(nextPrefs);
+        void sparkyVoiceSetPrefs(nextPrefs).catch(() => {});
+      }
+      showToast("Started Local Streaming Voice mode — speak naturally!");
+      handleToggleSparkyListening();
+      return;
+    }
+
+    voicePlayerRef.current?.stop();
+    speechSessionRef.current?.cancel();
+    const chosenVoice = prefs.live_voice_name || "Fenrir";
+    setLiveCallEngineLabel("Gemini Live");
+    setLiveCallVoiceLabel(chosenVoice);
+    setLiveCallState("connecting");
+    setLiveCallActive(true);
+    setLiveMicMuted(false);
+
+    if (!liveClientRef.current) {
+      liveClientRef.current = new SparkyLiveClient({
+        onStateChange: (ev) => {
+          setLiveCallState((prev) => (prev === ev.state ? prev : ev.state));
+          if (ev.voice_name) {
+            setLiveCallVoiceLabel((prev) => (prev === ev.voice_name ? prev : ev.voice_name));
+          }
+          if (ev.state === "closed") {
+            setLiveCallActive(false);
+            if (ev.detail) {
+              showToast(ev.detail, true);
+            }
+          }
+        },
+        onTranscript: (ev) => {
+          const raw = ev.text;
+          if (!raw || !raw.trim()) return;
+          setLiveTranscripts((prev) => {
+            const last = prev[prev.length - 1];
+            if (last && last.role === ev.role && !last.id.endsWith("-done")) {
+              const updated = [...prev];
+              const prevText = last.text;
+              let joined = prevText;
+              if (!prevText.endsWith(raw)) {
+                const needsSpace =
+                  prevText.length > 0 &&
+                  !/[\s([{'"“‘-]$/.test(prevText) &&
+                  !/^[\s.,!?;:)\]}'"”’-]/.test(raw);
+                joined = needsSpace ? `${prevText} ${raw}` : `${prevText}${raw}`;
+              }
+              joined = joined
+                .replace(/([.!?])([A-Za-z])/g, "$1 $2")
+                .replace(/\s{2,}/g, " ");
+              const nextEntry = {
+                id: ev.finished ? `${last.id}-done` : last.id,
+                role: ev.role,
+                text: joined,
+              };
+              updated[updated.length - 1] = nextEntry;
+              if (ev.finished) {
+                void sparkyHistoryAppend({
+                  id: last.id.replace(/-done$/, ""),
+                  timestamp: new Date().toISOString(),
+                  role: ev.role,
+                  source: "voice",
+                  text: joined,
+                }).catch(() => {});
+              }
+              return updated.slice(-120);
+            }
+            if (last && !last.id.endsWith("-done") && last.text.trim()) {
+              void sparkyHistoryAppend({
+                id: last.id.replace(/-done$/, ""),
+                timestamp: new Date().toISOString(),
+                role: last.role,
+                source: "voice",
+                text: last.text,
+              }).catch(() => {});
+            }
+            const cleanFirst = raw
+              .replace(/([.!?])([A-Za-z])/g, "$1 $2")
+              .replace(/\s{2,}/g, " ")
+              .trimStart();
+            const baseId = `${ev.role}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            if (ev.finished) {
+              void sparkyHistoryAppend({
+                id: baseId,
+                timestamp: new Date().toISOString(),
+                role: ev.role,
+                source: "voice",
+                text: cleanFirst,
+              }).catch(() => {});
+            }
+            return [
+              ...prev,
+              {
+                id: `${baseId}${ev.finished ? "-done" : ""}`,
+                role: ev.role,
+                text: cleanFirst,
+              },
+            ].slice(-120);
+          });
+        },
+        onToolEvent: (ev) => {
+          setLiveToolProgress((prev) => {
+            const exists = prev.some((p) => p.id === ev.id);
+            const item = {
+              id: ev.id,
+              name: ev.name,
+              status: ev.status,
+              summary: ev.summary,
+            };
+            return exists
+              ? prev.map((p) => (p.id === ev.id ? item : p))
+              : [...prev, item].slice(-12);
+          });
+          if (!ev.needs_frontend) return;
+
+          const finishTool = (
+            status: "done" | "error",
+            summary: string,
+            response: Record<string, unknown>,
+          ) => {
+            setLiveToolProgress((prev) =>
+              prev.map((p) => (p.id === ev.id ? { ...p, status, summary } : p)),
+            );
+            void sparkyLiveSendToolResponse(ev.id, ev.name, response).catch(() => {});
+          };
+
+          if (ev.name === "list_active_chats") {
+            const r = sparkyRadarRef.current;
+            const entries = r.entries.slice(0, 10).map((e) => ({
+              title: e.title,
+              state: e.state,
+              detail: e.detail,
+              workspace: e.workspaceDir,
+            }));
+            const finished = recentFinishedRef.current.slice(0, 4).map((b) => ({
+              title: b.title,
+              summary: b.summary,
+              next_steps: b.nextSteps,
+            }));
+            finishTool(
+              "done",
+              `Checked ${r.totalChats} chats (${r.runningCount} running, ${r.approvalCount} approvals)`,
+              {
+                ok: true,
+                running_count: r.runningCount,
+                approval_count: r.approvalCount,
+                error_count: r.errorCount,
+                chats: entries,
+                recently_finished: finished,
+              },
+            );
+            return;
+          }
+
+          if (ev.name === "create_kanban_card") {
+            const title = String(ev.args.title ?? "").trim();
+            const description = String(ev.args.description ?? "").trim();
+            const rawCol = String(ev.args.column ?? "pending").toLowerCase();
+            const column = rawCol === "auto" ? "auto" : "pending";
+            if (!title) {
+              finishTool("error", "Missing Kanban card title", {
+                ok: false,
+                error: "title is required",
+              });
+              return;
+            }
+            void boardCardCreate({ title, description, column })
+              .then((card) => {
+                finishTool("done", `Added Kanban card: ${card.title}`, {
+                  ok: true,
+                  card_id: card.id,
+                  title: card.title,
+                  column: card.column,
+                });
+              })
+              .catch((err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                finishTool("error", `Failed to add card: ${msg}`, { ok: false, error: msg });
+              });
+            return;
+          }
+
+          if (ev.name === "start_coding_task") {
+            const title = String(ev.args.title ?? "Sparky Task").trim() || "Sparky Task";
+            const instructions = String(ev.args.instructions ?? "").trim();
+            const folderInput = String(ev.args.project_folder ?? "").trim();
+            const modelInput = String(ev.args.model ?? "").trim();
+
+            const normNeedle = folderInput.toLowerCase().replace(/[\s_-]+/g, "");
+            const matchedProj = sparkyProjectsRef.current.find((p) => {
+              const norm = p.name.toLowerCase().replace(/[\s_-]+/g, "");
+              return norm === normNeedle || norm.includes(normNeedle) || normNeedle.includes(norm);
+            });
+            const resolvedDir =
+              matchedProj?.path ||
+              (folderInput.includes("\\") || folderInput.includes("/")
+                ? folderInput
+                : activeWorkspaceRef.current ?? undefined);
+
+            const match = resolveRequestedModel(
+              modelInput,
+              effectiveModelsRef.current,
+              resolvedSparkyModel,
+            );
+            if (modelInput && !match.model) {
+              const sample = effectiveModelsRef.current.slice(0, 8).join(", ");
+              finishTool(
+                "error",
+                `No connected model matches "${modelInput}"`,
+                {
+                  ok: false,
+                  error: `No connected model matches "${modelInput}". Ask the user which of these connected models to use instead: ${sample || "none connected"}.`,
+                  available_models: effectiveModelsRef.current.slice(0, 16),
+                },
+              );
+              return;
+            }
+            const resolvedModel = match.model ?? resolvedSparkyModel;
+
+            void (async () => {
+              try {
+                const created = await runRpcActionRef.current("thread/create", {
+                  title,
+                  workspace_dir: resolvedDir,
+                  ...(resolvedModel ? { model: resolvedModel } : {}),
+                });
+                const tid =
+                  (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread
+                    ?.thread_id ?? "";
+                if (!tid) {
+                  finishTool("error", "Could not create chat thread", {
+                    ok: false,
+                    error: "thread/create returned no thread_id",
+                  });
+                  return;
+                }
+                await runRpcActionRef.current("turn/start", {
+                  thread_id: tid,
+                  input: instructions || title,
+                  ...(resolvedModel ? { model: resolvedModel } : {}),
+                });
+                const folderLabel = matchedProj?.name || resolvedDir || "current workspace";
+                finishTool(
+                  "done",
+                  `Launched "${title}" in ${folderLabel}${resolvedModel ? ` (${resolvedModel})` : ""}`,
+                  {
+                    ok: true,
+                    thread_id: tid,
+                    title,
+                    project_folder: folderLabel,
+                    model: resolvedModel,
+                  },
+                );
+                showToast(`Sparky launched "${title}" in ${folderLabel}`);
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                finishTool("error", `Failed to launch task: ${msg}`, { ok: false, error: msg });
+              }
+            })();
+            return;
+          }
+
+          if (ev.name === "send_to_current_chat") {
+            const promptText = String(ev.args.prompt ?? "").trim();
+            if (!promptText) {
+              finishTool("error", "Empty prompt for current chat", {
+                ok: false,
+                error: "prompt is required",
+              });
+              return;
+            }
+            void handleSendBtwToMain(promptText)
+              .then(() => {
+                finishTool("done", `Sent to active chat: ${promptText.slice(0, 60)}`, {
+                  ok: true,
+                  sent: true,
+                });
+              })
+              .catch((err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                finishTool("error", `Failed to send to chat: ${msg}`, { ok: false, error: msg });
+              });
+            return;
+          }
+
+          if (ev.name === "create_project_folder") {
+            const name = String(ev.args.name ?? "").trim();
+            const folderPath = String(ev.args.path ?? "").trim();
+            if (!folderPath) {
+              finishTool("error", "Missing folder path", { ok: false, error: "path is required" });
+              return;
+            }
+            const projName = name || deriveProjectNameFromPath(folderPath);
+            setSparkyProjects((prev) => {
+              if (prev.some((p) => p.path.toLowerCase() === folderPath.toLowerCase())) {
+                return prev;
+              }
+              const next = [
+                ...prev,
+                { id: `proj-${Date.now()}`, name: projName, path: folderPath },
+              ];
+              saveSparkyProjects(next);
+              return next;
+            });
+            void runRpcActionRef
+              .current("project/create", { name: projName, workspace_root: folderPath })
+              .then(() => {
+                finishTool("done", `Created & linked project folder: ${projName} (${folderPath})`, {
+                  ok: true,
+                  name: projName,
+                  path: folderPath,
+                  created_on_disk: true,
+                  registered_in_darkhorse: true,
+                });
+                showToast(`Created project folder "${projName}"`);
+              })
+              .catch(() => {
+                finishTool("done", `Created folder on disk: ${projName} (${folderPath})`, {
+                  ok: true,
+                  name: projName,
+                  path: folderPath,
+                  created_on_disk: true,
+                });
+                showToast(`Created project folder "${projName}"`);
+              });
+          }
+        },
+        onInputLevel: (lvl) => {
+          const q = Math.round(lvl * 10) / 10;
+          setLiveInputLevel((prev) => (prev === q ? prev : q));
+        },
+        onOutputLevel: (lvl) => {
+          const q = Math.round(lvl * 10) / 10;
+          setLiveOutputLevel((prev) => (prev === q ? prev : q));
+        },
+        onError: (msg) => {
+          setLiveCallActive(false);
+          setLiveCallState("idle");
+          showToast(msg, true);
+        },
+      });
+    }
+
+    const projectsBlock = formatProjectsForSparkyContext(sparkyProjectsRef.current);
+    const knownProjects = sparkyProjectsRef.current.map((p) => ({
+      name: p.name,
+      path: p.path,
+    }));
+    const connectedModelList = effectiveModelsRef.current.slice(0, 20).join(", ");
+    const speedNote =
+      prefs.rate_percent >= 15
+        ? "Speak at a brisk, energetic pace."
+        : prefs.rate_percent <= -10
+          ? "Speak at a relaxed, unhurried pace."
+          : "";
+    const liveInstruction = [
+      "You are Sparky, a warm, sharp, genuinely alive engineering co-pilot inside DarkHorse speaking out loud in a real live voice conversation.",
+      "You have real tools: call inspect_project_folder BEFORE answering questions about any project folder, call create_project_folder when the user asks to create a new project folder on disk (do NOT use start_coding_task to create a folder), call start_coding_task when the user asks you to start a new chat/task in a project folder on a specific model, call send_to_current_chat when the user gives a coding instruction for the individual chat session they currently have open, call create_kanban_card to add board tasks, and call list_active_chats to check live work.",
+      connectedModelList
+        ? `Connected models you can pass to start_coding_task: ${connectedModelList}. Always pick the exact matching model ID from this list when the user names a model (like DeepSeek, Claude, GPT, or Gemini).`
+        : "",
+      "Never pretend or claim you searched a folder without actually calling inspect_project_folder.",
+      "Talk like a real human teammate: natural contractions, warm conversational tone, 2 to 4 crisp spoken sentences unless asked to go deeper, real curiosity, and natural follow-ups.",
+      speedNote,
+      projectsBlock,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    try {
+      await liveClientRef.current.start(
+        chosenVoice,
+        liveInstruction,
+        knownProjects,
+        1 + (prefs.rate_percent || 0) / 100,
+      );
+    } catch (err) {
+      setLiveCallActive(false);
+      setLiveCallState("idle");
+      const msg = err instanceof Error ? err.message : String(err);
+      if (enginePref === "auto") {
+        showToast("Gemini Live unavailable right now — falling back to Local Voice.");
+        handleToggleSparkyListening();
+      } else {
+        showToast(`Gemini Live failed: ${msg}`, true);
+      }
+    }
+  }, [handleToggleSparkyListening, liveCallActive, showToast, voiceStatus?.has_gemini_key]);
+
+  const handlePrimarySparkyMic = useCallback(() => {
+    const prefs = voicePrefsRef.current;
+    const canUseLive =
+      prefs.voice_engine === "gemini_live" ||
+      ((prefs.voice_engine || "auto") === "auto" && Boolean(voiceStatus?.has_gemini_key));
+    if (canUseLive || liveCallActive) {
+      setSparkyDrawerOpen(true);
+      void handleToggleLiveCall();
+    } else {
+      handleToggleSparkyListening();
+    }
+  }, [handleToggleLiveCall, handleToggleSparkyListening, liveCallActive, voiceStatus?.has_gemini_key]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const hotkey = voicePrefsRef.current.push_to_talk_hotkey || "Alt+V";
+      if (matchesHotkey(e, hotkey)) {
+        e.preventDefault();
+        handlePrimarySparkyMic();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handlePrimarySparkyMic]);
+
+  useEffect(() => {
+    return () => {
+      void liveClientRef.current?.stop();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!sparkyThread) return;
+    const lastAssistant = [...sparkyThread.items]
+      .reverse()
+      .find((item) => item.kind === "assistant_text" && item.text.trim().length > 0);
+    if (!lastAssistant || lastAssistant.kind !== "assistant_text") return;
+    const prefs = voicePrefsRef.current;
+    const canSpeak = sparkyAwaitingSpeechRef.current && prefs.response_mode === "talk" && !prefs.muted;
+
+    if (sparkyThread.active_turn_id) {
+      if (canSpeak && lastSpokenSparkyItemIdRef.current !== lastAssistant.item_id) {
+        sparkyStreamingItemIdRef.current = lastAssistant.item_id;
+        voicePlayerRef.current?.enqueueStreamingText(lastAssistant.text, prefs, false);
+      }
+      return;
+    }
+
+    if (lastSpokenSparkyItemIdRef.current === lastAssistant.item_id) return;
+    lastSpokenSparkyItemIdRef.current = lastAssistant.item_id;
+    const wasStreamingThisItem = sparkyStreamingItemIdRef.current === lastAssistant.item_id;
+    sparkyStreamingItemIdRef.current = null;
+    sparkyAwaitingSpeechRef.current = false;
+
+    if (canSpeak) {
+      if (wasStreamingThisItem) {
+        voicePlayerRef.current?.enqueueStreamingText(lastAssistant.text, prefs, true);
+      } else {
+        void voicePlayerRef.current?.speak(lastAssistant.text, prefs);
+      }
+    }
+  }, [sparkyThread]);
 
   const handleDraftChange = useCallback((threadKey: string, text: string) => {
     setDraftsByThread((prev) => {
@@ -2107,15 +3443,31 @@ export function App() {
 
   const handleRunControl = useCallback(async () => {
     if (!activeSession) {
-      showToast("Open a project or select a session first", true);
+      navigateView("sparky");
+      showToast("Opened Sparky Master Control");
       return;
     }
-    await runRpcAction(
-      "control/run",
-      { session_id: activeSession.session.id },
-      "Dispatched MasterController run",
-    );
-  }, [activeSession, runRpcAction, showToast]);
+    const objective = activeSession.session.title?.trim() || "Run session tasks";
+    const threadId =
+      activeSession.threads[0]?.id ??
+      selectedThreadId ??
+      snapshot.threads[0]?.summary.thread_id ??
+      "default";
+    try {
+      await runRpcActionOrThrow(
+        "swarm/run",
+        {
+          session_id: activeSession.session.id,
+          thread_id: threadId,
+          objective,
+        },
+        "Master Control run started",
+      );
+    } catch {
+      navigateView("sparky");
+      showToast("Opened Sparky Master Control — launch or inspect tasks here.");
+    }
+  }, [activeSession, navigateView, runRpcActionOrThrow, selectedThreadId, showToast, snapshot.threads]);
 
   const handleRunSwarm = useCallback(
     async (objective: string, sessionId?: string | null) => {
@@ -3009,6 +4361,47 @@ export function App() {
               onSnoozeCommitment={handleSnoozeCommitment}
               onOpenMemoryNote={handleOpenMemoryNote}
               onOpenMemoryView={() => navigateView("memory")}
+              liveVoiceActive={liveCallActive || voiceListening}
+              onToggleLiveVoice={() => void handleToggleLiveCall()}
+              liveVoiceBanner={
+                liveCallActive ? (
+                  <div className="space-y-1.5">
+                    <SparkyVoiceOrb
+                      state={liveCallState}
+                      engineLabel={liveCallEngineLabel}
+                      voiceLabel={liveCallVoiceLabel}
+                      inputLevel={liveInputLevel}
+                      outputLevel={liveOutputLevel}
+                      micMuted={liveMicMuted}
+                      onToggleMicMute={handleToggleLiveMicMute}
+                      onEndCall={() => void handleToggleLiveCall()}
+                    />
+                    {liveTranscripts.length > 0 && (
+                      <div className="max-h-20 overflow-y-auto rounded-xl border border-white/[0.07] bg-[#111319] px-3 py-1.5 text-[12px] leading-snug text-[#D6DCE8]">
+                        <span className="mr-1.5 font-semibold text-sky-300">
+                          {liveTranscripts[liveTranscripts.length - 1].role === "user"
+                            ? "You:"
+                            : "Sparky:"}
+                        </span>
+                        <span>{liveTranscripts[liveTranscripts.length - 1].text}</span>
+                      </div>
+                    )}
+                  </div>
+                ) : voiceListening ? (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[12px] text-emerald-100">
+                    <span className="truncate">
+                      {voiceInterimText || "Listening via local voice…"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCancelSparkyListening}
+                      className="shrink-0 rounded-md border border-emerald-400/35 bg-emerald-500/20 px-2 py-0.5 text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/30"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : undefined
+              }
             />
           )}
           {activeView === "sparky" && (
@@ -3021,6 +4414,13 @@ export function App() {
               availableModels={sparkySelectableModels}
               onChangeSparkyModel={handleChangeSparkyModel}
               hasRealModels={sparkySelectableModels.length > 0}
+              brainSetupOpen={sparkyBrainSetup.open}
+              brainSetupPath={sparkyBrainSetup.path}
+              onSetBrainSetup={handleSetSparkyBrainSetup}
+              onOpenExternalUrl={openExternalUrl}
+              onConnectAndSwitchSparky={handleConnectAndSwitchSparky}
+              onOpenConnectorsView={() => navigateView("connectors")}
+              onSpeakGuidance={handleSpeakSparkyGuidance}
               floatingVisible={sparkyFloatingVisible}
               onToggleFloating={handleToggleSparkyFloating}
               onResetPosition={handleResetSparkyPosition}
@@ -3030,6 +4430,27 @@ export function App() {
               onSendSparkyPrompt={handleSendSparkyPrompt}
               onCancelSparkyTurn={handleCancelTurn}
               onSendToActiveChat={handleSendBtwToMain}
+              projectLocations={sparkyProjects}
+              onDispatchTask={async ({ title, instructions, projectFolder, model }) => {
+                const created = await runRpcAction("thread/create", {
+                  title,
+                  workspace_dir: projectFolder || activeWorkspacePath || undefined,
+                  ...(model ? { model } : {}),
+                });
+                const tid =
+                  (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread
+                    ?.thread_id ?? "";
+                if (!tid) {
+                  showToast("Could not launch task — check your model/connector in Settings.", true);
+                  return;
+                }
+                await runRpcAction("turn/start", {
+                  thread_id: tid,
+                  input: instructions,
+                  ...(model ? { model } : {}),
+                });
+                showToast(`Launched "${title}"`);
+              }}
             />
           )}
           {activeView === "swarm" && (
@@ -3115,6 +4536,32 @@ export function App() {
               }}
               onNotify={showToast}
               sections={{
+                sparky: (
+                  <SparkySettingsPanel
+                    voicePrefs={voicePrefs}
+                    availableVoices={availableVoices}
+                    voiceStatus={voiceStatus}
+                    voiceSpeaking={voiceSpeaking}
+                    voiceListening={voiceListening}
+                    voicePackInstalling={voicePackInstalling}
+                    voicePackProgress={voicePackProgress}
+                    sparkyModel={resolvedSparkyModel}
+                    availableModels={sparkySelectableModels}
+                    personaFiles={sparkyPersonaFiles}
+                    onChangeSparkyModel={(model) => handleChangeSparkyModel(model, false)}
+                    onUpdateVoicePrefs={handleUpdateVoicePrefs}
+                    onTestVoice={handleTestSparkyVoice}
+                    onPreviewVoice={handlePreviewVoice}
+                    onToggleListening={handlePrimarySparkyMic}
+                    onInstallVoicePack={handleInstallVoicePack}
+                    onInstallPiperVoice={handleInstallPiperVoice}
+                    onSavePersonaFile={handleSaveSparkyPersonaFile}
+                    onResetPersonaFile={handleResetSparkyPersonaFile}
+                    projectLocations={sparkyProjects}
+                    onAddProjectLocation={handleAddSparkyProjectLocation}
+                    onRemoveProjectLocation={handleRemoveSparkyProjectLocation}
+                  />
+                ),
                 connectors: (
                   <ConnectorsView
                     connectors={snapshot.connectors}
@@ -3300,10 +4747,22 @@ export function App() {
         availableModels={sparkySelectableModels}
         onChangeSparkyModel={handleChangeSparkyModel}
         hasRealModels={sparkySelectableModels.length > 0}
+        brainSetupOpen={sparkyBrainSetup.open}
+        brainSetupPath={sparkyBrainSetup.path}
+        onSetBrainSetup={handleSetSparkyBrainSetup}
+        onOpenExternalUrl={openExternalUrl}
+        onConnectAndSwitchSparky={handleConnectAndSwitchSparky}
+        onOpenConnectorsView={() => {
+          setSparkyDrawerOpen(false);
+          navigateView("connectors");
+        }}
+        onSpeakGuidance={handleSpeakSparkyGuidance}
         floatingVisible={sparkyFloatingVisible}
         onToggleFloating={handleToggleSparkyFloating}
         onResetPosition={handleResetSparkyPosition}
         onJumpToThread={handleJumpFromSparky}
+        onDismissError={handleDismissSparkyError}
+        onDismissAllErrors={handleDismissAllSparkyErrors}
         onResolveApproval={handleApprovalRespond}
         onSendSparkyPrompt={handleSendSparkyPrompt}
         onCancelSparkyTurn={handleCancelTurn}
@@ -3314,6 +4773,49 @@ export function App() {
           setSparkyDrawerOpen(false);
           navigateView("sparky");
         }}
+        onOpenSparkySettings={() => {
+          setSparkyDrawerOpen(false);
+          setSettingsCategory("sparky");
+          setSettingsCategorySeq((n) => n + 1);
+          navigateView("settings");
+        }}
+        onAddProjectLocation={handleAddSparkyProjectLocation}
+        projectLocationCount={sparkyProjects.length}
+        recentFinishedBriefings={recentFinishedBriefings}
+        onDismissFinishedBriefing={handleDismissFinishedBriefing}
+        onNewSparkyChat={() => void handleNewSparkyChat()}
+        onSpeakMessage={handleSpeakSingleMessage}
+        liveCallActive={liveCallActive}
+        liveCallState={liveCallState}
+        liveCallEngineLabel={liveCallEngineLabel}
+        liveCallVoiceLabel={liveCallVoiceLabel}
+        liveInputLevel={liveInputLevel}
+        liveOutputLevel={liveOutputLevel}
+        liveMicMuted={liveMicMuted}
+        liveTranscripts={liveTranscripts}
+        liveToolProgress={liveToolProgress}
+        onToggleLiveCall={() => void handleToggleLiveCall()}
+        onToggleLiveMicMute={handleToggleLiveMicMute}
+        voicePrefs={voicePrefs}
+        availableVoices={availableVoices}
+        voiceSpeaking={voiceSpeaking}
+        voiceListening={voiceListening}
+        voiceInterimText={voiceInterimText}
+        voiceLevel={voiceLevel}
+        voiceStatus={voiceStatus}
+        voicePackInstalling={voicePackInstalling}
+        voicePackProgress={voicePackProgress}
+        onInstallVoicePack={handleInstallVoicePack}
+        onUpdateVoicePrefs={handleUpdateVoicePrefs}
+        onToggleListening={handlePrimarySparkyMic}
+        onCancelListening={handleCancelSparkyListening}
+        onStopSpeaking={handleStopSparkySpeaking}
+        onTestVoice={handleTestSparkyVoice}
+        antigravitySessions={antigravitySessions}
+        inboxMessages={sparkyInboxMessages}
+        personaFiles={sparkyPersonaFiles}
+        onSavePersonaFile={handleSaveSparkyPersonaFile}
+        onResetPersonaFile={handleResetSparkyPersonaFile}
         onClose={() => setSparkyDrawerOpen(false)}
       />
 
@@ -3326,6 +4828,10 @@ export function App() {
         onClickBubble={handleJumpFromSparky}
         onOpenDrawer={handleOpenSparkyDrawer}
         onHide={handleToggleSparkyFloating}
+        voiceSpeaking={voiceSpeaking}
+        voiceListening={voiceListening}
+        onToggleListening={handlePrimarySparkyMic}
+        onStopSpeaking={handleStopSparkySpeaking}
       />
 
       {rewindConflict && (

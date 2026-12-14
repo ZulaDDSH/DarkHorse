@@ -74,9 +74,9 @@ const FIRST_CLASS_API_KEY_PROVIDERS: &[(&str, &str, &[&str])] = &[
         "gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai",
         &[
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-3.5-pro",
         ],
     ),
     ("xai", "https://api.x.ai/v1", &["grok-3", "grok-3-mini"]),
@@ -85,9 +85,15 @@ const FIRST_CLASS_API_KEY_PROVIDERS: &[(&str, &str, &[&str])] = &[
         "https://openrouter.ai/api/v1",
         &[
             "openrouter/auto",
+            "openrouter/free",
             "anthropic/claude-sonnet-4",
             "deepseek/deepseek-r1",
         ],
+    ),
+    (
+        "groq",
+        "https://api.groq.com/openai/v1",
+        &["groq/llama-3.3-70b-versatile", "groq/llama-3.1-8b-instant"],
     ),
 ];
 
@@ -143,10 +149,11 @@ fn default_models_for_provider(provider: &ProviderKind) -> Vec<String> {
             .iter()
             .map(|m| (*m).to_owned())
             .collect(),
-        ProviderKind::OpenAi => OPENAI_DEFAULT_MODELS
-            .iter()
-            .map(|m| (*m).to_owned())
-            .collect(),
+        ProviderKind::OpenAi => {
+            let mut models = read_codex_cli_cached_models();
+            models.extend(OPENAI_DEFAULT_MODELS.iter().map(|m| (*m).to_owned()));
+            dedup_models(models)
+        }
         ProviderKind::Custom(name) if name.trim().eq_ignore_ascii_case("freebuff") => {
             let mut models = Vec::new();
             if let Some(configured) = freebuff_configured_model() {
@@ -178,6 +185,7 @@ fn first_class_api_key_spec(
         "gemini" | "google" => FIRST_CLASS_API_KEY_PROVIDERS.get(2).copied(),
         "xai" | "grok" => FIRST_CLASS_API_KEY_PROVIDERS.get(3).copied(),
         "openrouter" => FIRST_CLASS_API_KEY_PROVIDERS.get(4).copied(),
+        "groq" => FIRST_CLASS_API_KEY_PROVIDERS.get(5).copied(),
         _ => None,
     }
 }
@@ -1302,6 +1310,61 @@ fn read_claude_cli_oauth_token() -> Option<String> {
         .map(str::to_owned)
 }
 
+fn read_codex_cli_cached_models() -> Vec<String> {
+    let Some(base) = directories::BaseDirs::new() else {
+        return Vec::new();
+    };
+    let codex_dir = base.home_dir().join(".codex");
+    let mut out = Vec::new();
+    if let Ok(raw_cfg) = fs::read_to_string(codex_dir.join("config.toml")) {
+        for line in raw_cfg.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("model") {
+                let rest = rest.trim_start();
+                if let Some(val) = rest.strip_prefix('=') {
+                    let slug = val.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !slug.is_empty() && !is_opaque_model_digest(slug) {
+                        out.push(slug.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(raw_cache) = fs::read_to_string(codex_dir.join("models_cache.json")) {
+        out.extend(parse_codex_models_cache_json(&raw_cache));
+    }
+    dedup_models(out)
+}
+
+fn parse_codex_models_cache_json(raw: &str) -> Vec<String> {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(models) = parsed.get("models").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in models {
+        let visibility = entry
+            .get("visibility")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("list");
+        if visibility.eq_ignore_ascii_case("hide") {
+            continue;
+        }
+        if let Some(slug) = entry
+            .get("slug")
+            .or_else(|| entry.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_opaque_model_digest(s))
+        {
+            out.push(slug.to_owned());
+        }
+    }
+    dedup_models(out)
+}
+
 fn freebuff_config_dir() -> Option<PathBuf> {
     let base = directories::BaseDirs::new()?;
     Some(base.home_dir().join(".config").join("manicode"))
@@ -1874,12 +1937,13 @@ async fn fetch_provider_models_async(
                 )
                 .await
             {
-                let live = dedup_models(
+                let mut live = read_codex_cli_cached_models();
+                live.extend(
                     extract_model_ids(&body, &["data", "models"], &["id", "name"])
                         .into_iter()
-                        .filter(|id| is_openai_chat_model(id))
-                        .collect(),
+                        .filter(|id| is_openai_chat_model(id)),
                 );
+                let live = dedup_models(live);
                 if !live.is_empty() {
                     return live;
                 }
@@ -2964,13 +3028,18 @@ mod tests {
             (
                 "gemini",
                 "https://generativelanguage.googleapis.com/v1beta/openai",
-                "gemini-2.5-pro",
+                "gemini-3.5-flash-lite",
             ),
             ("xai", "https://api.x.ai/v1", "grok-3"),
             (
                 "openrouter",
                 "https://openrouter.ai/api/v1",
                 "openrouter/auto",
+            ),
+            (
+                "groq",
+                "https://api.groq.com/openai/v1",
+                "groq/llama-3.3-70b-versatile",
             ),
         ];
 
@@ -3034,5 +3103,17 @@ mod tests {
         assert!(is_opaque_model_digest("M-abcdef1234"));
         assert!(!is_opaque_model_digest("freebuff/default"));
         assert!(!is_opaque_model_digest("claude-opus-4-6"));
+    }
+
+    #[test]
+    fn parses_codex_models_cache_slugs() {
+        use super::parse_codex_models_cache_json;
+
+        let raw = r#"{"models":[{"slug":"gpt-6-luna","visibility":"list"},{"slug":"gpt-5.6-terra","visibility":"list"},{"slug":"hidden-internal","visibility":"hide"},{"slug":"codex-auto-review"}]}"#;
+        let slugs = parse_codex_models_cache_json(raw);
+        assert_eq!(
+            slugs,
+            vec!["gpt-6-luna", "gpt-5.6-terra", "codex-auto-review"]
+        );
     }
 }

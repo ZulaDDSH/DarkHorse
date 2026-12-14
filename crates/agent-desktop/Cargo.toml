@@ -29,6 +29,7 @@ agent-swarm.workspace = true
 agent-tools.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 directories.workspace = true

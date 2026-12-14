@@ -16,8 +16,11 @@ export function shouldAttachAllChatsContext(prompt: string): boolean {
   return ALL_CHATS_CONTEXT_RE.test(trimmed);
 }
 
-export function buildSimpleSparkyContext(): string {
-  return `${SPARKY_SIMPLE_OPEN} You are Sparky, the user's friendly companion inside DarkHorse. Reply naturally and concisely in plain English without scanning or summarizing chats unless asked. ${SPARKY_SIMPLE_CLOSE}`;
+export function buildSimpleSparkyContext(responseMode: "talk" | "chat" = "talk"): string {
+  if (responseMode === "chat") {
+    return `${SPARKY_SIMPLE_OPEN} You are Sparky, a sharp, warm engineering partner inside DarkHorse. Reply in clean formatted Markdown with concise headings or bullets when helpful. Focus ONLY on the user's current request, active DarkHorse chats, and configured Project Locations — never bring up old unrelated projects unless asked, and never guess or fabricate details about repos you haven't inspected. ${SPARKY_SIMPLE_CLOSE}`;
+  }
+  return `${SPARKY_SIMPLE_OPEN} You are Sparky, a sharp, warm, genuinely alive engineering partner inside DarkHorse speaking out loud in a real conversation. Talk like a real human teammate — use natural contractions (it's, honestly, let's, here's the thing), crisp conversational rhythm, and 2 to 4 punchy spoken sentences unless asked to go deeper. Never write stiff textbook or Wikipedia prose, never dump markdown bullets or raw file paths, and end with a natural follow-up question or concrete next step when it fits. Focus ONLY on the user's current request, active DarkHorse chats, and configured Project Locations — never bring up old unrelated projects and never fabricate details about repos you haven't inspected. ${SPARKY_SIMPLE_CLOSE}`;
 }
 
 export type MonitoredThreadState = "approval" | "error" | "running" | "idle";
@@ -49,7 +52,11 @@ export interface SparkyRadarSummary {
 
 export function isInternalHelperThread(title?: string | null): boolean {
   const trimmed = (title ?? "").trimStart().toLowerCase();
-  return trimmed.startsWith("[btw]") || trimmed.startsWith(SPARKY_THREAD_PREFIX);
+  return (
+    trimmed.startsWith("[btw]") ||
+    trimmed.startsWith(SPARKY_THREAD_PREFIX) ||
+    trimmed === "smoke thread"
+  );
 }
 
 function deriveCleanTitle(thread: ThreadView): string {
@@ -96,10 +103,14 @@ function findRecentToolError(items: ThreadItem[]): string | null {
   return null;
 }
 
+export const MAX_ACTIVE_ERROR_AGE_MS = 30 * 60 * 1000;
+
 export function computeSparkyRadar(
   snapshot: StudioSnapshot,
   recentlyFinishedIds: ReadonlySet<string>,
   archivedThreadIds?: ReadonlySet<string>,
+  dismissedErrorMap?: Readonly<Record<string, string>>,
+  nowMs: number = Date.now(),
 ): SparkyRadarSummary {
   const approvalsByThread = new Map<string, PendingApproval>();
   let visibleApprovalCount = 0;
@@ -120,7 +131,14 @@ export function computeSparkyRadar(
     const pendingApproval = approvalsByThread.get(tid) ?? null;
     const isRunning = Boolean(thread.active_turn_id);
     const activeToolName = isRunning ? findRunningTool(thread.items) : null;
-    const lastErrorText = !isRunning ? findRecentToolError(thread.items) : null;
+    const rawErrorText = !isRunning ? findRecentToolError(thread.items) : null;
+    const updatedMs = new Date(thread.summary.updated_at).getTime();
+    const isStaleError =
+      Number.isFinite(updatedMs) && nowMs - updatedMs > MAX_ACTIVE_ERROR_AGE_MS;
+    const isDismissedError =
+      Boolean(dismissedErrorMap && dismissedErrorMap[tid] === thread.summary.updated_at);
+    const lastErrorText =
+      rawErrorText && !isStaleError && !isDismissedError ? rawErrorText : null;
 
     let state: MonitoredThreadState = "idle";
     let detail = thread.summary.turn_count
@@ -252,15 +270,170 @@ export function buildAllChatsContextSnapshot(
   return lines.join("\n");
 }
 
+export interface FinishedThreadBriefing {
+  threadId: string;
+  title: string;
+  summary: string;
+  nextSteps: string[];
+  finishedAt: string;
+}
+
+function cleanPlainSentence(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/^\s*[-*•]\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function buildFinishedThreadBriefing(thread: ThreadView): FinishedThreadBriefing {
+  const title = deriveCleanTitle(thread);
+  const lastAssistant = [...thread.items]
+    .reverse()
+    .find(
+      (item): item is Extract<ThreadItem, { kind: "assistant_text" }> =>
+        item.kind === "assistant_text" && item.text.trim().length > 0,
+    );
+  const recentError = findRecentToolError(thread.items);
+  const recentTools = thread.items
+    .slice(-12)
+    .filter((it): it is Extract<ThreadItem, { kind: "tool_call" }> => it.kind === "tool_call");
+  const hadEdits = recentTools.some((t) =>
+    /edit|write|patch|replace|create/i.test(t.tool_name),
+  );
+  const hadTests = recentTools.some((t) => /test|check|build|clippy|vitest|cargo/i.test(t.tool_name));
+
+  let summary = "";
+  const nextSteps: string[] = [];
+
+  if (lastAssistant) {
+    const rawLines = lastAssistant.text.split("\n");
+    let inNextSection = false;
+    for (const line of rawLines) {
+      const trimmed = line.trim();
+      if (/^(?:#{1,4}\s+)?(?:next\s+steps?|suggested\s+follow-?ups?|what(?:'s| is)\s+next|recommended\s+next)/i.test(trimmed)) {
+        inNextSection = true;
+        continue;
+      }
+      if (inNextSection) {
+        if (/^#{1,4}\s+/.test(trimmed)) {
+          inNextSection = false;
+          continue;
+        }
+        const bulletMatch = trimmed.match(/^(?:[-*•→]|->|\d+\.)\s+(.+)$/);
+        if (bulletMatch && nextSteps.length < 2) {
+          const cleanStep = cleanPlainSentence(bulletMatch[1]);
+          if (cleanStep.length >= 6) {
+            nextSteps.push(cleanStep.length > 110 ? `${cleanStep.slice(0, 107)}…` : cleanStep);
+          }
+        }
+      }
+    }
+
+    const cleaned = cleanPlainSentence(lastAssistant.text);
+    const sentences = cleaned
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 8);
+    if (sentences.length > 0) {
+      const picked = sentences.slice(0, 2).join(" ");
+      summary = picked.length > 180 ? `${picked.slice(0, 177)}…` : picked;
+    } else if (cleaned) {
+      summary = cleaned.length > 180 ? `${cleaned.slice(0, 177)}…` : cleaned;
+    }
+  }
+
+  if (!summary) {
+    if (recentError) {
+      summary = `Stopped after a tool error (${recentError}).`;
+    } else if (hadEdits) {
+      summary = "Completed file edits and wrapped up its turn.";
+    } else {
+      summary = "Finished its latest response and is ready for review.";
+    }
+  }
+
+  if (nextSteps.length === 0) {
+    if (recentError) {
+      nextSteps.push("Inspect the error output and ask the agent to fix it.");
+    } else if (hadEdits && !hadTests) {
+      nextSteps.push("Review the diff and run tests to verify the changes.");
+      nextSteps.push("Commit the changes or open a PR when satisfied.");
+    } else if (hadEdits) {
+      nextSteps.push("Review the changes in the Diff Drawer and commit when ready.");
+    } else {
+      nextSteps.push("Review the reply and decide if you want to follow up or move on.");
+    }
+  }
+
+  return {
+    threadId: thread.summary.thread_id,
+    title,
+    summary,
+    nextSteps,
+    finishedAt: new Date().toISOString(),
+  };
+}
+
+export interface ResolvedModelMatch {
+  model: string | null;
+  matchedByRequest: boolean;
+}
+
+export function resolveRequestedModel(
+  requested: string,
+  availableModels: readonly string[],
+  defaultModel: string,
+): ResolvedModelMatch {
+  const trimmed = requested.trim();
+  if (!trimmed) {
+    return { model: defaultModel || availableModels[0] || null, matchedByRequest: false };
+  }
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  const needle = norm(trimmed);
+
+  const exact = availableModels.find((m) => norm(m) === needle);
+  if (exact) return { model: exact, matchedByRequest: true };
+
+  const substr = availableModels.find((m) => norm(m).includes(needle));
+  if (substr) return { model: substr, matchedByRequest: true };
+
+  const tokens = trimmed
+    .toLowerCase()
+    .split(/[^a-z0-9.]+/)
+    .filter((t) => t.length >= 2 && !["the", "one", "model", "use", "with"].includes(t));
+
+  if (tokens.length > 0) {
+    let bestModel: string | null = null;
+    let bestScore = 0;
+    const primaryToken = tokens[0];
+    for (const candidate of availableModels) {
+      const lower = candidate.toLowerCase();
+      if (!lower.includes(primaryToken)) continue;
+      let score = 2;
+      for (const tok of tokens.slice(1)) {
+        if (lower.includes(tok)) score += 1;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestModel = candidate;
+      }
+    }
+    if (bestModel) return { model: bestModel, matchedByRequest: true };
+  }
+
+  return { model: null, matchedByRequest: false };
+}
+
 export function stripSparkyContext(text: string): string {
-  const trimmed = text.trimStart();
-  const fullEnd = trimmed.indexOf(SPARKY_CONTEXT_CLOSE);
-  if (trimmed.startsWith(SPARKY_CONTEXT_OPEN) && fullEnd !== -1) {
-    return trimmed.slice(fullEnd + SPARKY_CONTEXT_CLOSE.length).trim();
-  }
-  const simpleEnd = trimmed.indexOf(SPARKY_SIMPLE_CLOSE);
-  if (trimmed.startsWith(SPARKY_SIMPLE_OPEN) && simpleEnd !== -1) {
-    return trimmed.slice(simpleEnd + SPARKY_SIMPLE_CLOSE.length).trim();
-  }
-  return text;
+  return text
+    .replace(/\[SPARKY_ALL_CHATS_CONTEXT\][\s\S]*?\[\/SPARKY_ALL_CHATS_CONTEXT\]/g, "")
+    .replace(/\[SPARKY_SIMPLE_CHAT\][\s\S]*?\[\/SPARKY_SIMPLE_CHAT\]/g, "")
+    .trim();
 }
