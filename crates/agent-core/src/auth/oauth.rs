@@ -68,11 +68,19 @@ pub struct OAuthFlow {
     http: Client,
 }
 
+pub(crate) fn no_redirect_http_client() -> Client {
+    Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
 impl OAuthFlow {
     pub fn new(config: OAuthConfig) -> Self {
         Self {
             config,
-            http: Client::new(),
+            http: no_redirect_http_client(),
         }
     }
 
@@ -251,7 +259,8 @@ impl OAuthFlow {
             form.push(("scope", scope.as_str()));
         }
 
-        let resp = self.http.post(endpoint).form(&form).send().await?;
+        let target = parse_endpoint_url(endpoint)?;
+        let resp = self.http.post(target).form(&form).send().await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -274,12 +283,8 @@ impl OAuthFlow {
     }
 
     async fn post_token_form(&self, form: &[(&str, &str)]) -> Result<StoredToken, CoreError> {
-        let resp = self
-            .http
-            .post(&self.config.token_url)
-            .form(form)
-            .send()
-            .await?;
+        let target = parse_endpoint_url(&self.config.token_url)?;
+        let resp = self.http.post(target).form(form).send().await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -318,4 +323,34 @@ async fn write_http_response(
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
+}
+
+fn parse_endpoint_url(raw: &str) -> Result<Url, CoreError> {
+    let parsed = Url::parse(raw.trim())
+        .map_err(|err| CoreError::OAuth(format!("invalid endpoint URL `{raw}`: {err}")))?;
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if is_loopback_host(parsed.host_str()) => Ok(parsed),
+        scheme => Err(CoreError::OAuth(format!(
+            "refusing insecure `{scheme}` endpoint `{raw}`; HTTPS is required"
+        ))),
+    }
+}
+
+fn is_loopback_host(host: Option<&str>) -> bool {
+    matches!(host, Some("127.0.0.1" | "localhost" | "::1" | "[::1]"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_endpoint_url;
+
+    #[test]
+    fn oauth_endpoint_requires_https_for_remote_hosts() {
+        assert!(parse_endpoint_url("https://auth.example.com/oauth/token").is_ok());
+        assert!(parse_endpoint_url("http://127.0.0.1:8080/token").is_ok());
+        assert!(parse_endpoint_url("http://localhost:8080/token").is_ok());
+        assert!(parse_endpoint_url("http://auth.example.com/oauth/token").is_err());
+        assert!(parse_endpoint_url("ftp://auth.example.com/oauth/token").is_err());
+    }
 }

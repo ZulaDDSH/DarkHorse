@@ -4,7 +4,7 @@ use agent_protocol::{AuthMode, ConnectorAccountSummary, ConnectorStatus, Provide
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::oauth::{OAuthConfig, OAuthFlow};
+use crate::auth::oauth::{OAuthConfig, OAuthFlow, no_redirect_http_client};
 use crate::auth::store::{CredentialStore, provider_key};
 use crate::error::CoreError;
 
@@ -43,7 +43,7 @@ impl AuthResolver {
             store,
             overrides,
             oauth_configs: BTreeMap::new(),
-            http: Client::new(),
+            http: no_redirect_http_client(),
             env_override: None,
         }
     }
@@ -55,6 +55,11 @@ impl AuthResolver {
 
     pub fn with_env_override(mut self, env: BTreeMap<String, String>) -> Self {
         self.env_override = Some(env);
+        self
+    }
+
+    pub fn with_http_client(mut self, http: Client) -> Self {
+        self.http = http;
         self
     }
 
