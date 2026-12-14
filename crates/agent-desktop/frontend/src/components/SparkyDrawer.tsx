@@ -72,6 +72,8 @@ interface SparkyDrawerProps {
   onToggleFloating: () => void;
   onResetPosition: () => void;
   onJumpToThread: (threadId: string) => void;
+  onDismissError?: (threadId: string, updatedAt: string) => void;
+  onDismissAllErrors?: () => void;
   onResolveApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
   onSendSparkyPrompt: (prompt: string) => Promise<void>;
   onCancelSparkyTurn: (threadId: string, turnId: string) => Promise<void>;
@@ -167,6 +169,8 @@ export function SparkyDrawer({
   onToggleFloating,
   onResetPosition,
   onJumpToThread,
+  onDismissError,
+  onDismissAllErrors,
   onResolveApproval,
   onSendSparkyPrompt,
   onCancelSparkyTurn,
@@ -404,6 +408,28 @@ export function SparkyDrawer({
               <X className="h-3 w-3" />
               Deny
             </button>
+            <button
+              type="button"
+              onClick={() => onJumpToThread(entry.threadId)}
+              className="ml-auto inline-flex items-center gap-1 rounded-lg border border-[#2D313A] bg-[#202329] px-2 py-1 text-[11px] text-[#9AA2B1] transition hover:text-[#ECEEF2]"
+            >
+              Open
+              <ArrowRight className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+        {entry.state === "error" && !entry.pendingApproval && (
+          <div className="mt-2 flex items-center gap-1.5 border-t border-rose-500/20 pt-2">
+            {onDismissError && (
+              <button
+                type="button"
+                onClick={() => onDismissError(entry.threadId, entry.updatedAt)}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/25"
+              >
+                <X className="h-3 w-3" />
+                Dismiss
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onJumpToThread(entry.threadId)}
@@ -767,7 +793,19 @@ export function SparkyDrawer({
               <div className="font-mono text-[14px] font-semibold text-rose-300">
                 {radar.errorCount}
               </div>
-              <div className="text-[11px] text-[#9AA2B1]">Errors</div>
+              <div className="flex items-center justify-center gap-1 text-[11px] text-[#9AA2B1]">
+                <span>Errors</span>
+                {radar.errorCount > 0 && onDismissAllErrors && (
+                  <button
+                    type="button"
+                    onClick={onDismissAllErrors}
+                    title="Dismiss all current error alerts"
+                    className="rounded bg-rose-500/20 px-1 py-0.5 text-[9.5px] font-medium text-rose-200 hover:bg-rose-500/35"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 

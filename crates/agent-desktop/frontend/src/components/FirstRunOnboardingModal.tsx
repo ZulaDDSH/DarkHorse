@@ -11,6 +11,7 @@ import {
   LayoutGrid,
   Loader2,
   MessageSquare,
+  PhoneCall,
   Pin,
   RefreshCw,
   ShieldCheck,
@@ -96,6 +97,15 @@ const PRIMARY_PROVIDERS: PrimaryProviderDef[] = [
     defaultBaseUrl: "https://opencode.ai/zen/v1",
   },
   {
+    id: "gemini",
+    name: "Google Gemini",
+    shortDesc: "Free AI Studio key — powers Sparky's Live Phone Call voice",
+    provider: { kind: "custom", name: "gemini" },
+    supportsOAuth: false,
+    apiPlaceholder: "Gemini API key",
+    defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+  },
+  {
     id: "freebuff",
     name: "Freebuff CLI",
     shortDesc: "Embedded live terminal inside your chat",
@@ -122,13 +132,6 @@ const EXTRA_PROVIDERS: ExtraProviderDef[] = [
     provider: { kind: "custom", name: "deepseek" },
     defaultBaseUrl: "https://api.deepseek.com/v1",
     placeholder: "DeepSeek API key",
-  },
-  {
-    id: "gemini",
-    name: "Google Gemini",
-    provider: { kind: "custom", name: "gemini" },
-    defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
-    placeholder: "Gemini API key",
   },
   {
     id: "openrouter",
@@ -188,12 +191,20 @@ const TOUR_SLIDES: TourSlide[] = [
     tip: "Tip: Ask Chat or Sparky directly about any instruction file from Settings → Instructions (.md).",
   },
   {
+    id: "voice",
+    title: "Live Voice Co-Pilot & In-Chat Talk",
+    icon: <PhoneCall className="h-7 w-7 text-emerald-400" />,
+    summary:
+      "Talk hands-free with Sparky on a live phone call (or hit the blue Talk button inside any chat session) to dictate tasks, inspect repos, create project folders, or launch agents on exact models.",
+    tip: "Tip: Connect a free Gemini key for flagship Live Voice, or use the automatic 100% local offline Kokoro/Whisper backup.",
+  },
+  {
     id: "memory",
-    title: "Second Brain Memory & Automations",
+    title: "Unified Second Brain & Self-Improvement",
     icon: <Brain className="h-7 w-7 text-violet-400" />,
     summary:
-      "Pin key project decisions into your visual Memory graph and schedule recurring local automations to check your repos automatically.",
-    tip: "Tip: Replay this setup tour anytime from Settings → Setup & Tour.",
+      "Sparky saves your Ask history across restarts, automatically reflects on your transcripts and linked project folders, and syncs everything two-way with DarkHorse's visual Second Brain & Memory Graph.",
+    tip: "Tip: Everything works with zero setup — customize or view reflections anytime in Settings → Sparky & Voice → Learning.",
   },
 ];
 
@@ -204,23 +215,23 @@ const SPARKY_MOOD_PREVIEWS: {
 }[] = [
   {
     mood: "idle",
-    label: "Chill",
-    line: "Hey! I'm Sparky — your Master Control co-pilot. I stay quiet in the corner until you need me.",
+    label: "Live Co-Pilot",
+    line: "Hey! I'm Sparky — talk to me on a Live Phone Call or hit Talk inside any chat. I can inspect repos, create project folders, and launch coding tasks on the exact model you ask for.",
   },
   {
     mood: "monitoring",
     label: "Watching",
-    line: "I watch all your active chats and background agents so you never have to hunt through tabs.",
+    line: "I track all your active chats, worktrees, and Kanban cards in real time — and keep your Ask history saved on disk so we pick up right where we left off.",
   },
   {
     mood: "approval",
     label: "Needs Approval",
-    line: "When an agent needs your approval or a worktree gets dirty, I light up amber and take you straight there.",
+    line: "When an agent needs your approval or hits a fresh error, I'll alert you right away (and you can dismiss alerts in one click).",
   },
   {
     mood: "done",
-    label: "Task Done",
-    line: "When a long task finishes, I'll pop a quick speech bubble so you know right away.",
+    label: "Self-Learning",
+    line: "After calls and project scans, I automatically reflect, learn your preferences, and sync everything with your DarkHorse Second Brain.",
   },
 ];
 
@@ -746,6 +757,41 @@ export function FirstRunOnboardingModal({
             <p className="mt-3 max-w-lg rounded-2xl border border-sky-500/25 bg-[#141923] px-5 py-3.5 text-[14.5px] leading-relaxed text-[#D8E6F5]">
               &ldquo;{activeSparkyPreview.line}&rdquo;
             </p>
+
+            <div className="mt-5 grid w-full grid-cols-1 gap-2.5 text-left sm:grid-cols-2">
+              <div className="rounded-xl border border-[#232730] bg-[#161920] px-3.5 py-2.5">
+                <div className="text-[12.5px] font-semibold text-emerald-300">
+                  Live Phone Call + In-Chat Talk
+                </div>
+                <div className="mt-0.5 text-[11.5px] text-[#9AA2B1]">
+                  Natural two-way voice with live speed control and automatic 100% offline backup.
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#232730] bg-[#161920] px-3.5 py-2.5">
+                <div className="text-[12.5px] font-semibold text-sky-300">
+                  Real Co-Pilot Actions
+                </div>
+                <div className="mt-0.5 text-[11.5px] text-[#9AA2B1]">
+                  Creates/inspects project folders, launches coding chats, and adds Kanban cards.
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#232730] bg-[#161920] px-3.5 py-2.5">
+                <div className="text-[12.5px] font-semibold text-amber-300">
+                  Persistent Ask &amp; Self-Learning
+                </div>
+                <div className="mt-0.5 text-[11.5px] text-[#9AA2B1]">
+                  Saves Ask history across restarts and auto-reflects from transcripts &amp; repos.
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#232730] bg-[#161920] px-3.5 py-2.5">
+                <div className="text-[12.5px] font-semibold text-violet-300">
+                  Unified Second Brain
+                </div>
+                <div className="mt-0.5 text-[11.5px] text-[#9AA2B1]">
+                  Two-way sync with DarkHorse Memory &amp; Graph — Sparky can search, save, and edit notes.
+                </div>
+              </div>
+            </div>
 
             <div className="mt-7 w-full divide-y divide-[#232730] rounded-2xl border border-[#232730] bg-[#161920] text-left">
               <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">

@@ -103,10 +103,14 @@ function findRecentToolError(items: ThreadItem[]): string | null {
   return null;
 }
 
+export const MAX_ACTIVE_ERROR_AGE_MS = 30 * 60 * 1000;
+
 export function computeSparkyRadar(
   snapshot: StudioSnapshot,
   recentlyFinishedIds: ReadonlySet<string>,
   archivedThreadIds?: ReadonlySet<string>,
+  dismissedErrorMap?: Readonly<Record<string, string>>,
+  nowMs: number = Date.now(),
 ): SparkyRadarSummary {
   const approvalsByThread = new Map<string, PendingApproval>();
   let visibleApprovalCount = 0;
@@ -127,7 +131,14 @@ export function computeSparkyRadar(
     const pendingApproval = approvalsByThread.get(tid) ?? null;
     const isRunning = Boolean(thread.active_turn_id);
     const activeToolName = isRunning ? findRunningTool(thread.items) : null;
-    const lastErrorText = !isRunning ? findRecentToolError(thread.items) : null;
+    const rawErrorText = !isRunning ? findRecentToolError(thread.items) : null;
+    const updatedMs = new Date(thread.summary.updated_at).getTime();
+    const isStaleError =
+      Number.isFinite(updatedMs) && nowMs - updatedMs > MAX_ACTIVE_ERROR_AGE_MS;
+    const isDismissedError =
+      Boolean(dismissedErrorMap && dismissedErrorMap[tid] === thread.summary.updated_at);
+    const lastErrorText =
+      rawErrorText && !isStaleError && !isDismissedError ? rawErrorText : null;
 
     let state: MonitoredThreadState = "idle";
     let detail = thread.summary.turn_count

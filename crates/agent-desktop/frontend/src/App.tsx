@@ -1920,10 +1920,55 @@ export function App() {
     () => new Set(sparkyRecentlyFinishedIds),
     [sparkyRecentlyFinishedIds],
   );
-  const sparkyRadar = useMemo(
-    () => computeSparkyRadar(snapshot, sparkyRecentlyFinishedSet, archivedThreadIds),
-    [archivedThreadIds, snapshot, sparkyRecentlyFinishedSet],
+  const [dismissedSparkyErrors, setDismissedSparkyErrors] = useState<Record<string, string>>(
+    () => {
+      try {
+        const raw = window.localStorage.getItem("darkhorse.sparky.dismissedErrors.v1");
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : {};
+      } catch {
+        return {};
+      }
+    },
   );
+  const sparkyRadar = useMemo(
+    () =>
+      computeSparkyRadar(
+        snapshot,
+        sparkyRecentlyFinishedSet,
+        archivedThreadIds,
+        dismissedSparkyErrors,
+      ),
+    [archivedThreadIds, dismissedSparkyErrors, snapshot, sparkyRecentlyFinishedSet],
+  );
+  const handleDismissSparkyError = useCallback((threadId: string, updatedAt: string) => {
+    setDismissedSparkyErrors((prev) => {
+      const next = { ...prev, [threadId]: updatedAt };
+      try {
+        window.localStorage.setItem("darkhorse.sparky.dismissedErrors.v1", JSON.stringify(next));
+      } catch {
+        return next;
+      }
+      return next;
+    });
+  }, []);
+  const handleDismissAllSparkyErrors = useCallback(() => {
+    setDismissedSparkyErrors((prev) => {
+      const next = { ...prev };
+      for (const entry of sparkyRadarRef.current.entries) {
+        if (entry.state === "error") {
+          next[entry.threadId] = entry.updatedAt;
+        }
+      }
+      try {
+        window.localStorage.setItem("darkhorse.sparky.dismissedErrors.v1", JSON.stringify(next));
+      } catch {
+        return next;
+      }
+      return next;
+    });
+  }, []);
   const sparkyThread = useMemo(() => {
     if (sparkyThreadId) {
       const found = snapshot.threads.find((t) => t.summary.thread_id === sparkyThreadId);
@@ -4716,6 +4761,8 @@ export function App() {
         onToggleFloating={handleToggleSparkyFloating}
         onResetPosition={handleResetSparkyPosition}
         onJumpToThread={handleJumpFromSparky}
+        onDismissError={handleDismissSparkyError}
+        onDismissAllErrors={handleDismissAllSparkyErrors}
         onResolveApproval={handleApprovalRespond}
         onSendSparkyPrompt={handleSendSparkyPrompt}
         onCancelSparkyTurn={handleCancelTurn}

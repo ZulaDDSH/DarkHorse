@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildFinishedThreadBriefing,
+  computeSparkyRadar,
+  MAX_ACTIVE_ERROR_AGE_MS,
   resolveRequestedModel,
   stripSparkyContext,
 } from "../sparkyMonitor.ts";
@@ -94,4 +96,53 @@ test("resolveRequestedModel matches DeepSeek variants and refuses silent fallbac
     resolveRequestedModel("grok-4", models, "gemini-3.5-flash-lite").model,
     null,
   );
+});
+
+test("computeSparkyRadar expires stale tool errors and honors dismissed errors", () => {
+  const now = Date.parse("2026-12-14T15:00:00Z");
+  const staleIso = new Date(now - MAX_ACTIVE_ERROR_AGE_MS - 60_000).toISOString();
+  const freshIso = new Date(now - 2 * 60_000).toISOString();
+  const makeSnapshot = (updatedAt: string) =>
+    ({
+      threads: [
+        {
+          summary: {
+            thread_id: "t-err",
+            title: "Build task",
+            updated_at: updatedAt,
+            turn_count: 1,
+          },
+          active_turn_id: null,
+          items: [
+            {
+              kind: "tool_call",
+              item_id: "tc-1",
+              tool_name: "shell_exec",
+              completed: true,
+              is_error: true,
+              output: { stderr: "exit code 1", stdout: "" },
+            },
+          ],
+        },
+      ],
+      pending_approvals: [],
+    }) as unknown as Parameters<typeof computeSparkyRadar>[0];
+
+  const staleRadar = computeSparkyRadar(makeSnapshot(staleIso), new Set(), undefined, {}, now);
+  assert.equal(staleRadar.errorCount, 0);
+  assert.equal(staleRadar.mood, "idle");
+
+  const freshRadar = computeSparkyRadar(makeSnapshot(freshIso), new Set(), undefined, {}, now);
+  assert.equal(freshRadar.errorCount, 1);
+  assert.equal(freshRadar.mood, "alert");
+
+  const dismissedRadar = computeSparkyRadar(
+    makeSnapshot(freshIso),
+    new Set(),
+    undefined,
+    { "t-err": freshIso },
+    now,
+  );
+  assert.equal(dismissedRadar.errorCount, 0);
+  assert.equal(dismissedRadar.mood, "idle");
 });
