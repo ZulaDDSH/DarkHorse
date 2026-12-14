@@ -101,45 +101,21 @@ pub struct SparkyInboxStore {
 }
 
 struct InboxFileLock {
-    path: PathBuf,
+    _file: fs::File,
 }
 
 impl InboxFileLock {
     fn acquire(inbox_path: &Path) -> Result<Self, VoiceError> {
         let lock_path = inbox_path.with_extension("jsonl.lock");
-        for _ in 0..40 {
-            match OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "{}", std::process::id());
-                    return Ok(Self { path: lock_path });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = fs::metadata(&lock_path)
-                        && let Ok(modified) = meta.modified()
-                        && modified.elapsed().unwrap_or_default().as_secs() >= 10
-                    {
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                Err(err) => return Err(VoiceError::Io(err)),
-            }
-        }
-        Err(VoiceError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "timed out waiting for sparky inbox lock",
-        )))
-    }
-}
-
-impl Drop for InboxFileLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        #[allow(clippy::incompatible_msrv)]
+        file.lock()?;
+        Ok(Self { _file: file })
     }
 }
 
