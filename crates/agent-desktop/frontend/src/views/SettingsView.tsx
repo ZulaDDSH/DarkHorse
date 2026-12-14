@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Archive,
   ArrowLeft,
+  ArrowUpCircle,
   Brain,
   Boxes,
   Cpu,
@@ -51,6 +52,7 @@ export interface SettingsSections {
   approvals?: ReactNode;
   browser?: ReactNode;
   archive?: ReactNode;
+  updates?: ReactNode;
 }
 
 export type SettingsCategory =
@@ -68,6 +70,7 @@ export type SettingsCategory =
   | "browser"
   | "computer_use"
   | "archive"
+  | "updates"
   | "logs";
 
 interface SettingsViewProps {
@@ -106,6 +109,7 @@ interface SettingsViewProps {
   onBackToChat?: () => void;
   onReplayOnboarding?: () => void;
   onNotify?: (message: string, isError?: boolean) => void;
+  updateAvailable?: boolean;
 }
 
 const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
@@ -123,6 +127,7 @@ const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
   { id: "browser", label: "Browser", icon: <Globe className="h-4 w-4" /> },
   { id: "computer_use", label: "Computer Use", icon: <Monitor className="h-4 w-4" /> },
   { id: "archive", label: "Archive & Import", icon: <Archive className="h-4 w-4" /> },
+  { id: "updates", label: "Updates", icon: <ArrowUpCircle className="h-4 w-4" /> },
   { id: "logs", label: "Logs", icon: <ScrollText className="h-4 w-4" /> },
 ];
 
@@ -503,6 +508,7 @@ export function SettingsView({
   onBackToChat,
   onReplayOnboarding,
   onNotify,
+  updateAvailable = false,
 }: SettingsViewProps) {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<SettingsCategory>(initialCategory ?? "general");
@@ -611,6 +617,9 @@ export function SettingsView({
               >
                 <span className="shrink-0">{cat.icon}</span>
                 <span className="truncate">{cat.label}</span>
+                {cat.id === "updates" && updateAvailable && (
+                  <span className="ml-auto h-2 w-2 shrink-0 rounded-full bg-indigo-400" />
+                )}
               </button>
             );
           })}
@@ -851,6 +860,10 @@ export function SettingsView({
         ) : category === "archive" ? (
           <div className="min-h-0 w-full flex-1 overflow-hidden">
             {sections?.archive ?? <EmptyCategory label="Archive & Import" />}
+          </div>
+        ) : category === "updates" ? (
+          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
+            {sections?.updates ?? <EmptyCategory label="Updates" />}
           </div>
         ) : category === "logs" ? (
           <div className="min-h-0 w-full flex-1 overflow-hidden">

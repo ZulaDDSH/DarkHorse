@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  ArrowUpCircle,
   Boxes,
   Brain,
   Copy,
@@ -24,6 +25,7 @@ import {
 } from "lucide-react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { ArchiveSettingsPanel } from "./components/ArchiveSettingsPanel";
+import { UpdatesSettingsPanel } from "./components/UpdatesSettingsPanel";
 import { FirstRunOnboardingModal } from "./components/FirstRunOnboardingModal";
 import { RepoTrustBanner } from "./components/RepoTrustBanner";
 import { resolveLocalSlashPrompt } from "./lib/slashCommands";
@@ -83,6 +85,14 @@ import {
 import { deriveThreadTitle, Sidebar } from "./components/Sidebar";
 import { installGlobalLogCapture, logAppEvent } from "./lib/appLogger";
 import {
+  DEFAULT_UPDATE_PREFERENCES,
+  normalizeVersionTag,
+  shouldShowUpdatePill,
+  type UpdateCheckResult,
+  type UpdatePreferences,
+  type UpdateProgressEvent,
+} from "./lib/updater";
+import {
   browserListTabs,
   createOfflineSnapshot,
   getSnapshot,
@@ -95,6 +105,7 @@ import {
   isTauriRuntime,
   listenHarnessEvents,
   listenHarnessPatches,
+  listenUpdaterProgress,
   memoryAsk,
   memoryCommitmentsList,
   memoryCommitmentsUpdate,
@@ -118,6 +129,10 @@ import {
   threadRewind,
   ThreadRewindConflictError,
   threadSetModel,
+  updaterCheck,
+  updaterDownloadAndInstall,
+  updaterGetState,
+  updaterSetPreferences,
 } from "./lib/tauri";
 import type {
   AppSettingsState,
@@ -736,6 +751,147 @@ export function App() {
     },
     [refreshSnapshot, showToast],
   );
+
+  const [updaterCurrentVersion, setUpdaterCurrentVersion] = useState("0.1.1");
+  const [updaterPrefs, setUpdaterPrefs] = useState<UpdatePreferences>(DEFAULT_UPDATE_PREFERENCES);
+  const [updaterLastCheck, setUpdaterLastCheck] = useState<UpdateCheckResult | null>(null);
+  const [updaterProgress, setUpdaterProgress] = useState<UpdateProgressEvent | null>(null);
+  const [updaterChecking, setUpdaterChecking] = useState(false);
+  const [updaterInstalling, setUpdaterInstalling] = useState(false);
+
+  const hasAnyActiveTurn = useMemo(
+    () => snapshot.threads.some((t) => Boolean(t.active_turn_id)),
+    [snapshot.threads],
+  );
+
+  const updatePillVisible = useMemo(
+    () => shouldShowUpdatePill(updaterLastCheck, updaterPrefs),
+    [updaterLastCheck, updaterPrefs],
+  );
+
+  const handleCheckUpdates = useCallback(
+    async (manual = true) => {
+      if (updaterChecking) return;
+      setUpdaterChecking(true);
+      try {
+        const res = await updaterCheck(manual);
+        setUpdaterCurrentVersion(res.current_version);
+        setUpdaterLastCheck(res);
+        setUpdaterPrefs((prev) => ({ ...prev, last_checked_at: res.checked_at }));
+        if (manual) {
+          if (res.error) {
+            showToast(`Update check failed: ${res.error}`, true);
+          } else if (res.available && res.latest_version) {
+            showToast(`DarkHorse v${normalizeVersionTag(res.latest_version)} is available`);
+          } else {
+            showToast(`DarkHorse v${normalizeVersionTag(res.current_version)} is up to date`);
+          }
+        }
+      } catch (err) {
+        if (manual) {
+          showToast(
+            `Update check failed: ${err instanceof Error ? err.message : String(err)}`,
+            true,
+          );
+        }
+      } finally {
+        setUpdaterChecking(false);
+      }
+    },
+    [showToast, updaterChecking],
+  );
+
+  const handleInstallUpdate = useCallback(
+    async (force = false) => {
+      if (updaterInstalling) return;
+      setUpdaterInstalling(true);
+      try {
+        await updaterDownloadAndInstall(force);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        setUpdaterInstalling(false);
+      }
+    },
+    [showToast, updaterInstalling],
+  );
+
+  const handleUpdateUpdaterPrefs = useCallback(
+    async (next: UpdatePreferences) => {
+      setUpdaterPrefs(next);
+      try {
+        const saved = await updaterSetPreferences(next);
+        setUpdaterPrefs(saved);
+      } catch (err) {
+        showToast(
+          `Failed to save update settings: ${err instanceof Error ? err.message : String(err)}`,
+          true,
+        );
+      }
+    },
+    [showToast],
+  );
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    let startupTimer: number | null = null;
+    let intervalTimer: number | null = null;
+
+    void listenUpdaterProgress((ev) => {
+      if (!active) return;
+      setUpdaterProgress(ev);
+      if (ev.stage === "error") {
+        setUpdaterInstalling(false);
+      }
+    }).then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    void updaterGetState()
+      .then((state) => {
+        if (!active) return;
+        setUpdaterCurrentVersion(state.current_version);
+        setUpdaterPrefs(state.preferences);
+        if (state.last_check) setUpdaterLastCheck(state.last_check);
+        if (state.preferences.auto_check) {
+          startupTimer = window.setTimeout(() => {
+            void updaterCheck(false)
+              .then((res) => {
+                if (!active) return;
+                setUpdaterCurrentVersion(res.current_version);
+                setUpdaterLastCheck(res);
+                setUpdaterPrefs((prev) => ({ ...prev, last_checked_at: res.checked_at }));
+              })
+              .catch(() => {});
+          }, 5000);
+          intervalTimer = window.setInterval(
+            () => {
+              void updaterCheck(false)
+                .then((res) => {
+                  if (!active) return;
+                  setUpdaterCurrentVersion(res.current_version);
+                  setUpdaterLastCheck(res);
+                  setUpdaterPrefs((prev) => ({ ...prev, last_checked_at: res.checked_at }));
+                })
+                .catch(() => {});
+            },
+            6 * 60 * 60 * 1000,
+          );
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+      if (startupTimer !== null) window.clearTimeout(startupTimer);
+      if (intervalTimer !== null) window.clearInterval(intervalTimer);
+    };
+  }, []);
 
   const handleModelChange = useCallback(
     (nextModel: string) => {
@@ -2537,6 +2693,17 @@ export function App() {
               <LayoutGrid className="h-3.5 w-3.5" />
               <span>Kanban Board</span>
             </button>
+            {updatePillVisible && updaterLastCheck?.latest_version && (
+              <button
+                type="button"
+                onClick={() => handleOpenSettingsCategory("updates")}
+                title={`DarkHorse v${normalizeVersionTag(updaterLastCheck.latest_version)} is available — click to review and install`}
+                className="inline-flex items-center gap-1.5 rounded-md border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-1 text-[12.5px] font-medium text-indigo-200 transition hover:bg-indigo-500/25"
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
+                <span>Update v{normalizeVersionTag(updaterLastCheck.latest_version)}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={(e) => {
@@ -3017,7 +3184,23 @@ export function App() {
                     onNotify={showToast}
                   />
                 ),
+                updates: (
+                  <UpdatesSettingsPanel
+                    currentVersion={updaterCurrentVersion}
+                    preferences={updaterPrefs}
+                    lastCheck={updaterLastCheck}
+                    progress={updaterProgress}
+                    checking={updaterChecking}
+                    installing={updaterInstalling}
+                    activeTurns={hasAnyActiveTurn}
+                    onCheckNow={() => handleCheckUpdates(true)}
+                    onInstallNow={handleInstallUpdate}
+                    onUpdatePreferences={handleUpdateUpdaterPrefs}
+                    onOpenReleaseUrl={(url) => void openExternalUrl(url)}
+                  />
+                ),
               }}
+              updateAvailable={updatePillVisible}
             />
           )}
           {activeView === "memory" && (
