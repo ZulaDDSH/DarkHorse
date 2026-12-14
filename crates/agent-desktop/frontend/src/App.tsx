@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  ArrowUpCircle,
   Boxes,
   Brain,
   Copy,
@@ -24,6 +25,7 @@ import {
 } from "lucide-react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { ArchiveSettingsPanel } from "./components/ArchiveSettingsPanel";
+import { UpdatesSettingsPanel } from "./components/UpdatesSettingsPanel";
 import { FirstRunOnboardingModal } from "./components/FirstRunOnboardingModal";
 import { RepoTrustBanner } from "./components/RepoTrustBanner";
 import { resolveLocalSlashPrompt } from "./lib/slashCommands";
@@ -48,6 +50,11 @@ import {
 } from "./lib/sparkyMonitor";
 import { clampCompactTokens } from "./lib/modelLimits";
 import {
+  buildLiveModelsByProvider,
+  mergeProviderModelsCache,
+  resolveAvailableModels,
+} from "./lib/modelCatalog";
+import {
   loadModelPrefs,
   saveModelPrefs,
   showAllModels,
@@ -55,6 +62,12 @@ import {
   toggleHiddenModel,
   type ModelPrefs,
 } from "./lib/modelPrefs";
+import {
+  loadModelReasoningPrefs,
+  resolveReasoningLevelForModel,
+  saveModelReasoningPrefs,
+  type ReasoningPrefsMap,
+} from "./lib/modelReasoning";
 import type { ExternalChatMessage } from "./lib/tauri";
 import { CommandPalette } from "./components/CommandPalette";
 import type { ComposerMode } from "./components/ComposerCard";
@@ -72,6 +85,14 @@ import {
 import { deriveThreadTitle, Sidebar } from "./components/Sidebar";
 import { installGlobalLogCapture, logAppEvent } from "./lib/appLogger";
 import {
+  DEFAULT_UPDATE_PREFERENCES,
+  normalizeVersionTag,
+  shouldShowUpdatePill,
+  type UpdateCheckResult,
+  type UpdatePreferences,
+  type UpdateProgressEvent,
+} from "./lib/updater";
+import {
   browserListTabs,
   createOfflineSnapshot,
   getSnapshot,
@@ -84,6 +105,7 @@ import {
   isTauriRuntime,
   listenHarnessEvents,
   listenHarnessPatches,
+  listenUpdaterProgress,
   memoryAsk,
   memoryCommitmentsList,
   memoryCommitmentsUpdate,
@@ -107,6 +129,10 @@ import {
   threadRewind,
   ThreadRewindConflictError,
   threadSetModel,
+  updaterCheck,
+  updaterDownloadAndInstall,
+  updaterGetState,
+  updaterSetPreferences,
 } from "./lib/tauri";
 import type {
   AppSettingsState,
@@ -267,6 +293,9 @@ export function App() {
   );
   const [adhdPrefs, setAdhdPrefs] = useState<AdhdPrefs>(() => loadAdhdPrefs());
   const [browserPrefs, setBrowserPrefs] = useState<BrowserPrefs>(() => loadBrowserPrefs());
+  const [modelReasoningPrefs, setModelReasoningPrefs] = useState<ReasoningPrefsMap>(() =>
+    loadModelReasoningPrefs(),
+  );
   const [sparkyDrawerOpen, setSparkyDrawerOpen] = useState(false);
   const [worktreeSummary, setWorktreeSummary] = useState<{
     total: number;
@@ -564,36 +593,10 @@ export function App() {
     }
   });
 
-  const liveModelsByProvider = useMemo(() => {
-    const map: Record<string, string[]> = {};
-    for (const connector of snapshot.connectors) {
-      if (!connector.connected) continue;
-      const key =
-        connector.provider.kind === "custom"
-          ? `custom:${connector.provider.name.trim().toLowerCase()}`
-          : connector.provider.kind;
-      const isOpencode = key === "custom:opencode";
-      const liveModels = (connector.available_models ?? [])
-        .map((m) => m?.trim())
-        .filter((m): m is string => Boolean(m && !/^m-[0-9a-f]{6,}$/i.test(m)))
-        .map((m) =>
-          isOpencode &&
-          !m.toLowerCase().startsWith("opencode/") &&
-          !m.toLowerCase().startsWith("opencode-go/")
-            ? `opencode/${m}`
-            : m,
-        );
-      const list = [...liveModels];
-      if (list.length === 0) {
-        const current = connector.model?.trim();
-        if (current && !/^m-[0-9a-f]{6,}$/i.test(current)) {
-          list.push(current);
-        }
-      }
-      map[key] = Array.from(new Set(list));
-    }
-    return map;
-  }, [snapshot.connectors]);
+  const liveModelsByProvider = useMemo(
+    () => buildLiveModelsByProvider(snapshot.connectors),
+    [snapshot.connectors],
+  );
 
   const connectorsLoading = useMemo(() => {
     if (!snapshot.harness_connected) return true;
@@ -606,19 +609,7 @@ export function App() {
   useEffect(() => {
     if (connectorsLoading) return;
     setProviderModelsCache((prev) => {
-      let changed = false;
-      const next: Record<string, string[]> = { ...prev };
-      for (const [key, live] of Object.entries(liveModelsByProvider)) {
-        const existing = prev[key] ?? [];
-        const merged = live;
-        if (
-          merged.length !== existing.length ||
-          merged.some((m, i) => m !== existing[i])
-        ) {
-          next[key] = merged;
-          changed = true;
-        }
-      }
+      const { next, changed } = mergeProviderModelsCache(prev, liveModelsByProvider);
       if (!changed) return prev;
       try {
         localStorage.setItem("darkhorse.providerModelsCache.v1", JSON.stringify(next));
@@ -629,27 +620,15 @@ export function App() {
     });
   }, [connectorsLoading, liveModelsByProvider]);
 
-  const availableModels = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const connector of snapshot.connectors) {
-      if (!connector.connected) continue;
-      const key =
-        connector.provider.kind === "custom"
-          ? `custom:${connector.provider.name.trim().toLowerCase()}`
-          : connector.provider.kind;
-      const live = liveModelsByProvider[key] ?? [];
-      const cached = providerModelsCache[key] ?? [];
-      const merged = connectorsLoading ? (live.length > 0 ? live : cached) : live;
-      for (const trimmed of merged) {
-        if (!seen.has(trimmed)) {
-          seen.add(trimmed);
-          out.push(trimmed);
-        }
-      }
-    }
-    return out;
-  }, [connectorsLoading, liveModelsByProvider, providerModelsCache, snapshot.connectors]);
+  const availableModels = useMemo(
+    () =>
+      resolveAvailableModels(
+        snapshot.connectors,
+        liveModelsByProvider,
+        providerModelsCache,
+      ),
+    [liveModelsByProvider, providerModelsCache, snapshot.connectors],
+  );
 
   const [cachedModels, setCachedModels] = useState<string[]>(() => {
     try {
@@ -772,6 +751,160 @@ export function App() {
     },
     [refreshSnapshot, showToast],
   );
+
+  const [updaterCurrentVersion, setUpdaterCurrentVersion] = useState("0.1.1");
+  const [updaterPrefs, setUpdaterPrefs] = useState<UpdatePreferences>(DEFAULT_UPDATE_PREFERENCES);
+  const [updaterLastCheck, setUpdaterLastCheck] = useState<UpdateCheckResult | null>(null);
+  const [updaterProgress, setUpdaterProgress] = useState<UpdateProgressEvent | null>(null);
+  const [updaterChecking, setUpdaterChecking] = useState(false);
+  const [updaterInstalling, setUpdaterInstalling] = useState(false);
+
+  const hasAnyActiveTurn = useMemo(
+    () => snapshot.threads.some((t) => Boolean(t.active_turn_id)),
+    [snapshot.threads],
+  );
+
+  const updatePillVisible = useMemo(
+    () => shouldShowUpdatePill(updaterLastCheck, updaterPrefs),
+    [updaterLastCheck, updaterPrefs],
+  );
+
+  const handleCheckUpdates = useCallback(
+    async (manual = true) => {
+      if (updaterChecking) return;
+      setUpdaterChecking(true);
+      try {
+        const res = await updaterCheck(manual);
+        setUpdaterCurrentVersion(res.current_version);
+        setUpdaterLastCheck(res);
+        setUpdaterPrefs((prev) => ({ ...prev, last_checked_at: res.checked_at }));
+        if (manual) {
+          if (res.error) {
+            showToast(`Update check failed: ${res.error}`, true);
+          } else if (res.available && res.latest_version) {
+            showToast(`DarkHorse v${normalizeVersionTag(res.latest_version)} is available`);
+          } else {
+            showToast(`DarkHorse v${normalizeVersionTag(res.current_version)} is up to date`);
+          }
+        }
+      } catch (err) {
+        if (manual) {
+          showToast(
+            `Update check failed: ${err instanceof Error ? err.message : String(err)}`,
+            true,
+          );
+        }
+      } finally {
+        setUpdaterChecking(false);
+      }
+    },
+    [showToast, updaterChecking],
+  );
+
+  const handleInstallUpdate = useCallback(
+    async (force = false) => {
+      if (updaterInstalling) return;
+      setUpdaterInstalling(true);
+      try {
+        await updaterDownloadAndInstall(force);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        setUpdaterInstalling(false);
+      }
+    },
+    [showToast, updaterInstalling],
+  );
+
+  const handleUpdateUpdaterPrefs = useCallback(
+    async (next: UpdatePreferences) => {
+      setUpdaterPrefs(next);
+      try {
+        const saved = await updaterSetPreferences(next);
+        setUpdaterPrefs(saved);
+      } catch (err) {
+        showToast(
+          `Failed to save update settings: ${err instanceof Error ? err.message : String(err)}`,
+          true,
+        );
+      }
+    },
+    [showToast],
+  );
+
+  const [updaterLoaded, setUpdaterLoaded] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    void listenUpdaterProgress((ev) => {
+      if (!active) return;
+      setUpdaterProgress(ev);
+      if (ev.stage === "error") {
+        setUpdaterInstalling(false);
+      }
+    }).then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    void updaterGetState()
+      .then((state) => {
+        if (!active) return;
+        setUpdaterCurrentVersion(state.current_version);
+        setUpdaterPrefs(state.preferences);
+        if (state.last_check) setUpdaterLastCheck(state.last_check);
+        setUpdaterLoaded(true);
+      })
+      .catch(() => {
+        if (active) setUpdaterLoaded(true);
+      });
+
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!updaterLoaded || !updaterPrefs.auto_check) return;
+    let active = true;
+
+    const runBackgroundCheck = () => {
+      void updaterCheck(false)
+        .then((res) => {
+          if (!active) return;
+          setUpdaterCurrentVersion(res.current_version);
+          setUpdaterLastCheck(res);
+          setUpdaterPrefs((prev) => ({ ...prev, last_checked_at: res.checked_at }));
+          if (updaterPrefs.auto_download && res.available && res.can_auto_install) {
+            setUpdaterInstalling(true);
+            void updaterDownloadAndInstall(false, true).catch(() => {
+              if (active) setUpdaterInstalling(false);
+            });
+          }
+        })
+        .catch(() => {});
+    };
+
+    const startupTimer = window.setTimeout(runBackgroundCheck, 5000);
+    const intervalTimer = window.setInterval(runBackgroundCheck, 6 * 60 * 60 * 1000);
+
+    return () => {
+      active = false;
+      window.clearTimeout(startupTimer);
+      window.clearInterval(intervalTimer);
+    };
+  }, [
+    updaterLoaded,
+    updaterPrefs.auto_check,
+    updaterPrefs.auto_download,
+    updaterPrefs.channel,
+    updaterPrefs.skipped_version,
+  ]);
 
   const handleModelChange = useCallback(
     (nextModel: string) => {
@@ -1072,6 +1205,16 @@ export function App() {
     saveBrowserPrefs(next);
   }, []);
 
+  const handleReasoningLevelChange = useCallback((modelId: string, level: string) => {
+    const key = modelId.trim();
+    if (!key) return;
+    setModelReasoningPrefs((prev) => {
+      const next = { ...prev, [key]: level };
+      saveModelReasoningPrefs(next);
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     if (!isTauriRuntime() || !snapshot.workspace) return;
     let cancelled = false;
@@ -1191,6 +1334,7 @@ export function App() {
         undefined;
       const customCompact =
         compactAtTokensByThread[threadId] ?? compactAtTokensByThread.__default__ ?? null;
+      const resolvedReasoning = resolveReasoningLevelForModel(resolvedModel, modelReasoningPrefs);
       await runRpcAction(
         "turn/start",
         {
@@ -1198,6 +1342,7 @@ export function App() {
           input: applyAdhdPromptPrefix(slashResolved ? slashResolved.prompt : prompt, adhdPrefs),
           access_mode: slashResolved?.accessModeOverride ?? accessMode,
           ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(resolvedReasoning ? { reasoning_effort: resolvedReasoning } : {}),
           ...(customCompact != null
             ? { compact_at_tokens: clampCompactTokens(resolvedModel, customCompact) }
             : {}),
@@ -2561,6 +2706,17 @@ export function App() {
               <LayoutGrid className="h-3.5 w-3.5" />
               <span>Kanban Board</span>
             </button>
+            {updatePillVisible && updaterLastCheck?.latest_version && (
+              <button
+                type="button"
+                onClick={() => handleOpenSettingsCategory("updates")}
+                title={`DarkHorse v${normalizeVersionTag(updaterLastCheck.latest_version)} is available — click to review and install`}
+                className="inline-flex items-center gap-1.5 rounded-md border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-1 text-[12.5px] font-medium text-indigo-200 transition hover:bg-indigo-500/25"
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
+                <span>Update v{normalizeVersionTag(updaterLastCheck.latest_version)}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={(e) => {
@@ -2757,6 +2913,8 @@ export function App() {
               onSelectThread={setSelectedThreadId}
               onCreateThread={handleOpenNewConversationModal}
               onModelChange={handleModelChange}
+              modelReasoningPrefs={modelReasoningPrefs}
+              onReasoningLevelChange={handleReasoningLevelChange}
               onSendPrompt={handleSendPrompt}
               onSendMessage={handleSendMessage}
               onCancelTurn={handleCancelTurn}
@@ -3039,7 +3197,23 @@ export function App() {
                     onNotify={showToast}
                   />
                 ),
+                updates: (
+                  <UpdatesSettingsPanel
+                    currentVersion={updaterCurrentVersion}
+                    preferences={updaterPrefs}
+                    lastCheck={updaterLastCheck}
+                    progress={updaterProgress}
+                    checking={updaterChecking}
+                    installing={updaterInstalling}
+                    activeTurns={hasAnyActiveTurn}
+                    onCheckNow={() => handleCheckUpdates(true)}
+                    onInstallNow={handleInstallUpdate}
+                    onUpdatePreferences={handleUpdateUpdaterPrefs}
+                    onOpenReleaseUrl={(url) => void openExternalUrl(url)}
+                  />
+                ),
               }}
+              updateAvailable={updatePillVisible}
             />
           )}
           {activeView === "memory" && (

@@ -43,10 +43,25 @@ jobs:
           npm test
           npm run build
 
+      - name: Verify release tag matches tauri.conf.json version
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $expected = $tag.TrimStart("v")
+          $conf = Get-Content "crates/agent-desktop/tauri.conf.json" -Raw | ConvertFrom-Json
+          if ($conf.version -ne $expected) {
+            Write-Error "Release tag '$tag' does not match crates/agent-desktop/tauri.conf.json version '$($conf.version)'"
+            exit 1
+          }
+
       - name: Build Tauri installers and upload to GitHub Release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: crates/agent-desktop
           tagName: ${{ github.event.inputs.tag || github.ref_name }}

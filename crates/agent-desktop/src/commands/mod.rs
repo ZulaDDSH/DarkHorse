@@ -39,6 +39,7 @@ use crate::instructions::{
 use crate::logs::{AppLogEntry, AppLogStore};
 use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
 use crate::terminal::{TerminalManager, TerminalSpawnResult};
+use crate::updater::{UpdateCheckResult, UpdatePreferences, UpdateStateSnapshot, UpdaterManager};
 
 pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
 pub const BOARD_UPDATED_CHANNEL: &str = "board-updated";
@@ -49,6 +50,7 @@ pub struct TauriState {
     pub browser: BrowserTabManager,
     pub logs: AppLogStore,
     pub terminal: TerminalManager,
+    pub updater: UpdaterManager,
 }
 
 #[tauri::command]
@@ -1475,6 +1477,66 @@ pub fn spawn_tauri_event_bridge(bridge: DesktopApp, app_handle: AppHandle) -> Jo
     spawn_event_forwarder(bridge, move |snapshot| {
         let _ = app_handle.emit(HARNESS_EVENT_CHANNEL, &snapshot);
     })
+}
+
+#[tauri::command]
+pub async fn updater_get_state(
+    app: AppHandle,
+    state: State<'_, TauriState>,
+) -> Result<UpdateStateSnapshot, String> {
+    let version = app.package_info().version.to_string();
+    let active_turns = state.bridge.has_active_turns().await;
+    Ok(state.updater.snapshot(version, active_turns).await)
+}
+
+#[tauri::command]
+pub async fn updater_set_preferences(
+    preferences: UpdatePreferences,
+    state: State<'_, TauriState>,
+) -> Result<UpdatePreferences, String> {
+    state.updater.set_preferences(preferences).await
+}
+
+#[tauri::command]
+pub async fn updater_check(
+    app: AppHandle,
+    manual: Option<bool>,
+    state: State<'_, TauriState>,
+) -> Result<UpdateCheckResult, String> {
+    state
+        .updater
+        .check_for_updates(&app, manual.unwrap_or(true))
+        .await
+}
+
+#[tauri::command]
+pub async fn updater_download_and_install(
+    app: AppHandle,
+    force: Option<bool>,
+    automatic: Option<bool>,
+    state: State<'_, TauriState>,
+) -> Result<(), String> {
+    let force_restart = force.unwrap_or(false);
+    let is_automatic = automatic.unwrap_or(false);
+    let active_turns = state.bridge.has_active_turns().await;
+    crate::updater::validate_restart_guard(active_turns, force_restart)?;
+
+    let (update, bytes) = state.updater.download_update(&app, is_automatic).await?;
+
+    let active_after_download = state.bridge.has_active_turns().await;
+    crate::updater::validate_restart_guard(active_after_download, force_restart)?;
+
+    state.bridge.stop_auto_queue();
+    let terminal = state.terminal.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        terminal.kill_all();
+    })
+    .await;
+
+    state
+        .updater
+        .install_downloaded_update(&app, &update, &bytes)?;
+    app.restart();
 }
 
 #[cfg(test)]

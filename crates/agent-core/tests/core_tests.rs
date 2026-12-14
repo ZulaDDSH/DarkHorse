@@ -240,6 +240,7 @@ async fn credential_store_and_auth_precedence() -> TestResult {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn sse_parsers_and_providers_stream_events() -> TestResult {
     let mut anth = AnthropicSseParser::new();
     let anth_sse = concat!(
@@ -311,6 +312,7 @@ async fn sse_parsers_and_providers_stream_events() -> TestResult {
             tools: Vec::new(),
             max_tokens: Some(64),
             temperature: None,
+            reasoning_effort: None,
             session_id: None,
         })
         .await?;
@@ -334,6 +336,7 @@ async fn sse_parsers_and_providers_stream_events() -> TestResult {
             tools: Vec::new(),
             max_tokens: None,
             temperature: None,
+            reasoning_effort: None,
             session_id: None,
         })
         .await?;

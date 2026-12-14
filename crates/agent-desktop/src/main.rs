@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use agent_desktop::{
     AppLogLayer, AppLogStore, BrowserTabManager, DesktopApp, DesktopConfig, LocalHarness,
-    TauriState, TerminalManager, commands, spawn_tauri_event_bridge,
+    TauriState, TerminalManager, UpdaterManager, commands, spawn_tauri_event_bridge,
 };
 use clap::Parser;
 use tauri::Manager;
@@ -90,16 +90,20 @@ fn main() -> anyhow::Result<()> {
     let browser_manager = BrowserTabManager::with_default_storage();
     let setup_browser = browser_manager.clone();
     let terminal_manager = TerminalManager::new();
+    let updater_manager = UpdaterManager::new();
     let reaper_terminal = terminal_manager.clone();
     let cleanup_terminal = terminal_manager.clone();
     let exit_shutdown_tx = shutdown_tx.clone();
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(TauriState {
             bridge,
             browser: browser_manager,
             logs: log_store,
             terminal: terminal_manager,
+            updater: updater_manager,
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
@@ -196,7 +200,11 @@ fn main() -> anyhow::Result<()> {
             commands::terminal_write,
             commands::terminal_resize,
             commands::terminal_kill,
-            commands::thread_session_path
+            commands::thread_session_path,
+            commands::updater_get_state,
+            commands::updater_set_preferences,
+            commands::updater_check,
+            commands::updater_download_and_install
         ])
         .setup(move |app| {
             let labels: Vec<String> = app.webview_windows().keys().cloned().collect();

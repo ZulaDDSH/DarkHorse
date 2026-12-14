@@ -1346,14 +1346,17 @@ fn read_freebuff_token() -> Option<String> {
     }
     let raw = fs::read_to_string(cred_path).ok()?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    for key in ["authToken", "token", "accessToken"] {
-        if let Some(val) = parsed
-            .get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(val.to_owned());
+    let containers = [Some(&parsed), parsed.get("default")];
+    for container in containers.into_iter().flatten() {
+        for key in ["authToken", "token", "accessToken"] {
+            if let Some(val) = container
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val.to_owned());
+            }
         }
     }
     None
@@ -1653,8 +1656,15 @@ async fn fetch_provider_models_async(
             } else {
                 cache_live_models(provider, token, None, &combined);
             }
-            if let Some(existing) = status_model.filter(|m| !m.trim().is_empty()) {
-                combined.push(existing.to_owned());
+            if let Some(existing) = status_model
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !is_opaque_model_digest(m))
+            {
+                if existing.to_ascii_lowercase().starts_with("freebuff/") {
+                    combined.push(existing.to_owned());
+                } else {
+                    combined.push(format!("freebuff/{existing}"));
+                }
             }
             if let Some(configured) = freebuff_configured_model() {
                 combined.push(configured);
@@ -1825,12 +1835,16 @@ async fn fetch_provider_models_async(
             } else {
                 cached
             };
-            if let Some(existing) = status_model.filter(|m| !m.trim().is_empty()) {
+            if let Some(existing) = status_model
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !is_opaque_model_digest(m))
+            {
                 models.insert(0, existing.to_owned());
             }
             if let Some(existing) = token
                 .and_then(|t| t.model.as_deref())
-                .filter(|m| !m.trim().is_empty())
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !is_opaque_model_digest(m))
             {
                 models.insert(0, existing.to_owned());
             }
@@ -1871,12 +1885,16 @@ async fn fetch_provider_models_async(
                 }
             }
             let mut fallback = default_models_for_provider(&ProviderKind::OpenAi);
-            if let Some(existing) = status_model.filter(|m| !m.trim().is_empty()) {
+            if let Some(existing) = status_model
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !is_opaque_model_digest(m))
+            {
                 fallback.insert(0, existing.to_owned());
             }
             if let Some(existing) = token
                 .and_then(|t| t.model.as_deref())
-                .filter(|m| !m.trim().is_empty())
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !is_opaque_model_digest(m))
             {
                 fallback.insert(0, existing.to_owned());
             }
@@ -1887,7 +1905,26 @@ async fn fetch_provider_models_async(
                 return Vec::new();
             };
             let key = token.and_then(|t| compat_split(t).1);
-            fetch_openai_compat_models_async(&base_url, key.as_deref()).await
+            let live = fetch_openai_compat_models_async(&base_url, key.as_deref()).await;
+            if !live.is_empty() {
+                cache_live_models(provider, token, Some(&base_url), &live);
+                return dedup_models(live);
+            }
+            let mut fallback = cached_live_models(provider, token, Some(&base_url));
+            if let Some(existing) = status_model
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !is_opaque_model_digest(m))
+            {
+                fallback.insert(0, existing.to_owned());
+            }
+            if let Some(existing) = token
+                .and_then(|t| t.model.as_deref())
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !is_opaque_model_digest(m))
+            {
+                fallback.insert(0, existing.to_owned());
+            }
+            dedup_models(fallback)
         }
         _ => Vec::new(),
     }
@@ -2987,5 +3024,15 @@ mod tests {
             default_models_for_provider(&ProviderKind::Custom("freebuff".to_owned()));
         assert_ne!(freebuff_defaults, Vec::<String>::new());
         assert!(freebuff_defaults.iter().any(|m| m.starts_with("freebuff/")));
+    }
+
+    #[test]
+    fn opaque_model_digest_is_detected() {
+        use super::is_opaque_model_digest;
+
+        assert!(is_opaque_model_digest("m-096e75164d"));
+        assert!(is_opaque_model_digest("M-abcdef1234"));
+        assert!(!is_opaque_model_digest("freebuff/default"));
+        assert!(!is_opaque_model_digest("claude-opus-4-6"));
     }
 }

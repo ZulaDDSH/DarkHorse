@@ -161,6 +161,14 @@ impl DesktopApp {
             })
     }
 
+    pub async fn has_active_turns(&self) -> bool {
+        self.embedded_runtime
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|rt| rt.has_active_turns())
+    }
+
     pub async fn ensure_idle_for_profile_switch(&self) -> Result<(), DesktopError> {
         if let Some(rt) = self.embedded_runtime.read().await.as_ref()
             && rt.has_active_turns()

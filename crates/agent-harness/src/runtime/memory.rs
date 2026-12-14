@@ -325,6 +325,7 @@ impl HarnessRuntime {
             tools: Vec::new(),
             max_tokens: Some(1024),
             temperature: Some(0.1),
+            reasoning_effort: None,
             session_id: None,
         };
 
@@ -469,6 +470,7 @@ impl HarnessRuntime {
             tools: Vec::new(),
             max_tokens: Some(1024),
             temperature: Some(0.0),
+            reasoning_effort: None,
             session_id: None,
         };
 

@@ -994,8 +994,16 @@ impl HarnessRuntime {
         input: String,
         model_override: Option<String>,
     ) -> Result<String, HarnessError> {
-        self.run_turn_with_input(thread_id, turn_id, Some(input), model_override, None, None)
-            .await
+        self.run_turn_with_input(
+            thread_id,
+            turn_id,
+            Some(input),
+            model_override,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn run_turn_with_options(
@@ -1012,6 +1020,7 @@ impl HarnessRuntime {
             Some(input),
             model_override,
             compact_at_tokens,
+            None,
             None,
         )
         .await
@@ -1033,6 +1042,30 @@ impl HarnessRuntime {
             model_override,
             compact_at_tokens,
             access_mode,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn_with_reasoning(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        input: String,
+        model_override: Option<String>,
+        compact_at_tokens: Option<u64>,
+        access_mode: Option<AccessMode>,
+        reasoning_effort: Option<String>,
+    ) -> Result<String, HarnessError> {
+        self.run_turn_with_input(
+            thread_id,
+            turn_id,
+            Some(input),
+            model_override,
+            compact_at_tokens,
+            access_mode,
+            reasoning_effort,
         )
         .await
     }
@@ -1042,7 +1075,7 @@ impl HarnessRuntime {
         thread_id: &ThreadId,
         turn_id: &TurnId,
     ) -> Result<String, HarnessError> {
-        self.run_turn_with_input(thread_id, turn_id, None, None, None, None)
+        self.run_turn_with_input(thread_id, turn_id, None, None, None, None, None)
             .await
     }
 
@@ -1156,6 +1189,7 @@ impl HarnessRuntime {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_turn_with_input(
         &self,
         thread_id: &ThreadId,
@@ -1164,6 +1198,7 @@ impl HarnessRuntime {
         model_override: Option<String>,
         compact_at_tokens: Option<u64>,
         access_mode_override: Option<AccessMode>,
+        reasoning_effort: Option<String>,
     ) -> Result<String, HarnessError> {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
@@ -1182,6 +1217,7 @@ impl HarnessRuntime {
                 model_override,
                 compact_at_tokens,
                 access_mode_override,
+                reasoning_effort,
                 cancel_rx,
             )
             .await;
@@ -1228,6 +1264,7 @@ impl HarnessRuntime {
         model_override: Option<String>,
         compact_at_tokens: Option<u64>,
         access_mode_override: Option<AccessMode>,
+        reasoning_effort: Option<String>,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, HarnessError> {
         let model = self.promote_and_resolve_turn_model(thread_id, model_override)?;
@@ -1346,6 +1383,7 @@ impl HarnessRuntime {
                 tools: tool_specs.clone(),
                 max_tokens: None,
                 temperature: None,
+                reasoning_effort: reasoning_effort.clone(),
                 session_id: Some(thread_id.to_string()),
             };
 

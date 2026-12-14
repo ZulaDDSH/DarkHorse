@@ -148,6 +148,42 @@ fn is_opencode_go_balance_error(err: &CoreError) -> bool {
             || msg.contains("billed from your balance"))
 }
 
+fn map_claude_cli_effort(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "fast" | "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" | "ultracode" | "ultrathink" => Some("max"),
+        _ => None,
+    }
+}
+
+fn map_opencode_cli_variant(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => Some("none"),
+        "minimal" => Some("minimal"),
+        "fast" | "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" | "ultracode" | "ultrathink" => Some("max"),
+        _ => None,
+    }
+}
+
+fn map_codex_cli_effort(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => Some("none"),
+        "minimal" => Some("minimal"),
+        "fast" | "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "max" | "ultracode" | "ultrathink" => Some("xhigh"),
+        _ => None,
+    }
+}
+
 fn opencode_session_header_id(session_key: &str) -> String {
     // FNV-1a: the session id must be stable per conversation for routing and caching.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -863,7 +899,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                         .filter(|(_, prev_count)| msg_count == prev_count.saturating_add(2))
                         .map(|(sid, _)| sid.clone())
                 });
-                let (args, prompt) =
+                let (mut args, prompt) =
                     if let (Some(sid), Some(last_user)) =
                         (
                             reuse_session,
@@ -898,6 +934,11 @@ impl LlmProvider for DynamicEmbeddedProvider {
                             Self::extract_cli_prompt(&request),
                         )
                     };
+                if let Some(variant) = map_opencode_cli_variant(request.reasoning_effort.as_deref())
+                {
+                    args.push("--variant".to_owned());
+                    args.push(variant.to_owned());
+                }
                 let cwd = self.resolve_request_cwd(&request);
                 return Self::stream_cli_command(
                     "opencode",
@@ -932,17 +973,22 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 }
                 let cwd = self.resolve_request_cwd(&request);
                 let prompt = Self::extract_cli_prompt(&request);
+                let mut claude_args = vec![
+                    "-p".to_owned(),
+                    "--output-format".to_owned(),
+                    "stream-json".to_owned(),
+                    "--verbose".to_owned(),
+                    "--include-partial-messages".to_owned(),
+                    "--model".to_owned(),
+                    model,
+                ];
+                if let Some(effort) = map_claude_cli_effort(request.reasoning_effort.as_deref()) {
+                    claude_args.push("--effort".to_owned());
+                    claude_args.push(effort.to_owned());
+                }
                 return Self::stream_cli_command(
                     "claude",
-                    &[
-                        "-p".to_owned(),
-                        "--output-format".to_owned(),
-                        "stream-json".to_owned(),
-                        "--verbose".to_owned(),
-                        "--include-partial-messages".to_owned(),
-                        "--model".to_owned(),
-                        model,
-                    ],
+                    &claude_args,
                     prompt,
                     &cwd,
                     "claude",
@@ -961,9 +1007,14 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 }
                 let cwd = self.resolve_request_cwd(&request);
                 let prompt = Self::extract_cli_prompt(&request);
+                let mut codex_args = vec!["exec".to_owned(), "--model".to_owned(), model];
+                if let Some(effort) = map_codex_cli_effort(request.reasoning_effort.as_deref()) {
+                    codex_args.push("-c".to_owned());
+                    codex_args.push(format!("model_reasoning_effort=\"{effort}\""));
+                }
                 return Self::stream_cli_command(
                     "codex",
-                    &["exec".to_owned(), "--model".to_owned(), model],
+                    &codex_args,
                     prompt,
                     &cwd,
                     "codex",

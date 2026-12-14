@@ -1,5 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import {
+  DEFAULT_UPDATE_PREFERENCES,
+  type UpdateCheckResult,
+  type UpdatePreferences,
+  type UpdateProgressEvent,
+  type UpdateStateSnapshot,
+} from "./updater";
 import type {
   BrowserTab,
   BrowserTabList,
@@ -1466,5 +1473,59 @@ export async function listenTerminalExit(
   if (!isTauriRuntime()) return () => {};
   return listen<TerminalExitEvent>("terminal://exit", (event) => {
     onExit(event.payload);
+  });
+}
+
+export async function updaterGetState(): Promise<UpdateStateSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      current_version: "0.1.1",
+      preferences: DEFAULT_UPDATE_PREFERENCES,
+      last_check: null,
+      active_turns: false,
+    };
+  }
+  return invoke<UpdateStateSnapshot>("updater_get_state");
+}
+
+export async function updaterSetPreferences(
+  preferences: UpdatePreferences,
+): Promise<UpdatePreferences> {
+  if (!isTauriRuntime()) return preferences;
+  return invoke<UpdatePreferences>("updater_set_preferences", { preferences });
+}
+
+export async function updaterCheck(manual = true): Promise<UpdateCheckResult> {
+  if (!isTauriRuntime()) {
+    return {
+      current_version: "0.1.1",
+      available: false,
+      latest_version: "0.1.1",
+      release_notes: null,
+      published_at: null,
+      download_url: "https://github.com/ZulaDDSH/DarkHorse/releases",
+      can_auto_install: false,
+      channel: "stable",
+      checked_at: new Date().toISOString(),
+      error: null,
+    };
+  }
+  return invoke<UpdateCheckResult>("updater_check", { manual });
+}
+
+export async function updaterDownloadAndInstall(
+  force = false,
+  automatic = false,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("updater_download_and_install", { force, automatic });
+}
+
+export async function listenUpdaterProgress(
+  onProgress: (ev: UpdateProgressEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<UpdateProgressEvent>("updater-progress", (event) => {
+    onProgress(event.payload);
   });
 }

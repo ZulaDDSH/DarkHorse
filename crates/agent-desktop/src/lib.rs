@@ -14,6 +14,7 @@ pub mod logs;
 pub mod notifications;
 pub mod state;
 pub mod terminal;
+pub mod updater;
 
 pub use bridge::{DesktopApp, EmbeddedHarness, HARNESS_DISCONNECTED_CODE, UPSTREAM_TIMEOUT_CODE};
 pub use browser::{
@@ -44,7 +45,8 @@ pub use commands::{
     set_notification_prefs, skill_draft_from_thread, skill_list, skill_read, skill_save,
     skill_set_enabled, spawn_event_forwarder, spawn_tauri_event_bridge, terminal_kill,
     terminal_resize, terminal_spawn, terminal_write, thread_fork, thread_rewind,
-    thread_session_path, thread_set_model, upload_logs_github_issue, workspace_list_files,
+    thread_session_path, thread_set_model, updater_check, updater_download_and_install,
+    updater_get_state, updater_set_preferences, upload_logs_github_issue, workspace_list_files,
 };
 pub use computer_use::{
     ComputerInputAction, ComputerScreenshotResult, ComputerUseSettings, ComputerUseStatus,
@@ -66,4 +68,8 @@ pub use state::{
 pub use terminal::{
     DEFAULT_IDLE_EVICT_SECS, TERMINAL_EXIT_EVENT, TERMINAL_OUTPUT_EVENT, TerminalExitEvent,
     TerminalManager, TerminalOutputEvent, TerminalSpawnResult,
+};
+pub use updater::{
+    UPDATER_PROGRESS_EVENT, UpdateChannel, UpdateCheckResult, UpdatePreferences,
+    UpdateProgressEvent, UpdateStateSnapshot, UpdaterManager,
 };

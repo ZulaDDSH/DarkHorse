@@ -275,6 +275,7 @@ impl SwarmCoordinator {
                 tools: tool_specs.clone(),
                 max_tokens: None,
                 temperature: None,
+                reasoning_effort: None,
                 session_id: None,
             };
 

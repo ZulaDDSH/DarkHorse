@@ -89,6 +89,19 @@ impl AuthResolver {
         cfg
     }
 
+    fn custom_env_api_key(&self, name: &str) -> Option<String> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "deepseek" => self.read_env("DEEPSEEK_API_KEY"),
+            "gemini" | "google" => self
+                .read_env("GEMINI_API_KEY")
+                .or_else(|| self.read_env("GOOGLE_API_KEY")),
+            "openrouter" => self.read_env("OPENROUTER_API_KEY"),
+            "xai" | "grok" => self.read_env("XAI_API_KEY"),
+            "opencode" => self.read_env("OPENCODE_API_KEY"),
+            _ => None,
+        }
+    }
+
     fn env_api_key(&self, provider: &ProviderKind) -> Option<String> {
         match provider {
             ProviderKind::Anthropic => self
@@ -97,9 +110,9 @@ impl AuthResolver {
             ProviderKind::OpenAi => self
                 .read_env("OPENAI_API_KEY")
                 .or_else(|| self.read_env("DARKHORSE_API_KEY")),
-            ProviderKind::OpenAiCompatible | ProviderKind::Custom(_) => {
-                self.read_env("DARKHORSE_API_KEY")
-            }
+            ProviderKind::Custom(name) => self
+                .custom_env_api_key(name)
+                .or_else(|| self.read_env("DARKHORSE_API_KEY")),
             _ => self.read_env("DARKHORSE_API_KEY"),
         }
     }
@@ -334,7 +347,22 @@ impl AuthResolver {
                 };
             }
         }
-        if matches!(provider, ProviderKind::Custom(_)) {
+        if let ProviderKind::Custom(name) = provider {
+            if self.custom_env_api_key(name).is_some() {
+                return ConnectorStatus {
+                    provider: provider.clone(),
+                    auth_mode: AuthMode::ApiKey,
+                    connected: true,
+                    account_label: Some("env".to_owned()),
+                    model: None,
+                    error: None,
+                    accounts,
+                    active_account_id,
+                    usage: None,
+                    available_models: Vec::new(),
+                    cli_package: None,
+                };
+            }
             return ConnectorStatus {
                 provider: provider.clone(),
                 auth_mode: AuthMode::Cli,
@@ -409,6 +437,14 @@ impl AuthResolver {
             ProviderKind::Custom("opencode".to_owned()),
             ProviderKind::Custom("github".to_owned()),
         ];
+        for name in ["deepseek", "gemini", "openrouter", "xai"] {
+            if self.custom_env_api_key(name).is_some() {
+                let provider = ProviderKind::Custom(name.to_owned());
+                if !providers.contains(&provider) {
+                    providers.push(provider);
+                }
+            }
+        }
         if let Ok(stored) = self.store.list() {
             for key in stored.keys() {
                 let extra = match key.as_str() {
