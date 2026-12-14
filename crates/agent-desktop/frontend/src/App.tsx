@@ -2832,6 +2832,10 @@ export function App() {
   activeWorkspaceRef.current = activeWorkspacePath;
   const runRpcActionRef = useRef(runRpcAction);
   runRpcActionRef.current = runRpcAction;
+  const uniqueProjectsRef = useRef(uniqueProjects);
+  uniqueProjectsRef.current = uniqueProjects;
+  const refreshSnapshotRef = useRef(refreshSnapshot);
+  refreshSnapshotRef.current = refreshSnapshot;
 
   const handleToggleLiveMicMute = useCallback(() => {
     setLiveMicMuted((prev) => {
@@ -3068,6 +3072,54 @@ export function App() {
             return;
           }
 
+          const ensureSidebarProjectAndSession = async (
+            desiredName: string,
+            folderPath: string,
+          ): Promise<{ projectId: string | null; sessionId: string | null; alreadyExisted: boolean }> => {
+            const normPath = (p?: string | null) =>
+              (p ?? "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+            const wanted = normPath(folderPath);
+            const existing = uniqueProjectsRef.current.find(
+              (pv) => normPath(pv.project.workspace_root) === wanted,
+            );
+            let projectId = existing?.project.id ?? null;
+            let sessionId = existing?.sessions[0]?.session.id ?? null;
+            const alreadyExisted = Boolean(existing);
+
+            if (!projectId) {
+              const projRes = await runRpcActionRef.current("project/create", {
+                name: desiredName,
+                workspace_root: folderPath,
+              });
+              if (projRes?.error) {
+                throw new Error(projRes.error.message || "project/create failed");
+              }
+              projectId =
+                (projRes?.result as { project?: { id?: string } } | undefined)?.project?.id ?? null;
+              if (!projectId) {
+                throw new Error("project/create returned no project id");
+              }
+            }
+
+            if (projectId && !sessionId) {
+              const sessRes = await runRpcActionRef.current("session/create", {
+                project_id: projectId,
+                title: `${desiredName} Session`,
+              });
+              if (sessRes?.error) {
+                throw new Error(sessRes.error.message || "session/create failed");
+              }
+              sessionId =
+                (sessRes?.result as { session?: { id?: string } } | undefined)?.session?.id ?? null;
+            }
+
+            await sendRpc("hierarchy/snapshot", {}).catch(() => {});
+            await refreshSnapshotRef.current().catch(() => {});
+            if (projectId) setSelectedProjectId(projectId);
+            if (sessionId) setSelectedSessionId(sessionId);
+            return { projectId, sessionId, alreadyExisted };
+          };
+
           if (ev.name === "start_coding_task") {
             const title = String(ev.args.title ?? "Sparky Task").trim() || "Sparky Task";
             const instructions = String(ev.args.instructions ?? "").trim();
@@ -3107,10 +3159,17 @@ export function App() {
 
             void (async () => {
               try {
+                let targetSessionId: string | null = null;
+                if (resolvedDir) {
+                  const targetName = matchedProj?.name || deriveProjectNameFromPath(resolvedDir);
+                  const ensured = await ensureSidebarProjectAndSession(targetName, resolvedDir);
+                  targetSessionId = ensured.sessionId;
+                }
                 const created = await runRpcActionRef.current("thread/create", {
                   title,
                   workspace_dir: resolvedDir,
                   ...(resolvedModel ? { model: resolvedModel } : {}),
+                  ...(targetSessionId ? { session_id: targetSessionId } : {}),
                 });
                 const tid =
                   (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread
@@ -3127,6 +3186,9 @@ export function App() {
                   input: instructions || title,
                   ...(resolvedModel ? { model: resolvedModel } : {}),
                 });
+                await sendRpc("hierarchy/snapshot", {}).catch(() => {});
+                await refreshSnapshotRef.current().catch(() => {});
+                setSelectedThreadId(tid);
                 const folderLabel = matchedProj?.name || resolvedDir || "current workspace";
                 finishTool(
                   "done",
@@ -3190,27 +3252,36 @@ export function App() {
               saveSparkyProjects(next);
               return next;
             });
-            void runRpcActionRef
-              .current("project/create", { name: projName, workspace_root: folderPath })
-              .then(() => {
-                finishTool("done", `Created & linked project folder: ${projName} (${folderPath})`, {
-                  ok: true,
+            void (async () => {
+              try {
+                const { projectId, sessionId, alreadyExisted } =
+                  await ensureSidebarProjectAndSession(projName, folderPath);
+                void sparkyProjectsScan([{ name: projName, path: folderPath }]).catch(() => {});
+                finishTool(
+                  "done",
+                  `${alreadyExisted ? "Linked existing" : "Created"} project in sidebar Projects: ${projName} (${folderPath})`,
+                  {
+                    ok: true,
+                    name: projName,
+                    path: folderPath,
+                    project_id: projectId,
+                    session_id: sessionId,
+                    created_on_disk: true,
+                    registered_in_sidebar_projects: true,
+                  },
+                );
+                showToast(`Added project "${projName}" to Projects`);
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                finishTool("error", `Failed to register project "${projName}": ${msg}`, {
+                  ok: false,
                   name: projName,
                   path: folderPath,
-                  created_on_disk: true,
-                  registered_in_darkhorse: true,
+                  error: msg,
                 });
-                showToast(`Created project folder "${projName}"`);
-              })
-              .catch(() => {
-                finishTool("done", `Created folder on disk: ${projName} (${folderPath})`, {
-                  ok: true,
-                  name: projName,
-                  path: folderPath,
-                  created_on_disk: true,
-                });
-                showToast(`Created project folder "${projName}"`);
-              });
+                showToast(`Could not register project "${projName}": ${msg}`, true);
+              }
+            })();
           }
         },
         onInputLevel: (lvl) => {
@@ -3243,7 +3314,7 @@ export function App() {
           : "";
     const liveInstruction = [
       "You are Sparky, a warm, sharp, genuinely alive engineering co-pilot inside DarkHorse speaking out loud in a real live voice conversation.",
-      "You have real tools: call inspect_project_folder BEFORE answering questions about any project folder, call create_project_folder when the user asks to create a new project folder on disk (do NOT use start_coding_task to create a folder), call start_coding_task when the user asks you to start a new chat/task in a project folder on a specific model, call send_to_current_chat when the user gives a coding instruction for the individual chat session they currently have open, call create_kanban_card to add board tasks, and call list_active_chats to check live work.",
+      "You have real tools: call inspect_project_folder BEFORE answering questions about any project folder, call create_project_folder when the user asks to create, open, or add a top-level Project folder in DarkHorse's sidebar under Projects above Conversations (NEVER use start_coding_task as a substitute for creating a Project), call start_coding_task when the user asks you to start a new conversation/coding task inside a project on a specific model, call send_to_current_chat when the user gives a coding instruction for the individual chat session they currently have open, call create_kanban_card to add board tasks, and call list_active_chats to check live work.",
       connectedModelList
         ? `Connected models you can pass to start_coding_task: ${connectedModelList}. Always pick the exact matching model ID from this list when the user names a model (like DeepSeek, Claude, GPT, or Gemini).`
         : "",

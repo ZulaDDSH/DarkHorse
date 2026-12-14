@@ -261,7 +261,7 @@ pub fn build_live_setup_payload(model: &str, voice_name: &str, system_instructio
                         },
                         {
                             "name": "create_project_folder",
-                            "description": "Create a real new project directory on disk and register it in DarkHorse Projects and Sparky Project Locations. Always call this when the user asks to create a new project folder.",
+                            "description": "Create or register a top-level Project folder under Projects in DarkHorse's left sidebar (above Conversations), creating the directory on disk if needed and adding it to Sparky Project Locations. Always call this when the user asks to create, open, or add a project (never call start_coding_task instead of create_project_folder).",
                             "parameters": {
                                 "type": "OBJECT",
                                 "properties": {
@@ -271,10 +271,10 @@ pub fn build_live_setup_payload(model: &str, voice_name: &str, system_instructio
                                     },
                                     "path": {
                                         "type": "STRING",
-                                        "description": "Full folder path to create on disk (e.g. E:\\Projects\\MyGame)."
+                                        "description": "Full folder path on disk (e.g. E:\\Projects\\MyGame). Optional if the project name already matches a configured Sparky Project Location."
                                     }
                                 },
-                                "required": ["name", "path"]
+                                "required": ["name"]
                             }
                         },
                         {
@@ -1081,12 +1081,30 @@ fn handle_server_text(
                         .unwrap_or("")
                         .trim()
                         .to_owned();
-                    let raw_path = args
+                    let raw_path_input = args
                         .get("path")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .trim()
                         .to_owned();
+                    let resolved_from_known = if raw_path_input.is_empty() && !proj_name.is_empty()
+                    {
+                        resolve_project_path(&proj_name, known_projects)
+                            .map(|(label, path)| (label, path.display().to_string()))
+                    } else {
+                        None
+                    };
+                    let (effective_name, raw_path) = match resolved_from_known {
+                        Some((label, path)) => {
+                            let chosen_name = if proj_name.is_empty() {
+                                label
+                            } else {
+                                proj_name.clone()
+                            };
+                            (chosen_name, path)
+                        }
+                        None => (proj_name.clone(), raw_path_input),
+                    };
                     if raw_path.is_empty() {
                         let summary = "Missing folder path for create_project_folder".to_owned();
                         emit_tool(app, &id, &name, args, "error", &summary, false);
@@ -1098,7 +1116,10 @@ fn handle_server_text(
                                 .send(OutboundFrame::ToolResponse {
                                     id: id_clone,
                                     name: name_clone,
-                                    response: json!({ "ok": false, "error": summary }),
+                                    response: json!({
+                                        "ok": false,
+                                        "error": "No folder path provided and no configured Project Location matched that name. Ask the user for the full folder path."
+                                    }),
                                 })
                                 .await;
                         });
@@ -1106,16 +1127,16 @@ fn handle_server_text(
                         let dir = PathBuf::from(&raw_path);
                         match fs::create_dir_all(&dir) {
                             Ok(()) => {
-                                let final_name = if proj_name.is_empty() {
+                                let final_name = if effective_name.is_empty() {
                                     dir.file_name()
                                         .and_then(|n| n.to_str())
                                         .unwrap_or(&raw_path)
                                         .to_owned()
                                 } else {
-                                    proj_name
+                                    effective_name
                                 };
                                 let resolved = dir.display().to_string();
-                                let summary = format!("Created folder {final_name} ({resolved})");
+                                let summary = format!("Opening project {final_name} ({resolved})");
                                 emit_tool(
                                     app,
                                     &id,
