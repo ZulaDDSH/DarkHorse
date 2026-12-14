@@ -232,7 +232,7 @@ export function NewThreadModal({
                   setMode("folder");
                   setFolderPath(e.target.value);
                 }}
-                placeholder="Paste or browse a folder path (e.g. E:\Projects\App)..."
+                placeholder="Paste or browse a folder path (e.g. /path/to/App)..."
                 className={`flex-1 rounded-lg border bg-[#141518] px-3 py-2 font-mono text-[13px] text-[#ECEEF2] outline-none placeholder:text-[#687080] ${
                   mode === "folder" ? "border-[#687080]" : "border-[#2D313A]"
                 }`}

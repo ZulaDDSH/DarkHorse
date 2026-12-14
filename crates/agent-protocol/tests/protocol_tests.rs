@@ -365,7 +365,7 @@ fn rpc_method_payloads_round_trip() -> TestResult {
     let summary = ThreadSummary {
         thread_id: thread_id.clone(),
         title: Some("DarkHorse".to_owned()),
-        workspace_dir: Some("e:/AI APP".to_owned()),
+        workspace_dir: Some("/workspace/demo-app".to_owned()),
         created_at: now,
         updated_at: now,
         turn_count: 1,
@@ -376,7 +376,7 @@ fn rpc_method_payloads_round_trip() -> TestResult {
         names::THREAD_CREATE,
         &ThreadCreateParams {
             title: Some("DarkHorse".to_owned()),
-            workspace_dir: Some("e:/AI APP".to_owned()),
+            workspace_dir: Some("/workspace/demo-app".to_owned()),
             model: None,
             session_id: None,
         },

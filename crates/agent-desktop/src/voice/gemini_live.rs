@@ -179,7 +179,7 @@ pub fn build_live_setup_payload(model: &str, voice_name: &str, system_instructio
                                 "properties": {
                                     "project": {
                                         "type": "STRING",
-                                        "description": "Project name (e.g. GardenEngine) or full folder path on disk."
+                                        "description": "Project name (e.g. MyApp) or full folder path on disk."
                                     },
                                     "query": {
                                         "type": "STRING",
@@ -1384,7 +1384,7 @@ mod tests {
         let tool_msg = r#"{
             "toolCall": {
                 "functionCalls": [
-                    {"id": "fc-1", "name": "inspect_project_folder", "args": {"project": "GardenEngine"}}
+                    {"id": "fc-1", "name": "inspect_project_folder", "args": {"project": "MyApp"}}
                 ]
             }
         }"#;
@@ -1394,7 +1394,7 @@ mod tests {
             vec![GeminiLiveIncomingEvent::ToolCall {
                 id: "fc-1".to_owned(),
                 name: "inspect_project_folder".to_owned(),
-                args: json!({"project": "GardenEngine"})
+                args: json!({"project": "MyApp"})
             }]
         );
 
@@ -1418,21 +1418,17 @@ mod tests {
     #[test]
     fn inspects_project_folder_on_disk_cleanly() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        fs::write(
-            dir.path().join("README.md"),
-            "# GardenEngine\nModern game engine.",
-        )?;
+        fs::write(dir.path().join("README.md"), "# MyApp\nModern desktop app.")?;
         fs::create_dir_all(dir.path().join("src"))?;
         fs::write(dir.path().join("src").join("renderer.rs"), "fn main() {}")?;
 
         let projects = vec![SparkyLiveProjectRef {
-            name: "GardenEngine".to_owned(),
+            name: "MyApp".to_owned(),
             path: dir.path().display().to_string(),
         }];
-        let (val, summary) =
-            inspect_project_folder_on_disk("garden engine", Some("renderer"), &projects);
+        let (val, summary) = inspect_project_folder_on_disk("my app", Some("renderer"), &projects);
         assert_eq!(val["ok"], true);
-        assert!(summary.contains("GardenEngine"));
+        assert!(summary.contains("MyApp"));
         assert!(
             val["query_matches"]
                 .as_array()

@@ -4,7 +4,7 @@ import { sanitizeEntityMeta } from "../entityMeta.ts";
 
 test("sanitizeEntityMeta preserves pinned, unread, archived, and deleted flags", () => {
   const parsed = sanitizeEntityMeta({
-    customName: "  GardenTools  ",
+    customName: "  DemoProject  ",
     pinned: true,
     pinnedAt: "2026-12-13T18:55:00Z",
     unread: true,
@@ -12,7 +12,7 @@ test("sanitizeEntityMeta preserves pinned, unread, archived, and deleted flags",
     deleted: true,
   });
   assert.deepEqual(parsed, {
-    customName: "GardenTools",
+    customName: "DemoProject",
     pinned: true,
     pinnedAt: "2026-12-13T18:55:00Z",
     unread: true,

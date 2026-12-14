@@ -8,7 +8,7 @@ import {
 
 test("extracts Freebuff shell commands, reads, thinking, and TODOs into structured blocks", () => {
   const sample = [
-    '$ cd "e:/AI APP" && cargo fmt --all -- --check; echo "FMT_EXIT=$?"',
+    '$ cd "/workspace/demo-app" && cargo fmt --all -- --check; echo "FMT_EXIT=$?"',
     "FMT_EXIT=0",
     "",
     "• Thinking",
@@ -20,7 +20,7 @@ test("extracts Freebuff shell commands, reads, thinking, and TODOs into structur
     "☐ Fix each defect",
     "☐ Run fmt, clippy and tests",
     "",
-    'command: cd "e:/AI APP" && cargo clippy --workspace',
+    'command: cd "/workspace/demo-app" && cargo clippy --workspace',
     "processId: 11960",
     "backgroundProcessStatus: running",
     "Show 8 more lines",

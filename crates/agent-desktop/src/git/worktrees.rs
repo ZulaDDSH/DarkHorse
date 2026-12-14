@@ -426,22 +426,22 @@ mod tests {
     #[test]
     fn parses_porcelain_worktrees() {
         let sample = "\
-worktree E:/AI APP
+worktree /workspace/demo-app
 HEAD a7298451234567890
 branch refs/heads/main
 
-worktree E:/AI APP-pr1
+worktree /workspace/demo-app-pr1
 HEAD 6a0a30b1234567890
 branch refs/heads/swarm/pr1
 
-worktree E:/AI APP-stale
+worktree /workspace/demo-app-stale
 HEAD 11111111111111111
 detached
 prunable gitdir file points to non-existent location
 ";
         let parsed = parse_worktree_porcelain(sample);
         assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[0].path, "E:/AI APP");
+        assert_eq!(parsed[0].path, "/workspace/demo-app");
         assert_eq!(parsed[0].branch.as_deref(), Some("main"));
         assert!(!parsed[0].is_detached);
         assert_eq!(parsed[1].branch.as_deref(), Some("swarm/pr1"));

@@ -226,7 +226,7 @@ export function NewConversationModal({
                   setMode("folder");
                   setFolderPath(e.target.value);
                 }}
-                placeholder="Paste or browse a folder path (e.g. E:\Projects\MyApp)..."
+                placeholder="Paste or browse a folder path (e.g. /path/to/MyApp)..."
                 className={`flex-1 rounded-lg border bg-[#0b0c10] px-3 py-2 font-mono text-xs text-white outline-none transition ${
                   mode === "folder"
                     ? "border-indigo-500"

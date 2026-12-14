@@ -455,8 +455,8 @@ mod tests {
                 timestamp: String::new(),
                 role: "user".to_owned(),
                 source: "voice".to_owned(),
-                text: "Always use DeepSeek for GardenEngine tasks".to_owned(),
-                project: Some("GardenEngine".to_owned()),
+                text: "Always use DeepSeek for MyApp tasks".to_owned(),
+                project: Some("MyApp".to_owned()),
             },
         )
         .map_err(std::io::Error::other)?;

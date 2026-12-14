@@ -166,8 +166,8 @@ mod tests {
                 timestamp: String::new(),
                 role: "user".to_owned(),
                 source: "voice".to_owned(),
-                text: "Check GardenEngine".to_owned(),
-                project: Some("GardenEngine".to_owned()),
+                text: "Check MyApp".to_owned(),
+                project: Some("MyApp".to_owned()),
             },
         )
         .map_err(std::io::Error::other)?;
@@ -178,18 +178,18 @@ mod tests {
                 timestamp: String::new(),
                 role: "user".to_owned(),
                 source: "voice".to_owned(),
-                text: "Check GardenEngine tests".to_owned(),
-                project: Some("GardenEngine".to_owned()),
+                text: "Check MyApp tests".to_owned(),
+                project: Some("MyApp".to_owned()),
             },
         )
         .map_err(std::io::Error::other)?;
 
         let loaded = load_ask_history_at(dir.path(), 50).map_err(std::io::Error::other)?;
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].text, "Check GardenEngine tests");
+        assert_eq!(loaded[0].text, "Check MyApp tests");
 
         let prompt = build_recent_history_prompt_at(dir.path(), 10);
-        assert!(prompt.contains("Check GardenEngine tests"));
+        assert!(prompt.contains("Check MyApp tests"));
 
         clear_ask_history_at(dir.path()).map_err(std::io::Error::other)?;
         let empty = load_ask_history_at(dir.path(), 50).map_err(std::io::Error::other)?;

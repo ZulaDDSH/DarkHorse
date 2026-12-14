@@ -145,7 +145,7 @@ async fn bridge_relays_harness_events_and_typed_rpcs() {
     let (harness_url, harness_handle) = spawn_mock_harness().await;
     let desktop = DesktopApp::new(DesktopConfig {
         harness_url,
-        workspace: Some(PathBuf::from("e:/AI APP")),
+        workspace: Some(PathBuf::from("/workspace/demo-app")),
         ..DesktopConfig::default()
     });
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -153,7 +153,7 @@ async fn bridge_relays_harness_events_and_typed_rpcs() {
     wait_for_connection(&desktop).await;
 
     let snapshot = desktop.snapshot().await;
-    assert_eq!(snapshot.workspace.as_deref(), Some("e:/AI APP"));
+    assert_eq!(snapshot.workspace.as_deref(), Some("/workspace/demo-app"));
     assert!(
         snapshot
             .tasks
