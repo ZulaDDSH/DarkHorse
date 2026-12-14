@@ -55,6 +55,12 @@ import {
   toggleHiddenModel,
   type ModelPrefs,
 } from "./lib/modelPrefs";
+import {
+  loadModelReasoningPrefs,
+  resolveReasoningLevelForModel,
+  saveModelReasoningPrefs,
+  type ReasoningPrefsMap,
+} from "./lib/modelReasoning";
 import type { ExternalChatMessage } from "./lib/tauri";
 import { CommandPalette } from "./components/CommandPalette";
 import type { ComposerMode } from "./components/ComposerCard";
@@ -267,6 +273,9 @@ export function App() {
   );
   const [adhdPrefs, setAdhdPrefs] = useState<AdhdPrefs>(() => loadAdhdPrefs());
   const [browserPrefs, setBrowserPrefs] = useState<BrowserPrefs>(() => loadBrowserPrefs());
+  const [modelReasoningPrefs, setModelReasoningPrefs] = useState<ReasoningPrefsMap>(() =>
+    loadModelReasoningPrefs(),
+  );
   const [sparkyDrawerOpen, setSparkyDrawerOpen] = useState(false);
   const [worktreeSummary, setWorktreeSummary] = useState<{
     total: number;
@@ -1072,6 +1081,16 @@ export function App() {
     saveBrowserPrefs(next);
   }, []);
 
+  const handleReasoningLevelChange = useCallback((modelId: string, level: string) => {
+    const key = modelId.trim();
+    if (!key) return;
+    setModelReasoningPrefs((prev) => {
+      const next = { ...prev, [key]: level };
+      saveModelReasoningPrefs(next);
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     if (!isTauriRuntime() || !snapshot.workspace) return;
     let cancelled = false;
@@ -1191,6 +1210,7 @@ export function App() {
         undefined;
       const customCompact =
         compactAtTokensByThread[threadId] ?? compactAtTokensByThread.__default__ ?? null;
+      const resolvedReasoning = resolveReasoningLevelForModel(resolvedModel, modelReasoningPrefs);
       await runRpcAction(
         "turn/start",
         {
@@ -1198,6 +1218,7 @@ export function App() {
           input: applyAdhdPromptPrefix(slashResolved ? slashResolved.prompt : prompt, adhdPrefs),
           access_mode: slashResolved?.accessModeOverride ?? accessMode,
           ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(resolvedReasoning ? { reasoning_effort: resolvedReasoning } : {}),
           ...(customCompact != null
             ? { compact_at_tokens: clampCompactTokens(resolvedModel, customCompact) }
             : {}),
@@ -2757,6 +2778,8 @@ export function App() {
               onSelectThread={setSelectedThreadId}
               onCreateThread={handleOpenNewConversationModal}
               onModelChange={handleModelChange}
+              modelReasoningPrefs={modelReasoningPrefs}
+              onReasoningLevelChange={handleReasoningLevelChange}
               onSendPrompt={handleSendPrompt}
               onSendMessage={handleSendMessage}
               onCancelTurn={handleCancelTurn}

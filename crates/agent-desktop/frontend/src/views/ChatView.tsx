@@ -50,6 +50,11 @@ import {
   parseRichTranscript,
 } from "../lib/cliTranscriptParser";
 import { ModelPicker } from "../components/ModelPicker";
+import { ReasoningLevelPicker } from "../components/ReasoningLevelPicker";
+import {
+  resolveReasoningLevelForModel,
+  type ReasoningPrefsMap,
+} from "../lib/modelReasoning";
 import { SkillDraftModal } from "../components/SkillDraftModal";
 import { ThreadHooksButton, ThreadMcpButton } from "../components/ThreadToolsPopover";
 import { skillDraftFromThread } from "../lib/tauri";
@@ -121,6 +126,8 @@ interface ChatViewProps {
   onCreateThread: () => void;
   onOpenProjectPicker?: () => void;
   onModelChange?: (model: string) => void;
+  modelReasoningPrefs?: ReasoningPrefsMap;
+  onReasoningLevelChange?: (model: string, level: string) => void;
   onSendPrompt: (threadId: string, prompt: string, model?: string) => Promise<void>;
   onSendMessage?: (prompt: string, mode: ComposerMode) => Promise<void>;
   onCancelTurn: (threadId: string, turnId: string) => Promise<void>;
@@ -886,6 +893,8 @@ export function ChatView({
   onCreateThread,
   onOpenProjectPicker,
   onModelChange,
+  modelReasoningPrefs = {},
+  onReasoningLevelChange,
   onSendPrompt,
   onSendMessage,
   onCancelTurn,
@@ -1976,6 +1985,12 @@ export function ChatView({
             connectorsLoading={connectorsLoading}
             pendingModel={pendingModel}
             onModelChange={(model) => void handleModelChange(model)}
+            reasoningLevel={resolveReasoningLevelForModel(activeModel, modelReasoningPrefs)}
+            onReasoningLevelChange={
+              onReasoningLevelChange
+                ? (level) => onReasoningLevelChange(activeModel, level)
+                : undefined
+            }
             isStreaming={isStreaming}
             busy={busy}
             contextTokens={contextTokens}
@@ -2262,19 +2277,29 @@ export function ChatView({
               />
             )}
           {activeThread && (
-            <ModelPicker
-              model={activeModel}
-              availableModels={availableModels}
-              pendingModel={pendingModel}
-              onSelect={(next) => void handleModelChange(next)}
-              placement="bottom"
-              disabled={!hasRealModels || (!allowMidTurnModelSwitch && isStreaming)}
-              favoriteModels={favoriteModels}
-              hiddenModels={hiddenModels}
-              onToggleFavorite={onToggleFavoriteModel}
-              onToggleHidden={onToggleHiddenModel}
-              onShowAllModels={onShowAllModels}
-            />
+            <>
+              <ModelPicker
+                model={activeModel}
+                availableModels={availableModels}
+                pendingModel={pendingModel}
+                onSelect={(next) => void handleModelChange(next)}
+                placement="bottom"
+                disabled={!hasRealModels || (!allowMidTurnModelSwitch && isStreaming)}
+                favoriteModels={favoriteModels}
+                hiddenModels={hiddenModels}
+                onToggleFavorite={onToggleFavoriteModel}
+                onToggleHidden={onToggleHiddenModel}
+                onShowAllModels={onShowAllModels}
+              />
+              {hasRealModels && onReasoningLevelChange && (
+                <ReasoningLevelPicker
+                  model={activeModel}
+                  value={resolveReasoningLevelForModel(activeModel, modelReasoningPrefs)}
+                  onChange={(level) => onReasoningLevelChange(activeModel, level)}
+                  disabled={!allowMidTurnModelSwitch && isStreaming}
+                />
+              )}
+            </>
           )}
 
           {isGoalActive && (
@@ -2474,6 +2499,12 @@ export function ChatView({
               connectorsLoading={connectorsLoading}
               pendingModel={pendingModel}
               onModelChange={(model) => void handleModelChange(model)}
+              reasoningLevel={resolveReasoningLevelForModel(activeModel, modelReasoningPrefs)}
+              onReasoningLevelChange={
+                onReasoningLevelChange
+                  ? (level) => onReasoningLevelChange(activeModel, level)
+                  : undefined
+              }
               isStreaming={isStreaming}
               busy={busy}
               contextTokens={contextTokens}

@@ -44,6 +44,7 @@ impl AnthropicProvider {
         self
     }
 
+    #[allow(clippy::too_many_lines)]
     fn build_request_body(request: &CompletionRequest) -> Value {
         let mut messages = Vec::new();
         for msg in &request.messages {
@@ -108,12 +109,41 @@ impl AnthropicProvider {
             }
         }
 
+        let effort = request
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let thinking_budget: Option<u32> = match effort.as_deref() {
+            Some("low") => Some(2048),
+            Some("medium") => Some(8192),
+            Some("high") => Some(16384),
+            Some("xhigh") => Some(24576),
+            Some("max" | "ultracode" | "ultrathink") => Some(32000),
+            _ => None,
+        };
+        let min_max_tokens = thinking_budget.map_or(4096, |budget| budget.saturating_add(8192));
+        let max_tokens = request
+            .max_tokens
+            .unwrap_or(min_max_tokens)
+            .max(min_max_tokens);
+
         let mut body = json!({
             "model": request.model,
-            "max_tokens": request.max_tokens.unwrap_or(4096),
+            "max_tokens": max_tokens,
             "stream": true,
             "messages": messages,
         });
+
+        if effort.as_deref() == Some("fast") {
+            body["speed"] = json!("fast");
+        } else if let Some(budget) = thinking_budget {
+            body["thinking"] = json!({
+                "type": "enabled",
+                "budget_tokens": budget,
+            });
+        }
 
         if let Some(system) = &request.system
             && !system.trim().is_empty()
@@ -124,7 +154,9 @@ impl AnthropicProvider {
                 "cache_control": { "type": "ephemeral" },
             }]);
         }
-        if let Some(temp) = request.temperature {
+        if thinking_budget.is_none()
+            && let Some(temp) = request.temperature
+        {
             body["temperature"] = json!(temp);
         }
         if !request.tools.is_empty() {
@@ -269,6 +301,35 @@ impl OpenAiProvider {
         self
     }
 
+    fn map_openai_reasoning_effort(model: &str, raw: Option<&str>) -> Option<&'static str> {
+        let level = raw?.trim().to_ascii_lowercase();
+        if level.is_empty() || level == "default" {
+            return None;
+        }
+        let lower_model = model.trim().to_ascii_lowercase();
+        let non_reasoning = lower_model.starts_with("gpt-4o")
+            || lower_model.starts_with("gpt-4.1")
+            || lower_model.starts_with("gpt-4-");
+        if non_reasoning {
+            return None;
+        }
+        match level.as_str() {
+            "none" | "off" => Some("none"),
+            "minimal" => Some("minimal"),
+            "fast" | "low" => Some("low"),
+            "medium" => Some("medium"),
+            "high" => Some("high"),
+            "xhigh" | "max" | "ultracode" | "ultrathink" => {
+                if lower_model.starts_with("gpt-5") || lower_model.contains("codex") {
+                    Some("xhigh")
+                } else {
+                    Some("high")
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn build_request_body(request: &CompletionRequest) -> Value {
         let mut messages = Vec::new();
         if let Some(system) = &request.system {
@@ -319,6 +380,11 @@ impl OpenAiProvider {
         }
         if let Some(temp) = request.temperature {
             body["temperature"] = json!(temp);
+        }
+        if let Some(mapped_effort) =
+            Self::map_openai_reasoning_effort(&request.model, request.reasoning_effort.as_deref())
+        {
+            body["reasoning_effort"] = json!(mapped_effort);
         }
         if !request.tools.is_empty() {
             let tools: Vec<Value> = request
@@ -447,5 +513,54 @@ impl LlmProvider for OpenAiCompatibleProvider {
         request: CompletionRequest,
     ) -> Result<ProviderEventStream, CoreError> {
         self.inner.stream_completion(request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ChatMessage;
+
+    fn sample_request(model: &str, effort: Option<&str>) -> CompletionRequest {
+        CompletionRequest {
+            model: model.to_owned(),
+            system: None,
+            messages: vec![ChatMessage::user("hi")],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: Some(0.4),
+            reasoning_effort: effort.map(str::to_owned),
+            session_id: None,
+        }
+    }
+
+    #[test]
+    fn anthropic_maps_fast_and_ultracode_levels() {
+        let fast_body =
+            AnthropicProvider::build_request_body(&sample_request("claude-opus-4-6", Some("fast")));
+        assert_eq!(fast_body["speed"], json!("fast"));
+        assert!(fast_body.get("thinking").is_none());
+
+        let ultra_body = AnthropicProvider::build_request_body(&sample_request(
+            "claude-opus-4-6",
+            Some("ultracode"),
+        ));
+        assert_eq!(ultra_body["thinking"]["type"], json!("enabled"));
+        assert_eq!(ultra_body["thinking"]["budget_tokens"], json!(32000));
+        assert!(ultra_body.get("temperature").is_none());
+    }
+
+    #[test]
+    fn openai_maps_reasoning_effort_and_skips_non_reasoning_models() {
+        let codex_body =
+            OpenAiProvider::build_request_body(&sample_request("gpt-5.3-codex", Some("xhigh")));
+        assert_eq!(codex_body["reasoning_effort"], json!("xhigh"));
+
+        let o3_body = OpenAiProvider::build_request_body(&sample_request("o3", Some("xhigh")));
+        assert_eq!(o3_body["reasoning_effort"], json!("high"));
+
+        let gpt4o_body =
+            OpenAiProvider::build_request_body(&sample_request("gpt-4o", Some("high")));
+        assert!(gpt4o_body.get("reasoning_effort").is_none());
     }
 }

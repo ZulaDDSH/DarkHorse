@@ -281,13 +281,14 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                 ));
                 tokio::spawn(async move {
                     if let Err(err) = rt
-                        .run_turn_with_access_mode(
+                        .run_turn_with_reasoning(
                             &tid,
                             &turn_clone,
                             params.input,
                             params.model,
                             params.compact_at_tokens,
                             access_mode,
+                            params.reasoning_effort,
                         )
                         .await
                     {

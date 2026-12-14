@@ -10,6 +10,7 @@ import {
   type ComposerAttachment,
 } from "./ComposerAttachments";
 import { ModelPicker } from "./ModelPicker";
+import { ReasoningLevelPicker } from "./ReasoningLevelPicker";
 import { ThreadHooksButton, ThreadMcpButton } from "./ThreadToolsPopover";
 import {
   detectActiveSlashProvider,
@@ -51,6 +52,8 @@ interface ComposerCardProps {
   connectorsLoading?: boolean;
   pendingModel: string | null;
   onModelChange: (model: string) => void;
+  reasoningLevel?: string | null;
+  onReasoningLevelChange?: (level: string) => void;
   isStreaming: boolean;
   busy: boolean;
   contextTokens?: number;
@@ -110,6 +113,8 @@ export function ComposerCard({
   connectorsLoading = false,
   pendingModel,
   onModelChange,
+  reasoningLevel = null,
+  onReasoningLevelChange,
   isStreaming,
   busy,
   contextTokens = 0,
@@ -611,19 +616,28 @@ export function ComposerCard({
           </div>
 
           {!hideModelPicker && (
-            <ModelPicker
-              model={effectiveModel}
-              availableModels={modelList}
-              pendingModel={hasRealModels ? pendingModel : null}
-              onSelect={onModelChange}
-              placement="top"
-              disabled={!hasRealModels}
-              favoriteModels={favoriteModels}
-              hiddenModels={hiddenModels}
-              onToggleFavorite={onToggleFavorite}
-              onToggleHidden={onToggleHidden}
-              onShowAllModels={onShowAllModels}
-            />
+            <>
+              <ModelPicker
+                model={effectiveModel}
+                availableModels={modelList}
+                pendingModel={hasRealModels ? pendingModel : null}
+                onSelect={onModelChange}
+                placement="top"
+                disabled={!hasRealModels}
+                favoriteModels={favoriteModels}
+                hiddenModels={hiddenModels}
+                onToggleFavorite={onToggleFavorite}
+                onToggleHidden={onToggleHidden}
+                onShowAllModels={onShowAllModels}
+              />
+              {hasRealModels && onReasoningLevelChange && (
+                <ReasoningLevelPicker
+                  model={effectiveModel}
+                  value={reasoningLevel}
+                  onChange={onReasoningLevelChange}
+                />
+              )}
+            </>
           )}
 
           {isStreaming && onStop ? (

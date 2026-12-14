@@ -218,6 +218,7 @@ async fn harness_ws_and_studio_bridge_stream_turns_approvals_and_hierarchy() {
                 model: None,
                 compact_at_tokens: None,
                 access_mode: None,
+                reasoning_effort: None,
             },
         ))
         .await

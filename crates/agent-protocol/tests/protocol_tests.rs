@@ -410,6 +410,7 @@ fn rpc_method_payloads_round_trip() -> TestResult {
         model: None,
         compact_at_tokens: Some(120_000),
         access_mode: Some(agent_protocol::AccessMode::FullAccess),
+        reasoning_effort: Some("ultracode".to_owned()),
     })?;
     round_trip(&agent_protocol::PolicySetAccessModeParams {
         mode: agent_protocol::AccessMode::ReadOnly,
