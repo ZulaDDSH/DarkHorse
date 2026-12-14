@@ -942,6 +942,83 @@ export async function hooksDelete(id: string): Promise<import("./types").HookCon
   return invoke<import("./types").HookConfig[]>("hooks_delete", { id });
 }
 
+export async function profileStatus(): Promise<import("./types").ProfileStatusSummary> {
+  if (!isTauriRuntime()) {
+    return {
+      active: "default",
+      profiles: ["default"],
+      execution_backend: { kind: "local" },
+    };
+  }
+  return invoke<import("./types").ProfileStatusSummary>("profile_status");
+}
+
+export async function profileUse(name: string): Promise<import("./types").ProfileStatusSummary> {
+  if (!isTauriRuntime()) {
+    return { active: name, profiles: ["default", name], execution_backend: { kind: "local" } };
+  }
+  return invoke<import("./types").ProfileStatusSummary>("profile_use", { name });
+}
+
+export async function profileSetExecutionBackend(
+  backend: import("./types").ExecutionBackendConfig,
+): Promise<import("./types").ProfileStatusSummary> {
+  if (!isTauriRuntime()) {
+    return { active: "default", profiles: ["default"], execution_backend: backend };
+  }
+  return invoke<import("./types").ProfileStatusSummary>("profile_set_execution_backend", {
+    backend,
+  });
+}
+
+export async function scheduleList(
+  projectId?: string,
+): Promise<import("./types").ScheduledJob[]> {
+  if (!isTauriRuntime()) return [];
+  const res = await invoke<JsonRpcResponse>("schedule_list", {
+    project_id: projectId ?? null,
+  });
+  return unwrapRpcResult<{ jobs: import("./types").ScheduledJob[] }>(res).jobs ?? [];
+}
+
+export async function scheduleAdd(params: {
+  name: string;
+  cron: string;
+  prompt: string;
+  project_id?: string;
+  target?: import("./types").ScheduleTarget;
+}): Promise<import("./types").ScheduledJob> {
+  const res = await invoke<JsonRpcResponse>("schedule_add", {
+    name: params.name,
+    cron: params.cron,
+    prompt: params.prompt,
+    project_id: params.project_id ?? null,
+    target: params.target ?? "thread",
+    enabled: true,
+  });
+  return unwrapRpcResult<{ job: import("./types").ScheduledJob }>(res).job;
+}
+
+export async function scheduleRemove(id: string): Promise<boolean> {
+  const res = await invoke<JsonRpcResponse>("schedule_remove", { id });
+  return unwrapRpcResult<{ removed: boolean }>(res).removed;
+}
+
+export async function scheduleSetEnabled(
+  id: string,
+  enabled: boolean,
+): Promise<import("./types").ScheduledJob> {
+  const res = await invoke<JsonRpcResponse>("schedule_set_enabled", { id, enabled });
+  return unwrapRpcResult<{ job: import("./types").ScheduledJob }>(res).job;
+}
+
+export async function scheduleRunNow(
+  id: string,
+): Promise<{ job: import("./types").ScheduledJob; output: string }> {
+  const res = await invoke<JsonRpcResponse>("schedule_run_now", { id });
+  return unwrapRpcResult(res);
+}
+
 export async function skillList(
   includeDisabled = true,
 ): Promise<import("./types").SkillSummary[]> {

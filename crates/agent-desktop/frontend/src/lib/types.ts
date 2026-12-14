@@ -709,6 +709,38 @@ export interface HookConfig {
   description?: string | null;
 }
 
+export type ScheduleTarget = "thread" | "auto_kanban";
+
+export interface ScheduledJob {
+  id: string;
+  name: string;
+  project_id: string;
+  cron: string;
+  prompt: string;
+  target: ScheduleTarget;
+  enabled: boolean;
+  last_run_at?: string | null;
+  next_run_at?: string | null;
+}
+
+export type ExecutionBackendConfig =
+  | { kind: "local" }
+  | { kind: "container"; runtime: string; image: string; allow_network: boolean }
+  | {
+      kind: "ssh";
+      host: string;
+      user?: string | null;
+      port?: number | null;
+      identity_file?: string | null;
+      remote_workspace: string;
+    };
+
+export interface ProfileStatusSummary {
+  active: string;
+  profiles: string[];
+  execution_backend: ExecutionBackendConfig;
+}
+
 export type SkillScope = "global" | "project" | "plugin";
 
 export interface SkillSummary {

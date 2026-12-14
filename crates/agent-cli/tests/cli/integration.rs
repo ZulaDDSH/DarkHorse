@@ -27,7 +27,7 @@ fn clap_parses_all_subcommands_including_oauth_and_cli_connector_flags() {
         "--auto-approve",
     ])
     .unwrap();
-    match cli.command {
+    match cli.command.unwrap() {
         Commands::Run(args) => {
             assert_eq!(args.prompt, "fix tests");
             assert_eq!(args.common.provider, ProviderArg::Mock);
@@ -47,16 +47,16 @@ fn clap_parses_all_subcommands_including_oauth_and_cli_connector_flags() {
         "cli",
     ])
     .unwrap();
-    assert!(matches!(chat.command, Commands::Chat(_)));
+    assert!(matches!(chat.command, Some(Commands::Chat(_))));
 
     let serve_stdio = Cli::try_parse_from(["darkhorse", "serve", "--stdio"]).unwrap();
-    match serve_stdio.command {
+    match serve_stdio.command.unwrap() {
         Commands::Serve(args) => assert!(args.stdio),
         other => panic!("unexpected command: {other:?}"),
     }
 
     let serve_ws = Cli::try_parse_from(["darkhorse", "serve", "--ws", "127.0.0.1:9000"]).unwrap();
-    match serve_ws.command {
+    match serve_ws.command.unwrap() {
         Commands::Serve(args) => {
             assert!(!args.stdio);
             assert_eq!(args.ws, "127.0.0.1:9000");
@@ -82,7 +82,7 @@ fn clap_parses_all_subcommands_including_oauth_and_cli_connector_flags() {
         "--device-code",
     ])
     .unwrap();
-    match auth_oauth.command {
+    match auth_oauth.command.unwrap() {
         Commands::Auth {
             command: AuthCommands::Login(args),
         } => {
@@ -106,7 +106,7 @@ fn clap_parses_all_subcommands_including_oauth_and_cli_connector_flags() {
         "codex",
     ])
     .unwrap();
-    match auth_cli.command {
+    match auth_cli.command.unwrap() {
         Commands::Auth {
             command: AuthCommands::Login(args),
         } => {
@@ -129,7 +129,7 @@ fn clap_parses_all_subcommands_including_oauth_and_cli_connector_flags() {
         "X-Env=prod",
     ])
     .unwrap();
-    match mcp_http.command {
+    match mcp_http.command.unwrap() {
         Commands::Mcp {
             command: McpCommands::Add(args),
         } => {
@@ -158,7 +158,7 @@ fn clap_parses_all_subcommands_including_oauth_and_cli_connector_flags() {
         "mock",
     ])
     .unwrap();
-    match swarm.command {
+    match swarm.command.unwrap() {
         Commands::Swarm {
             command: SwarmCommands::Run(args),
         } => {
@@ -192,7 +192,7 @@ async fn end_to_end_run_mock_and_threads_list() {
     ])
     .unwrap();
 
-    let Commands::Run(run_args) = cli.command else {
+    let Some(Commands::Run(run_args)) = cli.command else {
         panic!("expected Run command");
     };
 
@@ -234,7 +234,7 @@ async fn end_to_end_auth_login_status_and_logout() {
         "work-codex",
     ])
     .unwrap();
-    let Commands::Auth { command } = cli_login.command else {
+    let Some(Commands::Auth { command }) = cli_login.command else {
         panic!("expected Auth command");
     };
     let mut out = Vec::new();
@@ -288,7 +288,7 @@ async fn end_to_end_mcp_add_list_toggle_and_remove() {
         "X-Team=core",
     ])
     .unwrap();
-    let Commands::Mcp { command } = add_http.command else {
+    let Some(Commands::Mcp { command }) = add_http.command else {
         panic!("expected Mcp command");
     };
     let mut out = Vec::new();
@@ -381,7 +381,7 @@ async fn end_to_end_swarm_run_mock() {
     ])
     .unwrap();
 
-    let Commands::Swarm { command } = cli.command else {
+    let Some(Commands::Swarm { command }) = cli.command else {
         panic!("expected Swarm command");
     };
 

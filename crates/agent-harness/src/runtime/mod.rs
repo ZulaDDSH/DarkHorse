@@ -9,6 +9,7 @@ mod goal;
 mod memory;
 mod plugins;
 mod recovery;
+mod scheduler;
 mod skills;
 
 pub use coalescer::{DEFAULT_COALESCE_INTERVAL, DEFAULT_COALESCE_MAX_BYTES, DeltaCoalescer};
@@ -22,9 +23,9 @@ use std::sync::{Arc, Mutex};
 
 use agent_core::{
     AuthResolver, BoardStore, ChatMessage, CheckpointStore, CompletionRequest, ContextCompactor,
-    JsonlSessionStore, LlmProvider, MemoryStore, PluginStore, ProviderBudgetStore, SessionRecord,
-    SkillLoader, StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, load_hooks_toml,
-    parse_hooks_toml_str, truncate_head_tail,
+    JsonlSessionStore, LlmProvider, MemoryStore, PluginStore, ProfileBudgetStore,
+    ProviderBudgetStore, ScheduleStore, SessionRecord, SkillLoader, StreamEvent, ToolCallRequest,
+    ToolContext, ToolRegistry, load_hooks_toml, parse_hooks_toml_str, truncate_head_tail,
 };
 use agent_protocol::{
     AccessMode, ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent,
@@ -96,6 +97,8 @@ pub struct HarnessRuntime {
     thread_workspaces: Mutex<HashMap<ThreadId, PathBuf>>,
     approved_project_hooks: Mutex<HashMap<PathBuf, String>>,
     hierarchy: Option<Arc<HierarchyService>>,
+    schedules: Arc<ScheduleStore>,
+    budget: Option<Arc<ProfileBudgetStore>>,
     board: Arc<BoardStore>,
     board_explicit: bool,
     budgets: Arc<ProviderBudgetStore>,
@@ -127,6 +130,12 @@ impl HarnessRuntime {
         let (event_tx, _) = broadcast::channel(512);
         let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
         let memory = MemoryStore::for_workspace(&config.workspace_dir);
+        let schedules = Arc::new(ScheduleStore::new(
+            config
+                .workspace_dir
+                .join(".darkhorse")
+                .join("schedules.toml"),
+        ));
         let board = Arc::new(BoardStore::for_workspace(&config.workspace_dir));
         let budgets = Arc::new(ProviderBudgetStore::default_home());
         let initial_access_mode = if policy.policy().read_only {
@@ -154,6 +163,8 @@ impl HarnessRuntime {
             thread_workspaces: Mutex::new(HashMap::new()),
             approved_project_hooks: Mutex::new(HashMap::new()),
             hierarchy: None,
+            schedules,
+            budget: None,
             board,
             board_explicit: false,
             budgets,
@@ -169,12 +180,31 @@ impl HarnessRuntime {
         self
     }
 
+    pub fn with_schedule_store(mut self, schedules: Arc<ScheduleStore>) -> Self {
+        self.schedules = schedules;
+        self
+    }
+
+    pub fn with_profile_budget_store(mut self, budget: Arc<ProfileBudgetStore>) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    pub fn has_active_turns(&self) -> bool {
+        self.active_turns
+            .lock()
+            .is_ok_and(|guard| !guard.is_empty())
+    }
+
+    pub fn schedules(&self) -> &Arc<ScheduleStore> {
+        &self.schedules
+    }
+
     pub fn with_global_dir(mut self, global_dir: PathBuf) -> Self {
         self.plugins = PluginStore::new(global_dir.clone());
         self.global_dir = Some(global_dir);
         self
     }
-
     pub fn memory(&self) -> &MemoryStore {
         &self.memory
     }
@@ -1279,6 +1309,9 @@ impl HarnessRuntime {
                     turn_id: turn_id.clone(),
                 });
             }
+            if let Some(budget) = &self.budget {
+                budget.check_budget()?;
+            }
 
             let effective_compact_tokens =
                 agent_core::clamp_compact_tokens(&model, compact_at_tokens);
@@ -1398,6 +1431,12 @@ impl HarnessRuntime {
                         tool_calls.push(call);
                     }
                     StreamEvent::Usage(usage) => {
+                        if let Some(budget) = &self.budget {
+                            let total_tokens =
+                                usage.input_tokens.saturating_add(usage.output_tokens);
+                            let _ = budget
+                                .record_usage(total_tokens, usage.cost_micro_usd.unwrap_or(0));
+                        }
                         self.record_provider_usage(
                             &model,
                             budget_reservation.take(),

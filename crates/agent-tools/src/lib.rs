@@ -35,5 +35,10 @@ pub use plugins::{
 pub use process::{
     MAX_CONCURRENT_WORKERS, ProcessTreeGuard, acquire_worker_permit, kill_process_tree,
 };
-pub use registry::{register_board_tools, register_builtin_tools};
-pub use shell::{DEFAULT_SHELL_TIMEOUT_MS, ShellExecTool};
+pub use registry::{
+    register_board_tools, register_builtin_tools, register_builtin_tools_with_backend,
+};
+pub use shell::{
+    ContainerBackend, DEFAULT_SHELL_TIMEOUT_MS, DynamicBackend, ExecutionBackend, LocalBackend,
+    ShellExecRequest, ShellExecTool, ShellRawOutput, SshBackend, backend_from_config,
+};

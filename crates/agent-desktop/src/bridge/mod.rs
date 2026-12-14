@@ -9,7 +9,7 @@ use std::time::Duration;
 use agent_control::{AutoQueueConfig, AutoQueueWorker, ControlConfig, MasterController};
 use agent_core::{
     BoardStore, ContextCompactor, CredentialStore, HierarchyStore, JsonlSessionStore, LlmProvider,
-    ToolRegistry,
+    MemoryStore, ProfileBudgetStore, ProfileManager, ScheduleStore, ToolRegistry,
 };
 use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy,
@@ -17,14 +17,18 @@ use agent_harness::{
 };
 use agent_protocol::methods::names;
 use agent_protocol::{
-    ConnectorStatusParams, ConnectorStatusResult, HarnessEvent, HierarchySnapshotParams,
-    HierarchySnapshotResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    McpAddResult, McpListParams, McpListResult, McpRemoveResult, McpToggleResult,
-    PolicySetAccessModeResult, RequestId, RpcMessage, ThreadCreateResult, ThreadForkResult,
-    ThreadId, ThreadListParams, ThreadListResult, ThreadRewindResult, ThreadSetModelResult, TurnId,
+    ConnectorStatusParams, ConnectorStatusResult, ExecutionBackendConfig, HarnessEvent,
+    HierarchySnapshotParams, HierarchySnapshotResult, JsonRpcError, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, McpAddResult, McpListParams, McpListResult, McpRemoveResult,
+    McpToggleResult, PolicySetAccessModeResult, RequestId, RpcMessage, ThreadCreateResult,
+    ThreadForkResult, ThreadId, ThreadListParams, ThreadListResult, ThreadRewindResult,
+    ThreadSetModelResult, TurnId,
 };
 use agent_swarm::{AgentRole, AgentScope, SubAgentTask, SwarmBudget, SwarmCoordinator, SwarmPlan};
-use agent_tools::{register_board_tools, register_builtin_tools};
+use agent_tools::{
+    DynamicBackend, ExecutionBackend, LocalBackend, register_board_tools,
+    register_builtin_tools_with_backend,
+};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -101,6 +105,11 @@ pub struct DesktopApp {
     patch_tx: broadcast::Sender<DesktopPatch>,
     upstream_tx: Arc<RwLock<Option<mpsc::Sender<JsonRpcRequest>>>>,
     pending: Arc<RwLock<PendingMap>>,
+    embedded_runtime: Arc<RwLock<Option<Arc<HarnessRuntime>>>>,
+    embedded_workspace: Arc<RwLock<Option<PathBuf>>>,
+    shell_backend: Arc<DynamicBackend>,
+    schedule_cancel: Arc<RwLock<Option<watch::Sender<bool>>>>,
+    event_loop_cancel: Arc<RwLock<Option<watch::Sender<bool>>>>,
     auto_queue_cancel: Arc<std::sync::Mutex<Option<watch::Sender<bool>>>>,
 }
 
@@ -119,6 +128,11 @@ impl DesktopApp {
             patch_tx,
             upstream_tx: Arc::new(RwLock::new(None)),
             pending: Arc::new(RwLock::new(HashMap::new())),
+            embedded_runtime: Arc::new(RwLock::new(None)),
+            embedded_workspace: Arc::new(RwLock::new(None)),
+            shell_backend: Arc::new(DynamicBackend::new(Arc::new(LocalBackend))),
+            schedule_cancel: Arc::new(RwLock::new(None)),
+            event_loop_cancel: Arc::new(RwLock::new(None)),
             auto_queue_cancel: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -133,6 +147,42 @@ impl DesktopApp {
         {
             let _ = tx.send(true);
         }
+    }
+
+    pub fn apply_execution_backend(
+        &self,
+        backend: &ExecutionBackendConfig,
+    ) -> Result<(), DesktopError> {
+        self.shell_backend
+            .set_config(backend)
+            .map_err(|err| DesktopError::Rpc {
+                method: "profile/set_execution_backend".to_owned(),
+                message: err.to_string(),
+            })
+    }
+
+    pub async fn ensure_idle_for_profile_switch(&self) -> Result<(), DesktopError> {
+        if let Some(rt) = self.embedded_runtime.read().await.as_ref()
+            && rt.has_active_turns()
+        {
+            return Err(DesktopError::Rpc {
+                method: "profile/use".to_owned(),
+                message: "cannot switch profile while turns are actively running; wait for or cancel active turns first".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn rebind_embedded_profile(&self) -> Result<(), DesktopError> {
+        self.ensure_idle_for_profile_switch().await?;
+        let is_embedded = self.embedded_runtime.read().await.is_some();
+        if !is_embedded {
+            return Ok(());
+        }
+        let ws = self.embedded_workspace.read().await.clone();
+        let (_, ready_rx) = self.boot_embedded_harness_inner(ws.as_deref())?;
+        let _ = ready_rx.await;
+        Ok(())
     }
 
     pub fn subscribe_patches(&self) -> broadcast::Receiver<DesktopPatch> {
@@ -165,19 +215,42 @@ impl DesktopApp {
         self.broadcast_tx.subscribe()
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn boot_embedded_harness(
         &self,
         workspace: Option<&std::path::Path>,
     ) -> Result<EmbeddedHarness, DesktopError> {
+        let (embedded, _ready_rx) = self.boot_embedded_harness_inner(workspace)?;
+        Ok(embedded)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn boot_embedded_harness_inner(
+        &self,
+        workspace: Option<&std::path::Path>,
+    ) -> Result<(EmbeddedHarness, oneshot::Receiver<()>), DesktopError> {
         let workspace_dir = workspace
             .map(std::path::Path::to_path_buf)
             .or_else(|| self.config.workspace.clone())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let profile_mgr = ProfileManager::default_home();
+        let profile_paths = profile_mgr
+            .resolve_profile(None)
+            .map_err(|err| DesktopError::Rpc {
+                method: "profile/resolve".to_owned(),
+                message: err.to_string(),
+            })?;
+        let profile_cfg = profile_paths.load_config().unwrap_or_default();
+        if let Err(err) = self
+            .shell_backend
+            .set_config(&profile_cfg.execution_backend)
+        {
+            warn!(error = %err, "failed to activate profile execution backend; keeping local backend");
+        }
         let hierarchy_store =
             HierarchyStore::new(workspace_dir.join(".darkhorse").join("projects"));
         let mut registry = ToolRegistry::new();
-        register_builtin_tools(&mut registry);
+        let backend_dyn: Arc<dyn ExecutionBackend> = self.shell_backend.clone();
+        register_builtin_tools_with_backend(&mut registry, Some(backend_dyn));
         let board_store = Arc::new(BoardStore::from_hierarchy(&hierarchy_store));
         register_board_tools(&mut registry, Arc::clone(&board_store));
         let shared_registry = Arc::new(registry);
@@ -190,7 +263,17 @@ impl DesktopApp {
             )?,
         );
         let approvals = Arc::new(ApprovalBroker::default());
-        let sessions = JsonlSessionStore::new(workspace_dir.join(".darkhorse").join("sessions"));
+        let sessions = JsonlSessionStore::new(profile_paths.sessions_dir());
+        let memory = MemoryStore::new(
+            profile_paths.memory_dir(),
+            Some(profile_paths.memory_dir().join("project")),
+        );
+        let schedules = Arc::new(ScheduleStore::new(profile_paths.schedules_toml()));
+        let budget = Arc::new(ProfileBudgetStore::new(
+            profile_paths.budget_db(),
+            profile_cfg.daily_max_tokens,
+            profile_cfg.daily_max_usd,
+        ));
         let cred_store = match CredentialStore::default_store() {
             Ok(global_store) => {
                 let legacy_path = workspace_dir.join(".darkhorse").join("credentials.json");
@@ -222,6 +305,9 @@ impl DesktopApp {
                 ContextCompactor::new(1_000_000, 12),
                 HarnessConfig::new(workspace_dir.clone(), auto_model.clone()),
             )
+            .with_memory_store(memory)
+            .with_schedule_store(schedules)
+            .with_profile_budget_store(budget)
             .with_board_store(Arc::clone(&board_store))
             .with_hierarchy_store(hierarchy_store.clone())
             .with_auth_resolver(Arc::new(agent_core::AuthResolver::new(
@@ -232,6 +318,9 @@ impl DesktopApp {
         if let Err(err) = runtime.recover_incomplete_turns() {
             warn!(error = %err, "embedded harness recovery failed");
         }
+        let (sched_cancel, _sched_handle) = runtime.spawn_schedule_loop(30_000);
+        let (loop_cancel_tx, mut loop_cancel_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
         self.stop_auto_queue();
         let (aq_cancel_tx, aq_cancel_rx) = watch::channel(false);
         if let Ok(mut guard) = self.auto_queue_cancel.lock() {
@@ -263,10 +352,21 @@ impl DesktopApp {
         tokio::spawn(async move {
             auto_worker.run_loop_all(aq_cancel_rx).await;
         });
-        let embedded = EmbeddedHarness { runtime };
+        let embedded = EmbeddedHarness {
+            runtime: Arc::clone(&runtime),
+        };
         let app = self.clone();
         let runtime2 = Arc::clone(&embedded.runtime);
+        let ws_saved = workspace_dir.clone();
         tokio::spawn(async move {
+            if let Some(prev) = app.schedule_cancel.write().await.replace(sched_cancel) {
+                let _ = prev.send(true);
+            }
+            if let Some(prev) = app.event_loop_cancel.write().await.replace(loop_cancel_tx) {
+                let _ = prev.send(true);
+            }
+            *app.embedded_runtime.write().await = Some(Arc::clone(&runtime2));
+            *app.embedded_workspace.write().await = Some(ws_saved);
             let (tx, mut rx) = mpsc::channel::<JsonRpcRequest>(UPSTREAM_QUEUE_CAPACITY);
             {
                 let mut guard = app.upstream_tx.write().await;
@@ -276,6 +376,7 @@ impl DesktopApp {
                 let mut store = app.store.write().await;
                 store.set_harness_status(HarnessConnectionState::Connected, None);
             }
+            let _ = ready_tx.send(());
             let mut events = runtime2.subscribe();
             let dispatch_app = app.clone();
             let dispatch_runtime = Arc::clone(&runtime2);
@@ -328,19 +429,28 @@ impl DesktopApp {
                 let _ = bg_app.refresh_connectors_and_mcp().await;
             });
             loop {
-                match events.recv().await {
-                    Ok(event) if !matches!(event, HarnessEvent::SwarmProgress { .. }) => {
-                        app.apply_harness_event_direct(event).await;
+                tokio::select! {
+                    _ = loop_cancel_rx.changed() => {
+                        if *loop_cancel_rx.borrow() {
+                            break;
+                        }
                     }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        debug!(skipped = n, "embedded harness events lagged");
+                    ev = events.recv() => {
+                        match ev {
+                            Ok(event) if !matches!(event, HarnessEvent::SwarmProgress { .. }) => {
+                                app.apply_harness_event_direct(event).await;
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(n)) => {
+                                debug!(skipped = n, "embedded harness events lagged");
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
-        Ok(embedded)
+        Ok((embedded, ready_rx))
     }
 
     async fn apply_swarm_progress(&self, event: &HarnessEvent) {

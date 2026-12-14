@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 use std::io;
+use std::process::ExitCode;
 
-use agent_cli::{Cli, run_cli};
-use anyhow::Result;
+use agent_cli::{Cli, run_cli_with_exit_code};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
@@ -13,17 +13,27 @@ fn bounded_worker_threads() -> usize {
         .clamp(2, 4)
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .with_writer(io::stderr)
         .init();
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(bounded_worker_threads())
         .enable_all()
-        .build()?;
+        .build()
+    else {
+        eprintln!("failed to build tokio runtime");
+        return ExitCode::from(1);
+    };
 
     let cli = Cli::parse();
-    runtime.block_on(run_cli(cli))
+    match runtime.block_on(run_cli_with_exit_code(cli)) {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::from(1)
+        }
+    }
 }

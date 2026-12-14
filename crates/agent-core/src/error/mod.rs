@@ -84,6 +84,9 @@ pub enum CoreError {
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
 
+    #[error("quota exceeded: {0}")]
+    QuotaExceeded(String),
+
     #[error("checkpoint not found for thread `{thread_id}` at frame {frame_id}")]
     CheckpointNotFound { thread_id: ThreadId, frame_id: u64 },
 

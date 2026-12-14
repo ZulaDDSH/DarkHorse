@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import AppearanceSettingsPanel from "../components/AppearanceSettingsPanel";
+import { AutomationsAndProfilesPanel } from "../components/AutomationsAndProfilesPanel";
 import { LogsSettingsPanel } from "../components/LogsSettingsPanel";
 import { QuotasAndNotificationsPanel } from "../components/QuotasAndNotificationsPanel";
 import { PROVIDER_ORDER, providerForModel, shortModelName } from "../components/ModelPicker";
@@ -708,6 +709,7 @@ export function SettingsView({
                 </div>
               </div>
             ))}
+            <AutomationsAndProfilesPanel />
             <QuotasAndNotificationsPanel />
           </div>
         ) : category === "models" ? (

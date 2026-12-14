@@ -1,6 +1,8 @@
 pub mod auto_queue;
+pub mod scheduler;
 
 pub use auto_queue::{AutoQueueConfig, AutoQueueWorker};
+pub use scheduler::ScheduleRunner;
 
 use std::path::{Path, PathBuf};
 

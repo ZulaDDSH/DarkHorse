@@ -12,6 +12,7 @@ use crate::memory::{
     MemoryKind, MemoryNote, MemoryScope, MemorySearchHit, OrganizeSuggestion,
 };
 use crate::plugins::{InstalledPluginInfo, PluginKind, RegistryPluginEntry};
+use crate::scheduler::{ScheduleTarget, ScheduledJob};
 use crate::skills::{SkillDraft, SkillScope, SkillSummary};
 
 pub mod names {
@@ -68,6 +69,11 @@ pub mod names {
     pub const PLUGIN_INSTALL: &str = "plugin/install";
     pub const PLUGIN_UNINSTALL: &str = "plugin/uninstall";
     pub const PLUGIN_SET_ENABLED: &str = "plugin/set_enabled";
+    pub const SCHEDULE_LIST: &str = "schedule/list";
+    pub const SCHEDULE_ADD: &str = "schedule/add";
+    pub const SCHEDULE_REMOVE: &str = "schedule/remove";
+    pub const SCHEDULE_SET_ENABLED: &str = "schedule/set_enabled";
+    pub const SCHEDULE_RUN_NOW: &str = "schedule/run_now";
     pub const SKILL_LIST: &str = "skill/list";
     pub const SKILL_READ: &str = "skill/read";
     pub const SKILL_DRAFT_FROM_THREAD: &str = "skill/draft_from_thread";
@@ -851,6 +857,74 @@ pub struct PromptEnhanceParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptEnhanceResult {
     pub enhanced_prompt: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleListResult {
+    pub jobs: Vec<ScheduledJob>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleAddParams {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub cron: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub target: ScheduleTarget,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleAddResult {
+    pub job: ScheduledJob,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRemoveParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRemoveResult {
+    pub id: String,
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleSetEnabledParams {
+    pub id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleSetEnabledResult {
+    pub job: ScheduledJob,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRunNowParams {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRunNowResult {
+    pub job: ScheduledJob,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    pub output: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -13,8 +13,54 @@ pub struct Cli {
     #[arg(long, global = true, env = "DARKHORSE_CONFIG_DIR")]
     pub config_dir: Option<PathBuf>,
 
+    #[arg(long, global = true, env = "DARKHORSE_PROFILE")]
+    pub profile: Option<String>,
+
+    #[arg(short = 'p', long = "prompt")]
+    pub prompt: Option<String>,
+
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+
+    #[arg(long)]
+    pub model: Option<String>,
+
+    #[arg(long, value_enum)]
+    pub provider: Option<ProviderArg>,
+
+    #[arg(long, value_enum, default_value_t = OutputFormatArg::Text)]
+    pub output_format: OutputFormatArg,
+
+    #[arg(long)]
+    pub max_turns: Option<usize>,
+
+    #[arg(long, value_enum, default_value_t = ApprovalModeArg::Fail)]
+    pub approval_mode: ApprovalModeArg,
+
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormatArg {
+    Text,
+    Json,
+    #[value(name = "stream-json")]
+    StreamJson,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ApprovalModeArg {
+    Fail,
+    #[value(name = "auto-read-only")]
+    AutoReadOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ScheduleTargetArg {
+    Thread,
+    #[value(name = "auto-kanban")]
+    AutoKanban,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -88,9 +134,83 @@ pub enum Commands {
         #[command(subcommand)]
         command: MemoryCommands,
     },
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommands,
+    },
+    Setup(SetupArgs),
+    Schedule {
+        #[command(subcommand)]
+        command: ScheduleCommands,
+    },
     Skill {
         #[command(subcommand)]
         command: SkillCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProfileCommands {
+    List,
+    Create { name: String },
+    Use { name: String },
+    Delete { name: String },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SetupArgs {
+    #[arg(long)]
+    pub profile: Option<String>,
+    #[arg(long, default_value_t = false)]
+    pub non_interactive: bool,
+    #[arg(long)]
+    pub provider: Option<String>,
+    #[arg(long)]
+    pub api_key: Option<String>,
+    #[arg(long)]
+    pub base_url: Option<String>,
+    #[arg(long)]
+    pub default_model: Option<String>,
+    #[arg(long)]
+    pub fast_model: Option<String>,
+    #[arg(long)]
+    pub daily_max_tokens: Option<u64>,
+    #[arg(long)]
+    pub daily_max_usd: Option<f64>,
+    #[arg(long, default_value_t = false)]
+    pub skip_smoke_check: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ScheduleCommands {
+    List {
+        #[arg(long)]
+        project: Option<String>,
+    },
+    Add {
+        name: String,
+        #[arg(long)]
+        cron: String,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, value_enum, default_value_t = ScheduleTargetArg::Thread)]
+        target: ScheduleTargetArg,
+    },
+    Enable {
+        id: String,
+    },
+    Disable {
+        id: String,
+    },
+    Remove {
+        id: String,
+    },
+    Run {
+        id: String,
+        #[command(flatten)]
+        flags: ProviderFlags,
     },
 }
 

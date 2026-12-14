@@ -24,9 +24,11 @@ use agent_protocol::{
     PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
     PolicySetAccessModeParams, PolicySetAccessModeResult, ProjectCreateParams, ProjectCreateResult,
     ProjectListParams, ProjectListResult, PromptEnhanceParams, PromptEnhanceResult, RpcMessage,
-    SessionCreateParams, SessionCreateResult, SessionListParams, SessionListResult,
-    SkillDraftFromThreadParams, SkillDraftFromThreadResult, SkillListParams, SkillListResult,
-    SkillReadParams, SkillSaveParams, SkillSaveResult, SkillSetEnabledParams,
+    ScheduleAddParams, ScheduleAddResult, ScheduleListParams, ScheduleListResult,
+    ScheduleRemoveParams, ScheduleRemoveResult, ScheduleRunNowParams, ScheduleSetEnabledParams,
+    ScheduleSetEnabledResult, SessionCreateParams, SessionCreateResult, SessionListParams,
+    SessionListResult, SkillDraftFromThreadParams, SkillDraftFromThreadResult, SkillListParams,
+    SkillListResult, SkillReadParams, SkillSaveParams, SkillSaveResult, SkillSetEnabledParams,
     SkillSetEnabledResult, StdioCodec, ThreadCompactParams, ThreadCreateParams, ThreadCreateResult,
     ThreadForkParams, ThreadImportMessagesParams, ThreadInfoParams, ThreadInfoResult,
     ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
@@ -147,6 +149,15 @@ pub async fn dispatch_request_async(
                 }
                 Err(err) => {
                     JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::SCHEDULE_RUN_NOW => match parse_params::<ScheduleRunNowParams>(params_val) {
+            Ok(params) => match runtime.schedule_run_now(&params).await {
+                Ok(result) => ok_response(id, &result),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
                 }
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
@@ -684,6 +695,48 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::SCHEDULE_LIST => match parse_params::<ScheduleListParams>(params_val) {
+            Ok(params) => match runtime.schedule_list(&params) {
+                Ok(jobs) => ok_response(id, &ScheduleListResult { jobs }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::SCHEDULE_ADD => match parse_params::<ScheduleAddParams>(params_val) {
+            Ok(params) => match runtime.schedule_add(params) {
+                Ok(job) => ok_response(id, &ScheduleAddResult { job }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::SCHEDULE_REMOVE => match parse_params::<ScheduleRemoveParams>(params_val) {
+            Ok(params) => match runtime.schedule_remove(&params) {
+                Ok(removed) => ok_response(
+                    id,
+                    &ScheduleRemoveResult {
+                        id: params.id,
+                        removed,
+                    },
+                ),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::SCHEDULE_SET_ENABLED => match parse_params::<ScheduleSetEnabledParams>(params_val) {
+            Ok(params) => match runtime.schedule_set_enabled(&params) {
+                Ok(job) => ok_response(id, &ScheduleSetEnabledResult { job }),
+                Err(err) => {
+                    JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string()))
+                }
+            },
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
         names::SKILL_LIST => match parse_params::<SkillListParams>(params_val) {
             Ok(params) => match runtime.skill_list(&params) {
                 Ok(skills) => ok_response(id, &SkillListResult { skills }),
@@ -905,21 +958,48 @@ impl StdioServer {
             warn!(error = %err, "startup session recovery failed");
         }
 
+        let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<JsonRpcResponse>(64);
+        let mut resp_tx = Some(resp_tx);
+        let mut eof = false;
+
         loop {
+            if eof {
+                let Some(resp) = resp_rx.recv().await else {
+                    break;
+                };
+                agent_core::codec::write_message_async(
+                    &self.codec,
+                    &mut writer,
+                    &RpcMessage::Response(resp),
+                )
+                .await?;
+                continue;
+            }
             tokio::select! {
                 incoming = agent_core::codec::read_message_async::<_, RpcMessage>(&self.codec, &mut reader) => {
                     match incoming {
                         Ok(Some(RpcMessage::Request(req))) => {
-                            let resp = dispatch_request_async(&runtime, req).await;
-                            agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
+                            if let Some(tx) = resp_tx.clone() {
+                                let rt = Arc::clone(&runtime);
+                                tokio::spawn(async move {
+                                    let resp = dispatch_request_async(&rt, req).await;
+                                    let _ = tx.send(resp).await;
+                                });
+                            }
                         }
                         Ok(Some(_)) => {}
-                        Ok(None) => break,
+                        Ok(None) => {
+                            eof = true;
+                            resp_tx.take();
+                        }
                         Err(err) => {
                             let resp = JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string()));
                             agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
                         }
                     }
+                }
+                Some(resp) = resp_rx.recv() => {
+                    agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
                 }
                 event = events.recv() => {
                     match event {
@@ -1108,27 +1188,42 @@ async fn ws_upgrade_handler(
 async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
     let (mut sink, mut stream) = socket.split();
     let mut events = runtime.subscribe();
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<JsonRpcResponse>(64);
 
     loop {
         tokio::select! {
             ws_msg = stream.next() => {
                 match ws_msg {
                     Some(Ok(Message::Text(text))) => {
-                        let resp = match serde_json::from_str::<RpcMessage>(text.as_str()) {
+                        match serde_json::from_str::<RpcMessage>(text.as_str()) {
                             Ok(RpcMessage::Request(req)) => {
-                                dispatch_request_async(&runtime, req).await
+                                let rt = Arc::clone(&runtime);
+                                let tx = resp_tx.clone();
+                                tokio::spawn(async move {
+                                    let resp = dispatch_request_async(&rt, req).await;
+                                    let _ = tx.send(resp).await;
+                                });
                             }
-                            Ok(_) => continue,
-                            Err(err) => JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string())),
-                        };
-                        if let Ok(serialized) = serde_json::to_string(&RpcMessage::Response(resp))
-                            && sink.send(Message::Text(serialized.into())).await.is_err()
-                        {
-                            break;
+                            Ok(_) => {}
+                            Err(err) => {
+                                let resp = JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string()));
+                                if let Ok(serialized) = serde_json::to_string(&RpcMessage::Response(resp))
+                                    && sink.send(Message::Text(serialized.into())).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                     Some(Ok(_)) => {}
+                }
+            }
+            Some(resp) = resp_rx.recv() => {
+                if let Ok(serialized) = serde_json::to_string(&RpcMessage::Response(resp))
+                    && sink.send(Message::Text(serialized.into())).await.is_err()
+                {
+                    break;
                 }
             }
             ev = events.recv() => {

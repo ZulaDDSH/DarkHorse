@@ -1,7 +1,10 @@
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use agent_core::{BoardStore, ContextCompactor, ToolRegistry};
+use agent_core::{
+    BoardStore, ContextCompactor, JsonlSessionStore, MemoryStore, ProfileBudgetStore,
+    ScheduleStore, ToolRegistry,
+};
 use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy, StdioServer,
     WsServer,
@@ -9,7 +12,9 @@ use agent_harness::{
 use agent_protocol::{
     ApprovalDecision, HarnessEvent, ThreadCreateParams, ThreadId, ThreadListParams, TurnId,
 };
-use agent_tools::{McpManager, register_board_tools, register_builtin_tools};
+use agent_tools::{
+    McpManager, backend_from_config, register_board_tools, register_builtin_tools_with_backend,
+};
 use anyhow::Result;
 use tokio::io::BufReader;
 use tokio::sync::broadcast;
@@ -18,19 +23,39 @@ use tracing::warn;
 use crate::cli::{ChatArgs, ProviderFlags, RunArgs, ServeArgs};
 use crate::config::{CliPaths, build_auth_resolver, build_provider, default_model_for};
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RuntimeProfileOptions<'a> {
+    pub profile: Option<&'a str>,
+    pub max_tool_steps: Option<usize>,
+}
+
 pub(crate) async fn build_runtime(
     flags: &ProviderFlags,
     paths: &CliPaths,
     mock_turns: usize,
+) -> Result<Arc<HarnessRuntime>> {
+    build_runtime_for_profile(flags, paths, mock_turns, RuntimeProfileOptions::default()).await
+}
+
+pub(crate) async fn build_runtime_for_profile(
+    flags: &ProviderFlags,
+    paths: &CliPaths,
+    mock_turns: usize,
+    opts: RuntimeProfileOptions<'_>,
 ) -> Result<Arc<HarnessRuntime>> {
     let workspace_dir = flags
         .workspace
         .canonicalize()
         .unwrap_or_else(|_| flags.workspace.clone());
 
+    let profile_mgr = paths.profile_manager();
+    let profile_paths = profile_mgr.resolve_profile(opts.profile)?;
+    let profile_cfg = profile_paths.load_config()?;
+
     let provider = build_provider(flags, paths, mock_turns).await?;
     let mut registry = ToolRegistry::new();
-    register_builtin_tools(&mut registry);
+    let exec_backend = backend_from_config(&profile_cfg.execution_backend)?;
+    register_builtin_tools_with_backend(&mut registry, Some(exec_backend));
     registry.register(Arc::new(agent_tools::SkillReadTool::with_global_dir(
         paths.config_dir().to_path_buf(),
     )));
@@ -52,14 +77,27 @@ pub(crate) async fn build_runtime(
     sandbox.allow_network = flags.allow_network;
     let policy = Arc::new(PolicyEngine::new(sandbox)?);
     let approvals = Arc::new(ApprovalBroker::default());
-    let sessions = paths.session_store(&workspace_dir);
+    let sessions = JsonlSessionStore::new(profile_paths.sessions_dir());
+    let memory = MemoryStore::new(
+        profile_paths.memory_dir(),
+        Some(profile_paths.memory_dir().join("project")),
+    );
+    let schedules = Arc::new(ScheduleStore::new(profile_paths.schedules_toml()));
+    let budget = Arc::new(ProfileBudgetStore::new(
+        profile_paths.budget_db(),
+        profile_cfg.daily_max_tokens,
+        profile_cfg.daily_max_usd,
+    ));
     let compactor = ContextCompactor::new(100_000, 12);
 
     let model = flags
         .model
         .clone()
         .unwrap_or_else(|| default_model_for(flags.provider).to_owned());
-    let config = HarnessConfig::new(workspace_dir, model);
+    let mut config = HarnessConfig::new(workspace_dir, model);
+    if let Some(max_steps) = opts.max_tool_steps {
+        config.max_tool_steps = max_steps.max(1);
+    }
     let auth_resolver = Arc::new(build_auth_resolver(flags, paths));
 
     let runtime = HarnessRuntime::new(
@@ -71,6 +109,9 @@ pub(crate) async fn build_runtime(
         compactor,
         config,
     )
+    .with_memory_store(memory)
+    .with_schedule_store(schedules)
+    .with_profile_budget_store(budget)
     .with_board_store(board_store)
     .with_auth_resolver(auth_resolver)
     .with_mcp_servers(mcp_servers)
@@ -325,12 +366,16 @@ pub async fn execute_chat(args: &ChatArgs, paths: &CliPaths) -> Result<()> {
 
 pub async fn execute_serve(args: &ServeArgs, paths: &CliPaths) -> Result<()> {
     let runtime = build_runtime(&args.common, paths, 128).await?;
+    let (sched_cancel, sched_handle) = runtime.spawn_schedule_loop(30_000);
 
-    if args.stdio {
+    let run_result = if args.stdio {
         let server = StdioServer::default();
         let reader = BufReader::new(tokio::io::stdin());
         let writer = tokio::io::stdout();
-        server.run(runtime, reader, writer).await?;
+        server
+            .run(runtime, reader, writer)
+            .await
+            .map_err(Into::into)
     } else {
         let shared_token = std::env::var("DARKHORSE_HARNESS_TOKEN")
             .ok()
@@ -353,8 +398,13 @@ pub async fn execute_serve(args: &ServeArgs, paths: &CliPaths) -> Result<()> {
         eprintln!(
             "Pass this URL to the Studio with `--harness-url`, or set DARKHORSE_HARNESS_TOKEN."
         );
-        handle.await??;
-    }
+        match handle.await {
+            Ok(res) => res.map_err(Into::into),
+            Err(err) => Err(err.into()),
+        }
+    };
 
-    Ok(())
+    let _ = sched_cancel.send(true);
+    let _ = sched_handle.await;
+    run_result
 }

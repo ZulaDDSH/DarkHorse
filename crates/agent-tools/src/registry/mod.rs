@@ -12,9 +12,16 @@ use crate::memory::{
     MemorySearchTool,
 };
 use crate::plugins::SkillReadTool;
-use crate::shell::ShellExecTool;
+use crate::shell::{ExecutionBackend, ShellExecTool};
 
 pub fn register_builtin_tools(registry: &mut ToolRegistry) {
+    register_builtin_tools_with_backend(registry, None);
+}
+
+pub fn register_builtin_tools_with_backend(
+    registry: &mut ToolRegistry,
+    backend: Option<Arc<dyn ExecutionBackend>>,
+) {
     registry.register(Arc::new(ReadFileTool::new()));
     registry.register(Arc::new(WriteFileTool::new()));
     registry.register(Arc::new(EditFileTool::new()));
@@ -22,7 +29,11 @@ pub fn register_builtin_tools(registry: &mut ToolRegistry) {
     registry.register(Arc::new(GrepSearchTool::new()));
     registry.register(Arc::new(GitStatusTool::new()));
     registry.register(Arc::new(GitDiffTool::new()));
-    registry.register(Arc::new(ShellExecTool::new()));
+    let shell = match backend {
+        Some(b) => ShellExecTool::new().with_backend(b),
+        None => ShellExecTool::new(),
+    };
+    registry.register(Arc::new(shell));
     registry.register(Arc::new(MemorySearchTool::new()));
     registry.register(Arc::new(MemoryReadTool::new()));
     registry.register(Arc::new(MemoryCommitmentsTool::new()));

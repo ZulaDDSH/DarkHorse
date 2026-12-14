@@ -2,17 +2,18 @@ use agent_protocol::methods::names;
 use agent_protocol::{
     BoardCardApproveMergeParams, BoardCardCreateParams, BoardCardMoveParams, BoardCardRejectParams,
     BoardColumn, BoardListParams, BudgetAcknowledgeParams, BudgetResetParams, BudgetSetLimitParams,
-    BudgetStatusParams, CardId, CommitmentAction, CommitmentStatus, JsonRpcRequest,
-    JsonRpcResponse, MemoryAskParams, MemoryCommitmentsListParams, MemoryCommitmentsUpdateParams,
-    MemoryDeleteParams, MemoryGraphParams, MemoryKind, MemoryListParams, MemoryOrganizeParams,
-    MemoryPinParams, MemorySaveParams, MemoryScope, MemorySearchParams, MemoryVoiceIngestParams,
-    PluginInstallParams, PluginInstallResult, PluginKind, PluginListAvailableParams,
-    PluginListAvailableResult, PluginListInstalledParams, PluginListInstalledResult,
-    PluginRegistrySyncParams, PluginRegistrySyncResult, PluginSetEnabledParams,
-    PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult, ProjectId,
-    ProviderBudgetLimit, RequestId, SkillDraftFromThreadParams, SkillListParams, SkillReadParams,
-    SkillSaveParams, SkillScope, SkillSetEnabledParams, ThreadForkParams, ThreadId,
-    ThreadRewindParams, ThreadSetModelParams,
+    BudgetStatusParams, CardId, CommitmentAction, CommitmentStatus, ExecutionBackendConfig,
+    JsonRpcRequest, JsonRpcResponse, MemoryAskParams, MemoryCommitmentsListParams,
+    MemoryCommitmentsUpdateParams, MemoryDeleteParams, MemoryGraphParams, MemoryKind,
+    MemoryListParams, MemoryOrganizeParams, MemoryPinParams, MemorySaveParams, MemoryScope,
+    MemorySearchParams, MemoryVoiceIngestParams, PluginInstallParams, PluginInstallResult,
+    PluginKind, PluginListAvailableParams, PluginListAvailableResult, PluginListInstalledParams,
+    PluginListInstalledResult, PluginRegistrySyncParams, PluginRegistrySyncResult,
+    PluginSetEnabledParams, PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult,
+    ProjectId, ProviderBudgetLimit, RequestId, ScheduleAddParams, ScheduleListParams,
+    ScheduleRemoveParams, ScheduleRunNowParams, ScheduleSetEnabledParams, ScheduleTarget,
+    SkillDraftFromThreadParams, SkillListParams, SkillReadParams, SkillSaveParams, SkillScope,
+    SkillSetEnabledParams, ThreadForkParams, ThreadId, ThreadRewindParams, ThreadSetModelParams,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
@@ -936,6 +937,126 @@ pub async fn memory_voice_ingest(
 #[tauri::command]
 pub fn set_git_commit_user_only(user_only: bool) {
     crate::bridge::provider::set_git_commit_user_only(user_only);
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProfileStatusSummary {
+    pub active: String,
+    pub profiles: Vec<String>,
+    pub execution_backend: ExecutionBackendConfig,
+}
+
+#[tauri::command]
+pub fn profile_status() -> Result<ProfileStatusSummary, String> {
+    let mgr = agent_core::ProfileManager::default_home();
+    let active = mgr.active_profile_name();
+    let profiles = mgr.list_profiles().map_err(|err| err.to_string())?;
+    let paths = mgr
+        .resolve_profile(Some(&active))
+        .map_err(|err| err.to_string())?;
+    let cfg = paths.load_config().unwrap_or_default();
+    Ok(ProfileStatusSummary {
+        active,
+        profiles,
+        execution_backend: cfg.execution_backend,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn profile_use(
+    name: String,
+    state: State<'_, TauriState>,
+) -> Result<ProfileStatusSummary, String> {
+    state
+        .bridge
+        .ensure_idle_for_profile_switch()
+        .await
+        .map_err(|err| err.to_string())?;
+    let mgr = agent_core::ProfileManager::default_home();
+    let previous = mgr.active_profile_name();
+    let _ = mgr.use_profile(&name).map_err(|err| err.to_string())?;
+    if let Err(err) = state.bridge.rebind_embedded_profile().await {
+        let _ = mgr.use_profile(&previous);
+        return Err(err.to_string());
+    }
+    profile_status()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::needless_pass_by_value)]
+pub async fn profile_set_execution_backend(
+    backend: ExecutionBackendConfig,
+    state: State<'_, TauriState>,
+) -> Result<ProfileStatusSummary, String> {
+    state
+        .bridge
+        .apply_execution_backend(&backend)
+        .map_err(|err| err.to_string())?;
+    let mgr = agent_core::ProfileManager::default_home();
+    let paths = mgr.resolve_profile(None).map_err(|err| err.to_string())?;
+    let mut cfg = paths.load_config().map_err(|err| err.to_string())?;
+    cfg.execution_backend = backend;
+    paths.save_config(&cfg).map_err(|err| err.to_string())?;
+    profile_status()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn schedule_list(
+    project_id: Option<ProjectId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = ScheduleListParams { project_id };
+    forward_typed_rpc(&state, names::SCHEDULE_LIST, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn schedule_add(
+    name: String,
+    cron: String,
+    prompt: String,
+    project_id: Option<ProjectId>,
+    target: Option<ScheduleTarget>,
+    enabled: Option<bool>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = ScheduleAddParams {
+        name,
+        project_id,
+        cron,
+        prompt,
+        target: target.unwrap_or_default(),
+        enabled: enabled.unwrap_or(true),
+    };
+    forward_typed_rpc(&state, names::SCHEDULE_ADD, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn schedule_remove(
+    id: String,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = ScheduleRemoveParams { id };
+    forward_typed_rpc(&state, names::SCHEDULE_REMOVE, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn schedule_set_enabled(
+    id: String,
+    enabled: bool,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = ScheduleSetEnabledParams { id, enabled };
+    forward_typed_rpc(&state, names::SCHEDULE_SET_ENABLED, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn schedule_run_now(
+    id: String,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = ScheduleRunNowParams { id };
+    forward_typed_rpc(&state, names::SCHEDULE_RUN_NOW, &params).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
