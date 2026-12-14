@@ -234,6 +234,16 @@ fn main() -> anyhow::Result<()> {
             commands::sparky_persona_save,
             commands::sparky_persona_reset,
             commands::sparky_persona_context,
+            commands::sparky_history_load,
+            commands::sparky_history_append,
+            commands::sparky_history_clear,
+            commands::sparky_learning_get_prefs,
+            commands::sparky_learning_set_prefs,
+            commands::sparky_learning_list,
+            commands::sparky_learning_delete,
+            commands::sparky_learning_reflect_now,
+            commands::sparky_projects_scan,
+            commands::sparky_projects_list_briefs,
             commands::window_ready_show
         ])
         .setup(move |app| {

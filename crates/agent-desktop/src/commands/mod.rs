@@ -1733,6 +1733,99 @@ pub async fn sparky_persona_context() -> Result<String, String> {
     build_persona_prompt_context_at(&default_sparky_persona_dir())
 }
 
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_history_load(
+    limit: Option<usize>,
+) -> Result<Vec<crate::sparky_memory::SparkyAskMessage>, String> {
+    crate::sparky_memory::load_ask_history_at(&default_sparky_persona_dir(), limit.unwrap_or(200))
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_history_append(
+    message: crate::sparky_memory::SparkyAskMessage,
+) -> Result<crate::sparky_memory::SparkyAskMessage, String> {
+    crate::sparky_memory::append_ask_message_at(&default_sparky_persona_dir(), message)
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_history_clear() -> Result<(), String> {
+    crate::sparky_memory::clear_ask_history_at(&default_sparky_persona_dir())
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_learning_get_prefs() -> Result<crate::sparky_memory::SparkyLearningPrefs, String>
+{
+    Ok(crate::sparky_memory::load_learning_prefs_at(
+        &default_sparky_persona_dir(),
+    ))
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_learning_set_prefs(
+    prefs: crate::sparky_memory::SparkyLearningPrefs,
+) -> Result<crate::sparky_memory::SparkyLearningPrefs, String> {
+    crate::sparky_memory::save_learning_prefs_at(&default_sparky_persona_dir(), &prefs)
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_learning_list() -> Result<Vec<crate::sparky_memory::SparkyLearningEntry>, String>
+{
+    crate::sparky_memory::list_learning_log_at(&default_sparky_persona_dir())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::unused_async)]
+pub async fn sparky_learning_delete(entry_id: String) -> Result<bool, String> {
+    crate::sparky_memory::delete_learning_entry_at(
+        &default_sparky_persona_dir(),
+        &agent_core::default_global_memory_dir(),
+        &entry_id,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_learning_reflect_now()
+-> Result<crate::sparky_memory::SparkyReflectResult, String> {
+    let dir = default_sparky_persona_dir();
+    let prefs = crate::sparky_memory::load_learning_prefs_at(&dir);
+    crate::sparky_memory::reflect_and_learn_at(
+        &dir,
+        &agent_core::default_global_memory_dir(),
+        prefs.sync_second_brain,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_projects_scan(
+    projects: Vec<crate::sparky_memory::SparkyProjectTarget>,
+) -> Result<Vec<crate::sparky_memory::SparkyProjectBrief>, String> {
+    let dir = default_sparky_persona_dir();
+    let prefs = crate::sparky_memory::load_learning_prefs_at(&dir);
+    Ok(crate::sparky_memory::scan_projects_at(
+        &dir,
+        &agent_core::default_global_memory_dir(),
+        &projects,
+        prefs.sync_second_brain,
+    ))
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_projects_list_briefs()
+-> Result<Vec<crate::sparky_memory::SparkyProjectBrief>, String> {
+    Ok(crate::sparky_memory::list_project_briefs_at(
+        &default_sparky_persona_dir(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

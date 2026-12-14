@@ -78,6 +78,19 @@ const PERSONA_SPECS: &[PersonaSpec] = &[
             "- Add durable reminders, project conventions, or standing priorities here.\n"
         ),
     },
+    PersonaSpec {
+        id: "learnings",
+        filename: "LEARNINGS.md",
+        title: "Self-Improvement & Reflections",
+        description: "Lessons, corrections, and self-reflections Sparky distills from your conversations and projects.",
+        default_content: concat!(
+            "# Sparky — Self-Improvement & Reflections\n\n",
+            "## Self-Reflections\n",
+            "- Continuously reflect on past Ask transcripts and project scans to improve accuracy and pacing.\n\n",
+            "## Corrections & Improvements\n",
+            "- Record user corrections here so mistakes are never repeated.\n"
+        ),
+    },
 ];
 
 pub fn default_sparky_persona_dir() -> PathBuf {
@@ -170,8 +183,20 @@ pub fn build_persona_prompt_context_at(dir: &Path) -> Result<String, String> {
     if let Ok(pinned) = store.pinned_memory_block()
         && !pinned.trim().is_empty()
     {
-        combined.push_str("\n\n# DarkHorse Pinned Memory\n");
+        combined.push_str("\n\n# DarkHorse Second Brain (Pinned Memory)\n");
         combined.push_str(pinned.trim());
+    }
+
+    let projects_ctx = crate::sparky_memory::build_projects_knowledge_context_at(dir);
+    if !projects_ctx.trim().is_empty() {
+        combined.push_str("\n\n");
+        combined.push_str(projects_ctx.trim());
+    }
+
+    let recent_history = crate::sparky_memory::build_recent_history_prompt_at(dir, 12);
+    if !recent_history.trim().is_empty() {
+        combined.push_str("\n\n");
+        combined.push_str(recent_history.trim());
     }
 
     if combined.len() > MAX_COMBINED_CONTEXT_BYTES {
@@ -192,10 +217,11 @@ mod tests {
     fn initializes_saves_resets_and_builds_context() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let files = list_persona_files_at(dir.path()).map_err(std::io::Error::other)?;
-        assert_eq!(files.len(), 3);
+        assert_eq!(files.len(), 4);
         assert_eq!(files[0].filename, "SOUL.md");
         assert_eq!(files[1].filename, "RULES.md");
         assert_eq!(files[2].filename, "MEMORY.md");
+        assert_eq!(files[3].filename, "LEARNINGS.md");
 
         let saved =
             save_persona_file_at(dir.path(), "memory", "# Custom Memory\n- Prefer Silo tone")

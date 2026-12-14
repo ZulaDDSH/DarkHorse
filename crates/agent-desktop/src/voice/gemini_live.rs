@@ -276,6 +276,83 @@ pub fn build_live_setup_payload(model: &str, voice_name: &str, system_instructio
                                 },
                                 "required": ["name", "path"]
                             }
+                        },
+                        {
+                            "name": "search_second_brain",
+                            "description": "Search DarkHorse's unified Second Brain memory store for notes, user preferences, past decisions, reflections, or project knowledge.",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "query": {
+                                        "type": "STRING",
+                                        "description": "Keywords or topic to search in the Second Brain."
+                                    },
+                                    "limit": {
+                                        "type": "INTEGER",
+                                        "description": "Maximum number of notes to return (default 8)."
+                                    }
+                                },
+                                "required": ["query"]
+                            }
+                        },
+                        {
+                            "name": "save_to_second_brain",
+                            "description": "Create or update a durable note in DarkHorse's unified Second Brain memory store. Pass an existing id to modify a note, or omit id to create a new one.",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "id": {
+                                        "type": "STRING",
+                                        "description": "Optional existing Second Brain note ID to modify."
+                                    },
+                                    "title": {
+                                        "type": "STRING",
+                                        "description": "Clear short title for the memory note."
+                                    },
+                                    "content": {
+                                        "type": "STRING",
+                                        "description": "Markdown content to store in the Second Brain."
+                                    },
+                                    "tags": {
+                                        "type": "ARRAY",
+                                        "items": { "type": "STRING" },
+                                        "description": "Optional tags such as sparky, preference, or project name."
+                                    },
+                                    "pinned": {
+                                        "type": "BOOLEAN",
+                                        "description": "Whether to pin this note so Sparky always sees it."
+                                    }
+                                },
+                                "required": ["title", "content"]
+                            }
+                        },
+                        {
+                            "name": "delete_from_second_brain",
+                            "description": "Delete an outdated or unwanted note from DarkHorse's Second Brain by its note id.",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "id": {
+                                        "type": "STRING",
+                                        "description": "The Second Brain note ID to delete."
+                                    }
+                                },
+                                "required": ["id"]
+                            }
+                        },
+                        {
+                            "name": "learn_project",
+                            "description": "Scan an accessible project folder on disk (AGENTS.md, README.md, stack, git branch/commits) and save its knowledge brief to Sparky's memory and DarkHorse's Second Brain.",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "project": {
+                                        "type": "STRING",
+                                        "description": "Project name or folder path from configured Project Locations."
+                                    }
+                                },
+                                "required": ["project"]
+                            }
                         }
                     ]
                 }
@@ -737,6 +814,100 @@ fn emit_state_if_changed(
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn execute_sparky_memory_tool(
+    name: &str,
+    args: &Value,
+    known_projects: &[SparkyLiveProjectRef],
+) -> (Value, String) {
+    let mem_dir = agent_core::default_global_memory_dir();
+    let sparky_dir = crate::sparky_persona::default_sparky_persona_dir();
+    match name {
+        "search_second_brain" => {
+            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(8);
+            match crate::sparky_memory::second_brain_search_at(&mem_dir, query, limit) {
+                Ok(hits) => {
+                    let summary =
+                        format!("Found {} Second Brain notes for \"{query}\"", hits.len());
+                    (json!({ "ok": true, "hits": hits }), summary)
+                }
+                Err(err) => (json!({ "ok": false, "error": err }), err),
+            }
+        }
+        "save_to_second_brain" => {
+            let id = args.get("id").and_then(Value::as_str).map(str::to_owned);
+            let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+            let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+            let pinned = args.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+            let tags: Vec<String> = args.get("tags").and_then(Value::as_array).map_or_else(
+                || vec!["sparky".to_owned()],
+                |arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                },
+            );
+            match crate::sparky_memory::second_brain_save_at(
+                &mem_dir, id, title, content, tags, pinned,
+            ) {
+                Ok(saved) => {
+                    let summary = format!("Saved \"{}\" to Second Brain", saved.title);
+                    (json!({ "ok": true, "note": saved }), summary)
+                }
+                Err(err) => (json!({ "ok": false, "error": err }), err),
+            }
+        }
+        "delete_from_second_brain" => {
+            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+            match crate::sparky_memory::second_brain_delete_at(&mem_dir, id) {
+                Ok(deleted) => {
+                    let summary = if deleted {
+                        format!("Deleted Second Brain note {id}")
+                    } else {
+                        format!("Second Brain note {id} not found")
+                    };
+                    (json!({ "ok": deleted, "deleted": deleted }), summary)
+                }
+                Err(err) => (json!({ "ok": false, "error": err }), err),
+            }
+        }
+        "learn_project" => {
+            let project = args.get("project").and_then(Value::as_str).unwrap_or("");
+            let Some((label, root)) = resolve_project_path(project, known_projects) else {
+                let summary = format!("Project \"{project}\" not found in configured folders");
+                return (json!({ "ok": false, "error": summary }), summary);
+            };
+            let prefs = crate::sparky_memory::load_learning_prefs_at(&sparky_dir);
+            let target = crate::sparky_memory::SparkyProjectTarget {
+                name: label,
+                path: root.display().to_string(),
+            };
+            match crate::sparky_memory::scan_project_at(
+                &sparky_dir,
+                &mem_dir,
+                &target,
+                prefs.sync_second_brain,
+            ) {
+                Ok(brief) => {
+                    let summary = format!("Learned project: {}", brief.summary);
+                    (json!({ "ok": true, "brief": brief }), summary)
+                }
+                Err(err) => (json!({ "ok": false, "error": err }), err),
+            }
+        }
+        _ => (
+            json!({ "ok": false, "error": "unsupported memory tool" }),
+            "Unsupported memory tool".to_owned(),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_server_text(
     app: &AppHandle,
     model: &str,
@@ -836,6 +1007,61 @@ fn handle_server_text(
                             &id_clone,
                             &name_clone,
                             args,
+                            status,
+                            &summary,
+                            false,
+                        );
+                        let _ = tx_clone
+                            .send(OutboundFrame::ToolResponse {
+                                id: id_clone,
+                                name: name_clone,
+                                response: result,
+                            })
+                            .await;
+                    });
+                } else if matches!(
+                    name.as_str(),
+                    "search_second_brain"
+                        | "save_to_second_brain"
+                        | "delete_from_second_brain"
+                        | "learn_project"
+                ) {
+                    emit_tool(
+                        app,
+                        &id,
+                        &name,
+                        args.clone(),
+                        "running",
+                        &format!("Running {name}…"),
+                        false,
+                    );
+                    let app_clone = app.clone();
+                    let tx_clone = loop_tx.clone();
+                    let projects_clone = known_projects.to_vec();
+                    let id_clone = id.clone();
+                    let name_clone = name.clone();
+                    let args_clone = args.clone();
+                    tokio::spawn(async move {
+                        let name_inner = name_clone.clone();
+                        let args_inner = args_clone.clone();
+                        let (result, summary) = tokio::task::spawn_blocking(move || {
+                            execute_sparky_memory_tool(&name_inner, &args_inner, &projects_clone)
+                        })
+                        .await
+                        .unwrap_or_else(|err| {
+                            let msg = format!("Memory tool failed: {err}");
+                            (json!({ "ok": false, "error": msg }), msg)
+                        });
+                        let status = if result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                            "done"
+                        } else {
+                            "error"
+                        };
+                        emit_tool(
+                            &app_clone,
+                            &id_clone,
+                            &name_clone,
+                            args_clone,
                             status,
                             &summary,
                             false,
@@ -1135,7 +1361,7 @@ mod tests {
         let decls = setup["setup"]["tools"][0]["functionDeclarations"]
             .as_array()
             .map_or(0, Vec::len);
-        assert_eq!(decls, 6);
+        assert_eq!(decls, 10);
 
         let audio = build_realtime_audio_payload("AAAA");
         assert_eq!(

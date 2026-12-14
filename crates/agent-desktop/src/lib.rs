@@ -13,6 +13,7 @@ pub mod importer;
 pub mod instructions;
 pub mod logs;
 pub mod notifications;
+pub mod sparky_memory;
 pub mod sparky_persona;
 pub mod state;
 pub mod terminal;
@@ -51,8 +52,11 @@ pub use commands::{
     profile_use, read_external_chat, schedule_add, schedule_list, schedule_remove,
     schedule_run_now, schedule_set_enabled, send_native_notification, send_rpc,
     set_notification_prefs, skill_draft_from_thread, skill_list, skill_read, skill_save,
-    skill_set_enabled, sparky_persona_context, sparky_persona_list, sparky_persona_reset,
-    sparky_persona_save, sparky_voice_clean_text, sparky_voice_get_prefs,
+    skill_set_enabled, sparky_history_append, sparky_history_clear, sparky_history_load,
+    sparky_learning_delete, sparky_learning_get_prefs, sparky_learning_list,
+    sparky_learning_reflect_now, sparky_learning_set_prefs, sparky_persona_context,
+    sparky_persona_list, sparky_persona_reset, sparky_persona_save, sparky_projects_list_briefs,
+    sparky_projects_scan, sparky_voice_clean_text, sparky_voice_get_prefs,
     sparky_voice_install_pack, sparky_voice_install_piper, sparky_voice_list_voices,
     sparky_voice_set_prefs, sparky_voice_status, sparky_voice_synthesize, sparky_voice_transcribe,
     spawn_event_forwarder, spawn_tauri_event_bridge, terminal_kill, terminal_resize,
@@ -71,6 +75,10 @@ pub use hooks::HookConfig;
 pub use instructions::AgentInstructionFile;
 pub use logs::{AppLogEntry, AppLogLayer, AppLogStore};
 pub use notifications::NotificationPreferences;
+pub use sparky_memory::{
+    SparkyAskMessage, SparkyLearningEntry, SparkyLearningPrefs, SparkyProjectBrief,
+    SparkyProjectTarget, SparkyReflectResult,
+};
 pub use sparky_persona::SparkyPersonaFile;
 pub use state::{
     BoardMessage, DesktopConfig, DiffEntry, EMBEDDED_HARNESS_URL, GoalSummary,

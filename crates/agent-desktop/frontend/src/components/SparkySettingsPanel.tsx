@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Brain,
   Check,
@@ -24,6 +24,19 @@ import { SparkyModelPicker } from "./SparkyModelPicker";
 import { extractLearnedBullets, removeLearnedBullet } from "../lib/sparkyLearning";
 import type { SparkyProjectLocation } from "../lib/sparkyProjects";
 import {
+  DEFAULT_SPARKY_LEARNING_PREFS,
+  sparkyLearningDelete,
+  sparkyLearningGetPrefs,
+  sparkyLearningList,
+  sparkyLearningReflectNow,
+  sparkyLearningSetPrefs,
+  sparkyProjectsListBriefs,
+  sparkyProjectsScan,
+  type SparkyLearningEntry,
+  type SparkyLearningPrefs,
+  type SparkyProjectBrief,
+} from "../lib/sparkyMemory";
+import {
   GEMINI_LIVE_VOICES,
   type LocalVoicePackProgress,
   type SparkyAudioProfile,
@@ -33,7 +46,7 @@ import {
   type VoiceDescriptor,
 } from "../lib/sparkyVoice";
 
-type SparkySettingsTab = "voice" | "projects" | "memory";
+type SparkySettingsTab = "voice" | "projects" | "learning" | "memory";
 
 interface SparkySettingsPanelProps {
   voicePrefs: SparkyVoicePreferences;
@@ -102,6 +115,92 @@ export function SparkySettingsPanel({
   const [personaDrafts, setPersonaDrafts] = useState<Record<string, string>>({});
   const [personaEditMode, setPersonaEditMode] = useState(false);
   const [savingPersona, setSavingPersona] = useState(false);
+  const [learningPrefs, setLearningPrefs] = useState<SparkyLearningPrefs>(
+    DEFAULT_SPARKY_LEARNING_PREFS,
+  );
+  const [learningHistory, setLearningHistory] = useState<SparkyLearningEntry[]>([]);
+  const [projectBriefs, setProjectBriefs] = useState<SparkyProjectBrief[]>([]);
+  const [reflectingNow, setReflectingNow] = useState(false);
+  const [scanningProjects, setScanningProjects] = useState(false);
+  const [learningStatusNote, setLearningStatusNote] = useState<string | null>(null);
+
+  const refreshLearningData = useCallback(async () => {
+    try {
+      const [prefs, entries, briefs] = await Promise.all([
+        sparkyLearningGetPrefs().catch(() => DEFAULT_SPARKY_LEARNING_PREFS),
+        sparkyLearningList().catch(() => []),
+        sparkyProjectsListBriefs().catch(() => []),
+      ]);
+      setLearningPrefs(prefs);
+      setLearningHistory(entries);
+      setProjectBriefs(briefs);
+    } catch {
+      return;
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshLearningData();
+  }, [refreshLearningData]);
+
+  const handleUpdateLearningPrefs = async (next: SparkyLearningPrefs) => {
+    setLearningPrefs(next);
+    try {
+      const saved = await sparkyLearningSetPrefs(next);
+      setLearningPrefs(saved);
+    } catch {
+      return;
+    }
+  };
+
+  const handleReflectNow = async () => {
+    setReflectingNow(true);
+    setLearningStatusNote(null);
+    try {
+      const res = await sparkyLearningReflectNow();
+      await refreshLearningData();
+      setLearningStatusNote(
+        res.added_count > 0
+          ? `Sparky reflected and added ${res.added_count} new learning${res.added_count === 1 ? "" : "s"}${res.synced_second_brain ? " (synced to Second Brain)" : ""}.`
+          : "Sparky reviewed recent Ask transcripts — already up to date.",
+      );
+    } catch (err) {
+      setLearningStatusNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReflectingNow(false);
+    }
+  };
+
+  const handleScanProjectsNow = async () => {
+    if (projectLocations.length === 0) {
+      setLearningStatusNote("Add at least one Project Location first so Sparky can learn it.");
+      return;
+    }
+    setScanningProjects(true);
+    setLearningStatusNote(null);
+    try {
+      const briefs = await sparkyProjectsScan(
+        projectLocations.map((p) => ({ name: p.name, path: p.path })),
+      );
+      setProjectBriefs(briefs);
+      setLearningStatusNote(
+        `Scanned ${briefs.length} project${briefs.length === 1 ? "" : "s"} and updated Sparky's memory + Second Brain.`,
+      );
+    } catch (err) {
+      setLearningStatusNote(err instanceof Error ? err.message : String(err));
+    } finally {
+      setScanningProjects(false);
+    }
+  };
+
+  const handleDeleteLearningEntry = async (entryId: string) => {
+    try {
+      await sparkyLearningDelete(entryId);
+      setLearningHistory((prev) => prev.filter((item) => item.id !== entryId));
+    } catch {
+      return;
+    }
+  };
 
   const isLocalOnly = voicePrefs.voice_engine === "local_only";
 
@@ -212,6 +311,7 @@ export function SparkySettingsPanel({
           [
             { id: "voice", label: "Voice & Call", icon: PhoneCall },
             { id: "projects", label: `Projects & Brain (${projectLocations.length})`, icon: FolderPlus },
+            { id: "learning", label: `Learning (${learningHistory.length})`, icon: Sparkles },
             { id: "memory", label: "Memory & Rules", icon: Brain },
           ] as const
         ).map((tabItem) => {
@@ -798,6 +898,237 @@ export function SparkySettingsPanel({
               className="h-4 w-4 accent-violet-400"
             />
           </label>
+        </div>
+      )}
+
+      {activeTab === "learning" && (
+        <div className="w-full space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#2D313A] bg-[#181B22] p-4">
+            <div>
+              <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[#ECEEF2]">
+                <Sparkles className="h-4 w-4 text-amber-300" />
+                <span>Self-Improvement &amp; Second Brain Sync</span>
+              </div>
+              <p className="mt-0.5 text-[11.5px] text-[#9AA2B1]">
+                Pre-configured with smart defaults so Sparky automatically saves Ask history,
+                reflects on transcripts, scans accessible projects, and syncs with your Second Brain.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={reflectingNow}
+                onClick={() => void handleReflectNow()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-[12px] font-semibold text-[#0B0E14] transition hover:bg-amber-300 disabled:opacity-60"
+              >
+                {reflectingNow ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                <span>Reflect &amp; Learn Now</span>
+              </button>
+              <button
+                type="button"
+                disabled={scanningProjects}
+                onClick={() => void handleScanProjectsNow()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 py-1.5 text-[12px] font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-60"
+              >
+                {scanningProjects ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FolderPlus className="h-3.5 w-3.5" />
+                )}
+                <span>Scan Projects ({projectLocations.length})</span>
+              </button>
+            </div>
+          </div>
+
+          {learningStatusNote && (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-[12px] text-emerald-200">
+              {learningStatusNote}
+            </div>
+          )}
+
+          <div className="grid w-full grid-cols-1 gap-4 xl:grid-cols-2">
+            <div className="space-y-3 rounded-2xl border border-[#2D313A] bg-[#181B22] p-4">
+              <div className="text-[13px] font-semibold text-[#ECEEF2]">
+                Learning Model &amp; Automatic Defaults
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#2D313A] bg-[#141518] px-3 py-2.5 text-[12px]">
+                <div>
+                  <div className="font-medium text-[#ECEEF2]">Model Used for Learning</div>
+                  <div className="text-[11px] text-[#9AA2B1]">
+                    Auto uses your fast Sparky Brain model (0-token local fallback offline)
+                  </div>
+                </div>
+                <select
+                  aria-label="Learning model"
+                  value={learningPrefs.learning_model}
+                  onChange={(e) =>
+                    void handleUpdateLearningPrefs({
+                      ...learningPrefs,
+                      learning_model: e.target.value,
+                    })
+                  }
+                  className="rounded-lg border border-[#2D313A] bg-[#1C1F26] px-2.5 py-1.5 text-[12px] text-[#ECEEF2] outline-none"
+                >
+                  <option value="">Auto (Default — Sparky Brain / Local)</option>
+                  {availableModels.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {(
+                [
+                  {
+                    key: "auto_learn_transcripts",
+                    title: "Auto-Learn from Sparky Ask Transcripts",
+                    desc: "Saves durable user preferences & rules from voice and typed Sparky chats.",
+                  },
+                  {
+                    key: "auto_self_reflect",
+                    title: "Automatic Self-Reflection",
+                    desc: "Reviews corrections and recent turns after calls so Sparky improves over time.",
+                  },
+                  {
+                    key: "auto_scan_projects",
+                    title: "Learn from Accessible Project Folders (0 AI Tokens)",
+                    desc: "Indexes AGENTS.md, README.md, stack, and git conventions for your linked folders.",
+                  },
+                  {
+                    key: "sync_second_brain",
+                    title: "Two-Way Sync with DarkHorse Second Brain",
+                    desc: "Stores learnings & project briefs in MemoryStore so all chats and the Memory Graph share them.",
+                  },
+                ] as const
+              ).map((item) => (
+                <label
+                  key={item.key}
+                  className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-[#2D313A] bg-[#141518] px-3 py-2 text-[12px]"
+                >
+                  <div>
+                    <div className="font-medium text-[#ECEEF2]">{item.title}</div>
+                    <div className="text-[11px] text-[#9AA2B1]">{item.desc}</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={learningPrefs[item.key]}
+                    onChange={(e) =>
+                      void handleUpdateLearningPrefs({
+                        ...learningPrefs,
+                        [item.key]: e.target.checked,
+                      })
+                    }
+                    className="h-4 w-4 accent-emerald-400"
+                  />
+                </label>
+              ))}
+            </div>
+
+            <div className="space-y-3 rounded-2xl border border-[#2D313A] bg-[#181B22] p-4">
+              <div className="flex items-center justify-between">
+                <div className="text-[13px] font-semibold text-[#ECEEF2]">
+                  Learned Project Knowledge ({projectBriefs.length})
+                </div>
+                <span className="text-[11px] text-[#8E96A5]">0 idle tokens</span>
+              </div>
+              {projectBriefs.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[#2D313A] bg-[#141518] p-3 text-[12px] text-[#687080]">
+                  No projects scanned yet. Click &ldquo;Scan Projects&rdquo; above or ask Sparky to
+                  learn a project folder.
+                </div>
+              ) : (
+                <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
+                  {projectBriefs.map((brief) => (
+                    <div
+                      key={brief.slug}
+                      className="rounded-xl border border-[#2D313A] bg-[#141518] px-3 py-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[12.5px] font-medium text-[#ECEEF2]">
+                          {brief.name}
+                        </span>
+                        <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                          {brief.second_brain_id ? "Second Brain Synced" : "Local Brief"}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[#9AA2B1]">{brief.summary}</div>
+                      <div className="mt-0.5 truncate font-mono text-[10px] text-[#687080]">
+                        {brief.path}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="space-y-3 rounded-2xl border border-[#2D313A] bg-[#181B22] p-4">
+            <div className="flex items-center justify-between">
+              <div className="text-[13px] font-semibold text-[#ECEEF2]">
+                Learning &amp; Self-Reflection History ({learningHistory.length})
+              </div>
+              <span className="text-[11px] text-[#8E96A5]">
+                Newest first · removing an item also removes it from Second Brain
+              </span>
+            </div>
+            {learningHistory.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[#2D313A] bg-[#141518] p-3 text-[12px] text-[#687080]">
+                No learning or self-reflection entries recorded yet. Talk or chat with Sparky, then
+                he will automatically reflect and log improvements here.
+              </div>
+            ) : (
+              <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
+                {learningHistory.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="flex items-start justify-between gap-3 rounded-xl border border-[#2D313A] bg-[#141518] px-3 py-2.5"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-semibold uppercase text-amber-300">
+                          {entry.source}
+                        </span>
+                        {entry.second_brain_id && (
+                          <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-medium text-sky-300">
+                            Second Brain
+                          </span>
+                        )}
+                        {entry.project && (
+                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-medium text-emerald-300">
+                            {entry.project}
+                          </span>
+                        )}
+                        <span className="text-[#687080]">
+                          {new Date(entry.timestamp).toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="text-[12.5px] font-medium text-[#ECEEF2]">
+                        {entry.summary}
+                      </div>
+                      {entry.reflection && (
+                        <div className="text-[11.5px] text-[#9AA2B1]">
+                          Reflection: {entry.reflection}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteLearningEntry(entry.id)}
+                      title="Remove learning entry"
+                      className="shrink-0 rounded p-1 text-[#687080] hover:bg-rose-500/15 hover:text-rose-300"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

@@ -109,6 +109,14 @@ import {
   type LiveCallState,
 } from "./lib/sparkyLiveClient";
 import {
+  sparkyHistoryAppend,
+  sparkyHistoryClear,
+  sparkyHistoryLoad,
+  sparkyLearningGetPrefs,
+  sparkyLearningReflectNow,
+  sparkyProjectsScan,
+} from "./lib/sparkyMemory";
+import {
   DEFAULT_SPARKY_VOICE_PREFS,
   FALLBACK_NEURAL_VOICES,
   SparkyVoicePlayer,
@@ -2148,6 +2156,7 @@ export function App() {
       sparkyAwaitingSpeechRef.current = false;
       setLiveTranscripts([]);
       setLiveToolProgress([]);
+      void sparkyHistoryClear().catch(() => {});
       setSparkyThreadId(tid);
       showToast("Started a fresh Sparky conversation");
     }
@@ -2205,15 +2214,31 @@ export function App() {
         return;
       }
       if (liveClientRef.current?.isActive()) {
+        const cleanTyped = prompt.trim();
+        const typedId = `user-typed-${Date.now()}-done`;
         setLiveTranscripts((prev) =>
           [
             ...prev,
-            { id: `user-typed-${Date.now()}-done`, role: "user" as const, text: prompt.trim() },
-          ].slice(-40),
+            { id: typedId, role: "user" as const, text: cleanTyped },
+          ].slice(-120),
         );
-        await liveClientRef.current.sendText(prompt.trim());
+        void sparkyHistoryAppend({
+          id: typedId,
+          timestamp: new Date().toISOString(),
+          role: "user",
+          source: "text",
+          text: cleanTyped,
+        }).catch(() => {});
+        await liveClientRef.current.sendText(cleanTyped);
         return;
       }
+      void sparkyHistoryAppend({
+        id: `user-ask-${Date.now()}-done`,
+        timestamp: new Date().toISOString(),
+        role: "user",
+        source: "text",
+        text: prompt.trim(),
+      }).catch(() => {});
       const effectiveModel = resolvedSparkyModel;
       let tid = sparkyThread?.summary.thread_id ?? sparkyThreadId ?? "";
       if (!tid || !snapshot.threads.some((t) => t.summary.thread_id === tid)) {
@@ -2302,16 +2327,18 @@ export function App() {
             showToast("That project folder is already linked.");
             return prev;
           }
+          const addedName = deriveProjectNameFromPath(trimmed);
           const next = [
             ...prev,
             {
               id: `proj-${Date.now()}`,
-              name: deriveProjectNameFromPath(trimmed),
+              name: addedName,
               path: trimmed,
             },
           ];
           saveSparkyProjects(next);
-          showToast(`Linked project folder: ${deriveProjectNameFromPath(trimmed)}`);
+          showToast(`Linked project folder: ${addedName}`);
+          void sparkyProjectsScan([{ name: addedName, path: trimmed }]).catch(() => {});
           return next;
         });
       })
@@ -2608,6 +2635,30 @@ export function App() {
         if (active) setSparkyPersonaFiles(files);
       })
       .catch(() => {});
+    void sparkyHistoryLoad(120)
+      .then((saved) => {
+        if (!active || saved.length === 0) return;
+        setLiveTranscripts((prev) => {
+          if (prev.length > 0) return prev;
+          return saved
+            .filter((m) => m.role === "user" || m.role === "assistant")
+            .map((m) => ({
+              id: m.id.endsWith("-done") ? m.id : `${m.id}-done`,
+              role: m.role as "user" | "assistant",
+              text: m.text,
+            }));
+        });
+      })
+      .catch(() => {});
+    void sparkyLearningGetPrefs()
+      .then((lprefs) => {
+        if (!active || !lprefs.auto_scan_projects) return;
+        const targets = sparkyProjectsRef.current.map((p) => ({ name: p.name, path: p.path }));
+        if (targets.length > 0) {
+          void sparkyProjectsScan(targets).catch(() => {});
+        }
+      })
+      .catch(() => {});
 
     const cleanups: Array<() => void> = [];
     void listenSparkyInbox((entry) => {
@@ -2730,6 +2781,14 @@ export function App() {
       setLiveInputLevel(0);
       setLiveOutputLevel(0);
       setLiveMicMuted(false);
+      void sparkyLearningGetPrefs()
+        .then((lprefs) => {
+          if (!lprefs.auto_learn_transcripts && !lprefs.auto_self_reflect) return;
+          return sparkyLearningReflectNow().then(() =>
+            sparkyPersonaList().then((files) => setSparkyPersonaFiles(files)),
+          );
+        })
+        .catch(() => {});
       return;
     }
 
@@ -2797,25 +2856,54 @@ export function App() {
               joined = joined
                 .replace(/([.!?])([A-Za-z])/g, "$1 $2")
                 .replace(/\s{2,}/g, " ");
-              updated[updated.length - 1] = {
+              const nextEntry = {
                 id: ev.finished ? `${last.id}-done` : last.id,
                 role: ev.role,
                 text: joined,
               };
-              return updated.slice(-40);
+              updated[updated.length - 1] = nextEntry;
+              if (ev.finished) {
+                void sparkyHistoryAppend({
+                  id: last.id.replace(/-done$/, ""),
+                  timestamp: new Date().toISOString(),
+                  role: ev.role,
+                  source: "voice",
+                  text: joined,
+                }).catch(() => {});
+              }
+              return updated.slice(-120);
+            }
+            if (last && !last.id.endsWith("-done") && last.text.trim()) {
+              void sparkyHistoryAppend({
+                id: last.id.replace(/-done$/, ""),
+                timestamp: new Date().toISOString(),
+                role: last.role,
+                source: "voice",
+                text: last.text,
+              }).catch(() => {});
             }
             const cleanFirst = raw
               .replace(/([.!?])([A-Za-z])/g, "$1 $2")
               .replace(/\s{2,}/g, " ")
               .trimStart();
+            const baseId = `${ev.role}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            if (ev.finished) {
+              void sparkyHistoryAppend({
+                id: baseId,
+                timestamp: new Date().toISOString(),
+                role: ev.role,
+                source: "voice",
+                text: cleanFirst,
+              }).catch(() => {});
+            }
             return [
               ...prev,
               {
-                id: `${ev.role}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ev.finished ? "-done" : ""}`,
+                id: `${baseId}${ev.finished ? "-done" : ""}`,
                 role: ev.role,
                 text: cleanFirst,
               },
-            ].slice(-40);
+            ].slice(-120);
           });
         },
         onToolEvent: (ev) => {
