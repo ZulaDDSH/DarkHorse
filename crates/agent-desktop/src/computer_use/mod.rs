@@ -1,12 +1,16 @@
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use tokio::process::Command;
 
 use crate::instructions::resolve_home_dir;
 
+#[cfg(any(windows, test))]
 const MAX_WINDOWS: usize = 60;
+#[cfg(windows)]
 const MAX_SCREENSHOT_PREVIEW_BYTES: usize = 2_500_000;
 
 #[allow(clippy::struct_excessive_bools)]
@@ -75,6 +79,7 @@ fn config_path_at(base_dir: &Path) -> PathBuf {
     base_dir.join("computer-use.json")
 }
 
+#[cfg(windows)]
 fn screenshots_dir_at(base_dir: &Path) -> PathBuf {
     base_dir.join("computer-use").join("screenshots")
 }
@@ -139,6 +144,7 @@ async fn run_powershell(script: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+#[cfg(any(windows, test))]
 fn parse_windows_json(raw: &str) -> Vec<OsWindowInfo> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -153,6 +159,7 @@ fn parse_windows_json(raw: &str) -> Vec<OsWindowInfo> {
     Vec::new()
 }
 
+#[cfg_attr(not(windows), allow(clippy::unused_async))]
 pub async fn list_visible_windows(base_dir: &Path) -> Result<Vec<OsWindowInfo>, String> {
     let settings = load_settings_at(base_dir);
     if !settings.enabled {
@@ -175,6 +182,7 @@ if ($items) { $items | ConvertTo-Json -Compress } else { '[]' }
     }
 }
 
+#[cfg_attr(not(windows), allow(clippy::unused_async))]
 pub async fn focus_window(base_dir: &Path, pid: u32) -> Result<String, String> {
     let settings = load_settings_at(base_dir);
     if !settings.enabled {
@@ -203,6 +211,7 @@ Write-Output $p.MainWindowTitle
     }
 }
 
+#[cfg(windows)]
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -227,6 +236,7 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+#[cfg(windows)]
 fn prune_old_screenshots(dir: &Path, keep: usize) {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return;
@@ -245,6 +255,7 @@ fn prune_old_screenshots(dir: &Path, keep: usize) {
     }
 }
 
+#[cfg_attr(not(windows), allow(clippy::unused_async))]
 pub async fn capture_screen(base_dir: &Path) -> Result<ComputerScreenshotResult, String> {
     let settings = load_settings_at(base_dir);
     if !settings.enabled {
@@ -302,6 +313,7 @@ Write-Output "$($bounds.Width)x$($bounds.Height)"
     }
 }
 
+#[cfg_attr(not(windows), allow(clippy::unused_async))]
 pub async fn execute_input(base_dir: &Path, action: ComputerInputAction) -> Result<String, String> {
     let settings = load_settings_at(base_dir);
     if !settings.enabled || !settings.allow_input {
