@@ -83,7 +83,14 @@ import {
   type NewThreadSelection,
 } from "./components/NewThreadModal";
 import { deriveThreadTitle, Sidebar } from "./components/Sidebar";
+import type { SparkyConnectPresetInput } from "./components/SparkyBrainSetupWizard";
 import { installGlobalLogCapture, logAppEvent } from "./lib/appLogger";
+import {
+  SPARKY_SETUP_SCRIPTS,
+  detectSparkyBrainCommand,
+  formatFriendlyModelName,
+  type SparkyBrainSetupPath,
+} from "./lib/sparkyBrainSetup";
 import {
   DEFAULT_SPARKY_VOICE_PREFS,
   FALLBACK_NEURAL_VOICES,
@@ -2011,17 +2018,91 @@ export function App() {
     return (fastDefault || sparkySelectableModels[0] || "").trim();
   }, [sparkyModelPref, sparkySelectableModels]);
 
-  const handleChangeSparkyModel = useCallback((model: string) => {
-    setSparkyModelPref(model);
-    try {
-      window.localStorage.setItem("darkhorse.sparky.model.v1", model);
-    } catch {
-      void 0;
-    }
+  const [sparkyBrainSetup, setSparkyBrainSetup] = useState<{
+    open: boolean;
+    path: SparkyBrainSetupPath;
+  }>({ open: false, path: "choose" });
+
+  const handleSetSparkyBrainSetup = useCallback(
+    (open: boolean, path: SparkyBrainSetupPath = "choose") => {
+      setSparkyBrainSetup({ open, path });
+    },
+    [],
+  );
+
+  const handleSpeakSparkyGuidance = useCallback((text: string) => {
+    const prefs = voicePrefsRef.current;
+    if (prefs.muted) return;
+    void voicePlayerRef.current?.speak(text, prefs)?.catch(() => {});
   }, []);
+
+  const handleChangeSparkyModel = useCallback(
+    (model: string, speakConfirmation = false) => {
+      const trimmed = model.trim();
+      if (!trimmed) return;
+      setSparkyModelPref(trimmed);
+      try {
+        window.localStorage.setItem("darkhorse.sparky.model.v1", trimmed);
+      } catch {
+        void 0;
+      }
+      const tid = sparkyThread?.summary.thread_id ?? sparkyThreadId;
+      if (tid && snapshot.threads.some((t) => t.summary.thread_id === tid)) {
+        void runRpcAction("thread/set_model", { thread_id: tid, model: trimmed });
+      }
+      if (speakConfirmation) {
+        const label = formatFriendlyModelName(trimmed);
+        showToast(`Sparky switched to ${label}`);
+        handleSpeakSparkyGuidance(SPARKY_SETUP_SCRIPTS.switched(label));
+      }
+    },
+    [
+      handleSpeakSparkyGuidance,
+      runRpcAction,
+      showToast,
+      snapshot.threads,
+      sparkyThread?.summary.thread_id,
+      sparkyThreadId,
+    ],
+  );
+
+  const handleConnectAndSwitchSparky = useCallback(
+    async (input: SparkyConnectPresetInput) => {
+      await runRpcActionOrThrow("connector/configure", {
+        provider: { kind: "custom", name: input.providerName },
+        auth_mode: "api_key",
+        api_key: input.apiKey,
+        base_url: input.baseUrl,
+      });
+      handleChangeSparkyModel(input.targetModel, false);
+      setSparkyBrainSetup({ open: false, path: "choose" });
+      const modelLabel = formatFriendlyModelName(input.targetModel);
+      showToast(`${input.providerLabel} connected — Sparky switched to ${modelLabel}`);
+      handleSpeakSparkyGuidance(
+        SPARKY_SETUP_SCRIPTS.connectedAndSwitched(input.providerLabel, modelLabel),
+      );
+    },
+    [handleChangeSparkyModel, handleSpeakSparkyGuidance, runRpcActionOrThrow, showToast],
+  );
 
   const handleSendSparkyPrompt = useCallback(
     async (prompt: string) => {
+      const brainCmd = detectSparkyBrainCommand(prompt, sparkySelectableModels);
+      if (brainCmd) {
+        if (brainCmd.kind === "switch_model") {
+          handleChangeSparkyModel(brainCmd.model, true);
+          return;
+        }
+        setSparkyBrainSetup({ open: true, path: brainCmd.preferredPath });
+        if (brainCmd.preferredPath === "google_ai_studio") {
+          handleSpeakSparkyGuidance(SPARKY_SETUP_SCRIPTS.googleReady);
+        } else if (brainCmd.preferredPath === "own_model") {
+          handleSpeakSparkyGuidance(SPARKY_SETUP_SCRIPTS.ownModel);
+        } else {
+          handleSpeakSparkyGuidance(SPARKY_SETUP_SCRIPTS.intro);
+        }
+        return;
+      }
       const effectiveModel = resolvedSparkyModel;
       let tid = sparkyThread?.summary.thread_id ?? sparkyThreadId ?? "";
       if (!tid || !snapshot.threads.some((t) => t.summary.thread_id === tid)) {
@@ -2058,12 +2139,15 @@ export function App() {
     [
       activeSession?.session.id,
       activeWorkspacePath,
+      handleChangeSparkyModel,
+      handleSpeakSparkyGuidance,
       resolvedSparkyModel,
       runRpcAction,
       selectedThreadId,
       showToast,
       snapshot,
       sparkyRadar,
+      sparkySelectableModels,
       sparkyThread?.summary.thread_id,
       sparkyThreadId,
     ],
@@ -3383,6 +3467,13 @@ export function App() {
               availableModels={sparkySelectableModels}
               onChangeSparkyModel={handleChangeSparkyModel}
               hasRealModels={sparkySelectableModels.length > 0}
+              brainSetupOpen={sparkyBrainSetup.open}
+              brainSetupPath={sparkyBrainSetup.path}
+              onSetBrainSetup={handleSetSparkyBrainSetup}
+              onOpenExternalUrl={openExternalUrl}
+              onConnectAndSwitchSparky={handleConnectAndSwitchSparky}
+              onOpenConnectorsView={() => navigateView("connectors")}
+              onSpeakGuidance={handleSpeakSparkyGuidance}
               floatingVisible={sparkyFloatingVisible}
               onToggleFloating={handleToggleSparkyFloating}
               onResetPosition={handleResetSparkyPosition}
@@ -3662,6 +3753,16 @@ export function App() {
         availableModels={sparkySelectableModels}
         onChangeSparkyModel={handleChangeSparkyModel}
         hasRealModels={sparkySelectableModels.length > 0}
+        brainSetupOpen={sparkyBrainSetup.open}
+        brainSetupPath={sparkyBrainSetup.path}
+        onSetBrainSetup={handleSetSparkyBrainSetup}
+        onOpenExternalUrl={openExternalUrl}
+        onConnectAndSwitchSparky={handleConnectAndSwitchSparky}
+        onOpenConnectorsView={() => {
+          setSparkyDrawerOpen(false);
+          navigateView("connectors");
+        }}
+        onSpeakGuidance={handleSpeakSparkyGuidance}
         floatingVisible={sparkyFloatingVisible}
         onToggleFloating={handleToggleSparkyFloating}
         onResetPosition={handleResetSparkyPosition}

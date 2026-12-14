@@ -18,7 +18,12 @@ import {
 import { MarkdownBlock } from "../components/MarkdownBlock";
 import { SparkyAutomationsPanel } from "../components/SparkyAutomationsPanel";
 import { SparkyAvatar } from "../components/SparkyAvatar";
+import {
+  SparkyBrainSetupWizard,
+  type SparkyConnectPresetInput,
+} from "../components/SparkyBrainSetupWizard";
 import { SparkyModelPicker } from "../components/SparkyModelPicker";
+import type { SparkyBrainSetupPath } from "../lib/sparkyBrainSetup";
 import {
   SPARKY_CONTEXT_OPEN,
   stripSparkyContext,
@@ -35,8 +40,15 @@ interface SparkyControlCenterViewProps {
   activeThreadId: string | null;
   sparkyModel: string;
   availableModels: string[];
-  onChangeSparkyModel: (model: string) => void;
+  onChangeSparkyModel: (model: string, speakConfirmation?: boolean) => void;
   hasRealModels: boolean;
+  brainSetupOpen?: boolean;
+  brainSetupPath?: SparkyBrainSetupPath;
+  onSetBrainSetup?: (open: boolean, path?: SparkyBrainSetupPath) => void;
+  onOpenExternalUrl?: (url: string) => Promise<void>;
+  onConnectAndSwitchSparky?: (input: SparkyConnectPresetInput) => Promise<void>;
+  onOpenConnectorsView?: () => void;
+  onSpeakGuidance?: (text: string) => void;
   floatingVisible: boolean;
   onToggleFloating: () => void;
   onResetPosition: () => void;
@@ -76,6 +88,13 @@ export function SparkyControlCenterView({
   availableModels,
   onChangeSparkyModel,
   hasRealModels,
+  brainSetupOpen = false,
+  brainSetupPath = "choose",
+  onSetBrainSetup,
+  onOpenExternalUrl,
+  onConnectAndSwitchSparky,
+  onOpenConnectorsView,
+  onSpeakGuidance,
   floatingVisible,
   onToggleFloating,
   onJumpToThread,
@@ -431,21 +450,49 @@ export function SparkyControlCenterView({
                 <Sparkles className="h-4 w-4 text-sky-400" />
                 <h2 className="text-[14px] font-semibold text-white">Sparky Briefing Console</h2>
               </div>
-              {availableModels.length > 0 && (
-                <div className="shrink-0">
-                  <SparkyModelPicker
-                    model={sparkyModel}
-                    availableModels={availableModels}
-                    onChange={onChangeSparkyModel}
-                    placement="bottom"
-                    align="right"
-                    ariaLabel="Sparky Control Center model"
-                  />
-                </div>
-              )}
+              <div className="flex items-center gap-2">
+                {onSetBrainSetup && (
+                  <button
+                    type="button"
+                    onClick={() => onSetBrainSetup(!brainSetupOpen, "choose")}
+                    className="rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[11.5px] font-medium text-sky-200 transition hover:bg-sky-500/20"
+                  >
+                    {brainSetupOpen ? "Hide Brain Setup" : "Setup / Switch Brain"}
+                  </button>
+                )}
+                {availableModels.length > 0 && (
+                  <div className="shrink-0">
+                    <SparkyModelPicker
+                      model={sparkyModel}
+                      availableModels={availableModels}
+                      onChange={(m) => onChangeSparkyModel(m, true)}
+                      placement="bottom"
+                      align="right"
+                      ariaLabel="Sparky Control Center model"
+                    />
+                  </div>
+                )}
+              </div>
             </div>
 
             <div ref={scrollRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+              {(!hasRealModels || brainSetupOpen) &&
+                onOpenExternalUrl &&
+                onConnectAndSwitchSparky && (
+                  <SparkyBrainSetupWizard
+                    initialPath={brainSetupPath}
+                    currentModel={sparkyModel}
+                    availableModels={availableModels}
+                    compact={false}
+                    canDismiss={hasRealModels}
+                    onClose={() => onSetBrainSetup?.(false)}
+                    onOpenExternalUrl={onOpenExternalUrl}
+                    onConnectAndSwitch={onConnectAndSwitchSparky}
+                    onSwitchModel={onChangeSparkyModel}
+                    onOpenConnectors={onOpenConnectorsView}
+                    onSpeakGuidance={onSpeakGuidance}
+                  />
+                )}
               {items.length === 0 ? (
                 <div className="space-y-3 py-4">
                   <p className="text-[12.5px] leading-relaxed text-slate-300">

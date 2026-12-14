@@ -74,9 +74,9 @@ const FIRST_CLASS_API_KEY_PROVIDERS: &[(&str, &str, &[&str])] = &[
         "gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai",
         &[
-            "gemini-2.5-pro",
             "gemini-2.5-flash",
             "gemini-2.5-flash-lite",
+            "gemini-2.5-pro",
         ],
     ),
     ("xai", "https://api.x.ai/v1", &["grok-3", "grok-3-mini"]),
@@ -85,9 +85,15 @@ const FIRST_CLASS_API_KEY_PROVIDERS: &[(&str, &str, &[&str])] = &[
         "https://openrouter.ai/api/v1",
         &[
             "openrouter/auto",
+            "openrouter/free",
             "anthropic/claude-sonnet-4",
             "deepseek/deepseek-r1",
         ],
+    ),
+    (
+        "groq",
+        "https://api.groq.com/openai/v1",
+        &["groq/llama-3.3-70b-versatile", "groq/llama-3.1-8b-instant"],
     ),
 ];
 
@@ -179,6 +185,7 @@ fn first_class_api_key_spec(
         "gemini" | "google" => FIRST_CLASS_API_KEY_PROVIDERS.get(2).copied(),
         "xai" | "grok" => FIRST_CLASS_API_KEY_PROVIDERS.get(3).copied(),
         "openrouter" => FIRST_CLASS_API_KEY_PROVIDERS.get(4).copied(),
+        "groq" => FIRST_CLASS_API_KEY_PROVIDERS.get(5).copied(),
         _ => None,
     }
 }
@@ -3021,13 +3028,18 @@ mod tests {
             (
                 "gemini",
                 "https://generativelanguage.googleapis.com/v1beta/openai",
-                "gemini-2.5-pro",
+                "gemini-2.5-flash",
             ),
             ("xai", "https://api.x.ai/v1", "grok-3"),
             (
                 "openrouter",
                 "https://openrouter.ai/api/v1",
                 "openrouter/auto",
+            ),
+            (
+                "groq",
+                "https://api.groq.com/openai/v1",
+                "groq/llama-3.3-70b-versatile",
             ),
         ];
 
