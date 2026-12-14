@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { ArchiveSettingsPanel } from "./components/ArchiveSettingsPanel";
+import { FirstRunOnboardingModal } from "./components/FirstRunOnboardingModal";
 import { RepoTrustBanner } from "./components/RepoTrustBanner";
 import { resolveLocalSlashPrompt } from "./lib/slashCommands";
 import { HooksSettingsPanel } from "./components/HooksSettingsPanel";
@@ -136,6 +137,11 @@ import {
   saveWorkspaceState,
 } from "./lib/workspaceState";
 import {
+  loadOnboardingState,
+  markOnboardingCompleted,
+  resetOnboardingState,
+} from "./lib/onboarding";
+import {
   displayNameFor,
   getEntityColorDef,
   getEntityIconDef,
@@ -242,6 +248,9 @@ export function App() {
   const [isMaximized, setIsMaximized] = useState(false);
   const [splashFading, setSplashFading] = useState(false);
   const [splashMounted, setSplashMounted] = useState(true);
+  const [onboardingOpen, setOnboardingOpen] = useState<boolean>(
+    () => !loadOnboardingState().completed,
+  );
   const [sparkyDrawerOpen, setSparkyDrawerOpen] = useState(false);
   const [sparkyFloatingVisible, setSparkyFloatingVisible] = useState<boolean>(() => {
     if (typeof window === "undefined" || !window.localStorage) return true;
@@ -2837,6 +2846,10 @@ export function App() {
               appearancePrefs={appearancePrefs}
               onAppearanceChange={handleAppearanceChange}
               onBackToChat={() => navigateView("chat")}
+              onReplayOnboarding={() => {
+                resetOnboardingState();
+                setOnboardingOpen(true);
+              }}
               onNotify={showToast}
               sections={{
                 connectors: (
@@ -3133,6 +3146,28 @@ export function App() {
         defaultWorkspace={snapshot.workspace}
         onClose={() => setNewConvOpen(false)}
         onSubmit={handleConfirmNewConversation}
+      />
+
+      <FirstRunOnboardingModal
+        open={onboardingOpen && !splashMounted}
+        connectors={snapshot.connectors}
+        sparkyFloatingVisible={sparkyFloatingVisible}
+        onToggleSparkyFloating={handleToggleSparkyFloating}
+        onRefreshConnectors={handleRefreshConnectors}
+        onConfigureConnector={handleConfigureConnector}
+        onStartOAuth={handleStartOAuth}
+        onComplete={({ skipped, destinationView, greetFromSparky }) => {
+          markOnboardingCompleted(skipped);
+          setOnboardingOpen(false);
+          navigateView(destinationView);
+          if (greetFromSparky) {
+            setSparkySpeechBubble({
+              id: `sparky-welcome-${Date.now()}`,
+              text: "Welcome to DarkHorse! Click me anytime to check on your chats or get a quick briefing.",
+              threadId: null,
+            });
+          }
+        }}
       />
 
       {folderModalOpen && (

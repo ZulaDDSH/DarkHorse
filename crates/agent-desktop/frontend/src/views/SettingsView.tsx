@@ -14,6 +14,7 @@ import {
   ScrollText,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Star,
   Webhook,
   X,
@@ -76,6 +77,7 @@ interface SettingsViewProps {
   onAppearanceChange?: (prefs: AppearancePrefs) => void;
   sections?: SettingsSections;
   onBackToChat?: () => void;
+  onReplayOnboarding?: () => void;
   onNotify?: (message: string, isError?: boolean) => void;
 }
 
@@ -459,6 +461,7 @@ export function SettingsView({
   onAppearanceChange,
   sections,
   onBackToChat,
+  onReplayOnboarding,
   onNotify,
 }: SettingsViewProps) {
   const [query, setQuery] = useState("");
@@ -635,6 +638,17 @@ export function SettingsView({
                   className={`h-3.5 w-3.5 ${refreshingCategory ? "animate-spin" : ""}`}
                 />
                 Refresh
+              </button>
+            )}
+            {onReplayOnboarding && (
+              <button
+                type="button"
+                onClick={onReplayOnboarding}
+                title="Replay the first-run account setup, studio tour, and Sparky intro"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-indigo-500/35 bg-indigo-500/15 px-3 py-1.5 text-[12px] font-medium text-indigo-200 transition hover:bg-indigo-500/25"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Setup &amp; Tour
               </button>
             )}
             <button
