@@ -29,4 +29,7 @@ pub enum ProtocolError {
 
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("invalid protocol value: {0}")]
+    InvalidValue(String),
 }

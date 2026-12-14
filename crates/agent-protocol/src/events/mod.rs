@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::approval::{ApprovalDecision, ApprovalRequest};
+use crate::board::BoardCard;
+use crate::budget::BudgetEnforcementMode;
 use crate::hierarchy::{SessionStatus, TaskDag};
 use crate::hooks::HookExecutionRecord;
 use crate::ids::{ApprovalId, ItemId, ProjectId, SessionId, SubAgentId, ThreadId, TurnId};
@@ -251,6 +253,27 @@ pub enum HarnessEvent {
         turn_id: TurnId,
         item_id: ItemId,
         record: HookExecutionRecord,
+        timestamp: DateTime<Utc>,
+    },
+
+    BoardUpdated {
+        project_id: ProjectId,
+        card: Box<BoardCard>,
+        updated_at: DateTime<Utc>,
+    },
+
+    BudgetWarning {
+        provider: String,
+        date_utc: String,
+        used_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_tokens: Option<u64>,
+        used_micro_usd: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_micro_usd: Option<u64>,
+        pct_used: u8,
+        mode: BudgetEnforcementMode,
+        paused: bool,
         timestamp: DateTime<Utc>,
     },
 }

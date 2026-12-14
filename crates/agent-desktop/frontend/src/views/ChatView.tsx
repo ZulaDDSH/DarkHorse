@@ -42,6 +42,7 @@ import {
   type ComposerAttachment,
 } from "../components/ComposerAttachments";
 import { ComposerCard, type ComposerMode } from "../components/ComposerCard";
+import { EmbeddedTerminal } from "../components/EmbeddedTerminal";
 import { FileEditsBubble } from "../components/FileEditsBubble";
 import { MarkdownBlock } from "../components/MarkdownBlock";
 import {
@@ -1012,15 +1013,8 @@ export function ChatView({
     defaultModel ||
     ""
   ).trim();
-  const threadModelAvailable =
-    !threadModel ||
-    connectorsLoading ||
-    availableModels.length === 0 ||
-    availableModels.includes(threadModel);
-  const usableThreadModel = threadModelAvailable ? threadModel : "";
-  const hasRealModels = availableModels.length > 0 || Boolean(usableThreadModel);
-  const activeModel = usableThreadModel || fallbackModel;
-  const displayModel = isStreaming && threadModel ? threadModel : activeModel;
+  const hasRealModels = availableModels.length > 0 || Boolean(threadModel);
+  const activeModel = threadModel || fallbackModel;
   const pendingModel = hasRealModels
     ? activeThread?.pending_model || activeThread?.summary.pending_model || null
     : null;
@@ -1083,6 +1077,15 @@ export function ChatView({
     return !ownedByOther;
   }, [connectors, effectiveActiveModel, effectiveModelLower, freebuffConnector]);
   const visibleFreebuffUsage = isFreebuffActive ? freebuffUsage : null;
+  const terminalModelLower = (isStreaming ? activeModel : effectiveActiveModel)
+    .trim()
+    .toLowerCase();
+  const isFreebuffTerminalMode =
+    Boolean(freebuffConnector?.connected) &&
+    ((isFreebuffActive && !isStreaming) ||
+      terminalModelLower.startsWith("freebuff/") ||
+      terminalModelLower === "freebuff" ||
+      terminalModelLower.includes("fbc/"));
   const [freebuffEndsAtMs, setFreebuffEndsAtMs] = useState<number | null>(null);
   const [freebuffCountdownLabel, setFreebuffCountdownLabel] = useState<string | null>(null);
 
@@ -2260,7 +2263,7 @@ export function ChatView({
             )}
           {activeThread && (
             <ModelPicker
-              model={displayModel}
+              model={activeModel}
               availableModels={availableModels}
               pendingModel={pendingModel}
               onSelect={(next) => void handleModelChange(next)}
@@ -2274,7 +2277,7 @@ export function ChatView({
             />
           )}
 
-          {isGoalActive ? (
+          {isGoalActive && (
             <button
               type="button"
               disabled={stoppingGoal}
@@ -2288,24 +2291,6 @@ export function ChatView({
               )}
               <span>{stoppingGoal ? "Stopping…" : "Stop Goal"}</span>
             </button>
-          ) : (
-            chatSubtab === "tools" &&
-            activeThread?.active_turn_id && (
-              <button
-                type="button"
-                onClick={() => {
-                  userCancelledRef.current = true;
-                  void onCancelTurn(
-                    activeThread.summary.thread_id,
-                    activeThread.active_turn_id!,
-                  );
-                }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/25"
-              >
-                <Square className="h-3 w-3" />
-                <span>Cancel Turn</span>
-              </button>
-            )
           )}
           <button
             type="button"
@@ -2414,6 +2399,14 @@ export function ChatView({
         </div>
       ) : chatSubtab === "tools" ? (
         <ThreadToolsPanel toolCalls={threadToolCalls} />
+      ) : isFreebuffTerminalMode ? (
+        <EmbeddedTerminal
+          key={activeThread.summary.thread_id}
+          sessionId={activeThread.summary.thread_id}
+          cwd={workspacePath}
+          command="freebuff"
+          title="Freebuff CLI Terminal"
+        />
       ) : activeThread.items.length === 0 ? (
         <div className="flex min-h-0 w-full flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-10">
           <div className="flex w-full max-w-[780px] flex-col items-center">
@@ -2462,7 +2455,6 @@ export function ChatView({
               onAccessModeChange={onAccessModeChange}
               model={activeModel}
               availableModels={availableModels}
-              hasConnectedModels={hasRealModels}
               hideModelPicker
               favoriteModels={favoriteModels}
               hiddenModels={hiddenModels}
@@ -2552,7 +2544,7 @@ export function ChatView({
         </div>
       )}
 
-      {items.length > 0 && chatSubtab === "chat" && (
+      {items.length > 0 && chatSubtab === "chat" && !isFreebuffTerminalMode && (
         <div className="w-full border-t border-[#2D313A] bg-[#141518] px-6 py-3.5">
         {onOpenFileDiff && (
           <FileEditsBubble

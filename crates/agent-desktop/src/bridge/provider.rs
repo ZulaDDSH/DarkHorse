@@ -1136,6 +1136,37 @@ impl LlmProvider for DynamicEmbeddedProvider {
     }
 }
 
+pub(super) fn resolve_default_configured_model(cred_store: &CredentialStore) -> String {
+    let has_env = |var: &str| std::env::var(var).is_ok_and(|val| !val.trim().is_empty());
+    let has_cred = |kind: &ProviderKind| cred_store.get(kind).ok().flatten().is_some();
+
+    if has_env("ANTHROPIC_API_KEY") || has_cred(&ProviderKind::Anthropic) {
+        return "claude-sonnet-4-6".to_owned();
+    }
+    if has_env("OPENAI_API_KEY") || has_cred(&ProviderKind::OpenAi) {
+        return "gpt-5.4".to_owned();
+    }
+    if has_env("GEMINI_API_KEY") || has_cred(&ProviderKind::Custom("gemini".to_owned())) {
+        return "gemini-2.5-pro".to_owned();
+    }
+    if has_env("DEEPSEEK_API_KEY") || has_cred(&ProviderKind::Custom("deepseek".to_owned())) {
+        return "deepseek-chat".to_owned();
+    }
+    if has_env("OPENROUTER_API_KEY") || has_cred(&ProviderKind::Custom("openrouter".to_owned())) {
+        return "openrouter/anthropic/claude-sonnet-4.6".to_owned();
+    }
+    if has_cred(&ProviderKind::Custom("opencode".to_owned())) {
+        return "opencode/claude-sonnet-4-6".to_owned();
+    }
+    if has_env("XAI_API_KEY") || has_cred(&ProviderKind::Custom("xai".to_owned())) {
+        return "grok-4".to_owned();
+    }
+    if has_cred(&ProviderKind::OpenAiCompatible) {
+        return "gpt-4o".to_owned();
+    }
+    "claude-sonnet-4-6".to_owned()
+}
+
 pub(super) fn embedded_provider_with_store(
     cred_store: CredentialStore,
     workspace_dir: PathBuf,

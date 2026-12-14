@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import AppearanceSettingsPanel from "../components/AppearanceSettingsPanel";
 import { LogsSettingsPanel } from "../components/LogsSettingsPanel";
+import { QuotasAndNotificationsPanel } from "../components/QuotasAndNotificationsPanel";
 import { PROVIDER_ORDER, providerForModel, shortModelName } from "../components/ModelPicker";
 import {
   SETTINGS_REGISTRY,
@@ -707,6 +708,7 @@ export function SettingsView({
                 </div>
               </div>
             ))}
+            <QuotasAndNotificationsPanel />
           </div>
         ) : category === "models" ? (
           <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
