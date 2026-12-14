@@ -52,10 +52,12 @@ import {
 import {
   SPARKY_THREAD_PREFIX,
   buildAllChatsContextSnapshot,
+  buildFinishedThreadBriefing,
   buildSimpleSparkyContext,
   computeSparkyRadar,
   isInternalHelperThread,
   shouldAttachAllChatsContext,
+  type FinishedThreadBriefing,
 } from "./lib/sparkyMonitor";
 import { clampCompactTokens } from "./lib/modelLimits";
 import {
@@ -1918,6 +1920,12 @@ export function App() {
     );
   }, [sparkyThreadId, snapshot.threads]);
 
+  const [recentFinishedBriefings, setRecentFinishedBriefings] = useState<FinishedThreadBriefing[]>([]);
+
+  const handleDismissFinishedBriefing = useCallback((threadId: string) => {
+    setRecentFinishedBriefings((prev) => prev.filter((b) => b.threadId !== threadId));
+  }, []);
+
   useEffect(() => {
     const currentRunning = new Set<string>();
     for (const th of snapshot.threads) {
@@ -1938,14 +1946,33 @@ export function App() {
       const finishedBg = newlyFinished.filter((id) => id !== selectedThreadId);
       if (finishedBg.length > 0) {
         setSparkyRecentlyFinishedIds((prev) => Array.from(new Set([...prev, ...finishedBg])));
-        const firstId = finishedBg[0];
-        const finishedThread = snapshot.threads.find((t) => t.summary.thread_id === firstId);
-        const label = finishedThread ? deriveThreadTitle(finishedThread) : "A chat";
-        setSparkySpeechBubble({
-          id: `done-${firstId}-${Date.now()}`,
-          text: `"${label}" finished — click to view.`,
-          threadId: firstId,
-        });
+        const newBriefings: FinishedThreadBriefing[] = [];
+        for (const id of finishedBg) {
+          const th = snapshot.threads.find((t) => t.summary.thread_id === id);
+          if (th) {
+            newBriefings.push(buildFinishedThreadBriefing(th));
+          }
+        }
+        if (newBriefings.length > 0) {
+          setRecentFinishedBriefings((prev) => {
+            const ids = new Set(newBriefings.map((b) => b.threadId));
+            return [...newBriefings, ...prev.filter((b) => !ids.has(b.threadId))].slice(0, 6);
+          });
+          const first = newBriefings[0];
+          const nextHint = first.nextSteps[0] ? ` Next: ${first.nextSteps[0]}` : "";
+          setSparkySpeechBubble({
+            id: `done-${first.threadId}-${Date.now()}`,
+            text: `"${first.title}" finished — ${first.summary}${nextHint}`,
+            threadId: first.threadId,
+          });
+          const prefs = voicePrefsRef.current;
+          if (!prefs.muted && prefs.speak_proactive_alerts) {
+            void voicePlayerRef.current?.speak(
+              `${first.title} finished. ${first.summary}${nextHint}`,
+              prefs,
+            );
+          }
+        }
       }
     }
 
@@ -2096,6 +2123,25 @@ export function App() {
     },
     [handleChangeSparkyModel, handleSpeakSparkyGuidance, runRpcActionOrThrow, showToast],
   );
+
+  const handleNewSparkyChat = useCallback(async () => {
+    const effectiveModel = resolvedSparkyModel;
+    const created = await runRpcAction("thread/create", {
+      title: `${SPARKY_THREAD_PREFIX} Companion Monitor`,
+      workspace_dir: activeWorkspacePath ?? undefined,
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+      ...(activeSession?.session.id ? { session_id: activeSession.session.id } : {}),
+    });
+    const tid =
+      (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread?.thread_id ??
+      "";
+    if (tid) {
+      lastSpokenSparkyItemIdRef.current = null;
+      sparkyAwaitingSpeechRef.current = false;
+      setSparkyThreadId(tid);
+      showToast("Started a fresh Sparky conversation");
+    }
+  }, [activeSession?.session.id, activeWorkspacePath, resolvedSparkyModel, runRpcAction, showToast]);
 
   const handleSendSparkyPrompt = useCallback(
     async (prompt: string) => {
@@ -2487,11 +2533,6 @@ export function App() {
         if (active) setVoiceStatus(status);
       })
       .catch(() => {});
-    void antigravityListSessions()
-      .then((sessions) => {
-        if (active) setAntigravitySessions(sessions);
-      })
-      .catch(() => {});
     void sparkyPersonaList()
       .then((files) => {
         if (active) setSparkyPersonaFiles(files);
@@ -2525,7 +2566,12 @@ export function App() {
     });
 
     void listenAntigravitySessions((sessions) => {
-      if (active) setAntigravitySessions(sessions);
+      if (!active) return;
+      if (!voicePrefsRef.current.monitor_external_agents) {
+        setAntigravitySessions([]);
+        return;
+      }
+      setAntigravitySessions(sessions);
     }).then((unlisten) => {
       if (active) cleanups.push(unlisten);
       else unlisten();
@@ -2533,12 +2579,13 @@ export function App() {
 
     void listenAntigravityAlerts((alert) => {
       if (!active) return;
+      const prefs = voicePrefsRef.current;
+      if (!prefs.monitor_external_agents) return;
       setSparkySpeechBubble({
         id: `agy-${alert.conversation_id}-${alert.detected_at}`,
         text: alert.message,
         threadId: null,
       });
-      const prefs = voicePrefsRef.current;
       if (!prefs.muted && prefs.speak_proactive_alerts) {
         void voicePlayerRef.current?.speak(alert.message, prefs);
       }
@@ -2554,6 +2601,22 @@ export function App() {
       speechSessionRef.current?.cancel();
     };
   }, []);
+
+  useEffect(() => {
+    if (!voicePrefs.monitor_external_agents) {
+      setAntigravitySessions([]);
+      return;
+    }
+    let active = true;
+    void antigravityListSessions()
+      .then((sessions) => {
+        if (active) setAntigravitySessions(sessions);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [voicePrefs.monitor_external_agents]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -3946,6 +4009,9 @@ export function App() {
         }}
         onAddProjectLocation={handleAddSparkyProjectLocation}
         projectLocationCount={sparkyProjects.length}
+        recentFinishedBriefings={recentFinishedBriefings}
+        onDismissFinishedBriefing={handleDismissFinishedBriefing}
+        onNewSparkyChat={() => void handleNewSparkyChat()}
         onSpeakMessage={handleSpeakSingleMessage}
         voicePrefs={voicePrefs}
         availableVoices={availableVoices}

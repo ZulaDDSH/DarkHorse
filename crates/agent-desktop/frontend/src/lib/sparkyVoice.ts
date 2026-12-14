@@ -27,6 +27,7 @@ export interface SparkyVoicePreferences {
   volume_percent: number;
   auto_learn: boolean;
   auto_tune_audio: boolean;
+  monitor_external_agents: boolean;
 }
 
 export interface SparkySynthesizedAudio {
@@ -118,6 +119,7 @@ export const DEFAULT_SPARKY_VOICE_PREFS: SparkyVoicePreferences = {
   volume_percent: 100,
   auto_learn: true,
   auto_tune_audio: true,
+  monitor_external_agents: false,
 };
 
 export const FALLBACK_NEURAL_VOICES: VoiceDescriptor[] = [

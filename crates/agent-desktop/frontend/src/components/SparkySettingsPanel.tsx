@@ -15,6 +15,7 @@ import {
   Trash2,
   Volume2,
 } from "lucide-react";
+import { MarkdownBlock } from "./MarkdownBlock";
 import { SparkyAvatar } from "./SparkyAvatar";
 import { SparkyModelPicker } from "./SparkyModelPicker";
 import { extractLearnedBullets, removeLearnedBullet } from "../lib/sparkyLearning";
@@ -91,6 +92,7 @@ export function SparkySettingsPanel({
   const [voiceFilter, setVoiceFilter] = useState<"all" | "kokoro" | "piper">("all");
   const [activePersonaId, setActivePersonaId] = useState<string>("soul");
   const [personaDrafts, setPersonaDrafts] = useState<Record<string, string>>({});
+  const [personaEditMode, setPersonaEditMode] = useState(false);
   const [savingPersona, setSavingPersona] = useState(false);
 
   const installedPiperSet = useMemo(
@@ -639,69 +641,16 @@ export function SparkySettingsPanel({
         </div>
       </div>
 
-      <div className="space-y-3 rounded-2xl border border-[#2D313A] bg-[#181B22] p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[#ECEEF2]">
-              <FolderPlus className="h-4 w-4 text-emerald-400" />
-              <span>Project Locations for Chats ({projectLocations.length})</span>
-            </div>
-            <p className="mt-0.5 text-[11.5px] text-[#9AA2B1]">
-              Tell Sparky where your projects live on disk so it can help organize chats and answer
-              questions about any repo.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onAddProjectLocation}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-[12px] font-semibold text-[#0B0E14] transition hover:bg-emerald-400"
-          >
-            <FolderPlus className="h-3.5 w-3.5" />
-            <span>Add Project Folder</span>
-          </button>
-        </div>
-        {projectLocations.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-[#2D313A] bg-[#141518] p-3 text-[12px] text-[#687080]">
-            No project folders linked yet. Click &ldquo;Add Project Folder&rdquo; to map a
-            repository folder (e.g. GardenEngine, DarkHorse) for Sparky.
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">
-            {projectLocations.map((proj) => (
-              <div
-                key={proj.id}
-                className="flex items-center justify-between gap-2 rounded-xl border border-[#2D313A] bg-[#141518] px-3 py-2"
-              >
-                <div className="min-w-0">
-                  <div className="truncate text-[12.5px] font-medium text-[#ECEEF2]">
-                    {proj.name}
-                  </div>
-                  <div className="truncate font-mono text-[10.5px] text-[#687080]">{proj.path}</div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onRemoveProjectLocation(proj.id)}
-                  title="Remove project folder"
-                  className="shrink-0 rounded p-1 text-[#687080] hover:bg-rose-500/15 hover:text-rose-300"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
       <div className="grid w-full grid-cols-1 gap-4 xl:grid-cols-2">
         <div className="space-y-3 rounded-2xl border border-[#2D313A] bg-[#181B22] p-4">
           <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[#ECEEF2]">
             <Brain className="h-4 w-4 text-emerald-400" />
-            <span>Continuous Self-Learning & Self-Improvement</span>
+            <span>Continuous Self-Learning &amp; Optional Monitoring</span>
           </div>
           <div className="space-y-2 text-[12px]">
             <label className="flex cursor-pointer items-center justify-between rounded-xl border border-[#2D313A] bg-[#141518] px-3 py-2">
               <div>
-                <div className="font-medium text-[#ECEEF2]">Auto-Learn Preferences & Rules</div>
+                <div className="font-medium text-[#ECEEF2]">Auto-Learn Preferences &amp; Rules</div>
                 <div className="text-[11px] text-[#9AA2B1]">
                   Automatically saves &ldquo;remember...&rdquo;, &ldquo;always...&rdquo;,
                   &ldquo;never...&rdquo;, &ldquo;I prefer...&rdquo; to MEMORY.md / RULES.md
@@ -718,7 +667,7 @@ export function SparkySettingsPanel({
             </label>
             <label className="flex cursor-pointer items-center justify-between rounded-xl border border-[#2D313A] bg-[#141518] px-3 py-2">
               <div>
-                <div className="font-medium text-[#ECEEF2]">Auto-Tune Voice & Audio Settings</div>
+                <div className="font-medium text-[#ECEEF2]">Auto-Tune Voice &amp; Audio Settings</div>
                 <div className="text-[11px] text-[#9AA2B1]">
                   Say &ldquo;speak slower&rdquo;, &ldquo;sound deeper&rdquo;, &ldquo;more
                   bass&rdquo;, &ldquo;chat mode&rdquo;, or &ldquo;use Ryan voice&rdquo; to adapt
@@ -732,6 +681,26 @@ export function SparkySettingsPanel({
                   onUpdateVoicePrefs({ ...voicePrefs, auto_tune_audio: e.target.checked })
                 }
                 className="h-4 w-4 accent-emerald-400"
+              />
+            </label>
+            <label className="flex cursor-pointer items-center justify-between rounded-xl border border-[#2D313A] bg-[#141518] px-3 py-2">
+              <div>
+                <div className="font-medium text-[#ECEEF2]">Monitor External Coding Agents</div>
+                <div className="text-[11px] text-[#9AA2B1]">
+                  Optional: watch local Antigravity, Claude Code, and Codex CLI sessions in Radar
+                  and alert when they finish (off by default)
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={voicePrefs.monitor_external_agents}
+                onChange={(e) =>
+                  onUpdateVoicePrefs({
+                    ...voicePrefs,
+                    monitor_external_agents: e.target.checked,
+                  })
+                }
+                className="h-4 w-4 accent-violet-400"
               />
             </label>
           </div>
@@ -801,14 +770,47 @@ export function SparkySettingsPanel({
 
           {activePersona && (
             <>
-              <textarea
-                rows={9}
-                value={currentPersonaText}
-                onChange={(e) =>
-                  setPersonaDrafts((prev) => ({ ...prev, [activePersona.id]: e.target.value }))
-                }
-                className="w-full rounded-xl border border-[#2D313A] bg-[#141518] p-3 font-mono text-[11.5px] leading-relaxed text-[#DCE4F0] outline-none focus:border-sky-500/50"
-              />
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-[#9AA2B1]">{activePersona.description}</span>
+                <div className="flex shrink-0 items-center rounded-lg border border-[#2D313A] bg-[#141518] p-0.5 text-[10.5px]">
+                  <button
+                    type="button"
+                    onClick={() => setPersonaEditMode(false)}
+                    className={`rounded-md px-2 py-0.5 font-medium transition ${
+                      !personaEditMode
+                        ? "bg-sky-500/20 text-sky-200"
+                        : "text-[#9AA2B1] hover:text-[#ECEEF2]"
+                    }`}
+                  >
+                    Formatted
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPersonaEditMode(true)}
+                    className={`rounded-md px-2 py-0.5 font-medium transition ${
+                      personaEditMode
+                        ? "bg-amber-500/20 text-amber-200"
+                        : "text-[#9AA2B1] hover:text-[#ECEEF2]"
+                    }`}
+                  >
+                    Edit .md
+                  </button>
+                </div>
+              </div>
+              {personaEditMode ? (
+                <textarea
+                  rows={9}
+                  value={currentPersonaText}
+                  onChange={(e) =>
+                    setPersonaDrafts((prev) => ({ ...prev, [activePersona.id]: e.target.value }))
+                  }
+                  className="w-full rounded-xl border border-[#2D313A] bg-[#141518] p-3 font-mono text-[11.5px] leading-relaxed text-[#DCE4F0] outline-none focus:border-sky-500/50"
+                />
+              ) : (
+                <div className="max-h-64 overflow-y-auto rounded-xl border border-[#2D313A] bg-[#141518] p-3.5 text-[12.5px]">
+                  <MarkdownBlock text={currentPersonaText} />
+                </div>
+              )}
               <div className="flex items-center justify-between gap-2">
                 <span className="truncate font-mono text-[10px] text-[#687080]">
                   {activePersona.path}
@@ -821,15 +823,17 @@ export function SparkySettingsPanel({
                   >
                     Reset Default
                   </button>
-                  <button
-                    type="button"
-                    disabled={savingPersona}
-                    onClick={() => void handleSaveActivePersona()}
-                    className="inline-flex items-center gap-1 rounded-lg bg-sky-500 px-3 py-1 text-[11px] font-semibold text-white hover:bg-sky-400 disabled:opacity-50"
-                  >
-                    <Sparkles className="h-3 w-3" />
-                    <span>{savingPersona ? "Saving..." : `Save ${activePersona.filename}`}</span>
-                  </button>
+                  {personaEditMode && (
+                    <button
+                      type="button"
+                      disabled={savingPersona}
+                      onClick={() => void handleSaveActivePersona()}
+                      className="inline-flex items-center gap-1 rounded-lg bg-sky-500 px-3 py-1 text-[11px] font-semibold text-white hover:bg-sky-400 disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      <span>{savingPersona ? "Saving..." : `Save ${activePersona.filename}`}</span>
+                    </button>
+                  )}
                 </div>
               </div>
             </>

@@ -62,6 +62,8 @@ pub struct SparkyVoicePreferences {
     pub auto_learn: bool,
     #[serde(default = "default_true")]
     pub auto_tune_audio: bool,
+    #[serde(default)]
+    pub monitor_external_agents: bool,
 }
 
 impl Default for SparkyVoicePreferences {
@@ -81,6 +83,7 @@ impl Default for SparkyVoicePreferences {
             volume_percent: default_volume_percent(),
             auto_learn: true,
             auto_tune_audio: true,
+            monitor_external_agents: false,
         }
     }
 }
@@ -384,6 +387,7 @@ mod tests {
             volume_percent: 85,
             auto_learn: true,
             auto_tune_audio: true,
+            monitor_external_agents: true,
         };
         save_voice_prefs_at(&path, &custom)?;
         assert_eq!(load_voice_prefs_at(&path), custom);

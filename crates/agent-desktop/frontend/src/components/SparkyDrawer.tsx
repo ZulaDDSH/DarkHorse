@@ -33,6 +33,7 @@ import type { SparkyBrainSetupPath } from "../lib/sparkyBrainSetup";
 import {
   SPARKY_CONTEXT_OPEN,
   stripSparkyContext,
+  type FinishedThreadBriefing,
   type MonitoredThreadEntry,
   type SparkyRadarSummary,
 } from "../lib/sparkyMonitor";
@@ -84,6 +85,9 @@ interface SparkyDrawerProps {
   onOpenSparkySettings?: () => void;
   onAddProjectLocation?: () => void;
   projectLocationCount?: number;
+  recentFinishedBriefings?: FinishedThreadBriefing[];
+  onDismissFinishedBriefing?: (threadId: string) => void;
+  onNewSparkyChat?: () => void;
   onSpeakMessage?: (text: string) => void;
   voicePrefs?: SparkyVoicePreferences;
   availableVoices?: VoiceDescriptor[];
@@ -155,6 +159,9 @@ export function SparkyDrawer({
   onOpenSparkySettings,
   onAddProjectLocation,
   projectLocationCount = 0,
+  recentFinishedBriefings = [],
+  onDismissFinishedBriefing,
+  onNewSparkyChat,
   onSpeakMessage,
   voicePrefs,
   availableVoices = [],
@@ -186,6 +193,7 @@ export function SparkyDrawer({
   const [showIdleChats, setShowIdleChats] = useState(false);
   const [showAllExternal, setShowAllExternal] = useState(false);
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>("soul");
+  const [mindEditMode, setMindEditMode] = useState(false);
   const [personaDraft, setPersonaDraft] = useState<string>("");
   const [savingPersona, setSavingPersona] = useState(false);
   const [draft, setDraft] = useState("");
@@ -783,7 +791,81 @@ export function SparkyDrawer({
             </button>
           )}
 
-          {antigravitySessions.length > 0 && (
+          {recentFinishedBriefings.length > 0 && (
+            <div className="space-y-2">
+              <div className="px-0.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
+                Recently Finished ({recentFinishedBriefings.length})
+              </div>
+              {recentFinishedBriefings.map((brief) => (
+                <div
+                  key={`finished-${brief.threadId}-${brief.finishedAt}`}
+                  className="space-y-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/[0.06] p-2.5"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-200">
+                          Done
+                        </span>
+                        <span className="truncate text-[12px] font-semibold text-[#ECEEF2]">
+                          {brief.title}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11.5px] leading-snug text-[#D6DCE8]">
+                        {brief.summary}
+                      </p>
+                    </div>
+                    {onDismissFinishedBriefing && (
+                      <button
+                        type="button"
+                        onClick={() => onDismissFinishedBriefing(brief.threadId)}
+                        title="Dismiss"
+                        className="shrink-0 rounded p-0.5 text-[#8E96A5] hover:bg-white/10 hover:text-white"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                  {brief.nextSteps.length > 0 && (
+                    <div className="rounded-lg border border-white/[0.06] bg-[#14161C]/80 px-2.5 py-1.5 text-[11px] text-[#B8C1D1]">
+                      <div className="mb-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-300">
+                        Possible Next Steps
+                      </div>
+                      <ul className="list-disc space-y-0.5 pl-3.5">
+                        {brief.nextSteps.map((step) => (
+                          <li key={step}>{step}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => onJumpToThread(brief.threadId)}
+                      className="rounded-md border border-[#2D313A] bg-[#202329] px-2 py-1 text-[10.5px] font-medium text-[#ECEEF2] transition hover:border-sky-500/40"
+                    >
+                      Open Chat
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!hasRealModels || sending}
+                      onClick={() => {
+                        setTab("ask");
+                        void handleSend(
+                          `Summarize what finished in "${brief.title}" and recommend the best next steps. Summary: ${brief.summary}`,
+                        );
+                      }}
+                      className="rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-1 text-[10.5px] font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+                    >
+                      Discuss Next Steps
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {voicePrefs?.monitor_external_agents && antigravitySessions.length > 0 && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between px-0.5 text-[11px] font-semibold uppercase tracking-wider text-violet-300">
                 <span>External Agents</span>
@@ -942,23 +1024,52 @@ export function SparkyDrawer({
           </div>
           {activePersonaFile ? (
             <>
-              <div className="space-y-0.5 px-0.5">
-                <div className="text-[12px] font-medium text-[#ECEEF2]">
-                  {activePersonaFile.title}
+              <div className="flex items-start justify-between gap-2 px-0.5">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="text-[12px] font-medium text-[#ECEEF2]">
+                    {activePersonaFile.title}
+                  </div>
+                  <div className="text-[11px] text-[#8E96A5]">
+                    {activePersonaFile.description}
+                  </div>
                 </div>
-                <div className="text-[11px] text-[#8E96A5]">
-                  {activePersonaFile.description}
-                </div>
-                <div className="truncate font-mono text-[10px] text-[#687080]">
-                  {activePersonaFile.path}
+                <div className="flex shrink-0 items-center rounded-lg border border-[#2D313A] bg-[#14161C] p-0.5 text-[10.5px]">
+                  <button
+                    type="button"
+                    onClick={() => setMindEditMode(false)}
+                    className={`rounded-md px-2 py-0.5 font-medium transition ${
+                      !mindEditMode
+                        ? "bg-sky-500/20 text-sky-200"
+                        : "text-[#9AA2B1] hover:text-[#ECEEF2]"
+                    }`}
+                  >
+                    Formatted
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMindEditMode(true)}
+                    className={`rounded-md px-2 py-0.5 font-medium transition ${
+                      mindEditMode
+                        ? "bg-amber-500/20 text-amber-200"
+                        : "text-[#9AA2B1] hover:text-[#ECEEF2]"
+                    }`}
+                  >
+                    Edit
+                  </button>
                 </div>
               </div>
-              <textarea
-                value={personaDraft}
-                onChange={(e) => setPersonaDraft(e.target.value)}
-                spellCheck={false}
-                className="min-h-0 flex-1 resize-none rounded-xl border border-[#2D313A] bg-[#14161C] p-2.5 font-mono text-[12px] leading-relaxed text-[#E2E6EE] outline-none focus:border-amber-500/45"
-              />
+              {mindEditMode ? (
+                <textarea
+                  value={personaDraft}
+                  onChange={(e) => setPersonaDraft(e.target.value)}
+                  spellCheck={false}
+                  className="min-h-0 flex-1 resize-none rounded-xl border border-[#2D313A] bg-[#14161C] p-2.5 font-mono text-[12px] leading-relaxed text-[#E2E6EE] outline-none focus:border-amber-500/45"
+                />
+              ) : (
+                <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border border-[#2D313A] bg-[#14161C] p-3 text-[12.5px]">
+                  <MarkdownBlock text={personaDraft} />
+                </div>
+              )}
               <div className="flex items-center justify-between gap-2">
                 {onResetPersonaFile && (
                   <button
@@ -977,7 +1088,7 @@ export function SparkyDrawer({
                     Reset Default
                   </button>
                 )}
-                {onSavePersonaFile && (
+                {mindEditMode && onSavePersonaFile && (
                   <button
                     type="button"
                     disabled={savingPersona || personaDraft === activePersonaFile.content}
@@ -1153,6 +1264,16 @@ export function SparkyDrawer({
             <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5 text-[11px]">
               <div className="flex items-center gap-1.5">
                 <span className="text-[#9AA2B1]">Sparky Agent</span>
+                {onNewSparkyChat && items.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={onNewSparkyChat}
+                    title="Start a fresh Sparky conversation (clears old topic history)"
+                    className="rounded border border-[#2D313A] bg-[#1C1F26] px-1.5 py-0.5 text-[10px] font-medium text-[#C5CBD6] transition hover:border-emerald-500/45 hover:text-emerald-200"
+                  >
+                    New Chat
+                  </button>
+                )}
                 {onSetBrainSetup && (
                   <button
                     type="button"

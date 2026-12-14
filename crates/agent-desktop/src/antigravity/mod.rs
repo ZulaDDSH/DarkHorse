@@ -120,11 +120,14 @@ impl AntigravitySessionTracker {
             };
             let message = match session.status {
                 AntigravitySessionStatus::Stalled => format!(
-                    "Antigravity \"{}\" looks stalled{detail_suffix}.",
-                    session.title
+                    "{} \"{}\" looks stalled{detail_suffix}. Next: check if it is waiting on input or a tool.",
+                    session.source, session.title
                 ),
                 AntigravitySessionStatus::Finished | AntigravitySessionStatus::Idle => {
-                    format!("Antigravity \"{}\" finished{detail_suffix}.", session.title)
+                    format!(
+                        "{} \"{}\" finished{detail_suffix}. Next: review the changes or ask Sparky what to do next.",
+                        session.source, session.title
+                    )
                 }
                 AntigravitySessionStatus::Active => continue,
             };
@@ -590,7 +593,7 @@ fn inspect_tail_lines(tail: &str) -> (bool, String) {
             if pending {
                 "Waiting on tool execution".to_owned()
             } else {
-                "Recent Antigravity activity".to_owned()
+                "Recent activity".to_owned()
             }
         });
         return (pending, summary);

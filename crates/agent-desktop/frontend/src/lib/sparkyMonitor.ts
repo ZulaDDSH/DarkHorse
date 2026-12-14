@@ -17,7 +17,7 @@ export function shouldAttachAllChatsContext(prompt: string): boolean {
 }
 
 export function buildSimpleSparkyContext(): string {
-  return `${SPARKY_SIMPLE_OPEN} You are Sparky, the user's friendly companion inside DarkHorse. Reply naturally and concisely in plain English without scanning or summarizing chats unless asked. ${SPARKY_SIMPLE_CLOSE}`;
+  return `${SPARKY_SIMPLE_OPEN} You are Sparky, the user's calm, helpful companion inside DarkHorse. Reply naturally and concisely in plain English. Focus ONLY on the user's current request, active DarkHorse chats, and configured Project Locations — never bring up old unrelated projects from earlier sessions unless the user asks about them. Never guess or fabricate details about a repository you haven't inspected. ${SPARKY_SIMPLE_CLOSE}`;
 }
 
 export type MonitoredThreadState = "approval" | "error" | "running" | "idle";
@@ -250,6 +250,117 @@ export function buildAllChatsContextSnapshot(
     SPARKY_CONTEXT_CLOSE,
   );
   return lines.join("\n");
+}
+
+export interface FinishedThreadBriefing {
+  threadId: string;
+  title: string;
+  summary: string;
+  nextSteps: string[];
+  finishedAt: string;
+}
+
+function cleanPlainSentence(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/^\s*[-*•]\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function buildFinishedThreadBriefing(thread: ThreadView): FinishedThreadBriefing {
+  const title = deriveCleanTitle(thread);
+  const lastAssistant = [...thread.items]
+    .reverse()
+    .find(
+      (item): item is Extract<ThreadItem, { kind: "assistant_text" }> =>
+        item.kind === "assistant_text" && item.text.trim().length > 0,
+    );
+  const recentError = findRecentToolError(thread.items);
+  const recentTools = thread.items
+    .slice(-12)
+    .filter((it): it is Extract<ThreadItem, { kind: "tool_call" }> => it.kind === "tool_call");
+  const hadEdits = recentTools.some((t) =>
+    /edit|write|patch|replace|create/i.test(t.tool_name),
+  );
+  const hadTests = recentTools.some((t) => /test|check|build|clippy|vitest|cargo/i.test(t.tool_name));
+
+  let summary = "";
+  const nextSteps: string[] = [];
+
+  if (lastAssistant) {
+    const rawLines = lastAssistant.text.split("\n");
+    let inNextSection = false;
+    for (const line of rawLines) {
+      const trimmed = line.trim();
+      if (/^(?:#{1,4}\s+)?(?:next\s+steps?|suggested\s+follow-?ups?|what(?:'s| is)\s+next|recommended\s+next)/i.test(trimmed)) {
+        inNextSection = true;
+        continue;
+      }
+      if (inNextSection) {
+        if (/^#{1,4}\s+/.test(trimmed)) {
+          inNextSection = false;
+          continue;
+        }
+        const bulletMatch = trimmed.match(/^(?:[-*•→]|->|\d+\.)\s+(.+)$/);
+        if (bulletMatch && nextSteps.length < 2) {
+          const cleanStep = cleanPlainSentence(bulletMatch[1]);
+          if (cleanStep.length >= 6) {
+            nextSteps.push(cleanStep.length > 110 ? `${cleanStep.slice(0, 107)}…` : cleanStep);
+          }
+        }
+      }
+    }
+
+    const cleaned = cleanPlainSentence(lastAssistant.text);
+    const sentences = cleaned
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 8);
+    if (sentences.length > 0) {
+      const picked = sentences.slice(0, 2).join(" ");
+      summary = picked.length > 180 ? `${picked.slice(0, 177)}…` : picked;
+    } else if (cleaned) {
+      summary = cleaned.length > 180 ? `${cleaned.slice(0, 177)}…` : cleaned;
+    }
+  }
+
+  if (!summary) {
+    if (recentError) {
+      summary = `Stopped after a tool error (${recentError}).`;
+    } else if (hadEdits) {
+      summary = "Completed file edits and wrapped up its turn.";
+    } else {
+      summary = "Finished its latest response and is ready for review.";
+    }
+  }
+
+  if (nextSteps.length === 0) {
+    if (recentError) {
+      nextSteps.push("Inspect the error output and ask the agent to fix it.");
+    } else if (hadEdits && !hadTests) {
+      nextSteps.push("Review the diff and run tests to verify the changes.");
+      nextSteps.push("Commit the changes or open a PR when satisfied.");
+    } else if (hadEdits) {
+      nextSteps.push("Review the changes in the Diff Drawer and commit when ready.");
+    } else {
+      nextSteps.push("Review the reply and decide if you want to follow up or move on.");
+    }
+  }
+
+  return {
+    threadId: thread.summary.thread_id,
+    title,
+    summary,
+    nextSteps,
+    finishedAt: new Date().toISOString(),
+  };
 }
 
 export function stripSparkyContext(text: string): string {
