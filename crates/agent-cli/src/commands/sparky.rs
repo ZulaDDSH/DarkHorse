@@ -21,7 +21,18 @@ pub async fn execute_sparky(
 
 async fn execute_sparky_say(
     args: &SparkySayArgs,
-    paths: &CliPaths,
+    _paths: &CliPaths,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let inbox = SparkyInboxStore::default_store();
+    let heartbeat = DesktopHeartbeat::default_heartbeat();
+    execute_sparky_say_with_stores(args, &inbox, &heartbeat, out).await
+}
+
+async fn execute_sparky_say_with_stores(
+    args: &SparkySayArgs,
+    inbox: &SparkyInboxStore,
+    heartbeat: &DesktopHeartbeat,
     out: &mut dyn Write,
 ) -> Result<()> {
     let priority = match args.priority {
@@ -37,12 +48,10 @@ async fn execute_sparky_say(
     )
     .context("invalid sparky say message")?;
 
-    let inbox = SparkyInboxStore::new(paths.config_dir().join("sparky-inbox.jsonl"));
     inbox
         .append(&entry)
         .context("failed to append message to sparky inbox")?;
 
-    let heartbeat = DesktopHeartbeat::new(paths.config_dir().join("sparky-desktop.heartbeat"));
     let desktop_running = heartbeat.is_desktop_running(DEFAULT_HEARTBEAT_MAX_AGE_SECS);
     let mut spoken_directly = false;
 
@@ -122,9 +131,10 @@ mod tests {
             voice: None,
         };
         let mut buf = Vec::new();
-        execute_sparky(&SparkyCommands::Say(args), &paths, &mut buf).await?;
-
         let store = SparkyInboxStore::new(paths.config_dir().join("sparky-inbox.jsonl"));
+        let heartbeat = DesktopHeartbeat::new(paths.config_dir().join("sparky-desktop.heartbeat"));
+        execute_sparky_say_with_stores(&args, &store, &heartbeat, &mut buf).await?;
+
         let (entries, _) = store.read_since(0)?;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].message, "Antigravity finished refactoring");

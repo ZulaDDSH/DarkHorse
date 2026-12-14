@@ -220,6 +220,7 @@ async fn synthesize_local_offline(
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::unused_async)]
 async fn synthesize_local_offline(
     _text: &str,
     _rate_percent: i16,

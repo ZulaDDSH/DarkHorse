@@ -218,9 +218,10 @@ pub fn scan_project_at(
         second_brain_id,
     };
     let meta_path = projects_dir.join(format!("{slug}.json"));
-    if let Ok(json) = serde_json::to_string_pretty(&brief) {
-        let _ = fs::write(meta_path, json);
-    }
+    let json = serde_json::to_string_pretty(&brief)
+        .map_err(|err| format!("failed to serialize project brief metadata: {err}"))?;
+    fs::write(&meta_path, json)
+        .map_err(|err| format!("failed to write project brief metadata: {err}"))?;
     Ok(brief)
 }
 

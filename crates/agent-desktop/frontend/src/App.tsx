@@ -2403,8 +2403,13 @@ export function App() {
       if (next.muted) {
         voicePlayerRef.current?.stop();
       }
+      const prefSeq = ++voicePrefsSeqRef.current;
       void sparkyVoiceSetPrefs(next)
-        .then((saved) => setVoicePrefs(saved))
+        .then((saved) => {
+          if (prefSeq === voicePrefsSeqRef.current) {
+            setVoicePrefs(saved);
+          }
+        })
         .catch(() => {});
 
       if (switchedToLocalOnly && liveClientRef.current?.isActive()) {
@@ -2545,7 +2550,11 @@ export function App() {
     [showToast],
   );
 
+  const voicePrefsSeqRef = useRef(0);
+  const speechSessionGenRef = useRef(0);
+
   const handleCancelSparkyListening = useCallback(() => {
+    speechSessionGenRef.current += 1;
     if (speechSessionRef.current) {
       speechSessionRef.current.cancel();
       speechSessionRef.current = null;
@@ -2566,15 +2575,23 @@ export function App() {
       showToast("Microphone capture is unavailable in this environment.", true);
       return;
     }
+    const gen = ++speechSessionGenRef.current;
     setVoiceListening(true);
     setVoiceLevel(0);
     setVoiceInterimText("Listening... speak now (click Mic to send)");
     const session = startAudioVoiceCapture({
       transcribe: sparkyVoiceTranscribe,
       autoStopOnSilence: true,
-      onStatus: (status) => setVoiceInterimText(status),
-      onLevel: (lvl) => setVoiceLevel(lvl),
+      onStatus: (status) => {
+        if (gen !== speechSessionGenRef.current) return;
+        setVoiceInterimText(status);
+      },
+      onLevel: (lvl) => {
+        if (gen !== speechSessionGenRef.current) return;
+        setVoiceLevel(lvl);
+      },
       onFinal: (text) => {
+        if (gen !== speechSessionGenRef.current) return;
         setVoiceInterimText("");
         setVoiceLevel(0);
         setVoiceListening(false);
@@ -2585,6 +2602,7 @@ export function App() {
         }
       },
       onError: (msg) => {
+        if (gen !== speechSessionGenRef.current) return;
         setVoiceListening(false);
         setVoiceInterimText("");
         setVoiceLevel(0);
@@ -2592,6 +2610,7 @@ export function App() {
         showToast(msg, true);
       },
       onEnd: () => {
+        if (gen !== speechSessionGenRef.current) return;
         setVoiceListening(false);
         setVoiceInterimText("");
         setVoiceLevel(0);
@@ -2599,9 +2618,11 @@ export function App() {
       },
     });
     if (!session) {
-      setVoiceListening(false);
-      setVoiceInterimText("");
-      setVoiceLevel(0);
+      if (gen === speechSessionGenRef.current) {
+        setVoiceListening(false);
+        setVoiceInterimText("");
+        setVoiceLevel(0);
+      }
       return;
     }
     speechSessionRef.current = session;
@@ -4295,7 +4316,7 @@ export function App() {
               onSnoozeCommitment={handleSnoozeCommitment}
               onOpenMemoryNote={handleOpenMemoryNote}
               onOpenMemoryView={() => navigateView("memory")}
-              liveVoiceActive={liveCallActive}
+              liveVoiceActive={liveCallActive || voiceListening}
               onToggleLiveVoice={() => void handleToggleLiveCall()}
               liveVoiceBanner={
                 liveCallActive ? (
@@ -4320,6 +4341,19 @@ export function App() {
                         <span>{liveTranscripts[liveTranscripts.length - 1].text}</span>
                       </div>
                     )}
+                  </div>
+                ) : voiceListening ? (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[12px] text-emerald-100">
+                    <span className="truncate">
+                      {voiceInterimText || "Listening via local voice…"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCancelSparkyListening}
+                      className="shrink-0 rounded-md border border-emerald-400/35 bg-emerald-500/20 px-2 py-0.5 text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/30"
+                    >
+                      Cancel
+                    </button>
                   </div>
                 ) : undefined
               }

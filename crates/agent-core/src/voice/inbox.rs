@@ -100,6 +100,49 @@ pub struct SparkyInboxStore {
     path: PathBuf,
 }
 
+struct InboxFileLock {
+    path: PathBuf,
+}
+
+impl InboxFileLock {
+    fn acquire(inbox_path: &Path) -> Result<Self, VoiceError> {
+        let lock_path = inbox_path.with_extension("jsonl.lock");
+        for _ in 0..40 {
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(Self { path: lock_path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::metadata(&lock_path)
+                        && let Ok(modified) = meta.modified()
+                        && modified.elapsed().unwrap_or_default().as_secs() >= 10
+                    {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(err) => return Err(VoiceError::Io(err)),
+            }
+        }
+        Err(VoiceError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out waiting for sparky inbox lock",
+        )))
+    }
+}
+
+impl Drop for InboxFileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 impl SparkyInboxStore {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
@@ -132,6 +175,8 @@ impl SparkyInboxStore {
             fs::create_dir_all(parent)?;
         }
 
+        let _lock = InboxFileLock::acquire(&self.path)?;
+
         if let Ok(meta) = fs::metadata(&self.path)
             && meta.len() >= MAX_INBOX_FILE_BYTES
         {
@@ -148,6 +193,51 @@ impl SparkyInboxStore {
         file.write_all(line.as_bytes())?;
         file.flush()?;
         Ok(())
+    }
+
+    pub fn latest_entry_id(&self) -> Option<String> {
+        let raw = fs::read_to_string(&self.path).ok()?;
+        for line in raw.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<SparkyInboxEntry>(trimmed) {
+                return Some(entry.id);
+            }
+        }
+        None
+    }
+
+    pub fn read_after_id(
+        &self,
+        last_seen_id: Option<&str>,
+    ) -> Result<(Vec<SparkyInboxEntry>, Option<String>), VoiceError> {
+        if !self.path.exists() {
+            return Ok((Vec::new(), last_seen_id.map(str::to_owned)));
+        }
+        let raw = fs::read_to_string(&self.path)?;
+        let mut all = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<SparkyInboxEntry>(trimmed) {
+                all.push(entry);
+            }
+        }
+        let next_last = all
+            .last()
+            .map(|e| e.id.clone())
+            .or_else(|| last_seen_id.map(str::to_owned));
+        let Some(anchor) = last_seen_id else {
+            return Ok((all, next_last));
+        };
+        if let Some(pos) = all.iter().rposition(|e| e.id == anchor) {
+            return Ok((all.split_off(pos + 1), next_last));
+        }
+        Ok((all, next_last))
     }
 
     pub fn read_since(&self, offset: u64) -> Result<(Vec<SparkyInboxEntry>, u64), VoiceError> {

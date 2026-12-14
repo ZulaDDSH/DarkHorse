@@ -365,7 +365,7 @@ impl SparkyVoiceManager {
         let heartbeat = self.heartbeat.clone();
         tokio::spawn(async move {
             let _ = heartbeat.touch();
-            let mut offset = inbox.current_end_offset();
+            let mut last_seen_id = inbox.latest_entry_id();
             let mut poll_tick = tokio::time::interval(Duration::from_millis(500));
             poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut ticks: u64 = 0;
@@ -382,9 +382,9 @@ impl SparkyVoiceManager {
                         if ticks % 10 == 0 {
                             let _ = heartbeat.touch();
                         }
-                        match inbox.read_since(offset) {
-                            Ok((entries, new_offset)) => {
-                                offset = new_offset;
+                        match inbox.read_after_id(last_seen_id.as_deref()) {
+                            Ok((entries, next_last_id)) => {
+                                last_seen_id = next_last_id;
                                 for entry in entries {
                                     let _ = app.emit(SPARKY_INBOX_EVENT, &entry);
                                 }

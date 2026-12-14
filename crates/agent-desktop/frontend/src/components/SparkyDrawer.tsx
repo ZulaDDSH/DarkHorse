@@ -1455,7 +1455,7 @@ export function SparkyDrawer({
                 }}
                 placeholder={
                   hasRealModels
-                    ? "Ask Sparky by typing or press Alt+V to speak…"
+                    ? `Ask Sparky by typing or press ${voicePrefs?.push_to_talk_hotkey || "Alt+V"} to speak…`
                     : "Connect a model in Settings to chat with Sparky"
                 }
                 disabled={!hasRealModels}

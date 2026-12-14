@@ -834,20 +834,30 @@ export function startAudioVoiceCapture(opts: {
     }
   };
 
+  let ended = false;
+  const emitEndOnce = () => {
+    if (ended) return;
+    ended = true;
+    opts.onEnd?.();
+  };
+
   const finishAndTranscribe = () => {
-    if (closed) return;
+    if (closed) {
+      if (cancelled) emitEndOnce();
+      return;
+    }
     closed = true;
     opts.onLevel?.(0);
     cleanupAudio();
 
     if (cancelled) {
-      opts.onEnd?.();
+      emitEndOnce();
       return;
     }
 
     if (chunks.length === 0) {
       opts.onError?.("No audio captured from microphone.");
-      opts.onEnd?.();
+      emitEndOnce();
       return;
     }
 
@@ -857,6 +867,7 @@ export function startAudioVoiceCapture(opts: {
     void opts
       .transcribe(wavBase64)
       .then((res) => {
+        if (cancelled) return;
         const text = res.text.trim();
         if (text) {
           opts.onFinal(text);
@@ -865,10 +876,11 @@ export function startAudioVoiceCapture(opts: {
         }
       })
       .catch((err) => {
+        if (cancelled) return;
         opts.onError?.(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        opts.onEnd?.();
+        emitEndOnce();
       });
   };
 

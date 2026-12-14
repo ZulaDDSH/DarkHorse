@@ -194,11 +194,14 @@ export function SparkySettingsPanel({
   };
 
   const handleDeleteLearningEntry = async (entryId: string) => {
+    setLearningStatusNote(null);
     try {
       await sparkyLearningDelete(entryId);
       setLearningHistory((prev) => prev.filter((item) => item.id !== entryId));
-    } catch {
-      return;
+    } catch (err) {
+      setLearningStatusNote(
+        `Could not remove learning entry — try again: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   };
 

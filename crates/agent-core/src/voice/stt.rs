@@ -205,11 +205,29 @@ async fn transcribe_with_custom_whisper_cli(
     bin: &Path,
     wav_path: &Path,
 ) -> Result<String, VoiceError> {
+    let bin_name = bin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_whisper_cpp = bin_name.contains("whisper-cli")
+        || bin_name.contains("whisper-cpp")
+        || bin_name.starts_with("main");
+
     let mut cmd = Command::new(bin);
-    cmd.arg(wav_path)
-        .arg("--output_format")
-        .arg("txt")
-        .kill_on_drop(true);
+    if is_whisper_cpp {
+        cmd.arg("-f")
+            .arg(wav_path)
+            .arg("--output-txt")
+            .arg("--no-timestamps")
+            .arg("-np")
+            .kill_on_drop(true);
+    } else {
+        cmd.arg(wav_path)
+            .arg("--output_format")
+            .arg("txt")
+            .kill_on_drop(true);
+    }
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -231,17 +249,25 @@ async fn transcribe_with_custom_whisper_cli(
             message: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         });
     }
+    let txt_candidates = [
+        wav_path.with_extension("txt"),
+        PathBuf::from(format!("{}.txt", wav_path.display())),
+    ];
+    for txt_path in txt_candidates {
+        if txt_path.is_file() {
+            let text = fs::read_to_string(&txt_path)?.trim().to_owned();
+            let _ = fs::remove_file(&txt_path);
+            return Ok(text);
+        }
+    }
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if !stdout.is_empty() {
         return Ok(stdout);
     }
-    let txt_path = wav_path.with_extension("txt");
-    if txt_path.is_file() {
-        let text = fs::read_to_string(&txt_path)?.trim().to_owned();
-        let _ = fs::remove_file(&txt_path);
-        return Ok(text);
-    }
-    Ok(String::new())
+    Err(VoiceError::TranscriptionFailed {
+        provider: "whisper_cli",
+        message: "whisper CLI exited successfully without producing a transcript".to_owned(),
+    })
 }
 
 #[cfg(test)]

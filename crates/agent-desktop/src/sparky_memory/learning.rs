@@ -239,12 +239,15 @@ pub fn delete_learning_entry_at(
     let Some(pos) = existing.iter().position(|e| e.id == entry_id) else {
         return Ok(false);
     };
-    let removed = existing.remove(pos);
-    write_learning_log_at(sparky_dir, &existing)?;
-    if let Some(sb_id) = removed.second_brain_id {
+    let removed = &existing[pos];
+    if let Some(ref sb_id) = removed.second_brain_id {
         let store = MemoryStore::new(memory_dir.to_path_buf(), None);
-        let _ = store.delete(None, &sb_id);
+        store
+            .delete(None, sb_id)
+            .map_err(|err| format!("failed to delete linked Second Brain note {sb_id}: {err}"))?;
     }
+    existing.remove(pos);
+    write_learning_log_at(sparky_dir, &existing)?;
     Ok(true)
 }
 
