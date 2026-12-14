@@ -2142,6 +2142,7 @@ export function App() {
     if (tid) {
       lastSpokenSparkyItemIdRef.current = null;
       sparkyAwaitingSpeechRef.current = false;
+      setLiveTranscripts([]);
       setSparkyThreadId(tid);
       showToast("Started a fresh Sparky conversation");
     }
@@ -2196,6 +2197,16 @@ export function App() {
         } else {
           handleSpeakSparkyGuidance(SPARKY_SETUP_SCRIPTS.intro);
         }
+        return;
+      }
+      if (liveClientRef.current?.isActive()) {
+        setLiveTranscripts((prev) =>
+          [
+            ...prev,
+            { id: `user-typed-${Date.now()}-done`, role: "user" as const, text: prompt.trim() },
+          ].slice(-40),
+        );
+        await liveClientRef.current.sendText(prompt.trim());
         return;
       }
       const effectiveModel = resolvedSparkyModel;
@@ -2344,15 +2355,52 @@ export function App() {
 
   const handleUpdateVoicePrefs = useCallback(
     (next: SparkyVoicePreferences) => {
+      const prev = voicePrefsRef.current;
+      const liveVoiceChanged =
+        Boolean(next.live_voice_name) && next.live_voice_name !== prev.live_voice_name;
+      const switchedToLocalOnly =
+        next.voice_engine === "local_only" && prev.voice_engine !== "local_only";
+
       setVoicePrefs(next);
+      if (next.live_voice_name) {
+        setLiveCallVoiceLabel(next.live_voice_name);
+      }
       if (next.muted) {
         voicePlayerRef.current?.stop();
       }
       void sparkyVoiceSetPrefs(next)
         .then((saved) => setVoicePrefs(saved))
         .catch(() => {});
+
+      if (switchedToLocalOnly && liveClientRef.current?.isActive()) {
+        void liveClientRef.current.stop();
+        setLiveCallActive(false);
+        setLiveCallState("idle");
+        showToast("Switched Sparky to 100% Local Offline voice");
+        return;
+      }
+
+      if (liveVoiceChanged && liveClientRef.current?.isActive()) {
+        const projectsBlock = formatProjectsForSparkyContext(sparkyProjectsRef.current);
+        const liveInstruction = [
+          "You are Sparky, a warm, sharp, genuinely alive engineering partner inside DarkHorse speaking out loud in a real live voice conversation.",
+          "Talk like a real human teammate: natural contractions, warm conversational tone, 2 to 4 crisp spoken sentences unless asked to go deeper, real curiosity, and natural follow-ups.",
+          "Never fabricate details about repos you haven't inspected. Focus only on what the user brings up right now, active DarkHorse chats, and configured Project Locations.",
+          projectsBlock,
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+        setLiveCallState("connecting");
+        showToast(`Switching live voice to ${next.live_voice_name}…`);
+        void liveClientRef.current
+          .start(next.live_voice_name, liveInstruction)
+          .catch(() => {
+            setLiveCallActive(false);
+            setLiveCallState("idle");
+          });
+      }
     },
-    [],
+    [showToast],
   );
 
   const handleInstallVoicePack = useCallback(() => {
@@ -2704,27 +2752,43 @@ export function App() {
           }
         },
         onTranscript: (ev) => {
-          const clean = ev.text.trim();
-          if (!clean) return;
+          const raw = ev.text;
+          if (!raw || !raw.trim()) return;
           setLiveTranscripts((prev) => {
             const last = prev[prev.length - 1];
             if (last && last.role === ev.role && !last.id.endsWith("-done")) {
               const updated = [...prev];
+              const prevText = last.text;
+              let joined = prevText;
+              if (!prevText.endsWith(raw)) {
+                const needsSpace =
+                  prevText.length > 0 &&
+                  !/[\s([{'"“‘-]$/.test(prevText) &&
+                  !/^[\s.,!?;:)\]}'"”’-]/.test(raw);
+                joined = needsSpace ? `${prevText} ${raw}` : `${prevText}${raw}`;
+              }
+              joined = joined
+                .replace(/([.!?])([A-Za-z])/g, "$1 $2")
+                .replace(/\s{2,}/g, " ");
               updated[updated.length - 1] = {
                 id: ev.finished ? `${last.id}-done` : last.id,
                 role: ev.role,
-                text: last.text.endsWith(clean) ? last.text : `${last.text}${clean}`,
+                text: joined,
               };
-              return updated.slice(-24);
+              return updated.slice(-40);
             }
+            const cleanFirst = raw
+              .replace(/([.!?])([A-Za-z])/g, "$1 $2")
+              .replace(/\s{2,}/g, " ")
+              .trimStart();
             return [
               ...prev,
               {
                 id: `${ev.role}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ev.finished ? "-done" : ""}`,
                 role: ev.role,
-                text: clean,
+                text: cleanFirst,
               },
-            ].slice(-24);
+            ].slice(-40);
           });
         },
         onInputLevel: (lvl) => setLiveInputLevel(lvl),

@@ -12,7 +12,6 @@ import {
   Mic,
   MicOff,
   PhoneCall,
-  PhoneOff,
   Radar,
   RotateCcw,
   Send,
@@ -32,7 +31,6 @@ import {
   SparkyBrainSetupWizard,
   type SparkyConnectPresetInput,
 } from "./SparkyBrainSetupWizard";
-import { SparkyModelPicker } from "./SparkyModelPicker";
 import type { SparkyBrainSetupPath } from "../lib/sparkyBrainSetup";
 import {
   SPARKY_CONTEXT_OPEN,
@@ -421,26 +419,18 @@ export function SparkyDrawer({
         </div>
 
         <div className="flex items-center gap-1">
-          {onToggleLiveCall && (
+          {onToggleLiveCall && !liveCallActive && (
             <button
               type="button"
               onClick={() => {
                 setTab("ask");
                 onToggleLiveCall();
               }}
-              title={liveCallActive ? "End Live Voice Call" : "Start Live Voice Call with Sparky"}
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold transition ${
-                liveCallActive
-                  ? "bg-rose-500/25 text-rose-200 hover:bg-rose-500/35"
-                  : "bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
-              }`}
+              title="Start Live Voice Call with Sparky"
+              className="inline-flex items-center gap-1 rounded-md bg-emerald-500/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/30"
             >
-              {liveCallActive ? (
-                <PhoneOff className="h-3.5 w-3.5" />
-              ) : (
-                <PhoneCall className="h-3.5 w-3.5" />
-              )}
-              <span>{liveCallActive ? "End" : "Live"}</span>
+              <PhoneCall className="h-3.5 w-3.5" />
+              <span>Live</span>
             </button>
           )}
           {voiceSpeaking && onStopSpeaking && (
@@ -1179,16 +1169,16 @@ export function SparkyDrawer({
                 {liveTranscripts.map((tr) =>
                   tr.role === "user" ? (
                     <div key={tr.id} className="flex justify-end">
-                      <div className="max-w-[88%] rounded-xl border border-emerald-500/25 bg-emerald-500/15 px-3 py-2 text-[13px] text-[#ECEEF2]">
+                      <div className="max-w-[88%] rounded-xl border border-emerald-500/25 bg-emerald-500/15 px-3 py-2 text-[13px] leading-relaxed text-[#ECEEF2]">
                         {tr.text}
                       </div>
                     </div>
                   ) : (
                     <div
                       key={tr.id}
-                      className="rounded-xl border border-sky-500/25 bg-[#1B202C] p-3 text-[13px] text-[#ECEEF2]"
+                      className="rounded-xl border border-sky-500/25 bg-[#1B202C] px-3 py-2.5 text-[13px] leading-relaxed text-[#ECEEF2]"
                     >
-                      <MarkdownBlock text={tr.text} />
+                      {tr.text}
                     </div>
                   ),
                 )}
@@ -1231,7 +1221,7 @@ export function SparkyDrawer({
                 ))}
               </div>
             )}
-            {items.length === 0 ? (
+            {items.length === 0 && !liveCallActive && liveTranscripts.length === 0 ? (
               <div className="space-y-3 py-4">
                 <div className="flex flex-col items-center text-center">
                   <SparkyAvatar mood={radar.mood} className="h-20 w-20" enableGlow={false} trackCursor />
@@ -1339,42 +1329,37 @@ export function SparkyDrawer({
           </div>
 
           <div className="border-t border-[#2D313A] bg-[#141518] p-2.5">
-            <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5 text-[11px]">
-              <div className="flex items-center gap-1.5">
-                <span className="text-[#9AA2B1]">Sparky Agent</span>
-                {onNewSparkyChat && items.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={onNewSparkyChat}
-                    title="Start a fresh Sparky conversation (clears old topic history)"
-                    className="rounded border border-[#2D313A] bg-[#1C1F26] px-1.5 py-0.5 text-[10px] font-medium text-[#C5CBD6] transition hover:border-emerald-500/45 hover:text-emerald-200"
-                  >
-                    New Chat
-                  </button>
-                )}
-                {onSetBrainSetup && (
-                  <button
-                    type="button"
-                    onClick={() => onSetBrainSetup(!brainSetupOpen, "choose")}
-                    className="rounded border border-[#2D313A] bg-[#1C1F26] px-1.5 py-0.5 text-[10px] font-medium text-sky-300 transition hover:border-sky-500/45 hover:bg-[#202329]"
-                  >
-                    {brainSetupOpen ? "Hide setup" : "Setup / Switch"}
-                  </button>
-                )}
+            {(onNewSparkyChat && (items.length > 0 || liveTranscripts.length > 0)) ||
+            onOpenSparkySettings ? (
+              <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5 text-[11px]">
+                <span className="text-[#9AA2B1]">
+                  {liveCallActive
+                    ? `Live Call · ${liveCallVoiceLabel}`
+                    : `${voicePrefs?.voice_engine === "local_only" ? "Offline Local Voice" : `Live Voice · ${liveCallVoiceLabel}`}`}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {onNewSparkyChat && (items.length > 0 || liveTranscripts.length > 0) && (
+                    <button
+                      type="button"
+                      onClick={onNewSparkyChat}
+                      title="Start a fresh Sparky conversation"
+                      className="rounded border border-[#2D313A] bg-[#1C1F26] px-1.5 py-0.5 text-[10px] font-medium text-[#C5CBD6] transition hover:border-emerald-500/45 hover:text-emerald-200"
+                    >
+                      New Chat
+                    </button>
+                  )}
+                  {onOpenSparkySettings && (
+                    <button
+                      type="button"
+                      onClick={onOpenSparkySettings}
+                      className="rounded border border-[#2D313A] bg-[#1C1F26] px-1.5 py-0.5 text-[10px] font-medium text-sky-300 transition hover:border-sky-500/45"
+                    >
+                      Voice &amp; Brain
+                    </button>
+                  )}
+                </div>
               </div>
-              {availableModels.length > 0 ? (
-                <SparkyModelPicker
-                  model={sparkyModel}
-                  availableModels={availableModels}
-                  onChange={(m) => onChangeSparkyModel(m, true)}
-                  placement="top"
-                  align="right"
-                  ariaLabel="Sparky default model"
-                />
-              ) : (
-                <span className="font-mono text-[#687080]">No model connected</span>
-              )}
-            </div>
+            ) : null}
             {voiceListening && (
               <div className="mb-1.5 space-y-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11.5px] text-emerald-200">
                 <div className="flex items-center justify-between gap-2">
