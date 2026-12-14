@@ -2580,6 +2580,7 @@ export function App() {
                       : "Sparky · On Track"}
               </span>
             </button>
+            {(!(adhdPrefs.enabled && adhdPrefs.calmTopBar) || liveDiffCount > 0) && (
             <button
               type="button"
               onClick={() => {
@@ -2606,6 +2607,8 @@ export function App() {
                 </span>
               )}
             </button>
+            )}
+            {!(adhdPrefs.enabled && adhdPrefs.calmTopBar) && (
             <button
               type="button"
               onClick={() => {
@@ -2632,6 +2635,7 @@ export function App() {
                 </span>
               )}
             </button>
+            )}
 
             {inTauri && (
               <div className="ml-2 flex items-center gap-0.5 border-l border-[#2D313A] pl-2">
