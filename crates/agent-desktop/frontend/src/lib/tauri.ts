@@ -403,6 +403,78 @@ export async function gitRevertFile(
   });
 }
 
+export interface WorktreeInfo {
+  path: string;
+  branch: string | null;
+  head_sha: string;
+  is_main: boolean;
+  is_detached: boolean;
+  is_prunable: boolean;
+  is_locked: boolean;
+  exists: boolean;
+  is_dirty: boolean;
+  dirty_count: number;
+  dirty_files: string[];
+  merged_into_main: boolean;
+  category: "main" | "merged_clean" | "clean" | "dirty" | "prunable" | string;
+  last_commit_subject: string;
+  last_commit_age: string;
+}
+
+export interface WorktreeCleanupResult {
+  removed: string[];
+  failed: string[];
+  pruned: boolean;
+}
+
+export async function gitWorktreeList(workspace?: string | null): Promise<WorktreeInfo[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<WorktreeInfo[]>("git_worktree_list", {
+    workspace: workspace ?? null,
+  });
+}
+
+export async function gitWorktreeRemove(
+  path: string,
+  force: boolean,
+  deleteBranch: boolean,
+  workspace?: string | null,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is required to remove git worktrees.");
+  }
+  return invoke<string>("git_worktree_remove", {
+    workspace: workspace ?? null,
+    path,
+    force,
+    delete_branch: deleteBranch,
+  });
+}
+
+export async function gitWorktreePrune(workspace?: string | null): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is required to prune git worktrees.");
+  }
+  return invoke<string>("git_worktree_prune", {
+    workspace: workspace ?? null,
+  });
+}
+
+export async function gitWorktreeCleanupMerged(
+  deleteBranches: boolean,
+  workspace?: string | null,
+): Promise<WorktreeCleanupResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is required to clean merged git worktrees.");
+  }
+  return invoke<WorktreeCleanupResult>("git_worktree_cleanup_merged", {
+    workspace: workspace ?? null,
+    delete_branches: deleteBranches,
+  });
+}
+
 export interface RepoAgentsInspection {
   has_skills: boolean;
   has_mcp: boolean;

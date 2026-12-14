@@ -6,6 +6,7 @@ import {
   Boxes,
   Cpu,
   FileDiff,
+  FolderGit2,
   Globe,
   KeyRound,
   Palette,
@@ -23,6 +24,7 @@ import AppearanceSettingsPanel from "../components/AppearanceSettingsPanel";
 import { AutomationsAndProfilesPanel } from "../components/AutomationsAndProfilesPanel";
 import { LogsSettingsPanel } from "../components/LogsSettingsPanel";
 import { QuotasAndNotificationsPanel } from "../components/QuotasAndNotificationsPanel";
+import { WorktreeLoggerPanel } from "../components/WorktreeLoggerPanel";
 import { PROVIDER_ORDER, providerForModel, shortModelName } from "../components/ModelPicker";
 import {
   SETTINGS_REGISTRY,
@@ -53,6 +55,7 @@ export type SettingsCategory =
   | "memory"
   | "plugins"
   | "diffs"
+  | "worktrees"
   | "browser"
   | "archive"
   | "logs";
@@ -76,6 +79,13 @@ interface SettingsViewProps {
   appearancePrefs?: AppearancePrefs;
   onAppearanceChange?: (prefs: AppearancePrefs) => void;
   sections?: SettingsSections;
+  workspace?: string | null;
+  onWorktreeSummaryChange?: (summary: {
+    total: number;
+    mergedClean: number;
+    dirty: number;
+    prunable: number;
+  }) => void;
   onBackToChat?: () => void;
   onReplayOnboarding?: () => void;
   onNotify?: (message: string, isError?: boolean) => void;
@@ -90,6 +100,7 @@ const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
   { id: "memory", label: "Memory", icon: <Brain className="h-4 w-4" /> },
   { id: "plugins", label: "Plugins", icon: <Boxes className="h-4 w-4" /> },
   { id: "diffs", label: "Diffs & Approvals", icon: <FileDiff className="h-4 w-4" /> },
+  { id: "worktrees", label: "Worktree Logger", icon: <FolderGit2 className="h-4 w-4" /> },
   { id: "browser", label: "Browser", icon: <Globe className="h-4 w-4" /> },
   { id: "archive", label: "Archive & Import", icon: <Archive className="h-4 w-4" /> },
   { id: "logs", label: "Logs", icon: <ScrollText className="h-4 w-4" /> },
@@ -460,6 +471,8 @@ export function SettingsView({
   appearancePrefs,
   onAppearanceChange,
   sections,
+  workspace,
+  onWorktreeSummaryChange,
   onBackToChat,
   onReplayOnboarding,
   onNotify,
@@ -760,6 +773,14 @@ export function SettingsView({
         ) : category === "plugins" ? (
           <div className="min-h-0 w-full flex-1 overflow-hidden">
             {sections?.plugins ?? <EmptyCategory label="Plugins" />}
+          </div>
+        ) : category === "worktrees" ? (
+          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
+            <WorktreeLoggerPanel
+              workspace={workspace}
+              onNotify={onNotify}
+              onWorktreeSummaryChange={onWorktreeSummaryChange}
+            />
           </div>
         ) : category === "browser" ? (
           <div className="min-h-0 w-full flex-1 overflow-hidden">

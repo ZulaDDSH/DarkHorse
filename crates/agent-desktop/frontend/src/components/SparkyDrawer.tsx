@@ -5,6 +5,7 @@ import {
   Check,
   Eye,
   EyeOff,
+  FolderGit2,
   Loader2,
   MessageSquare,
   Radar,
@@ -45,6 +46,14 @@ interface SparkyDrawerProps {
   onSendSparkyPrompt: (prompt: string) => Promise<void>;
   onCancelSparkyTurn: (threadId: string, turnId: string) => Promise<void>;
   onSendToActiveChat: (message: string) => Promise<void>;
+  worktreeSummary?: {
+    total: number;
+    mergedClean: number;
+    dirty: number;
+    prunable: number;
+  };
+  onOpenWorktreeLogger?: () => void;
+  onOpenControlCenter?: () => void;
   onClose: () => void;
 }
 
@@ -59,6 +68,7 @@ function formatShortTime(iso: string): string {
 }
 
 const QUICK_PROMPTS = [
+  "Keep me on track — what should I focus on next?",
   "What needs my attention right now?",
   "Summarize what all active chats are doing",
   "Are any chats stuck or hitting errors?",
@@ -81,6 +91,9 @@ export function SparkyDrawer({
   onSendSparkyPrompt,
   onCancelSparkyTurn,
   onSendToActiveChat,
+  worktreeSummary,
+  onOpenWorktreeLogger,
+  onOpenControlCenter,
   onClose,
 }: SparkyDrawerProps) {
   const [tab, setTab] = useState<SparkyTab>("radar");
@@ -359,6 +372,62 @@ export function SparkyDrawer({
               <div className="text-[11px] text-[#9AA2B1]">Errors</div>
             </div>
           </div>
+
+          {(onOpenControlCenter ||
+            (worktreeSummary &&
+              (worktreeSummary.mergedClean > 0 ||
+                worktreeSummary.dirty > 0 ||
+                worktreeSummary.prunable > 0))) && (
+            <div className="space-y-2">
+              {worktreeSummary &&
+                (worktreeSummary.mergedClean > 0 ||
+                  worktreeSummary.dirty > 0 ||
+                  worktreeSummary.prunable > 0) &&
+                onOpenWorktreeLogger && (
+                  <button
+                    type="button"
+                    onClick={onOpenWorktreeLogger}
+                    className="flex w-full items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-left transition hover:bg-amber-500/15"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <FolderGit2 className="h-4 w-4 shrink-0 text-amber-300" />
+                      <div className="min-w-0">
+                        <div className="text-[12px] font-medium text-amber-200">
+                          Worktree Cleanup Available
+                        </div>
+                        <div className="truncate text-[11px] text-amber-300/80">
+                          {[
+                            worktreeSummary.mergedClean > 0
+                              ? `${worktreeSummary.mergedClean} merged`
+                              : null,
+                            worktreeSummary.dirty > 0 ? `${worktreeSummary.dirty} dirty` : null,
+                            worktreeSummary.prunable > 0
+                              ? `${worktreeSummary.prunable} stale`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </div>
+                      </div>
+                    </div>
+                    <ArrowRight className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                  </button>
+                )}
+              {onOpenControlCenter && (
+                <button
+                  type="button"
+                  onClick={onOpenControlCenter}
+                  className="flex w-full items-center justify-between rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-[12px] font-medium text-sky-200 transition hover:bg-sky-500/15"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Sparkles className="h-3.5 w-3.5 text-sky-300" />
+                    <span>Open Sparky Master Control</span>
+                  </span>
+                  <ArrowRight className="h-3.5 w-3.5 text-sky-300" />
+                </button>
+              )}
+            </div>
+          )}
 
           {radar.entries.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[#2D313A] px-4 py-8 text-center">

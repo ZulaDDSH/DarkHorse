@@ -24,8 +24,9 @@ use tracing::warn;
 use crate::bridge::DesktopApp;
 use crate::browser::{self, BrowserTab, BrowserTabList, BrowserTabManager, BrowserViewportBounds};
 use crate::git::{
-    WorkspaceDiffFile, accept_workspace_file, list_workspace_diffs, resolve_workspace_root,
-    revert_workspace_file,
+    WorkspaceDiffFile, WorktreeCleanupResult, WorktreeInfo, accept_workspace_file,
+    cleanup_merged_worktrees, list_git_worktrees, list_workspace_diffs, prune_git_worktrees,
+    remove_git_worktree, resolve_workspace_root, revert_workspace_file,
 };
 use crate::logs::{AppLogEntry, AppLogStore};
 use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
@@ -564,6 +565,50 @@ pub async fn git_revert_file(
     let fallback = state.bridge.snapshot().await.workspace;
     let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
     revert_workspace_file(&root, &path, untracked).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_worktree_list(
+    workspace: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<Vec<WorktreeInfo>, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
+    list_git_worktrees(&root).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_worktree_remove(
+    workspace: Option<String>,
+    path: String,
+    force: bool,
+    delete_branch: bool,
+    state: State<'_, TauriState>,
+) -> Result<String, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
+    remove_git_worktree(&root, &path, force, delete_branch).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_worktree_prune(
+    workspace: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<String, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
+    prune_git_worktrees(&root).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_worktree_cleanup_merged(
+    workspace: Option<String>,
+    delete_branches: bool,
+    state: State<'_, TauriState>,
+) -> Result<WorktreeCleanupResult, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
+    cleanup_merged_worktrees(&root, delete_branches).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

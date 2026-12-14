@@ -32,6 +32,7 @@ import {
   BtwSideChatDrawer,
   buildMainChatContextSnapshot,
 } from "./components/BtwSideChatDrawer";
+import { SparkyAvatar } from "./components/SparkyAvatar";
 import {
   SparkyCompanion,
   type SparkySpeechBubble,
@@ -74,6 +75,7 @@ import {
   browserListTabs,
   createOfflineSnapshot,
   getSnapshot,
+  gitWorktreeList,
   hooksDelete,
   hooksImport,
   hooksList,
@@ -252,6 +254,12 @@ export function App() {
     () => !loadOnboardingState().completed,
   );
   const [sparkyDrawerOpen, setSparkyDrawerOpen] = useState(false);
+  const [worktreeSummary, setWorktreeSummary] = useState<{
+    total: number;
+    mergedClean: number;
+    dirty: number;
+    prunable: number;
+  }>({ total: 0, mergedClean: 0, dirty: 0, prunable: 0 });
   const [sparkyFloatingVisible, setSparkyFloatingVisible] = useState<boolean>(() => {
     if (typeof window === "undefined" || !window.localStorage) return true;
     try {
@@ -1035,6 +1043,34 @@ export function App() {
     },
     [navigateView],
   );
+
+  useEffect(() => {
+    if (!isTauriRuntime() || !snapshot.workspace) return;
+    let cancelled = false;
+    void gitWorktreeList(snapshot.workspace)
+      .then((list) => {
+        if (cancelled) return;
+        setWorktreeSummary({
+          total: list.length,
+          mergedClean: list.filter((w) => w.category === "merged_clean").length,
+          dirty: list.filter((w) => w.category === "dirty").length,
+          prunable: list.filter((w) => w.category === "prunable").length,
+        });
+      })
+      .catch(() => {
+        void 0;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [snapshot.workspace]);
+
+  const handleOpenWorktreeLogger = useCallback(() => {
+    setSparkyDrawerOpen(false);
+    setSettingsCategory("worktrees");
+    setSettingsCategorySeq((n) => n + 1);
+    navigateView("settings");
+  }, [navigateView]);
 
   const handleRefreshConnectors = useCallback(async () => {
     await runRpcAction("connector/status", {});
@@ -2486,6 +2522,36 @@ export function App() {
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
+              onClick={(e) => {
+                if (e.shiftKey) {
+                  setSparkyDrawerOpen(false);
+                  navigateView("sparky");
+                } else {
+                  setSparkyDrawerOpen((prev) => !prev);
+                }
+              }}
+              title="Sparky Master Control — click to open Sparky Drawer, Shift+click for full Control Center"
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12.5px] font-medium transition ${
+                sparkyDrawerOpen || activeView === "sparky"
+                  ? "border-sky-400/50 bg-sky-500/20 text-sky-200"
+                  : sparkyRadar.approvalCount > 0 || worktreeSummary.dirty > 0
+                    ? "border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                    : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+              }`}
+            >
+              <SparkyAvatar mood={sparkyRadar.mood} className="h-4 w-4 shrink-0" />
+              <span>
+                {sparkyRadar.approvalCount > 0
+                  ? `Sparky · ${sparkyRadar.approvalCount} approval${sparkyRadar.approvalCount === 1 ? "" : "s"}`
+                  : sparkyRadar.runningCount > 0
+                    ? `Sparky · ${sparkyRadar.runningCount} running`
+                    : worktreeSummary.dirty > 0
+                      ? `Sparky · ${worktreeSummary.dirty} dirty wt`
+                      : "Sparky · On Track"}
+              </span>
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 if (btwOpen) {
                   setBtwOpen(false);
@@ -2846,6 +2912,8 @@ export function App() {
               appearancePrefs={appearancePrefs}
               onAppearanceChange={handleAppearanceChange}
               onBackToChat={() => navigateView("chat")}
+              workspace={snapshot.workspace}
+              onWorktreeSummaryChange={setWorktreeSummary}
               onReplayOnboarding={() => {
                 resetOnboardingState();
                 setOnboardingOpen(true);
@@ -3027,6 +3095,12 @@ export function App() {
         onSendSparkyPrompt={handleSendSparkyPrompt}
         onCancelSparkyTurn={handleCancelTurn}
         onSendToActiveChat={handleSendBtwToMain}
+        worktreeSummary={worktreeSummary}
+        onOpenWorktreeLogger={handleOpenWorktreeLogger}
+        onOpenControlCenter={() => {
+          setSparkyDrawerOpen(false);
+          navigateView("sparky");
+        }}
         onClose={() => setSparkyDrawerOpen(false)}
       />
 
@@ -3151,6 +3225,9 @@ export function App() {
       <FirstRunOnboardingModal
         open={onboardingOpen && !splashMounted}
         connectors={snapshot.connectors}
+        sparkyModel={resolvedSparkyModel}
+        availableSparkyModels={sparkySelectableModels}
+        onChangeSparkyModel={handleChangeSparkyModel}
         sparkyFloatingVisible={sparkyFloatingVisible}
         onToggleSparkyFloating={handleToggleSparkyFloating}
         onRefreshConnectors={handleRefreshConnectors}

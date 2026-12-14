@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { SparkyAvatar, type SparkyMood } from "./SparkyAvatar";
+import { SparkyModelPicker } from "./SparkyModelPicker";
 import {
   ONBOARDING_STEPS,
   countConnectedAccounts,
@@ -31,6 +32,9 @@ import type { AuthMode, ConnectorStatus, ProviderKind, StudioViewId } from "../l
 export interface FirstRunOnboardingModalProps {
   open: boolean;
   connectors: ConnectorStatus[];
+  sparkyModel: string;
+  availableSparkyModels: string[];
+  onChangeSparkyModel: (model: string) => void;
   sparkyFloatingVisible: boolean;
   onToggleSparkyFloating: () => void;
   onRefreshConnectors: () => Promise<void>;
@@ -260,6 +264,9 @@ const STEP_LABELS: Record<OnboardingStepId, string> = {
 export function FirstRunOnboardingModal({
   open,
   connectors,
+  sparkyModel,
+  availableSparkyModels,
+  onChangeSparkyModel,
   sparkyFloatingVisible,
   onToggleSparkyFloating,
   onRefreshConnectors,
@@ -923,6 +930,36 @@ export function FirstRunOnboardingModal({
                     </div>
                   </div>
                 </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#2D313A] bg-[#191B1F] px-4 py-3">
+                <div>
+                  <h3 className="text-[13px] font-medium text-[#ECEEF2]">
+                    Sparky&apos;s Default Model
+                  </h3>
+                  <p className="text-[11.5px] text-[#9AA2B1]">
+                    Pick which model powers Sparky&apos;s briefings, focus checks, and Master
+                    Control assistance.
+                  </p>
+                </div>
+                {availableSparkyModels.length > 0 ? (
+                  <SparkyModelPicker
+                    model={sparkyModel}
+                    availableModels={availableSparkyModels}
+                    onChange={onChangeSparkyModel}
+                    placement="top"
+                    align="right"
+                    ariaLabel="Sparky default model"
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setStepIndex(1)}
+                    className="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-[12px] font-medium text-indigo-200 transition hover:bg-indigo-500/25"
+                  >
+                    Connect an account first
+                  </button>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#2D313A] bg-[#191B1F] px-4 py-3">
