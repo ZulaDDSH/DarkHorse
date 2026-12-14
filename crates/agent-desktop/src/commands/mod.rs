@@ -1,14 +1,17 @@
 use agent_protocol::methods::names;
 use agent_protocol::{
-    CommitmentAction, CommitmentStatus, JsonRpcRequest, JsonRpcResponse, MemoryAskParams,
-    MemoryCommitmentsListParams, MemoryCommitmentsUpdateParams, MemoryDeleteParams,
-    MemoryGraphParams, MemoryKind, MemoryListParams, MemoryOrganizeParams, MemoryPinParams,
-    MemorySaveParams, MemoryScope, MemorySearchParams, MemoryVoiceIngestParams,
+    BoardCardApproveMergeParams, BoardCardCreateParams, BoardCardMoveParams, BoardCardRejectParams,
+    BoardColumn, BoardListParams, BudgetAcknowledgeParams, BudgetResetParams, BudgetSetLimitParams,
+    BudgetStatusParams, CardId, CommitmentAction, CommitmentStatus, JsonRpcRequest,
+    JsonRpcResponse, MemoryAskParams, MemoryCommitmentsListParams, MemoryCommitmentsUpdateParams,
+    MemoryDeleteParams, MemoryGraphParams, MemoryKind, MemoryListParams, MemoryOrganizeParams,
+    MemoryPinParams, MemorySaveParams, MemoryScope, MemorySearchParams, MemoryVoiceIngestParams,
     PluginInstallParams, PluginInstallResult, PluginKind, PluginListAvailableParams,
     PluginListAvailableResult, PluginListInstalledParams, PluginListInstalledResult,
     PluginRegistrySyncParams, PluginRegistrySyncResult, PluginSetEnabledParams,
-    PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult, ProjectId, RequestId,
-    ThreadForkParams, ThreadId, ThreadRewindParams, ThreadSetModelParams,
+    PluginSetEnabledResult, PluginUninstallParams, PluginUninstallResult, ProjectId,
+    ProviderBudgetLimit, RequestId, ThreadForkParams, ThreadId, ThreadRewindParams,
+    ThreadSetModelParams,
 };
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State};
@@ -27,6 +30,7 @@ use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
 use crate::terminal::{TerminalManager, TerminalSpawnResult};
 
 pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
+pub const BOARD_UPDATED_CHANNEL: &str = "board-updated";
 
 #[derive(Debug, Clone)]
 pub struct TauriState {
@@ -933,6 +937,134 @@ pub fn set_git_commit_user_only(user_only: bool) {
     crate::bridge::provider::set_git_commit_user_only(user_only);
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub async fn board_list(
+    project_id: Option<ProjectId>,
+    column: Option<BoardColumn>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = BoardListParams { project_id, column };
+    forward_typed_rpc(&state, names::BOARD_LIST, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn board_card_create(
+    title: String,
+    description: Option<String>,
+    project_id: Option<ProjectId>,
+    parent_card_id: Option<CardId>,
+    column: Option<BoardColumn>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = BoardCardCreateParams {
+        project_id,
+        parent_card_id,
+        title,
+        description: description.unwrap_or_default(),
+        column,
+    };
+    forward_typed_rpc(&state, names::BOARD_CARD_CREATE, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn board_card_move(
+    card_id: CardId,
+    column: BoardColumn,
+    project_id: Option<ProjectId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = BoardCardMoveParams {
+        project_id,
+        card_id,
+        column,
+    };
+    forward_typed_rpc(&state, names::BOARD_CARD_MOVE, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn board_card_approve_merge(
+    card_id: CardId,
+    project_id: Option<ProjectId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = BoardCardApproveMergeParams {
+        project_id,
+        card_id,
+    };
+    forward_typed_rpc(&state, names::BOARD_CARD_APPROVE_MERGE, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn board_card_reject(
+    card_id: CardId,
+    reason: Option<String>,
+    target_column: Option<BoardColumn>,
+    project_id: Option<ProjectId>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = BoardCardRejectParams {
+        project_id,
+        card_id,
+        reason,
+        target_column,
+    };
+    forward_typed_rpc(&state, names::BOARD_CARD_REJECT, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn budget_status(
+    provider: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = BudgetStatusParams { provider };
+    forward_typed_rpc(&state, names::BUDGET_STATUS, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn budget_set_limit(
+    limit: ProviderBudgetLimit,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = BudgetSetLimitParams { limit };
+    forward_typed_rpc(&state, names::BUDGET_SET_LIMIT, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn budget_acknowledge(
+    provider: String,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = BudgetAcknowledgeParams { provider };
+    forward_typed_rpc(&state, names::BUDGET_ACKNOWLEDGE, &params).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn budget_reset(
+    provider: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<JsonRpcResponse, String> {
+    let params = BudgetResetParams { provider };
+    forward_typed_rpc(&state, names::BUDGET_RESET, &params).await
+}
+
+#[tauri::command]
+pub fn get_notification_prefs() -> crate::notifications::NotificationPreferences {
+    crate::notifications::load_notification_prefs()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn set_notification_prefs(
+    prefs: crate::notifications::NotificationPreferences,
+) -> Result<crate::notifications::NotificationPreferences, String> {
+    crate::notifications::save_notification_prefs(&prefs)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::needless_pass_by_value)]
+pub fn send_native_notification(title: String, body: String, app: AppHandle) -> Result<(), String> {
+    crate::notifications::send_native_notification_via_handle(&app, &title, &body)
+}
+
 pub const HARNESS_PATCH_CHANNEL: &str = "harness-patch";
 const SNAPSHOT_COALESCE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(45);
 
@@ -969,8 +1101,54 @@ pub fn spawn_tauri_event_bridge(bridge: DesktopApp, app_handle: AppHandle) -> Jo
     let mut patch_rx = bridge.subscribe_patches();
     let patch_handle = app_handle.clone();
     tokio::spawn(async move {
-        while let Ok(patch) = patch_rx.recv().await {
-            let _ = patch_handle.emit(HARNESS_PATCH_CHANNEL, &patch);
+        loop {
+            match patch_rx.recv().await {
+                Ok(patch) => {
+                    let _ = patch_handle.emit(HARNESS_PATCH_CHANNEL, &patch);
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    warn!(skipped, "harness patch receiver lagged; continuing");
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+    let mut notif_rx = bridge.subscribe_harness_events();
+    let notif_handle = app_handle.clone();
+    tokio::spawn(async move {
+        loop {
+            match notif_rx.recv().await {
+                Ok(event) => {
+                    if let agent_protocol::HarnessEvent::BoardUpdated {
+                        project_id, card, ..
+                    } = &event
+                    {
+                        let _ = notif_handle.emit(
+                            BOARD_UPDATED_CHANNEL,
+                            &serde_json::json!({
+                                "project_id": project_id,
+                                "card": card,
+                            }),
+                        );
+                    }
+                    let prefs = crate::notifications::load_notification_prefs();
+                    if let Some((title, body)) =
+                        crate::notifications::evaluate_harness_event_notification(&prefs, &event)
+                    {
+                        if let Err(err) = crate::notifications::send_native_notification_via_handle(
+                            &notif_handle,
+                            &title,
+                            &body,
+                        ) {
+                            warn!(error = %err, "native notification dispatch failed");
+                        }
+                    }
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    warn!(skipped, "harness notification receiver lagged; continuing");
+                }
+                Err(RecvError::Closed) => break,
+            }
         }
     });
     spawn_event_forwarder(bridge, move |snapshot| {

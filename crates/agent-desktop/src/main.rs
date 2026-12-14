@@ -94,6 +94,7 @@ fn main() -> anyhow::Result<()> {
     let cleanup_terminal = terminal_manager.clone();
     let exit_shutdown_tx = shutdown_tx.clone();
     let result = tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .manage(TauriState {
             bridge,
             browser: browser_manager,
@@ -153,6 +154,18 @@ fn main() -> anyhow::Result<()> {
             commands::hooks_import,
             commands::hooks_toggle,
             commands::hooks_delete,
+            commands::board_list,
+            commands::board_card_create,
+            commands::board_card_move,
+            commands::board_card_approve_merge,
+            commands::board_card_reject,
+            commands::budget_status,
+            commands::budget_set_limit,
+            commands::budget_acknowledge,
+            commands::budget_reset,
+            commands::get_notification_prefs,
+            commands::set_notification_prefs,
+            commands::send_native_notification,
             commands::terminal_spawn,
             commands::terminal_write,
             commands::terminal_resize,

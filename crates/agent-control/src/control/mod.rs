@@ -1,3 +1,7 @@
+pub mod auto_queue;
+
+pub use auto_queue::{AutoQueueConfig, AutoQueueWorker};
+
 use std::path::{Path, PathBuf};
 
 use agent_core::{ChatMessage, HierarchyStore, ThreadRecord, truncate_head_tail};
@@ -123,6 +127,27 @@ impl MasterController {
 
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
+    }
+
+    pub fn scoped_for_worktree(
+        &self,
+        exec_dir: PathBuf,
+        budgets: Option<std::sync::Arc<agent_core::ProviderBudgetStore>>,
+    ) -> Self {
+        let mut config = self.config.clone();
+        config.use_worktrees = false;
+        let coordinator = match budgets {
+            Some(store) => self.coordinator.clone().with_budget_store(store),
+            None => self.coordinator.clone(),
+        };
+        Self {
+            store: self.store.clone(),
+            coordinator,
+            config,
+            planner: Box::new(HeuristicPlanner::new()),
+            workspace_root: exec_dir,
+            event_tx: self.event_tx.clone(),
+        }
     }
 
     pub fn ensure_project(

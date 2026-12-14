@@ -57,7 +57,8 @@ async fn execute_swarm_run<W: Write>(
         Arc::clone(&approvals),
         event_tx.clone(),
         model,
-    );
+    )
+    .with_budget_store(Arc::new(agent_core::ProviderBudgetStore::default_home()));
 
     let plan = SwarmPlan {
         objective: args.goal.clone(),

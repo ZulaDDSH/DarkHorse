@@ -221,7 +221,8 @@ fn controller_from(
         Arc::clone(runtime.approvals()),
         runtime.event_sender().clone(),
         model.clone(),
-    );
+    )
+    .with_budget_store(Arc::clone(runtime.budgets()));
 
     let mut config = ControlConfig::new(model, &workspace);
     if args.skip_gate {

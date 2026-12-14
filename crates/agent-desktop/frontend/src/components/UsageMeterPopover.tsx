@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, Clock, Cpu, Gauge, RefreshCw, Sparkles, X } from "lucide-react";
-import type { ConnectorStatus, ModelUsageEntry, ThreadView } from "../lib/types";
+import { budgetStatus } from "../lib/tauri";
+import type {
+  ConnectorStatus,
+  ModelUsageEntry,
+  ProviderQuotaSnapshot,
+  ThreadView,
+} from "../lib/types";
 
 interface UsageMeterPopoverProps {
   connectors: ConnectorStatus[];
@@ -232,6 +238,11 @@ export function UsageMeterPopover({
   onOpenConnectors,
 }: UsageMeterPopoverProps) {
   const [open, setOpen] = useState(false);
+  const [dailyQuotas, setDailyQuotas] = useState<ProviderQuotaSnapshot[]>([]);
+  useEffect(() => {
+    if (!open) return;
+    void budgetStatus().then(setDailyQuotas).catch(() => {});
+  }, [open]);
   const [refreshing, setRefreshing] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
@@ -673,6 +684,51 @@ export function UsageMeterPopover({
                 </div>
               )}
             </div>
+
+            {dailyQuotas.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-[#9AA2B1]">
+                  <span className="inline-flex items-center gap-1">
+                    <Gauge className="h-3 w-3" />
+                    Daily Budgets ({dailyQuotas.length})
+                  </span>
+                </div>
+                <div className="divide-y divide-[#2D313A]/70 rounded-lg border border-[#2D313A] bg-[#191B1F]">
+                  {dailyQuotas.map((q) => (
+                    <div key={q.provider} className="px-3 py-2">
+                      <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                        <span className="text-[#ECEEF2]">{q.provider}</span>
+                        <span className="text-[#9AA2B1]">
+                          {q.pct_used}% · {q.mode}
+                        </span>
+                      </div>
+                      <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[#101218]">
+                        <div
+                          className={`h-full rounded-full ${
+                            q.pct_used >= 100
+                              ? "bg-rose-400"
+                              : q.pct_used >= q.warn_pct
+                                ? "bg-amber-400"
+                                : "bg-emerald-400"
+                          }`}
+                          style={{ width: `${Math.min(100, q.pct_used)}%` }}
+                        />
+                      </div>
+                      <div className="mt-1 flex justify-between font-mono text-[10px] text-[#9AA2B1]">
+                        <span>
+                          {formatCompactTokens(q.used_tokens)}
+                          {q.max_tokens != null ? ` / ${formatCompactTokens(q.max_tokens)}` : ""} tok
+                        </span>
+                        <span>
+                          {formatCost(q.used_micro_usd)}
+                          {q.max_usd != null ? ` / $${q.max_usd.toFixed(2)}` : ""}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center justify-between border-t border-[#2D313A] bg-[#101218] px-3.5 py-2 font-mono text-[11px] text-[#9AA2B1]">

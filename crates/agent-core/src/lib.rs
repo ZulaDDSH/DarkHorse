@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod board;
+pub mod budget;
 pub mod codec;
 pub mod compaction;
 pub mod error;
@@ -16,6 +18,11 @@ pub mod truncation;
 pub use auth::{
     AuthOverrides, AuthResolver, CredentialFile, CredentialStore, DeviceCodeResponse, OAuthConfig,
     OAuthFlow, PkceChallenge, ResolvedCredential, StoredAccount, StoredToken,
+};
+pub use board::{BoardStore, DEFAULT_BOARD_PROJECT_ID};
+pub use budget::{
+    BudgetCallReservation, BudgetRecordOutcome, ProviderBudgetStore, estimate_model_cost_micro_usd,
+    infer_provider_budget_key, normalize_provider_key,
 };
 pub use codec::{read_message_async, write_message_async};
 pub use compaction::{

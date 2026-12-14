@@ -1,4 +1,6 @@
 mod batch;
+mod board;
+mod budget;
 mod checkpoint;
 mod coalescer;
 mod connectors;
@@ -18,9 +20,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use agent_core::{
-    AuthResolver, ChatMessage, CheckpointStore, CompletionRequest, ContextCompactor,
-    JsonlSessionStore, LlmProvider, MemoryStore, PluginStore, SessionRecord, SkillLoader,
-    StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, truncate_head_tail,
+    AuthResolver, BoardStore, ChatMessage, CheckpointStore, CompletionRequest, ContextCompactor,
+    JsonlSessionStore, LlmProvider, MemoryStore, PluginStore, ProviderBudgetStore, SessionRecord,
+    SkillLoader, StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, truncate_head_tail,
 };
 use agent_protocol::{
     AccessMode, ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent, ItemId,
@@ -91,6 +93,9 @@ pub struct HarnessRuntime {
     completed_items: Mutex<HashMap<ThreadId, HashSet<String>>>,
     thread_workspaces: Mutex<HashMap<ThreadId, PathBuf>>,
     hierarchy: Option<Arc<HierarchyService>>,
+    board: Arc<BoardStore>,
+    board_explicit: bool,
+    budgets: Arc<ProviderBudgetStore>,
     plugins: PluginStore,
     event_tx: broadcast::Sender<HarnessEvent>,
     config: HarnessConfig,
@@ -118,6 +123,8 @@ impl HarnessRuntime {
         let (event_tx, _) = broadcast::channel(512);
         let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
         let memory = MemoryStore::for_workspace(&config.workspace_dir);
+        let board = Arc::new(BoardStore::for_workspace(&config.workspace_dir));
+        let budgets = Arc::new(ProviderBudgetStore::default_home());
         let initial_access_mode = if policy.policy().read_only {
             AccessMode::ReadOnly
         } else {
@@ -142,6 +149,9 @@ impl HarnessRuntime {
             completed_items: Mutex::new(HashMap::new()),
             thread_workspaces: Mutex::new(HashMap::new()),
             hierarchy: None,
+            board,
+            board_explicit: false,
+            budgets,
             plugins: PluginStore::default_home(),
             event_tx,
             config,
@@ -158,8 +168,30 @@ impl HarnessRuntime {
     }
 
     pub fn with_hierarchy_store(mut self, store: agent_core::HierarchyStore) -> Self {
+        if !self.board_explicit {
+            self.board = Arc::new(BoardStore::from_hierarchy(&store));
+        }
         self.hierarchy = Some(Arc::new(HierarchyService::new(store)));
         self
+    }
+
+    pub fn with_board_store(mut self, board: Arc<BoardStore>) -> Self {
+        self.board = board;
+        self.board_explicit = true;
+        self
+    }
+
+    pub fn board(&self) -> &Arc<BoardStore> {
+        &self.board
+    }
+
+    pub fn with_budget_store(mut self, budgets: Arc<ProviderBudgetStore>) -> Self {
+        self.budgets = budgets;
+        self
+    }
+
+    pub fn budgets(&self) -> &Arc<ProviderBudgetStore> {
+        &self.budgets
     }
 
     pub fn hierarchy(&self) -> Option<&Arc<HierarchyService>> {
@@ -693,7 +725,10 @@ impl HarnessRuntime {
         let ctx = ToolContext::new(thread_workspace, thread_id.clone(), turn_id.clone());
 
         let (envelope, is_error) = match tool.execute(arguments, &ctx).await {
-            Ok(raw) => (self.bound_tool_output(raw), false),
+            Ok(raw) => {
+                self.emit_board_update_from_tool_output(tool_name, &raw.stdout);
+                (self.bound_tool_output(raw), false)
+            }
             Err(err) => {
                 let err_env =
                     ToolOutputEnvelope::from_output(Some(1), 0, String::new(), err.to_string());
@@ -1023,6 +1058,7 @@ impl HarnessRuntime {
             {
                 tool_specs.push(batch::batch_tool_spec());
             }
+            tool_specs.sort_by(|a, b| a.name.cmp(&b.name));
         }
         let system_prompt = if sections.is_empty() {
             None
@@ -1061,6 +1097,8 @@ impl HarnessRuntime {
                     .append(thread_id, &SessionRecord::Event(event))?;
             }
 
+            let mut budget_reservation = Some(self.begin_provider_quota_call(&model)?);
+
             let req = CompletionRequest {
                 model: model.clone(),
                 system: system_prompt.clone(),
@@ -1074,11 +1112,22 @@ impl HarnessRuntime {
             let mut stream = tokio::select! {
                 biased;
                 () = wait_for_cancel(&mut cancel_rx) => {
+                    if let Some(res) = budget_reservation.take() {
+                        self.release_provider_quota_call(res);
+                    }
                     return Err(HarnessError::TurnCancelled {
                         turn_id: turn_id.clone(),
                     });
                 }
-                res = self.provider.stream_completion(req) => res?,
+                res = self.provider.stream_completion(req) => match res {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        if let Some(res) = budget_reservation.take() {
+                            self.release_provider_quota_call(res);
+                        }
+                        return Err(err.into());
+                    }
+                },
             };
             let text_item_id = ItemId::new_v4();
             let mut assistant_text = String::new();
@@ -1097,6 +1146,9 @@ impl HarnessRuntime {
                                 delta: pending,
                             });
                         }
+                        if let Some(res) = budget_reservation.take() {
+                            self.release_provider_quota_call(res);
+                        }
                         return Err(HarnessError::TurnCancelled {
                             turn_id: turn_id.clone(),
                         });
@@ -1106,7 +1158,16 @@ impl HarnessRuntime {
                 let Some(item) = next_item else {
                     break;
                 };
-                match item? {
+                let item = match item {
+                    Ok(ev) => ev,
+                    Err(err) => {
+                        if let Some(res) = budget_reservation.take() {
+                            self.release_provider_quota_call(res);
+                        }
+                        return Err(err.into());
+                    }
+                };
+                match item {
                     StreamEvent::TextDelta(delta) => {
                         assistant_text.push_str(&delta);
                         if let Some(batch) = coalescer.push(&delta) {
@@ -1130,6 +1191,13 @@ impl HarnessRuntime {
                         tool_calls.push(call);
                     }
                     StreamEvent::Usage(usage) => {
+                        self.record_provider_usage(
+                            &model,
+                            budget_reservation.take(),
+                            usage.input_tokens,
+                            usage.output_tokens,
+                            usage.cost_micro_usd,
+                        );
                         let _ = self.event_tx.send(HarnessEvent::UsageUpdated {
                             thread_id: thread_id.clone(),
                             turn_id: turn_id.clone(),
@@ -1143,6 +1211,9 @@ impl HarnessRuntime {
                     }
                     StreamEvent::Finished { .. } | _ => {}
                 }
+            }
+            if let Some(res) = budget_reservation.take() {
+                self.release_provider_quota_call(res);
             }
             if let Some(pending) = coalescer.flush() {
                 let _ = self.event_tx.send(HarnessEvent::TextDelta {
@@ -1269,6 +1340,14 @@ impl HarnessRuntime {
                     },
                 );
                 return policy.evaluate_memory_write(tool_name, scope, arguments);
+            }
+            "task_claim" | "task_set_plan" | "task_create_subtask" | "task_submit_for_review" => {
+                if access_mode == AccessMode::ReadOnly || policy.policy().read_only {
+                    return PolicyDecision::Deny {
+                        reason: format!("access mode is read-only; `{tool_name}` is disabled"),
+                    };
+                }
+                return PolicyDecision::Allow;
             }
             _ => {}
         }

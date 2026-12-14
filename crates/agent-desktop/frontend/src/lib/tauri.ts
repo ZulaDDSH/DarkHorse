@@ -34,6 +34,7 @@ import type {
 
 export const HARNESS_EVENT_CHANNEL = "harness-event";
 export const HARNESS_PATCH_CHANNEL = "harness-patch";
+export const BOARD_UPDATED_CHANNEL = "board-updated";
 
 export type DesktopPatch =
   | {
@@ -237,6 +238,24 @@ export async function listenHarnessEvents(
   return listen<StudioSnapshot>(HARNESS_EVENT_CHANNEL, (event) => {
     if (event.payload) {
       onSnapshot(event.payload);
+    }
+  });
+}
+
+export interface BoardUpdatedPayload {
+  project_id: string;
+  card: import("./types").BoardCard;
+}
+
+export async function listenBoardUpdates(
+  onUpdate: (payload: BoardUpdatedPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<BoardUpdatedPayload>(BOARD_UPDATED_CHANNEL, (event) => {
+    if (event.payload?.card) {
+      onUpdate(event.payload);
     }
   });
 }
@@ -921,6 +940,131 @@ export async function hooksDelete(id: string): Promise<import("./types").HookCon
     return next;
   }
   return invoke<import("./types").HookConfig[]>("hooks_delete", { id });
+}
+
+export async function boardList(params?: {
+  project_id?: string;
+  column?: import("./types").BoardColumn;
+}): Promise<import("./types").BoardCard[]> {
+  if (!isTauriRuntime()) return [];
+  const res = await invoke<JsonRpcResponse>("board_list", {
+    project_id: params?.project_id ?? null,
+    column: params?.column ?? null,
+  });
+  return unwrapRpcResult<{ cards: import("./types").BoardCard[] }>(res).cards ?? [];
+}
+
+export async function boardCardCreate(params: {
+  title: string;
+  description?: string;
+  project_id?: string;
+  parent_card_id?: string;
+  column?: import("./types").BoardColumn;
+}): Promise<import("./types").BoardCard> {
+  const res = await invoke<JsonRpcResponse>("board_card_create", {
+    title: params.title,
+    description: params.description ?? "",
+    project_id: params.project_id ?? null,
+    parent_card_id: params.parent_card_id ?? null,
+    column: params.column ?? null,
+  });
+  return unwrapRpcResult<{ card: import("./types").BoardCard }>(res).card;
+}
+
+export async function boardCardMove(params: {
+  card_id: string;
+  column: import("./types").BoardColumn;
+  project_id?: string;
+}): Promise<import("./types").BoardCard> {
+  const res = await invoke<JsonRpcResponse>("board_card_move", {
+    card_id: params.card_id,
+    column: params.column,
+    project_id: params.project_id ?? null,
+  });
+  return unwrapRpcResult<{ card: import("./types").BoardCard }>(res).card;
+}
+
+export async function boardCardApproveMerge(params: {
+  card_id: string;
+  project_id?: string;
+}): Promise<{ card: import("./types").BoardCard; merged: boolean; merge_output?: string | null }> {
+  const res = await invoke<JsonRpcResponse>("board_card_approve_merge", {
+    card_id: params.card_id,
+    project_id: params.project_id ?? null,
+  });
+  return unwrapRpcResult(res);
+}
+
+export async function boardCardReject(params: {
+  card_id: string;
+  reason?: string;
+  target_column?: import("./types").BoardColumn;
+  project_id?: string;
+}): Promise<import("./types").BoardCard> {
+  const res = await invoke<JsonRpcResponse>("board_card_reject", {
+    card_id: params.card_id,
+    reason: params.reason ?? null,
+    target_column: params.target_column ?? null,
+    project_id: params.project_id ?? null,
+  });
+  return unwrapRpcResult<{ card: import("./types").BoardCard }>(res).card;
+}
+
+export async function budgetStatus(
+  provider?: string,
+): Promise<import("./types").ProviderQuotaSnapshot[]> {
+  if (!isTauriRuntime()) return [];
+  const res = await invoke<JsonRpcResponse>("budget_status", {
+    provider: provider ?? null,
+  });
+  return unwrapRpcResult<{ quotas: import("./types").ProviderQuotaSnapshot[] }>(res).quotas ?? [];
+}
+
+export async function budgetSetLimit(
+  limit: import("./types").ProviderBudgetLimit,
+): Promise<import("./types").ProviderQuotaSnapshot> {
+  const res = await invoke<JsonRpcResponse>("budget_set_limit", { limit });
+  return unwrapRpcResult<{ quota: import("./types").ProviderQuotaSnapshot }>(res).quota;
+}
+
+export async function budgetAcknowledge(
+  provider: string,
+): Promise<import("./types").ProviderQuotaSnapshot> {
+  const res = await invoke<JsonRpcResponse>("budget_acknowledge", { provider });
+  return unwrapRpcResult<{ quota: import("./types").ProviderQuotaSnapshot }>(res).quota;
+}
+
+export async function budgetReset(
+  provider?: string,
+): Promise<import("./types").ProviderQuotaSnapshot[]> {
+  const res = await invoke<JsonRpcResponse>("budget_reset", {
+    provider: provider ?? null,
+  });
+  return unwrapRpcResult<{ quotas: import("./types").ProviderQuotaSnapshot[] }>(res).quotas ?? [];
+}
+
+export async function getNotificationPrefs(): Promise<import("./types").NotificationPreferences> {
+  if (!isTauriRuntime()) {
+    return {
+      enabled: true,
+      on_approval_needed: true,
+      on_card_in_testing: true,
+      on_quota_or_stall: true,
+    };
+  }
+  return invoke<import("./types").NotificationPreferences>("get_notification_prefs");
+}
+
+export async function setNotificationPrefs(
+  prefs: import("./types").NotificationPreferences,
+): Promise<import("./types").NotificationPreferences> {
+  if (!isTauriRuntime()) return prefs;
+  return invoke<import("./types").NotificationPreferences>("set_notification_prefs", { prefs });
+}
+
+export async function sendNativeNotification(title: string, body: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("send_native_notification", { title, body });
 }
 
 export interface TerminalOutputEvent {
