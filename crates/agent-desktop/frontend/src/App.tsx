@@ -2749,6 +2749,8 @@ export function App() {
   const [liveTranscripts, setLiveTranscripts] = useState<
     Array<{ id: string; role: "user" | "assistant"; text: string }>
   >([]);
+  const liveTranscriptsRef = useRef(liveTranscripts);
+  liveTranscriptsRef.current = liveTranscripts;
   const [liveToolProgress, setLiveToolProgress] = useState<
     Array<{ id: string; name: string; status: "running" | "done" | "error"; summary: string }>
   >([]);
@@ -2781,7 +2783,19 @@ export function App() {
       setLiveInputLevel(0);
       setLiveOutputLevel(0);
       setLiveMicMuted(false);
-      void sparkyLearningGetPrefs()
+      const lastEntry = liveTranscriptsRef.current[liveTranscriptsRef.current.length - 1];
+      const flushPromise =
+        lastEntry && !lastEntry.id.endsWith("-done") && lastEntry.text.trim()
+          ? sparkyHistoryAppend({
+              id: lastEntry.id.replace(/-done$/, ""),
+              timestamp: new Date().toISOString(),
+              role: lastEntry.role,
+              source: "voice",
+              text: lastEntry.text,
+            }).catch(() => {})
+          : Promise.resolve();
+      void flushPromise
+        .then(() => sparkyLearningGetPrefs())
         .then((lprefs) => {
           if (!lprefs.auto_learn_transcripts && !lprefs.auto_self_reflect) return;
           return sparkyLearningReflectNow().then(() =>
