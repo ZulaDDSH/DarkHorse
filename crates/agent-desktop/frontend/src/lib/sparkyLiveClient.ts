@@ -136,8 +136,18 @@ export class SparkyLiveClient {
       },
     });
     this.micStream = stream;
-    this.outCtx = new AudioCtxCtor({ sampleRate: 24000 });
-    this.nextPlayTime = this.outCtx.currentTime;
+    const outCtx = new AudioCtxCtor({ sampleRate: 24000 });
+    this.outCtx = outCtx;
+    if (outCtx.state === "suspended") {
+      await outCtx.resume().catch(() => {});
+    }
+    this.nextPlayTime = outCtx.currentTime;
+
+    const micCtx = new AudioCtxCtor();
+    this.micCtx = micCtx;
+    if (micCtx.state === "suspended") {
+      await micCtx.resume().catch(() => {});
+    }
 
     const uAudio = await listenSparkyLiveAudio((ev) => {
       if (!this.active) return;
@@ -169,13 +179,11 @@ export class SparkyLiveClient {
       throw err;
     }
 
-    const micCtx = new AudioCtxCtor();
-    this.micCtx = micCtx;
     const src = micCtx.createMediaStreamSource(stream);
     const proc = micCtx.createScriptProcessor(2048, 1, 1);
     this.micProc = proc;
     const silentGain = micCtx.createGain();
-    silentGain.gain.value = 0;
+    silentGain.gain.value = 0.00001;
 
     proc.onaudioprocess = (ev) => {
       if (!this.active || this.micMuted) return;

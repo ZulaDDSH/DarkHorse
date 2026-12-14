@@ -130,12 +130,10 @@ pub fn build_live_setup_payload(model: &str, voice_name: &str, system_instructio
 pub fn build_realtime_audio_payload(pcm16_base64: &str) -> Value {
     json!({
         "realtimeInput": {
-            "mediaChunks": [
-                {
-                    "mimeType": "audio/pcm;rate=16000",
-                    "data": pcm16_base64
-                }
-            ]
+            "audio": {
+                "mimeType": "audio/pcm;rate=16000",
+                "data": pcm16_base64
+            }
         }
     })
 }
@@ -528,10 +526,10 @@ mod tests {
 
         let audio = build_realtime_audio_payload("AAAA");
         assert_eq!(
-            audio["realtimeInput"]["mediaChunks"][0]["mimeType"],
+            audio["realtimeInput"]["audio"]["mimeType"],
             "audio/pcm;rate=16000"
         );
-        assert_eq!(audio["realtimeInput"]["mediaChunks"][0]["data"], "AAAA");
+        assert_eq!(audio["realtimeInput"]["audio"]["data"], "AAAA");
     }
 
     #[test]

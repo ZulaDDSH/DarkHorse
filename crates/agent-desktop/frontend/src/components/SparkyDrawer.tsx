@@ -211,8 +211,8 @@ export function SparkyDrawer({
 }: SparkyDrawerProps) {
   const [tab, setTab] = useState<SparkyTab>("radar");
   useEffect(() => {
-    if (brainSetupOpen) setTab("ask");
-  }, [brainSetupOpen]);
+    if (brainSetupOpen || liveCallActive) setTab("ask");
+  }, [brainSetupOpen, liveCallActive]);
   const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
   const [showIdleChats, setShowIdleChats] = useState(false);
   const [showAllExternal, setShowAllExternal] = useState(false);

@@ -2628,18 +2628,6 @@ export function App() {
     };
   }, [voicePrefs.monitor_external_agents]);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const hotkey = voicePrefsRef.current.push_to_talk_hotkey || "Alt+V";
-      if (matchesHotkey(e, hotkey)) {
-        e.preventDefault();
-        handleToggleSparkyListening();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleToggleSparkyListening]);
-
   const [liveCallActive, setLiveCallActive] = useState(false);
   const [liveCallState, setLiveCallState] = useState<LiveCallState>("idle");
   const [liveCallEngineLabel, setLiveCallEngineLabel] = useState("Gemini Live");
@@ -2773,6 +2761,31 @@ export function App() {
       }
     }
   }, [handleToggleSparkyListening, liveCallActive, showToast, voiceStatus?.has_gemini_key]);
+
+  const handlePrimarySparkyMic = useCallback(() => {
+    const prefs = voicePrefsRef.current;
+    const canUseLive =
+      prefs.voice_engine === "gemini_live" ||
+      ((prefs.voice_engine || "auto") === "auto" && Boolean(voiceStatus?.has_gemini_key));
+    if (canUseLive || liveCallActive) {
+      setSparkyDrawerOpen(true);
+      void handleToggleLiveCall();
+    } else {
+      handleToggleSparkyListening();
+    }
+  }, [handleToggleLiveCall, handleToggleSparkyListening, liveCallActive, voiceStatus?.has_gemini_key]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const hotkey = voicePrefsRef.current.push_to_talk_hotkey || "Alt+V";
+      if (matchesHotkey(e, hotkey)) {
+        e.preventDefault();
+        handlePrimarySparkyMic();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handlePrimarySparkyMic]);
 
   useEffect(() => {
     return () => {
@@ -3948,7 +3961,7 @@ export function App() {
                     onUpdateVoicePrefs={handleUpdateVoicePrefs}
                     onTestVoice={handleTestSparkyVoice}
                     onPreviewVoice={handlePreviewVoice}
-                    onToggleListening={handleToggleSparkyListening}
+                    onToggleListening={handlePrimarySparkyMic}
                     onInstallVoicePack={handleInstallVoicePack}
                     onInstallPiperVoice={handleInstallPiperVoice}
                     onSavePersonaFile={handleSaveSparkyPersonaFile}
@@ -4200,7 +4213,7 @@ export function App() {
         voicePackProgress={voicePackProgress}
         onInstallVoicePack={handleInstallVoicePack}
         onUpdateVoicePrefs={handleUpdateVoicePrefs}
-        onToggleListening={handleToggleSparkyListening}
+        onToggleListening={handlePrimarySparkyMic}
         onCancelListening={handleCancelSparkyListening}
         onStopSpeaking={handleStopSparkySpeaking}
         onTestVoice={handleTestSparkyVoice}
@@ -4223,7 +4236,7 @@ export function App() {
         onHide={handleToggleSparkyFloating}
         voiceSpeaking={voiceSpeaking}
         voiceListening={voiceListening}
-        onToggleListening={handleToggleSparkyListening}
+        onToggleListening={handlePrimarySparkyMic}
         onStopSpeaking={handleStopSparkySpeaking}
       />
 
