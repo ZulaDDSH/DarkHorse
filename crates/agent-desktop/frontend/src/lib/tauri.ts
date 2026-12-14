@@ -475,6 +475,58 @@ export async function gitWorktreeCleanupMerged(
   });
 }
 
+export interface AgentInstructionFile {
+  id: string;
+  scope: "project" | "global" | string;
+  tool: string;
+  label: string;
+  path: string;
+  exists: boolean;
+  size_bytes: number;
+  line_count: number;
+  modified_epoch_secs: number | null;
+  content: string;
+}
+
+export async function agentInstructionsList(
+  workspace?: string | null,
+): Promise<AgentInstructionFile[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<AgentInstructionFile[]>("agent_instructions_list", {
+    workspace: workspace ?? null,
+  });
+}
+
+export async function agentInstructionsSave(
+  id: string,
+  content: string,
+  workspace?: string | null,
+): Promise<AgentInstructionFile> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is required to save instruction files.");
+  }
+  return invoke<AgentInstructionFile>("agent_instructions_save", {
+    workspace: workspace ?? null,
+    id,
+    content,
+  });
+}
+
+export async function agentInstructionsDelete(
+  id: string,
+  workspace?: string | null,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is required to delete instruction files.");
+  }
+  return invoke<string>("agent_instructions_delete", {
+    workspace: workspace ?? null,
+    id,
+  });
+}
+
 export interface RepoAgentsInspection {
   has_skills: boolean;
   has_mcp: boolean;

@@ -2914,6 +2914,14 @@ export function App() {
               onBackToChat={() => navigateView("chat")}
               workspace={snapshot.workspace}
               onWorktreeSummaryChange={setWorktreeSummary}
+              onAskInstructionInChat={async (prompt) => {
+                navigateView("chat");
+                await handleSendBtwToMain(prompt);
+              }}
+              onAskInstructionSparky={async (prompt) => {
+                setSparkyDrawerOpen(true);
+                await handleSendSparkyPrompt(prompt);
+              }}
               onReplayOnboarding={() => {
                 resetOnboardingState();
                 setOnboardingOpen(true);

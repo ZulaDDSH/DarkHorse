@@ -8,6 +8,7 @@ pub mod git;
 pub mod harness;
 pub mod hooks;
 pub mod importer;
+pub mod instructions;
 pub mod logs;
 pub mod notifications;
 pub mod state;
@@ -21,6 +22,7 @@ pub use browser::{
 };
 pub use commands::{
     HARNESS_EVENT_CHANNEL, ProfileStatusSummary, RepoAgentsInspection, TauriState,
+    agent_instructions_delete, agent_instructions_list, agent_instructions_save,
     board_card_approve_merge, board_card_create, board_card_move, board_card_reject, board_list,
     browser_close_tab, browser_dock_active_tab, browser_focus_tab, browser_hide_all_tabs,
     browser_list_tabs, browser_navigate_tab, browser_open_tab, browser_reload_tab,
@@ -45,6 +47,7 @@ pub use error::DesktopError;
 pub use git::{WorkspaceDiffFile, WorktreeCleanupResult, WorktreeInfo};
 pub use harness::LocalHarness;
 pub use hooks::HookConfig;
+pub use instructions::AgentInstructionFile;
 pub use logs::{AppLogEntry, AppLogLayer, AppLogStore};
 pub use notifications::NotificationPreferences;
 pub use state::{

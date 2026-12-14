@@ -28,6 +28,10 @@ use crate::git::{
     cleanup_merged_worktrees, list_git_worktrees, list_workspace_diffs, prune_git_worktrees,
     remove_git_worktree, resolve_workspace_root, revert_workspace_file,
 };
+use crate::instructions::{
+    AgentInstructionFile, delete_instruction_file_at, list_instruction_files_at, resolve_home_dir,
+    save_instruction_file_at,
+};
 use crate::logs::{AppLogEntry, AppLogStore};
 use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
 use crate::terminal::{TerminalManager, TerminalSpawnResult};
@@ -609,6 +613,52 @@ pub async fn git_worktree_cleanup_merged(
     let fallback = state.bridge.snapshot().await.workspace;
     let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
     cleanup_merged_worktrees(&root, delete_branches).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn agent_instructions_list(
+    workspace: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<Vec<AgentInstructionFile>, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref()).ok();
+    let home = resolve_home_dir();
+    tokio::task::spawn_blocking(move || list_instruction_files_at(root.as_deref(), home.as_deref()))
+        .await
+        .map_err(|err| format!("failed to scan instruction files: {err}"))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn agent_instructions_save(
+    workspace: Option<String>,
+    id: String,
+    content: String,
+    state: State<'_, TauriState>,
+) -> Result<AgentInstructionFile, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref()).ok();
+    let home = resolve_home_dir();
+    tokio::task::spawn_blocking(move || {
+        save_instruction_file_at(root.as_deref(), home.as_deref(), &id, &content)
+    })
+    .await
+    .map_err(|err| format!("failed to save instruction file: {err}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn agent_instructions_delete(
+    workspace: Option<String>,
+    id: String,
+    state: State<'_, TauriState>,
+) -> Result<String, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref()).ok();
+    let home = resolve_home_dir();
+    tokio::task::spawn_blocking(move || {
+        delete_instruction_file_at(root.as_deref(), home.as_deref(), &id)
+    })
+    .await
+    .map_err(|err| format!("failed to delete instruction file: {err}"))?
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

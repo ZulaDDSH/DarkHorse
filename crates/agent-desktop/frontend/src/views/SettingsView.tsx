@@ -5,6 +5,7 @@ import {
   Brain,
   Boxes,
   Cpu,
+  FileCode2,
   FileDiff,
   FolderGit2,
   Globe,
@@ -20,6 +21,7 @@ import {
   Webhook,
   X,
 } from "lucide-react";
+import { AgentInstructionsPanel } from "../components/AgentInstructionsPanel";
 import AppearanceSettingsPanel from "../components/AppearanceSettingsPanel";
 import { AutomationsAndProfilesPanel } from "../components/AutomationsAndProfilesPanel";
 import { LogsSettingsPanel } from "../components/LogsSettingsPanel";
@@ -49,6 +51,7 @@ export interface SettingsSections {
 export type SettingsCategory =
   | "general"
   | "models"
+  | "instructions"
   | "appearance"
   | "connectors"
   | "hooks"
@@ -86,6 +89,8 @@ interface SettingsViewProps {
     dirty: number;
     prunable: number;
   }) => void;
+  onAskInstructionInChat?: (prompt: string) => Promise<void> | void;
+  onAskInstructionSparky?: (prompt: string) => Promise<void> | void;
   onBackToChat?: () => void;
   onReplayOnboarding?: () => void;
   onNotify?: (message: string, isError?: boolean) => void;
@@ -94,6 +99,7 @@ interface SettingsViewProps {
 const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <SlidersHorizontal className="h-4 w-4" /> },
   { id: "models", label: "Models", icon: <Cpu className="h-4 w-4" /> },
+  { id: "instructions", label: "Instructions (.md)", icon: <FileCode2 className="h-4 w-4" /> },
   { id: "appearance", label: "Appearance", icon: <Palette className="h-4 w-4" /> },
   { id: "connectors", label: "Connectors & MCP", icon: <KeyRound className="h-4 w-4" /> },
   { id: "hooks", label: "Hooks", icon: <Webhook className="h-4 w-4" /> },
@@ -473,6 +479,8 @@ export function SettingsView({
   sections,
   workspace,
   onWorktreeSummaryChange,
+  onAskInstructionInChat,
+  onAskInstructionSparky,
   onBackToChat,
   onReplayOnboarding,
   onNotify,
@@ -748,6 +756,15 @@ export function SettingsView({
               onToggleFavoriteModel={onToggleFavoriteModel}
               onToggleHiddenModel={onToggleHiddenModel}
               onShowAllModels={onShowAllModels}
+            />
+          </div>
+        ) : category === "instructions" ? (
+          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
+            <AgentInstructionsPanel
+              workspace={workspace}
+              onNotify={onNotify}
+              onAskInChat={onAskInstructionInChat}
+              onAskSparky={onAskInstructionSparky}
             />
           </div>
         ) : category === "appearance" ? (
