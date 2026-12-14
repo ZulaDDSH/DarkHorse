@@ -21,6 +21,7 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+agent-control.workspace = true
 agent-core.workspace = true
 agent-harness.workspace = true
 agent-protocol.workspace = true
@@ -38,6 +39,7 @@ rfd = "0.15"
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = ["unstable"] }
+tauri-plugin-notification = "2"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true

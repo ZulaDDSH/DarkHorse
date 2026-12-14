@@ -78,3 +78,4 @@ define_id_type!(SubAgentId);
 define_id_type!(ProjectId);
 define_id_type!(SessionId);
 define_id_type!(TaskNodeId);
+define_id_type!(CardId);

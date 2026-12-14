@@ -12,6 +12,47 @@ use super::types::{
     MAX_ITEMS_PER_THREAD, ModelUsageEntry, ThreadItem, ThreadTelemetry, ThreadView,
 };
 
+const MAX_ASSISTANT_TEXT_BYTES: usize = 512 * 1024;
+const HEAD_KEEP_BYTES: usize = 64 * 1024;
+
+fn floor_char_boundary(s: &str, max_len: usize) -> usize {
+    if max_len >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_len;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, min_len: usize) -> usize {
+    if min_len >= s.len() {
+        return s.len();
+    }
+    let mut idx = min_len;
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn clamp_bounded_text(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let marker = "\n…[earlier output truncated to prevent memory exhaustion]…\n";
+    let head_budget = HEAD_KEEP_BYTES.min(max_bytes / 4);
+    let tail_budget = max_bytes.saturating_sub(head_budget + marker.len());
+    let head_end = floor_char_boundary(text, head_budget);
+    let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_budget));
+    let mut compacted = String::with_capacity(max_bytes);
+    compacted.push_str(&text[..head_end]);
+    compacted.push_str(marker);
+    compacted.push_str(&text[tail_start..]);
+    *text = compacted;
+}
+
 impl StudioStore {
     pub fn merge_thread_summaries(&mut self, summaries: Vec<ThreadSummary>) {
         for summary in summaries {
@@ -372,15 +413,18 @@ impl StudioStore {
             |item| matches!(item, ThreadItem::AssistantText { item_id: id, .. } if id == item_id),
         ) {
             text.push_str(delta);
+            clamp_bounded_text(text, MAX_ASSISTANT_TEXT_BYTES);
             return;
         }
+        let mut initial = delta.to_owned();
+        clamp_bounded_text(&mut initial, MAX_ASSISTANT_TEXT_BYTES);
         let frame_id = next_frame_id(&thread.items);
         push_bounded(
             &mut thread.items,
             ThreadItem::AssistantText {
                 item_id: item_id.clone(),
                 turn_id: turn_id.clone(),
-                text: delta.to_owned(),
+                text: initial,
                 status: None,
                 frame_id,
                 timestamp: ts,
@@ -539,12 +583,14 @@ impl StudioStore {
                             );
                         }
                         MessageRole::Assistant => {
+                            let mut text = msg.content.clone();
+                            clamp_bounded_text(&mut text, MAX_ASSISTANT_TEXT_BYTES);
                             push_bounded(
                                 &mut thread.items,
                                 ThreadItem::AssistantText {
                                     item_id: ItemId::new(format!("hist-asst-{idx}")),
                                     turn_id: TurnId::new(format!("hist-turn-{idx}")),
-                                    text: msg.content.clone(),
+                                    text,
                                     status: Some(FrameStatus::Completed),
                                     frame_id,
                                     timestamp: ts,

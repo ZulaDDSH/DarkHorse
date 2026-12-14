@@ -7,6 +7,7 @@ pub mod profile;
 pub mod runtime;
 pub mod schedule;
 pub mod setup;
+pub mod skill;
 pub mod swarm;
 
 pub use auth::execute_auth;
@@ -21,4 +22,5 @@ pub use profile::execute_profile;
 pub use runtime::{execute_chat, execute_run, execute_serve};
 pub use schedule::execute_schedule;
 pub use setup::execute_setup;
+pub use skill::execute_skill;
 pub use swarm::{execute_swarm, execute_threads};

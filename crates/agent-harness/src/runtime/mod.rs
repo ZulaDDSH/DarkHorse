@@ -1,4 +1,6 @@
 mod batch;
+mod board;
+mod budget;
 mod checkpoint;
 mod coalescer;
 mod connectors;
@@ -8,6 +10,7 @@ mod memory;
 mod plugins;
 mod recovery;
 mod scheduler;
+mod skills;
 
 pub use coalescer::{DEFAULT_COALESCE_INTERVAL, DEFAULT_COALESCE_MAX_BYTES, DeltaCoalescer};
 pub use fork_model::ThreadModelState;
@@ -19,15 +22,15 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use agent_core::{
-    AuthResolver, ChatMessage, CheckpointStore, CompletionRequest, ContextCompactor,
-    JsonlSessionStore, LlmProvider, MemoryStore, PluginStore, ProfileBudgetStore, ScheduleStore,
-    SessionRecord, SkillLoader, StreamEvent, ToolCallRequest, ToolContext, ToolRegistry,
-    truncate_head_tail,
+    AuthResolver, BoardStore, ChatMessage, CheckpointStore, CompletionRequest, ContextCompactor,
+    JsonlSessionStore, LlmProvider, MemoryStore, PluginStore, ProfileBudgetStore,
+    ProviderBudgetStore, ScheduleStore, SessionRecord, SkillLoader, StreamEvent, ToolCallRequest,
+    ToolContext, ToolRegistry, load_hooks_toml, parse_hooks_toml_str, truncate_head_tail,
 };
 use agent_protocol::{
-    AccessMode, ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent, ItemId,
-    McpServerConfig, ThreadCreateParams, ThreadId, ThreadListParams, ThreadSummary,
-    ToolOutputEnvelope, TurnId,
+    AccessMode, ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent,
+    HookEvent, ItemId, McpServerConfig, ThreadCreateParams, ThreadId, ThreadListParams,
+    ThreadSummary, ToolOutputEnvelope, TurnId,
 };
 use chrono::Utc;
 use futures_util::StreamExt as _;
@@ -92,10 +95,15 @@ pub struct HarnessRuntime {
     thread_models: Mutex<HashMap<ThreadId, ThreadModelState>>,
     completed_items: Mutex<HashMap<ThreadId, HashSet<String>>>,
     thread_workspaces: Mutex<HashMap<ThreadId, PathBuf>>,
+    approved_project_hooks: Mutex<HashMap<PathBuf, String>>,
     hierarchy: Option<Arc<HierarchyService>>,
     schedules: Arc<ScheduleStore>,
     budget: Option<Arc<ProfileBudgetStore>>,
+    board: Arc<BoardStore>,
+    board_explicit: bool,
+    budgets: Arc<ProviderBudgetStore>,
     plugins: PluginStore,
+    global_dir: Option<PathBuf>,
     event_tx: broadcast::Sender<HarnessEvent>,
     config: HarnessConfig,
 }
@@ -128,6 +136,8 @@ impl HarnessRuntime {
                 .join(".darkhorse")
                 .join("schedules.toml"),
         ));
+        let board = Arc::new(BoardStore::for_workspace(&config.workspace_dir));
+        let budgets = Arc::new(ProviderBudgetStore::default_home());
         let initial_access_mode = if policy.policy().read_only {
             AccessMode::ReadOnly
         } else {
@@ -151,10 +161,15 @@ impl HarnessRuntime {
             thread_models: Mutex::new(HashMap::new()),
             completed_items: Mutex::new(HashMap::new()),
             thread_workspaces: Mutex::new(HashMap::new()),
+            approved_project_hooks: Mutex::new(HashMap::new()),
             hierarchy: None,
             schedules,
             budget: None,
+            board,
+            board_explicit: false,
+            budgets,
             plugins: PluginStore::default_home(),
+            global_dir: None,
             event_tx,
             config,
         }
@@ -170,7 +185,7 @@ impl HarnessRuntime {
         self
     }
 
-    pub fn with_budget_store(mut self, budget: Arc<ProfileBudgetStore>) -> Self {
+    pub fn with_profile_budget_store(mut self, budget: Arc<ProfileBudgetStore>) -> Self {
         self.budget = Some(budget);
         self
     }
@@ -185,13 +200,40 @@ impl HarnessRuntime {
         &self.schedules
     }
 
+    pub fn with_global_dir(mut self, global_dir: PathBuf) -> Self {
+        self.plugins = PluginStore::new(global_dir.clone());
+        self.global_dir = Some(global_dir);
+        self
+    }
     pub fn memory(&self) -> &MemoryStore {
         &self.memory
     }
 
     pub fn with_hierarchy_store(mut self, store: agent_core::HierarchyStore) -> Self {
+        if !self.board_explicit {
+            self.board = Arc::new(BoardStore::from_hierarchy(&store));
+        }
         self.hierarchy = Some(Arc::new(HierarchyService::new(store)));
         self
+    }
+
+    pub fn with_board_store(mut self, board: Arc<BoardStore>) -> Self {
+        self.board = board;
+        self.board_explicit = true;
+        self
+    }
+
+    pub fn board(&self) -> &Arc<BoardStore> {
+        &self.board
+    }
+
+    pub fn with_budget_store(mut self, budgets: Arc<ProviderBudgetStore>) -> Self {
+        self.budgets = budgets;
+        self
+    }
+
+    pub fn budgets(&self) -> &Arc<ProviderBudgetStore> {
+        &self.budgets
     }
 
     pub fn hierarchy(&self) -> Option<&Arc<HierarchyService>> {
@@ -710,6 +752,169 @@ impl HarnessRuntime {
             }
         }
 
+        let mut cancel_rx = self
+            .active_turns
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(turn_id).map(|(_, tx)| tx.subscribe()));
+
+        let mut effective_hooks = load_hooks_toml(&self.skills_global_dir().join("hooks.toml"))?;
+        effective_hooks.retain(|h| h.enabled);
+        effective_hooks.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let project_hooks_path = thread_workspace.join(".darkhorse").join("hooks.toml");
+        if project_hooks_path.is_file() {
+            let raw_bytes = std::fs::read(&project_hooks_path).map_err(|err| {
+                HarnessError::InvalidState(format!(
+                    "failed to read project hooks config `{}`: {err}",
+                    project_hooks_path.display()
+                ))
+            })?;
+            let raw_str = String::from_utf8(raw_bytes.clone()).map_err(|err| {
+                HarnessError::InvalidState(format!(
+                    "project hooks config `{}` is not valid UTF-8: {err}",
+                    project_hooks_path.display()
+                ))
+            })?;
+            let mut project_hooks = parse_hooks_toml_str(&project_hooks_path, &raw_str)?;
+            project_hooks.retain(|h| h.enabled);
+            project_hooks.sort_by(|a, b| a.name.cmp(&b.name));
+
+            if !project_hooks.is_empty() {
+                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in &raw_bytes {
+                    hash ^= u64::from(b);
+                    hash = hash.wrapping_mul(0x0100_0000_01b3);
+                }
+                let digest = format!("{hash:016x}");
+                let approval_key = std::fs::canonicalize(&project_hooks_path)
+                    .unwrap_or_else(|_| project_hooks_path.clone());
+                let already_approved = self
+                    .approved_project_hooks
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&approval_key).cloned())
+                    .is_some_and(|prev| prev == digest);
+                if !already_approved {
+                    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        return Err(HarnessError::TurnCancelled {
+                            turn_id: turn_id.clone(),
+                        });
+                    }
+                    let summary = format!(
+                        "Approve project lifecycle hooks in {} (hash {digest})",
+                        approval_key.display()
+                    );
+                    let details = serde_json::json!({
+                        "command": format!("hooks:{}:{digest}", approval_key.display()),
+                        "hooks_file": approval_key.display().to_string(),
+                        "digest": digest,
+                    });
+                    if let Some((request, rx)) = self.approvals.create_pending(
+                        agent_protocol::ApprovalKind::ShellCommand,
+                        summary,
+                        details,
+                    )? {
+                        let approval_event = HarnessEvent::ApprovalRequested {
+                            thread_id: thread_id.clone(),
+                            turn_id: turn_id.clone(),
+                            request: request.clone(),
+                        };
+                        let _ = self.event_tx.send(approval_event.clone());
+                        let _ = self
+                            .sessions
+                            .append(thread_id, &SessionRecord::Event(approval_event));
+                        let approval_decision = tokio::select! {
+                            biased;
+                            () = wait_for_optional_cancel(&mut cancel_rx) => {
+                                return Err(HarnessError::TurnCancelled {
+                                    turn_id: turn_id.clone(),
+                                });
+                            }
+                            res = self.approvals.await_pending(
+                                thread_id,
+                                turn_id,
+                                request.clone(),
+                                rx,
+                                &self.event_tx,
+                            ) => res?,
+                        };
+                        let resolved_event = HarnessEvent::ApprovalResolved {
+                            thread_id: thread_id.clone(),
+                            turn_id: turn_id.clone(),
+                            approval_id: request.id.clone(),
+                            decision: approval_decision.clone(),
+                        };
+                        let _ = self
+                            .sessions
+                            .append(thread_id, &SessionRecord::Event(resolved_event));
+                        if let ApprovalDecision::Deny { reason } = approval_decision {
+                            return Err(HarnessError::ApprovalDenied {
+                                approval_id: request.id,
+                                reason,
+                            });
+                        }
+                    }
+                    if let Ok(mut g) = self.approved_project_hooks.lock() {
+                        g.insert(approval_key, digest);
+                    }
+                }
+                effective_hooks.extend(project_hooks);
+            }
+        }
+
+        if !effective_hooks.is_empty() {
+            if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Err(HarnessError::TurnCancelled {
+                    turn_id: turn_id.clone(),
+                });
+            }
+            let pre_outcome = tokio::select! {
+                biased;
+                () = wait_for_optional_cancel(&mut cancel_rx) => {
+                    return Err(HarnessError::TurnCancelled {
+                        turn_id: turn_id.clone(),
+                    });
+                }
+                res = crate::hooks::run_lifecycle_hooks(
+                    &effective_hooks,
+                    HookEvent::PreToolUse,
+                    tool_name,
+                    &arguments,
+                    &thread_workspace,
+                    None,
+                ) => res?,
+            };
+            for record in pre_outcome.records {
+                let hook_evt = HarnessEvent::HookExecuted {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item_id: item_id.clone(),
+                    record,
+                    timestamp: Utc::now(),
+                };
+                let _ = self.event_tx.send(hook_evt.clone());
+                let _ = self
+                    .sessions
+                    .append(thread_id, &SessionRecord::Event(hook_evt));
+            }
+            if let Some(err) = pre_outcome.terminal_error {
+                return Err(err);
+            }
+            if let Some(reason) = pre_outcome.denied_reason {
+                return Err(HarnessError::PolicyDenied {
+                    action: tool_name.to_owned(),
+                    reason,
+                });
+            }
+        }
+
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(HarnessError::TurnCancelled {
+                turn_id: turn_id.clone(),
+            });
+        }
+
         let started_event = HarnessEvent::ToolCallStarted {
             thread_id: thread_id.clone(),
             turn_id: turn_id.clone(),
@@ -722,10 +927,13 @@ impl HarnessRuntime {
             .sessions
             .append(thread_id, &SessionRecord::Event(started_event));
 
-        let ctx = ToolContext::new(thread_workspace, thread_id.clone(), turn_id.clone());
+        let ctx = ToolContext::new(thread_workspace.clone(), thread_id.clone(), turn_id.clone());
 
-        let (envelope, is_error) = match tool.execute(arguments, &ctx).await {
-            Ok(raw) => (self.bound_tool_output(raw), false),
+        let (envelope, is_error) = match tool.execute(arguments.clone(), &ctx).await {
+            Ok(raw) => {
+                self.emit_board_update_from_tool_output(tool_name, &raw.stdout);
+                (self.bound_tool_output(raw), false)
+            }
             Err(err) => {
                 let err_env =
                     ToolOutputEnvelope::from_output(Some(1), 0, String::new(), err.to_string());
@@ -746,6 +954,35 @@ impl HarnessRuntime {
             .sessions
             .append(thread_id, &SessionRecord::Event(completed_event));
         self.mark_tool_item_completed(thread_id, item_id);
+
+        if !is_error && !effective_hooks.is_empty() {
+            let result_summary = Some(envelope.stdout.chars().take(500).collect::<String>());
+            let post_outcome = crate::hooks::run_lifecycle_hooks(
+                &effective_hooks,
+                HookEvent::PostToolUse,
+                tool_name,
+                &arguments,
+                &thread_workspace,
+                result_summary,
+            )
+            .await?;
+            for record in post_outcome.records {
+                let hook_evt = HarnessEvent::HookExecuted {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item_id: item_id.clone(),
+                    record,
+                    timestamp: Utc::now(),
+                };
+                let _ = self.event_tx.send(hook_evt.clone());
+                let _ = self
+                    .sessions
+                    .append(thread_id, &SessionRecord::Event(hook_evt));
+            }
+            if let Some(err) = post_outcome.terminal_error {
+                return Err(err);
+            }
+        }
 
         Ok(envelope)
     }
@@ -1045,6 +1282,9 @@ impl HarnessRuntime {
         if let Some(prefix) = plugin_prefix {
             sections.push(prefix);
         }
+        if let Some(catalog) = self.render_compact_skill_catalog_prefix(&thread_workspace) {
+            sections.push(catalog);
+        }
         let mut tool_specs = self.tools.list_specs();
         if !tool_specs.is_empty() {
             sections.push(format!("Working directory: {}", thread_workspace.display()));
@@ -1055,6 +1295,7 @@ impl HarnessRuntime {
             {
                 tool_specs.push(batch::batch_tool_spec());
             }
+            tool_specs.sort_by(|a, b| a.name.cmp(&b.name));
         }
         let system_prompt = if sections.is_empty() {
             None
@@ -1096,6 +1337,8 @@ impl HarnessRuntime {
                     .append(thread_id, &SessionRecord::Event(event))?;
             }
 
+            let mut budget_reservation = Some(self.begin_provider_quota_call(&model)?);
+
             let req = CompletionRequest {
                 model: model.clone(),
                 system: system_prompt.clone(),
@@ -1109,11 +1352,22 @@ impl HarnessRuntime {
             let mut stream = tokio::select! {
                 biased;
                 () = wait_for_cancel(&mut cancel_rx) => {
+                    if let Some(res) = budget_reservation.take() {
+                        self.release_provider_quota_call(res);
+                    }
                     return Err(HarnessError::TurnCancelled {
                         turn_id: turn_id.clone(),
                     });
                 }
-                res = self.provider.stream_completion(req) => res?,
+                res = self.provider.stream_completion(req) => match res {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        if let Some(res) = budget_reservation.take() {
+                            self.release_provider_quota_call(res);
+                        }
+                        return Err(err.into());
+                    }
+                },
             };
             let text_item_id = ItemId::new_v4();
             let mut assistant_text = String::new();
@@ -1132,6 +1386,9 @@ impl HarnessRuntime {
                                 delta: pending,
                             });
                         }
+                        if let Some(res) = budget_reservation.take() {
+                            self.release_provider_quota_call(res);
+                        }
                         return Err(HarnessError::TurnCancelled {
                             turn_id: turn_id.clone(),
                         });
@@ -1141,7 +1398,16 @@ impl HarnessRuntime {
                 let Some(item) = next_item else {
                     break;
                 };
-                match item? {
+                let item = match item {
+                    Ok(ev) => ev,
+                    Err(err) => {
+                        if let Some(res) = budget_reservation.take() {
+                            self.release_provider_quota_call(res);
+                        }
+                        return Err(err.into());
+                    }
+                };
+                match item {
                     StreamEvent::TextDelta(delta) => {
                         assistant_text.push_str(&delta);
                         if let Some(batch) = coalescer.push(&delta) {
@@ -1171,6 +1437,13 @@ impl HarnessRuntime {
                             let _ = budget
                                 .record_usage(total_tokens, usage.cost_micro_usd.unwrap_or(0));
                         }
+                        self.record_provider_usage(
+                            &model,
+                            budget_reservation.take(),
+                            usage.input_tokens,
+                            usage.output_tokens,
+                            usage.cost_micro_usd,
+                        );
                         let _ = self.event_tx.send(HarnessEvent::UsageUpdated {
                             thread_id: thread_id.clone(),
                             turn_id: turn_id.clone(),
@@ -1184,6 +1457,9 @@ impl HarnessRuntime {
                     }
                     StreamEvent::Finished { .. } | _ => {}
                 }
+            }
+            if let Some(res) = budget_reservation.take() {
+                self.release_provider_quota_call(res);
             }
             if let Some(pending) = coalescer.flush() {
                 let _ = self.event_tx.send(HarnessEvent::TextDelta {
@@ -1310,6 +1586,14 @@ impl HarnessRuntime {
                     },
                 );
                 return policy.evaluate_memory_write(tool_name, scope, arguments);
+            }
+            "task_claim" | "task_set_plan" | "task_create_subtask" | "task_submit_for_review" => {
+                if access_mode == AccessMode::ReadOnly || policy.policy().read_only {
+                    return PolicyDecision::Deny {
+                        reason: format!("access mode is read-only; `{tool_name}` is disabled"),
+                    };
+                }
+                return PolicyDecision::Allow;
             }
             _ => {}
         }
@@ -1449,6 +1733,14 @@ impl HarnessRuntime {
         env.stdout = out_t.content;
         env.stderr = err_t.content;
         env
+    }
+}
+
+async fn wait_for_optional_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = cancel_rx.as_mut() {
+        wait_for_cancel(rx).await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 

@@ -2,15 +2,18 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::approval::{AccessMode, ApprovalDecision};
+use crate::board::{BoardCard, BoardColumn};
+use crate::budget::{ProviderBudgetLimit, ProviderQuotaSnapshot};
 use crate::connectors::{AuthMode, ConnectorStatus, McpServerConfig, ProviderKind};
 use crate::hierarchy::{Project, Session, SessionStatus, TaskDag, ThreadInfo};
-use crate::ids::{ApprovalId, ProjectId, SessionId, SubAgentId, ThreadId, TurnId};
+use crate::ids::{ApprovalId, CardId, ProjectId, SessionId, SubAgentId, ThreadId, TurnId};
 use crate::memory::{
     Commitment, CommitmentAction, CommitmentStatus, GraphSnapshot, MemoryCitation, MemoryEntry,
     MemoryKind, MemoryNote, MemoryScope, MemorySearchHit, OrganizeSuggestion,
 };
 use crate::plugins::{InstalledPluginInfo, PluginKind, RegistryPluginEntry};
 use crate::scheduler::{ScheduleTarget, ScheduledJob};
+use crate::skills::{SkillDraft, SkillScope, SkillSummary};
 
 pub mod names {
     pub const THREAD_CREATE: &str = "thread/create";
@@ -71,6 +74,20 @@ pub mod names {
     pub const SCHEDULE_REMOVE: &str = "schedule/remove";
     pub const SCHEDULE_SET_ENABLED: &str = "schedule/set_enabled";
     pub const SCHEDULE_RUN_NOW: &str = "schedule/run_now";
+    pub const SKILL_LIST: &str = "skill/list";
+    pub const SKILL_READ: &str = "skill/read";
+    pub const SKILL_DRAFT_FROM_THREAD: &str = "skill/draft_from_thread";
+    pub const SKILL_SAVE: &str = "skill/save";
+    pub const SKILL_SET_ENABLED: &str = "skill/set_enabled";
+    pub const BOARD_LIST: &str = "board/list";
+    pub const BOARD_CARD_CREATE: &str = "board/card/create";
+    pub const BOARD_CARD_MOVE: &str = "board/card/move";
+    pub const BOARD_CARD_APPROVE_MERGE: &str = "board/card/approve_merge";
+    pub const BOARD_CARD_REJECT: &str = "board/card/reject";
+    pub const BUDGET_STATUS: &str = "budget/status";
+    pub const BUDGET_SET_LIMIT: &str = "budget/set_limit";
+    pub const BUDGET_ACKNOWLEDGE: &str = "budget/acknowledge";
+    pub const BUDGET_RESET: &str = "budget/reset";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -908,4 +925,184 @@ pub struct ScheduleRunNowResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<ThreadId>,
     pub output: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillListParams {
+    #[serde(default)]
+    pub include_disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillListResult {
+    pub skills: Vec<SkillSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillReadParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillReadResult {
+    pub skill: SkillSummary,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_markdown: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDraftFromThreadParams {
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDraftFromThreadResult {
+    pub draft: SkillDraft,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSaveParams {
+    pub name: String,
+    pub scope: SkillScope,
+    pub markdown: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSaveResult {
+    pub skill: SkillSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSetEnabledParams {
+    pub name: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSetEnabledResult {
+    pub skill: SkillSummary,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<BoardColumn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardListResult {
+    pub cards: Vec<BoardCard>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardCardCreateParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_card_id: Option<CardId>,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<BoardColumn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardCardCreateResult {
+    pub card: BoardCard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardCardMoveParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub card_id: CardId,
+    pub column: BoardColumn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardCardMoveResult {
+    pub card: BoardCard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardCardApproveMergeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub card_id: CardId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardCardApproveMergeResult {
+    pub card: BoardCard,
+    pub merged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_output: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardCardRejectParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub card_id: CardId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_column: Option<BoardColumn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardCardRejectResult {
+    pub card: BoardCard,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetStatusParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetStatusResult {
+    pub quotas: Vec<ProviderQuotaSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetSetLimitParams {
+    pub limit: ProviderBudgetLimit,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetSetLimitResult {
+    pub quota: ProviderQuotaSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetAcknowledgeParams {
+    pub provider: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetAcknowledgeResult {
+    pub quota: ProviderQuotaSnapshot,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetResetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetResetResult {
+    pub quotas: Vec<ProviderQuotaSnapshot>,
 }

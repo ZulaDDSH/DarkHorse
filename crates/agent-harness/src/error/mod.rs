@@ -46,4 +46,10 @@ pub enum HarnessError {
 
     #[error("invalid harness state: {0}")]
     InvalidState(String),
+
+    #[error("hook `{hook}` timed out after {timeout_ms}ms")]
+    HookTimeout { hook: String, timeout_ms: u64 },
+
+    #[error("hook `{hook}` failed: {reason}")]
+    HookFailed { hook: String, reason: String },
 }

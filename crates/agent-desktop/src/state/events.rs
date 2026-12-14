@@ -484,6 +484,57 @@ impl StudioStore {
                     *stopped_at,
                 );
             }
+            HarnessEvent::HookExecuted {
+                thread_id, record, ..
+            } => {
+                let detail = record
+                    .message
+                    .as_deref()
+                    .map(|m| format!(" — {m}"))
+                    .unwrap_or_default();
+                self.push_board_message(
+                    "hook",
+                    "lifecycle",
+                    format!(
+                        "{:?} `{}` on `{}` -> {:?} ({}ms){detail}",
+                        record.event,
+                        record.hook_name,
+                        record.tool_name,
+                        record.verdict,
+                        record.duration_ms
+                    ),
+                );
+                self.push_system_note(
+                    thread_id,
+                    format!(
+                        "[Hook {:?}] `{}` on `{}` -> {:?}{detail}",
+                        record.event, record.hook_name, record.tool_name, record.verdict
+                    ),
+                    now,
+                );
+            }
+            HarnessEvent::BoardUpdated { card, .. } => {
+                self.push_board_message(
+                    "board",
+                    "kanban",
+                    format!("Card `{}` is now in `{}`", card.title, card.column),
+                );
+            }
+            HarnessEvent::BudgetWarning {
+                provider,
+                pct_used,
+                paused,
+                ..
+            } => {
+                self.push_board_message(
+                    "budget",
+                    "quota",
+                    format!(
+                        "Provider `{provider}` reached {pct_used}% daily quota{}",
+                        if *paused { " (paused)" } else { "" }
+                    ),
+                );
+            }
             _ => {}
         }
     }

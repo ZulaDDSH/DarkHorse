@@ -143,6 +143,10 @@ pub enum Commands {
         #[command(subcommand)]
         command: ScheduleCommands,
     },
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommands,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -207,6 +211,38 @@ pub enum ScheduleCommands {
         id: String,
         #[command(flatten)]
         flags: ProviderFlags,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SkillScopeArg {
+    Global,
+    Project,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillCommands {
+    List {
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long, default_value_t = false)]
+        include_disabled: bool,
+    },
+    Draft {
+        thread: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+    },
+    Save {
+        name: String,
+        #[arg(long, value_enum, default_value_t = SkillScopeArg::Project)]
+        scope: SkillScopeArg,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
     },
 }
 

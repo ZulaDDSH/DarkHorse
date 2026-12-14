@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_control::{AutoQueueConfig, AutoQueueWorker, ControlConfig, MasterController};
 use agent_core::{
-    ContextCompactor, CredentialStore, HierarchyStore, JsonlSessionStore, LlmProvider, MemoryStore,
-    ProfileBudgetStore, ProfileManager, ScheduleStore, ToolRegistry,
+    BoardStore, ContextCompactor, CredentialStore, HierarchyStore, JsonlSessionStore, LlmProvider,
+    MemoryStore, ProfileBudgetStore, ProfileManager, ScheduleStore, ToolRegistry,
 };
 use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy,
@@ -25,7 +26,8 @@ use agent_protocol::{
 };
 use agent_swarm::{AgentRole, AgentScope, SubAgentTask, SwarmBudget, SwarmCoordinator, SwarmPlan};
 use agent_tools::{
-    DynamicBackend, ExecutionBackend, LocalBackend, register_builtin_tools_with_backend,
+    DynamicBackend, ExecutionBackend, LocalBackend, register_board_tools,
+    register_builtin_tools_with_backend,
 };
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -99,6 +101,7 @@ pub struct DesktopApp {
     store: Arc<RwLock<StudioStore>>,
     metrics: Arc<RuntimeMetrics>,
     broadcast_tx: broadcast::Sender<String>,
+    harness_event_tx: broadcast::Sender<HarnessEvent>,
     patch_tx: broadcast::Sender<DesktopPatch>,
     upstream_tx: Arc<RwLock<Option<mpsc::Sender<JsonRpcRequest>>>>,
     pending: Arc<RwLock<PendingMap>>,
@@ -107,18 +110,21 @@ pub struct DesktopApp {
     shell_backend: Arc<DynamicBackend>,
     schedule_cancel: Arc<RwLock<Option<watch::Sender<bool>>>>,
     event_loop_cancel: Arc<RwLock<Option<watch::Sender<bool>>>>,
+    auto_queue_cancel: Arc<std::sync::Mutex<Option<watch::Sender<bool>>>>,
 }
 
 impl DesktopApp {
     pub fn new(config: DesktopConfig) -> Self {
         let store = StudioStore::new(&config);
         let (broadcast_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (harness_event_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (patch_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
             config: Arc::new(config),
             store: Arc::new(RwLock::new(store)),
             metrics: Arc::new(RuntimeMetrics::default()),
             broadcast_tx,
+            harness_event_tx,
             patch_tx,
             upstream_tx: Arc::new(RwLock::new(None)),
             pending: Arc::new(RwLock::new(HashMap::new())),
@@ -127,6 +133,19 @@ impl DesktopApp {
             shell_backend: Arc::new(DynamicBackend::new(Arc::new(LocalBackend))),
             schedule_cancel: Arc::new(RwLock::new(None)),
             event_loop_cancel: Arc::new(RwLock::new(None)),
+            auto_queue_cancel: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    pub fn subscribe_harness_events(&self) -> broadcast::Receiver<HarnessEvent> {
+        self.harness_event_tx.subscribe()
+    }
+
+    pub fn stop_auto_queue(&self) {
+        if let Ok(mut guard) = self.auto_queue_cancel.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(true);
         }
     }
 
@@ -174,6 +193,16 @@ impl DesktopApp {
         &self.config
     }
 
+    pub fn thread_session_path(&self, thread_id: &ThreadId) -> PathBuf {
+        let workspace_dir = self
+            .config
+            .workspace
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        JsonlSessionStore::new(workspace_dir.join(".darkhorse").join("sessions"))
+            .thread_path(thread_id)
+    }
+
     pub fn metrics(&self) -> &RuntimeMetrics {
         &self.metrics
     }
@@ -217,9 +246,14 @@ impl DesktopApp {
         {
             warn!(error = %err, "failed to activate profile execution backend; keeping local backend");
         }
+        let hierarchy_store =
+            HierarchyStore::new(workspace_dir.join(".darkhorse").join("projects"));
         let mut registry = ToolRegistry::new();
         let backend_dyn: Arc<dyn ExecutionBackend> = self.shell_backend.clone();
         register_builtin_tools_with_backend(&mut registry, Some(backend_dyn));
+        let board_store = Arc::new(BoardStore::from_hierarchy(&hierarchy_store));
+        register_board_tools(&mut registry, Arc::clone(&board_store));
+        let shared_registry = Arc::new(registry);
         let policy = Arc::new(
             PolicyEngine::new(SandboxPolicy::workspace_default(workspace_dir.clone())).map_err(
                 |err| DesktopError::Rpc {
@@ -228,6 +262,7 @@ impl DesktopApp {
                 },
             )?,
         );
+        let approvals = Arc::new(ApprovalBroker::default());
         let sessions = JsonlSessionStore::new(profile_paths.sessions_dir());
         let memory = MemoryStore::new(
             profile_paths.memory_dir(),
@@ -255,25 +290,26 @@ impl DesktopApp {
             }
         };
         let shared_workspace = Arc::new(std::sync::RwLock::new(workspace_dir.clone()));
+        let provider_arc = provider::embedded_provider_with_shared_workspace(
+            cred_store.clone(),
+            Arc::clone(&shared_workspace),
+        );
+        let auto_model = provider::resolve_default_configured_model(&cred_store);
         let runtime = Arc::new(
             HarnessRuntime::new(
-                provider::embedded_provider_with_shared_workspace(
-                    cred_store.clone(),
-                    Arc::clone(&shared_workspace),
-                ),
-                Arc::new(registry),
-                policy,
-                Arc::new(ApprovalBroker::default()),
+                Arc::clone(&provider_arc),
+                Arc::clone(&shared_registry),
+                Arc::clone(&policy),
+                Arc::clone(&approvals),
                 sessions,
                 ContextCompactor::new(1_000_000, 12),
-                HarnessConfig::new(workspace_dir.clone(), ""),
+                HarnessConfig::new(workspace_dir.clone(), auto_model.clone()),
             )
             .with_memory_store(memory)
             .with_schedule_store(schedules)
-            .with_budget_store(budget)
-            .with_hierarchy_store(HierarchyStore::new(
-                workspace_dir.join(".darkhorse").join("projects"),
-            ))
+            .with_profile_budget_store(budget)
+            .with_board_store(Arc::clone(&board_store))
+            .with_hierarchy_store(hierarchy_store.clone())
             .with_auth_resolver(Arc::new(agent_core::AuthResolver::new(
                 cred_store,
                 agent_core::AuthOverrides::default(),
@@ -285,6 +321,37 @@ impl DesktopApp {
         let (sched_cancel, _sched_handle) = runtime.spawn_schedule_loop(30_000);
         let (loop_cancel_tx, mut loop_cancel_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        self.stop_auto_queue();
+        let (aq_cancel_tx, aq_cancel_rx) = watch::channel(false);
+        if let Ok(mut guard) = self.auto_queue_cancel.lock() {
+            *guard = Some(aq_cancel_tx);
+        }
+        let auto_coordinator = SwarmCoordinator::new(
+            provider_arc,
+            shared_registry,
+            policy,
+            approvals,
+            runtime.event_sender().clone(),
+            auto_model.clone(),
+        )
+        .with_budget_store(Arc::clone(runtime.budgets()));
+        let auto_controller = Arc::new(MasterController::new(
+            hierarchy_store,
+            auto_coordinator,
+            runtime.event_sender().clone(),
+            workspace_dir.clone(),
+            ControlConfig::new(auto_model, &workspace_dir),
+        ));
+        let auto_worker = AutoQueueWorker::new(
+            auto_controller,
+            board_store,
+            runtime.event_sender().clone(),
+            AutoQueueConfig::default(),
+        )
+        .with_budget_store(Arc::clone(runtime.budgets()));
+        tokio::spawn(async move {
+            auto_worker.run_loop_all(aq_cancel_rx).await;
+        });
         let embedded = EmbeddedHarness {
             runtime: Arc::clone(&runtime),
         };
@@ -482,7 +549,8 @@ impl DesktopApp {
             Arc::clone(runtime.approvals()),
             runtime.event_sender().clone(),
             runtime.config().default_model.clone(),
-        );
+        )
+        .with_budget_store(Arc::clone(runtime.budgets()));
 
         let session_id = parsed
             .session_id
@@ -592,6 +660,7 @@ impl DesktopApp {
     }
 
     async fn apply_harness_event_direct(&self, event: HarnessEvent) {
+        let _ = self.harness_event_tx.send(event.clone());
         {
             let mut store = self.store.write().await;
             store.apply_harness_event(&event);
@@ -963,6 +1032,7 @@ impl DesktopApp {
                     && let Some(params) = notif.params.as_ref()
                     && let Ok(event) = serde_json::from_value::<HarnessEvent>(params.clone())
                 {
+                    let _ = self.harness_event_tx.send(event.clone());
                     let mut store = self.store.write().await;
                     store.apply_harness_event(&event);
                 }

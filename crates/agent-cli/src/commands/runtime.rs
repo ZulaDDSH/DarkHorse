@@ -2,8 +2,8 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 use agent_core::{
-    ContextCompactor, JsonlSessionStore, MemoryStore, ProfileBudgetStore, ScheduleStore,
-    ToolRegistry,
+    BoardStore, ContextCompactor, JsonlSessionStore, MemoryStore, ProfileBudgetStore,
+    ScheduleStore, ToolRegistry,
 };
 use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy, StdioServer,
@@ -12,7 +12,9 @@ use agent_harness::{
 use agent_protocol::{
     ApprovalDecision, HarnessEvent, ThreadCreateParams, ThreadId, ThreadListParams, TurnId,
 };
-use agent_tools::{McpManager, backend_from_config, register_builtin_tools_with_backend};
+use agent_tools::{
+    McpManager, backend_from_config, register_board_tools, register_builtin_tools_with_backend,
+};
 use anyhow::Result;
 use tokio::io::BufReader;
 use tokio::sync::broadcast;
@@ -54,6 +56,11 @@ pub(crate) async fn build_runtime_for_profile(
     let mut registry = ToolRegistry::new();
     let exec_backend = backend_from_config(&profile_cfg.execution_backend)?;
     register_builtin_tools_with_backend(&mut registry, Some(exec_backend));
+    registry.register(Arc::new(agent_tools::SkillReadTool::with_global_dir(
+        paths.config_dir().to_path_buf(),
+    )));
+    let board_store = Arc::new(BoardStore::for_workspace(&workspace_dir));
+    register_board_tools(&mut registry, Arc::clone(&board_store));
 
     let mcp_servers = paths.load_mcp_servers()?;
     if !mcp_servers.is_empty() {
@@ -104,9 +111,11 @@ pub(crate) async fn build_runtime_for_profile(
     )
     .with_memory_store(memory)
     .with_schedule_store(schedules)
-    .with_budget_store(budget)
+    .with_profile_budget_store(budget)
+    .with_board_store(board_store)
     .with_auth_resolver(auth_resolver)
     .with_mcp_servers(mcp_servers)
+    .with_global_dir(paths.config_dir().to_path_buf())
     .with_hierarchy_store(paths.hierarchy_store());
 
     Ok(Arc::new(runtime))

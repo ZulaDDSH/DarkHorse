@@ -1,13 +1,17 @@
 use std::sync::Arc;
 
-use agent_core::ToolRegistry;
+use agent_core::{BoardStore, ToolRegistry};
 
+use crate::board::{
+    TaskClaimTool, TaskCreateSubtaskTool, TaskSetPlanTool, TaskSubmitForReviewTool,
+};
 use crate::fs::{EditFileTool, GlobFilesTool, GrepSearchTool, ReadFileTool, WriteFileTool};
 use crate::git::{GitDiffTool, GitStatusTool};
 use crate::memory::{
     MemoryCommitmentsTool, MemoryDeleteTool, MemoryPinTool, MemoryReadTool, MemorySaveTool,
     MemorySearchTool,
 };
+use crate::plugins::SkillReadTool;
 use crate::shell::{ExecutionBackend, ShellExecTool};
 
 pub fn register_builtin_tools(registry: &mut ToolRegistry) {
@@ -36,4 +40,18 @@ pub fn register_builtin_tools_with_backend(
     registry.register(Arc::new(MemorySaveTool::new()));
     registry.register(Arc::new(MemoryDeleteTool::new()));
     registry.register(Arc::new(MemoryPinTool::new()));
+    registry.register(Arc::new(SkillReadTool::new()));
+    registry.register(Arc::new(TaskClaimTool::new()));
+    registry.register(Arc::new(TaskSetPlanTool::new()));
+    registry.register(Arc::new(TaskCreateSubtaskTool::new()));
+    registry.register(Arc::new(TaskSubmitForReviewTool::new()));
+}
+
+pub fn register_board_tools(registry: &mut ToolRegistry, store: Arc<BoardStore>) {
+    registry.register(Arc::new(TaskClaimTool::with_store(Arc::clone(&store))));
+    registry.register(Arc::new(TaskSetPlanTool::with_store(Arc::clone(&store))));
+    registry.register(Arc::new(TaskCreateSubtaskTool::with_store(Arc::clone(
+        &store,
+    ))));
+    registry.register(Arc::new(TaskSubmitForReviewTool::with_store(store)));
 }

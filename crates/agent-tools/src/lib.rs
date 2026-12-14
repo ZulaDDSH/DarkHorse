@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod board;
 pub mod error;
 pub mod fs;
 pub mod git;
@@ -10,6 +11,7 @@ pub mod process;
 pub mod registry;
 pub mod shell;
 
+pub use board::{TaskClaimTool, TaskCreateSubtaskTool, TaskSetPlanTool, TaskSubmitForReviewTool};
 pub use error::ToolsError;
 pub use fs::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, DEFAULT_MAX_RESULTS, EditFileTool, GlobFilesTool,
@@ -26,14 +28,16 @@ pub use memory::{
     MemorySearchTool,
 };
 pub use plugins::{
-    LoadedSkillPack, LoadedSkillPackFile, load_enabled_mcp_bundles,
+    LoadedSkillPack, LoadedSkillPackFile, SkillReadTool, load_enabled_mcp_bundles,
     load_enabled_mcp_bundles_with_env, load_enabled_skill_packs, load_mcp_bundle_config,
     load_skill_packs_from_store, render_skill_pack_prompt_prefix,
 };
 pub use process::{
     MAX_CONCURRENT_WORKERS, ProcessTreeGuard, acquire_worker_permit, kill_process_tree,
 };
-pub use registry::{register_builtin_tools, register_builtin_tools_with_backend};
+pub use registry::{
+    register_board_tools, register_builtin_tools, register_builtin_tools_with_backend,
+};
 pub use shell::{
     ContainerBackend, DEFAULT_SHELL_TIMEOUT_MS, DynamicBackend, ExecutionBackend, LocalBackend,
     ShellExecRequest, ShellExecTool, ShellRawOutput, SshBackend, backend_from_config,

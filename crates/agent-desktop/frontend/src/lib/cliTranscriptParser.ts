@@ -57,6 +57,26 @@ const DIFF_STAT_LINE_RE = /\|\s+\d+\s+[+-]+/;
 const WC_OR_GREP_LINE_RE =
   /^(?:\s*\d+\s+(?:src\/|crates\/|total\b)|\S+:\d+:\s*.*|\S+\s+\(\d+\s+results?\))$/;
 
+const WRAPPED_SHELL_FRAGMENT_RE =
+  /(?:2>\/dev\/null|2>&1|\(\d+[smh]\s+timeout\)|\s\|\s*(?:head|tail|grep|rg|wc|sed|awk)\b)/i;
+
+const WRAPPED_SHELL_CONTINUATION_START_RE =
+  /^(?:--?[A-Za-z0-9]|(?:\||&&|;)\s*|[./~]|\S+\/\S+)/;
+
+function isWrappedShellFragment(line: string): boolean {
+  const t = line.trim();
+  if (!t || t.length > 220) return false;
+  if (FINAL_ANSWER_START_RE.test(t)) return false;
+  if (/^[-*]\s+/.test(t)) return false;
+  if (
+    WRAPPED_SHELL_FRAGMENT_RE.test(t) &&
+    (WRAPPED_SHELL_CONTINUATION_START_RE.test(t) || /\(\d+[smh]\s+timeout\)/i.test(t))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 const CODE_DIFF_LINE_RE =
   /^[+-]\s+(?:let\s+|fn\s+|pub\s+|if\s+|else\b|match\s+|return\s+|use\s+|struct\s+|enum\s+|impl\s+|const\s+|for\s+|while\s+|async\s+|await\b|\.[a-z_]+\(|[{}()[\];]|#[a-z[])/;
 
@@ -728,10 +748,23 @@ export function parseRichTranscript(
       continue;
     }
 
-    if (pendingTools.length > 0 && isToolOutputContinuation(trimmed)) {
+    if (pendingTools.length > 0 && (isToolOutputContinuation(trimmed) || isWrappedShellFragment(trimmed))) {
       const last = pendingTools[pendingTools.length - 1];
       last.output = last.output ? `${last.output}\n${trimmed}` : trimmed;
       last.status = inferToolStatus(last.output);
+      i += 1;
+      continue;
+    }
+
+    if (isWrappedShellFragment(trimmed)) {
+      flushMarkdown();
+      pushTool({
+        toolName: "Shell",
+        summary: cleanToolSummary("Shell", trimmed),
+        commandOrArgs: trimmed,
+        output: "",
+        status: "done",
+      });
       i += 1;
       continue;
     }

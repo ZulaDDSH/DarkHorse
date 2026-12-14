@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod board;
+pub mod budget;
 pub mod codec;
 pub mod compaction;
 pub mod error;
 pub mod hierarchy;
+pub mod hooks;
 pub mod memory;
 pub mod plugins;
 pub mod profile;
@@ -19,6 +22,11 @@ pub use auth::{
     AuthOverrides, AuthResolver, CredentialFile, CredentialStore, DeviceCodeResponse, OAuthConfig,
     OAuthFlow, PkceChallenge, ResolvedCredential, StoredAccount, StoredToken,
 };
+pub use board::{BoardStore, DEFAULT_BOARD_PROJECT_ID};
+pub use budget::{
+    BudgetCallReservation, BudgetRecordOutcome, ProviderBudgetStore, estimate_model_cost_micro_usd,
+    infer_provider_budget_key, normalize_provider_key,
+};
 pub use codec::{read_message_async, write_message_async};
 pub use compaction::{
     CompactionResult, ContextCompactor, clamp_compact_tokens, default_compact_tokens,
@@ -26,6 +34,10 @@ pub use compaction::{
 };
 pub use error::CoreError;
 pub use hierarchy::{HierarchyStore, MAX_LIST_LIMIT, ThreadRecord};
+pub use hooks::{
+    HooksConfigFile, load_effective_hooks, load_hooks_toml, matches_hook, parse_hooks_toml_str,
+    save_hooks_toml,
+};
 pub use memory::{
     DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_LIST_LIMIT, DEFAULT_MAX_PINNED_BLOCK_BYTES,
     DEFAULT_MAX_SEARCH_RESULTS, DEFAULT_MAX_SNIPPET_BYTES, MAX_MEMORY_FILES, MemoryError,

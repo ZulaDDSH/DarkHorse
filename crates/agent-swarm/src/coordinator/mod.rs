@@ -5,13 +5,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agent_core::{
-    ChatMessage, CompletionRequest, ContextCompactor, CoreError, LlmProvider, StreamEvent,
-    ToolCallRequest, ToolContext, ToolRegistry, truncate_head_tail,
+    ChatMessage, CompletionRequest, ContextCompactor, CoreError, LlmProvider, ProviderBudgetStore,
+    StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, estimate_model_cost_micro_usd,
+    infer_provider_budget_key, truncate_head_tail,
 };
 use agent_harness::{ApprovalBroker, HarnessError, PolicyDecision, PolicyEngine};
 use agent_protocol::{
-    ApprovalDecision, ApprovalId, HarnessEvent, ItemId, ThreadId, ToolOutputEnvelope, TurnId,
+    ApprovalDecision, ApprovalId, HarnessEvent, ItemId, ProviderQuotaSnapshot, ThreadId,
+    ToolOutputEnvelope, TurnId,
 };
+use chrono::Utc;
 use futures_util::StreamExt as _;
 use serde_json::Value;
 use tokio::sync::{Semaphore, broadcast};
@@ -30,6 +33,7 @@ pub struct SwarmCoordinator {
     parent_policy: Arc<PolicyEngine>,
     approvals: Arc<ApprovalBroker>,
     event_tx: broadcast::Sender<HarnessEvent>,
+    budgets: Option<Arc<ProviderBudgetStore>>,
     default_model: String,
     max_output_bytes: usize,
     max_output_lines: usize,
@@ -59,10 +63,16 @@ impl SwarmCoordinator {
             parent_policy,
             approvals,
             event_tx,
+            budgets: None,
             default_model: default_model.into(),
             max_output_bytes: 32 * 1024,
             max_output_lines: 400,
         }
+    }
+
+    pub fn with_budget_store(mut self, budgets: Arc<ProviderBudgetStore>) -> Self {
+        self.budgets = Some(budgets);
+        self
     }
 
     pub async fn run_plan(
@@ -243,8 +253,10 @@ impl SwarmCoordinator {
         let mut messages = vec![ChatMessage::user(task.objective.clone())];
         let model = task
             .model
-            .clone()
-            .unwrap_or_else(|| self.default_model.clone());
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map_or_else(|| self.default_model.clone(), str::to_owned);
         let tool_specs = self.tools.list_specs();
         let tool_spec_tokens = serde_json::to_string(&tool_specs)
             .map(|raw| ContextCompactor::estimate_tokens(&raw))
@@ -266,20 +278,89 @@ impl SwarmCoordinator {
                 session_id: None,
             };
 
-            let mut stream = self.provider.stream_completion(req).await?;
+            let mut budget_reservation = if let Some(budgets) = &self.budgets {
+                let kind = self.provider.provider_kind();
+                let fallback = match &kind {
+                    agent_protocol::ProviderKind::Anthropic => "anthropic",
+                    agent_protocol::ProviderKind::OpenAi => "openai",
+                    agent_protocol::ProviderKind::OpenAiCompatible => "openai_compatible",
+                    agent_protocol::ProviderKind::Custom(name) => name.as_str(),
+                    _ => "default",
+                };
+                let key = infer_provider_budget_key(&model, fallback);
+                Some((Arc::clone(budgets), budgets.begin_call(&key, 1)?))
+            } else {
+                None
+            };
+
+            let mut stream = match self.provider.stream_completion(req).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    if let Some((store, res)) = budget_reservation.take() {
+                        store.release_reservation(res);
+                    }
+                    return Err(err.into());
+                }
+            };
             let mut text_buf = String::new();
             let mut tool_calls: Vec<ToolCallRequest> = Vec::new();
             let mut reported_usage = 0u64;
 
             while let Some(item) = stream.next().await {
-                match item? {
+                let ev = match item {
+                    Ok(ev) => ev,
+                    Err(err) => {
+                        if let Some((store, res)) = budget_reservation.take() {
+                            store.release_reservation(res);
+                        }
+                        return Err(err.into());
+                    }
+                };
+                match ev {
                     StreamEvent::TextDelta(delta) => text_buf.push_str(&delta),
                     StreamEvent::ToolCall(call) => tool_calls.push(call),
                     StreamEvent::Usage(usage) => {
                         reported_usage = reported_usage.max(usage.total_tokens);
+                        let resolved_cost = usage
+                            .cost_micro_usd
+                            .or_else(|| {
+                                estimate_model_cost_micro_usd(
+                                    &model,
+                                    usage.input_tokens,
+                                    usage.output_tokens,
+                                )
+                            })
+                            .unwrap_or(0);
+                        let total = usage.input_tokens.saturating_add(usage.output_tokens);
+                        let outcome = if let Some((store, res)) = budget_reservation.take() {
+                            store.commit_reservation(res, total, resolved_cost).ok()
+                        } else if let Some(budgets) = &self.budgets {
+                            let kind = self.provider.provider_kind();
+                            let fallback = match &kind {
+                                agent_protocol::ProviderKind::Anthropic => "anthropic",
+                                agent_protocol::ProviderKind::OpenAi => "openai",
+                                agent_protocol::ProviderKind::OpenAiCompatible => {
+                                    "openai_compatible"
+                                }
+                                agent_protocol::ProviderKind::Custom(name) => name.as_str(),
+                                _ => "default",
+                            };
+                            let key = infer_provider_budget_key(&model, fallback);
+                            budgets.record_usage(&key, total, resolved_cost).ok()
+                        } else {
+                            None
+                        };
+                        if let Some(outcome) = outcome
+                            && outcome.emit_warning
+                        {
+                            self.emit_budget_warning(outcome.snapshot);
+                        }
                     }
                     StreamEvent::Finished { .. } | _ => {}
                 }
+            }
+            if let Some((store, res)) = budget_reservation.take() {
+                store.release_reservation(res);
             }
 
             let step_tokens = if reported_usage > 0 {
@@ -473,6 +554,29 @@ impl SwarmCoordinator {
         });
 
         Ok(envelope)
+    }
+
+    fn emit_budget_warning(&self, snap: ProviderQuotaSnapshot) {
+        let max_micro_usd = snap.max_usd.and_then(|usd| {
+            if !usd.is_finite() || usd < 0.0 {
+                None
+            } else {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Some((usd * 1_000_000.0).round() as u64)
+            }
+        });
+        let _ = self.event_tx.send(HarnessEvent::BudgetWarning {
+            provider: snap.provider,
+            date_utc: snap.date_utc,
+            used_tokens: snap.used_tokens,
+            max_tokens: snap.max_tokens,
+            used_micro_usd: snap.used_micro_usd,
+            max_micro_usd,
+            pct_used: snap.pct_used,
+            mode: snap.mode,
+            paused: snap.paused,
+            timestamp: Utc::now(),
+        });
     }
 
     fn emit_progress(

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use agent_protocol::{ProjectId, ProtocolError, SessionId, ThreadId};
+use agent_protocol::{CardId, ProjectId, ProtocolError, SessionId, ThreadId};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -51,6 +51,19 @@ pub enum CoreError {
 
     #[error("thread not found: {0}")]
     ThreadNotFound(ThreadId),
+
+    #[error("board card not found: {0}")]
+    CardNotFound(CardId),
+
+    #[error("invalid board card transition for `{card_id}`: cannot move from `{from}` to `{to}`")]
+    InvalidCardTransition {
+        card_id: CardId,
+        from: String,
+        to: String,
+    },
+
+    #[error("provider quota exceeded for `{provider}`: {reason}")]
+    ProviderQuotaExceeded { provider: String, reason: String },
 
     #[error("corrupted session file `{path}` at line {line}: {reason}")]
     SessionCorrupted {

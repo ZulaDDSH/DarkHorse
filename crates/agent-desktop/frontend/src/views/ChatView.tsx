@@ -42,6 +42,7 @@ import {
   type ComposerAttachment,
 } from "../components/ComposerAttachments";
 import { ComposerCard, type ComposerMode } from "../components/ComposerCard";
+import { EmbeddedTerminal } from "../components/EmbeddedTerminal";
 import { FileEditsBubble } from "../components/FileEditsBubble";
 import { MarkdownBlock } from "../components/MarkdownBlock";
 import {
@@ -49,7 +50,9 @@ import {
   parseRichTranscript,
 } from "../lib/cliTranscriptParser";
 import { ModelPicker } from "../components/ModelPicker";
+import { SkillDraftModal } from "../components/SkillDraftModal";
 import { ThreadHooksButton, ThreadMcpButton } from "../components/ThreadToolsPopover";
+import { skillDraftFromThread } from "../lib/tauri";
 import { VirtualMessageList } from "../components/VirtualMessageList";
 import {
   getEntityColorDef,
@@ -80,6 +83,7 @@ import type {
   McpServerConfig,
   ProviderKind,
   SessionView,
+  SkillDraft,
   ThreadItem,
   ThreadView,
 } from "../lib/types";
@@ -954,6 +958,10 @@ export function ChatView({
   const [activeAtIndex, setActiveAtIndex] = useState(0);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [goalMode, setGoalMode] = useState(false);
+  const [skillDraft, setSkillDraft] = useState<{ draft: SkillDraft; threadId: string } | null>(
+    null,
+  );
+  const [draftingSkill, setDraftingSkill] = useState(false);
   const [stoppingGoal, setStoppingGoal] = useState(false);
   const [autoResponder, setAutoResponder] = useState(false);
   const [showAutoResponderModal, setShowAutoResponderModal] = useState(false);
@@ -1005,15 +1013,8 @@ export function ChatView({
     defaultModel ||
     ""
   ).trim();
-  const threadModelAvailable =
-    !threadModel ||
-    connectorsLoading ||
-    availableModels.length === 0 ||
-    availableModels.includes(threadModel);
-  const usableThreadModel = threadModelAvailable ? threadModel : "";
-  const hasRealModels = availableModels.length > 0 || Boolean(usableThreadModel);
-  const activeModel = usableThreadModel || fallbackModel;
-  const displayModel = isStreaming && threadModel ? threadModel : activeModel;
+  const hasRealModels = availableModels.length > 0 || Boolean(threadModel);
+  const activeModel = threadModel || fallbackModel;
   const pendingModel = hasRealModels
     ? activeThread?.pending_model || activeThread?.summary.pending_model || null
     : null;
@@ -1076,6 +1077,15 @@ export function ChatView({
     return !ownedByOther;
   }, [connectors, effectiveActiveModel, effectiveModelLower, freebuffConnector]);
   const visibleFreebuffUsage = isFreebuffActive ? freebuffUsage : null;
+  const terminalModelLower = (isStreaming ? activeModel : effectiveActiveModel)
+    .trim()
+    .toLowerCase();
+  const isFreebuffTerminalMode =
+    Boolean(freebuffConnector?.connected) &&
+    ((isFreebuffActive && !isStreaming) ||
+      terminalModelLower.startsWith("freebuff/") ||
+      terminalModelLower === "freebuff" ||
+      terminalModelLower.includes("fbc/"));
   const [freebuffEndsAtMs, setFreebuffEndsAtMs] = useState<number | null>(null);
   const [freebuffCountdownLabel, setFreebuffCountdownLabel] = useState<string | null>(null);
 
@@ -2253,7 +2263,7 @@ export function ChatView({
             )}
           {activeThread && (
             <ModelPicker
-              model={displayModel}
+              model={activeModel}
               availableModels={availableModels}
               pendingModel={pendingModel}
               onSelect={(next) => void handleModelChange(next)}
@@ -2267,7 +2277,7 @@ export function ChatView({
             />
           )}
 
-          {isGoalActive ? (
+          {isGoalActive && (
             <button
               type="button"
               disabled={stoppingGoal}
@@ -2281,24 +2291,6 @@ export function ChatView({
               )}
               <span>{stoppingGoal ? "Stopping…" : "Stop Goal"}</span>
             </button>
-          ) : (
-            chatSubtab === "tools" &&
-            activeThread?.active_turn_id && (
-              <button
-                type="button"
-                onClick={() => {
-                  userCancelledRef.current = true;
-                  void onCancelTurn(
-                    activeThread.summary.thread_id,
-                    activeThread.active_turn_id!,
-                  );
-                }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/25"
-              >
-                <Square className="h-3 w-3" />
-                <span>Cancel Turn</span>
-              </button>
-            )
           )}
           <button
             type="button"
@@ -2407,6 +2399,14 @@ export function ChatView({
         </div>
       ) : chatSubtab === "tools" ? (
         <ThreadToolsPanel toolCalls={threadToolCalls} />
+      ) : isFreebuffTerminalMode ? (
+        <EmbeddedTerminal
+          key={activeThread.summary.thread_id}
+          sessionId={activeThread.summary.thread_id}
+          cwd={workspacePath}
+          command="freebuff"
+          title="Freebuff CLI Terminal"
+        />
       ) : activeThread.items.length === 0 ? (
         <div className="flex min-h-0 w-full flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-10">
           <div className="flex w-full max-w-[780px] flex-col items-center">
@@ -2455,7 +2455,6 @@ export function ChatView({
               onAccessModeChange={onAccessModeChange}
               model={activeModel}
               availableModels={availableModels}
-              hasConnectedModels={hasRealModels}
               hideModelPicker
               favoriteModels={favoriteModels}
               hiddenModels={hiddenModels}
@@ -2545,7 +2544,7 @@ export function ChatView({
         </div>
       )}
 
-      {items.length > 0 && chatSubtab === "chat" && (
+      {items.length > 0 && chatSubtab === "chat" && !isFreebuffTerminalMode && (
         <div className="w-full border-t border-[#2D313A] bg-[#141518] px-6 py-3.5">
         {onOpenFileDiff && (
           <FileEditsBubble
@@ -2965,6 +2964,32 @@ export function ChatView({
                   compact
                 />
               )}
+              {thread && thread.items.length > 0 && !thread.active_turn_id && (
+                <button
+                  type="button"
+                  disabled={draftingSkill}
+                  onClick={() => {
+                    const originatingThreadId = thread.summary.thread_id;
+                    setDraftingSkill(true);
+                    void skillDraftFromThread(originatingThreadId)
+                      .then((draft) =>
+                        setSkillDraft({ draft, threadId: originatingThreadId }),
+                      )
+                      .catch((err) => {
+                        setSlashNotice({
+                          title: "Failed to draft skill",
+                          body: err instanceof Error ? err.message : String(err),
+                        });
+                      })
+                      .finally(() => setDraftingSkill(false));
+                  }}
+                  title="Distill this thread into a reusable SKILL.md draft"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#2D313A] bg-[#202329] px-2 py-1 text-[11.5px] font-medium text-[#9AA2B1] transition hover:bg-[#262A32] hover:text-[#ECEEF2] disabled:opacity-40"
+                >
+                  <Wand2 className="h-3 w-3 text-indigo-400" />
+                  <span>{draftingSkill ? "Drafting…" : "Save as Skill"}</span>
+                </button>
+              )}
               {onStartGoal && (
                 <button
                   type="button"
@@ -3183,6 +3208,13 @@ export function ChatView({
             </div>
           </div>
         </div>
+      )}
+      {skillDraft && (
+        <SkillDraftModal
+          draft={skillDraft.draft}
+          threadId={skillDraft.threadId}
+          onClose={() => setSkillDraft(null)}
+        />
       )}
     </>,
   );

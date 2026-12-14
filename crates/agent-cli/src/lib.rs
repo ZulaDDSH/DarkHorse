@@ -15,7 +15,8 @@ pub use cli::{
     ControlCommands, ControlPlanArgs, ControlRunArgs, McpAddArgs, McpCommands, MemoryCommands,
     OutputFormatArg, ProfileCommands, ProjectCommands, ProjectCreateArgs, ProviderArg,
     ProviderFlags, RunArgs, ScheduleCommands, ScheduleTargetArg, ServeArgs, SessionCommands,
-    SessionCreateArgs, SetupArgs, SwarmCommands, SwarmRunArgs, ThreadCommands, ThreadsCommands,
+    SessionCreateArgs, SetupArgs, SkillCommands, SkillScopeArg, SwarmCommands, SwarmRunArgs,
+    ThreadCommands, ThreadsCommands,
 };
 pub use commands::{
     EXIT_APPROVAL_REQUIRED, EXIT_QUOTA_EXCEEDED, EXIT_RUNTIME_ERROR, EXIT_SUCCESS,
@@ -80,6 +81,7 @@ pub async fn run_cli_with_exit_code(cli: Cli) -> Result<i32> {
             commands::execute_schedule(&command, cli.profile.as_deref(), &paths, &mut stdout)
                 .await?;
         }
+        Commands::Skill { command } => commands::execute_skill(&command, &paths, &mut stdout)?,
     }
     Ok(EXIT_SUCCESS)
 }
