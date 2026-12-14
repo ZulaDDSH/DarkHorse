@@ -14,13 +14,13 @@ use tokio::sync::{RwLock, watch};
 pub const ANTIGRAVITY_SESSIONS_EVENT: &str = "antigravity-sessions-updated";
 pub const ANTIGRAVITY_ALERT_EVENT: &str = "antigravity-session-alert";
 
-const MAX_SCAN_SESSIONS: usize = 12;
-const MAX_HEAD_READ_BYTES: usize = 2_048;
-const MAX_TAIL_READ_BYTES: usize = 8_192;
-const ACTIVE_WINDOW_SECS: u64 = 25;
-const STALLED_MIN_SECS: u64 = 45;
+const MAX_SCAN_SESSIONS: usize = 8;
+const MAX_HEAD_READ_BYTES: usize = 4_096;
+const MAX_TAIL_READ_BYTES: usize = 16_384;
+const ACTIVE_WINDOW_SECS: u64 = 60;
+const STALLED_MIN_SECS: u64 = 120;
 const RECENT_FINISHED_WINDOW_SECS: u64 = 300;
-pub const DEFAULT_ALERT_COOLDOWN_SECS: u64 = 120;
+pub const DEFAULT_ALERT_COOLDOWN_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -103,13 +103,22 @@ impl AntigravitySessionTracker {
             self.last_alerted_at
                 .insert(session.conversation_id.clone(), now_secs);
 
+            let detail_suffix = if session.last_event_summary.is_empty()
+                || session
+                    .last_event_summary
+                    .eq_ignore_ascii_case("recent activity")
+            {
+                String::new()
+            } else {
+                format!(" — {}", session.last_event_summary)
+            };
             let message = match session.status {
                 AntigravitySessionStatus::Stalled => format!(
-                    "Antigravity session {} looks stalled and may need your attention.",
+                    "Antigravity \"{}\" looks stalled{detail_suffix}.",
                     session.title
                 ),
                 AntigravitySessionStatus::Finished | AntigravitySessionStatus::Idle => {
-                    format!("Antigravity session {} just finished.", session.title)
+                    format!("Antigravity \"{}\" finished{detail_suffix}.", session.title)
                 }
                 AntigravitySessionStatus::Active => continue,
             };
@@ -324,10 +333,12 @@ fn summarize_transcript(
     let head = read_bounded_head(transcript_path, MAX_HEAD_READ_BYTES);
     let tail = read_bounded_tail(transcript_path, MAX_TAIL_READ_BYTES);
 
-    let title = extract_title_from_jsonl(&head).unwrap_or_else(|| {
-        let short: String = conv_id.chars().take(8).collect();
-        format!("Session {short}")
-    });
+    let title = extract_title_from_brain_dir(transcript_path)
+        .or_else(|| extract_title_from_jsonl(&head))
+        .unwrap_or_else(|| {
+            let short: String = conv_id.chars().take(8).collect();
+            format!("Antigravity {short}")
+        });
 
     let (tail_looks_pending, last_event_summary) = inspect_tail_lines(&tail);
     let age = now_secs.saturating_sub(mtime_secs);
@@ -358,8 +369,71 @@ fn summarize_transcript(
     }
 }
 
+fn extract_title_from_brain_dir(transcript_path: &Path) -> Option<String> {
+    let conv_dir = transcript_path.parent().and_then(|p| {
+        if p.file_name().is_some_and(|n| n == "logs") {
+            p.parent().and_then(Path::parent)
+        } else {
+            Some(p)
+        }
+    })?;
+    let Ok(entries) = fs::read_dir(conv_dir) else {
+        return None;
+    };
+    let mut md_files: Vec<(u64, PathBuf)> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "md"))
+        .map(|p| (file_mtime_secs(&p), p))
+        .collect();
+    md_files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, md_path) in md_files.into_iter().take(4) {
+        let head = read_bounded_head(&md_path, 512);
+        for line in head.lines().take(6) {
+            let trimmed = line.trim();
+            if let Some(heading) = trimmed.strip_prefix("# ") {
+                let clean = heading.trim();
+                if !clean.is_empty() {
+                    return Some(clean.chars().take(54).collect());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_text_from_json_value(val: &serde_json::Value) -> Option<String> {
+    for key in [
+        "title",
+        "summary",
+        "text",
+        "content",
+        "message",
+        "focus",
+        "toolSummary",
+    ] {
+        if let Some(s) = val.get(key).and_then(serde_json::Value::as_str) {
+            let clean = s.trim();
+            if !clean.is_empty() && !clean.starts_with("<CONTEXT_SUMMARY>") {
+                return Some(clean.to_owned());
+            }
+        }
+    }
+    if let Some(parts) = val.get("parts").and_then(serde_json::Value::as_array) {
+        for part in parts {
+            if let Some(s) = part.get("text").and_then(serde_json::Value::as_str) {
+                let clean = s.trim();
+                if !clean.is_empty() && !clean.starts_with("<CONTEXT_SUMMARY>") {
+                    return Some(clean.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn extract_title_from_jsonl(head: &str) -> Option<String> {
-    for line in head.lines().take(12) {
+    for line in head.lines().take(20) {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
@@ -373,18 +447,15 @@ fn extract_title_from_jsonl(head: &str) -> Option<String> {
         if !is_user && val.get("title").is_none() {
             continue;
         }
-        let candidate = val
-            .get("title")
-            .or_else(|| val.get("text"))
-            .or_else(|| val.get("content"))
-            .or_else(|| val.get("message"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(raw) = candidate {
-            let first_line = raw.lines().next().unwrap_or(raw).trim();
+        if let Some(raw) = extract_text_from_json_value(&val) {
+            let first_line = raw
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('<'))
+                .unwrap_or("")
+                .trim();
             if !first_line.is_empty() {
-                let truncated: String = first_line.chars().take(48).collect();
+                let truncated: String = first_line.chars().take(54).collect();
                 return Some(truncated);
             }
         }
@@ -413,22 +484,22 @@ fn inspect_tail_lines(tail: &str) -> (bool, String) {
             || kind.contains("running")
             || kind.contains("pending")
             || kind.contains("in_progress");
-        let snippet = val
-            .get("summary")
-            .or_else(|| val.get("text"))
-            .or_else(|| val.get("content"))
-            .or_else(|| val.get("tool"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let snippet = extract_text_from_json_value(&val)
+            .or_else(|| {
+                val.get("tool")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
             .map(|s| {
                 s.lines()
-                    .next()
-                    .unwrap_or(s)
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with('<'))
+                    .unwrap_or(&s)
                     .chars()
                     .take(90)
                     .collect::<String>()
-            });
+            })
+            .filter(|s| !s.is_empty());
         let summary = snippet.unwrap_or_else(|| {
             if pending {
                 "Waiting on tool execution".to_owned()
@@ -477,7 +548,7 @@ mod tests {
         assert_eq!(active[0].title, "Implement Sparky neural voice bridge");
         assert_eq!(active[0].status, AntigravitySessionStatus::Active);
 
-        let finished = scan_antigravity_sessions_in(dir.path(), mtime + 60, 10);
+        let finished = scan_antigravity_sessions_in(dir.path(), mtime + 90, 10);
         assert_eq!(finished[0].status, AntigravitySessionStatus::Finished);
 
         let idle = scan_antigravity_sessions_in(dir.path(), mtime + 600, 10);

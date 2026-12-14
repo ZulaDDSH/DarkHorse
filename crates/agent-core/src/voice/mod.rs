@@ -2,6 +2,7 @@ pub mod cleaner;
 pub mod edge_tts;
 pub mod fallback;
 pub mod inbox;
+pub mod local_pack;
 pub mod stt;
 
 use std::fmt;
@@ -20,11 +21,17 @@ pub use inbox::{
     MAX_INBOX_MESSAGE_BYTES, SparkyInboxEntry, SparkyInboxStore, SparkyPriority,
     default_heartbeat_path, default_inbox_path,
 };
+pub use local_pack::{
+    DEFAULT_LOCAL_VOICE_ID, KokoroLocalTtsProvider, KokoroPaths, LocalVoicePackProgress,
+    LocalVoicePackStatus, WhisperPaths, curated_local_kokoro_voices, default_voice_pack_dir,
+    inspect_local_voice_pack, install_local_voice_pack, kokoro_speaker_id, resolve_kokoro_paths,
+    resolve_whisper_paths,
+};
 pub use stt::{
     MAX_STT_AUDIO_BYTES, SpeechToTextEngine, SttProviderKind, SttResult, validate_wav_bytes,
 };
 
-pub const DEFAULT_NEURAL_VOICE_ID: &str = "en-US-SteffanNeural";
+pub const DEFAULT_NEURAL_VOICE_ID: &str = DEFAULT_LOCAL_VOICE_ID;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -81,6 +88,7 @@ impl AudioFormat {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum VoiceProviderKind {
+    KokoroLocal,
     EdgeNeural,
     LocalFallback,
     ExternalCommand,
@@ -132,70 +140,12 @@ pub trait TtsProvider: Send + Sync + fmt::Debug {
 }
 
 pub fn curated_neural_voices() -> Vec<VoiceDescriptor> {
-    vec![
-        VoiceDescriptor {
-            id: "en-US-SteffanNeural".to_owned(),
-            name: "Steffan (Deep, Measured Control-Room)".to_owned(),
-            locale: "en-US".to_owned(),
-            gender: "Male".to_owned(),
-            style: "Measured".to_owned(),
-            provider: VoiceProviderKind::EdgeNeural,
-        },
-        VoiceDescriptor {
-            id: "en-US-AndrewMultilingualNeural".to_owned(),
-            name: "Andrew (Calm, Steady)".to_owned(),
-            locale: "en-US".to_owned(),
-            gender: "Male".to_owned(),
-            style: "Conversational".to_owned(),
-            provider: VoiceProviderKind::EdgeNeural,
-        },
-        VoiceDescriptor {
-            id: "en-US-AvaMultilingualNeural".to_owned(),
-            name: "Ava (Natural, Warm)".to_owned(),
-            locale: "en-US".to_owned(),
-            gender: "Female".to_owned(),
-            style: "Conversational".to_owned(),
-            provider: VoiceProviderKind::EdgeNeural,
-        },
-        VoiceDescriptor {
-            id: "en-US-AriaNeural".to_owned(),
-            name: "Aria (Friendly, Expressive)".to_owned(),
-            locale: "en-US".to_owned(),
-            gender: "Female".to_owned(),
-            style: "Friendly".to_owned(),
-            provider: VoiceProviderKind::EdgeNeural,
-        },
-        VoiceDescriptor {
-            id: "en-US-GuyNeural".to_owned(),
-            name: "Guy (Clear, Steady)".to_owned(),
-            locale: "en-US".to_owned(),
-            gender: "Male".to_owned(),
-            style: "Clear".to_owned(),
-            provider: VoiceProviderKind::EdgeNeural,
-        },
-        VoiceDescriptor {
-            id: "en-GB-SoniaNeural".to_owned(),
-            name: "Sonia (British, Crisp)".to_owned(),
-            locale: "en-GB".to_owned(),
-            gender: "Female".to_owned(),
-            style: "Crisp".to_owned(),
-            provider: VoiceProviderKind::EdgeNeural,
-        },
-        VoiceDescriptor {
-            id: "en-AU-NatashaNeural".to_owned(),
-            name: "Natasha (Australian, Bright)".to_owned(),
-            locale: "en-AU".to_owned(),
-            gender: "Female".to_owned(),
-            style: "Bright".to_owned(),
-            provider: VoiceProviderKind::EdgeNeural,
-        },
-    ]
+    curated_local_kokoro_voices()
 }
 
 #[derive(Debug, Default)]
 pub struct VoiceEngine {
-    primary: EdgeNeuralTtsProvider,
-    fallback: LocalFallbackTtsProvider,
+    primary: KokoroLocalTtsProvider,
     external: Option<ExternalCommandTtsProvider>,
 }
 
@@ -225,14 +175,16 @@ impl VoiceEngine {
             .unwrap_or(DEFAULT_NEURAL_VOICE_ID);
         let req = VoiceSynthesisRequest::new(cleaned, chosen_voice, rate_percent);
 
-        if let Ok(output) = self.primary.synthesize(&req).await {
-            return Ok(output);
+        match self.primary.synthesize(&req).await {
+            Ok(output) => Ok(output),
+            Err(primary_err) => {
+                if let Some(ext) = &self.external
+                    && let Ok(output) = ext.synthesize(&req).await
+                {
+                    return Ok(output);
+                }
+                Err(primary_err)
+            }
         }
-        if let Some(ext) = &self.external
-            && let Ok(output) = ext.synthesize(&req).await
-        {
-            return Ok(output);
-        }
-        self.fallback.synthesize(&req).await
     }
 }

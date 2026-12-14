@@ -6,17 +6,18 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use super::VoiceError;
+use super::local_pack::{default_voice_pack_dir, resolve_whisper_paths};
 
 pub const MAX_STT_AUDIO_BYTES: usize = 10 * 1024 * 1024;
 const MIN_WAV_HEADER_BYTES: usize = 44;
-const STT_TIMEOUT_SECS: u64 = 20;
+const STT_TIMEOUT_SECS: u64 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SttProviderKind {
+    WhisperLocal,
     WhisperCli,
-    WindowsNative,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,9 +26,16 @@ pub struct SttResult {
     pub provider_used: SttProviderKind,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SpeechToTextEngine {
+    pack_root: PathBuf,
     whisper_cli: Option<PathBuf>,
+}
+
+impl Default for SpeechToTextEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 struct TempFileGuard(PathBuf);
@@ -42,16 +50,27 @@ impl SpeechToTextEngine {
     pub fn new() -> Self {
         let whisper_cli = std::env::var_os("DARKHORSE_WHISPER_CLI")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(detect_whisper_cli_on_path);
-        Self { whisper_cli }
+            .map(PathBuf::from);
+        Self {
+            pack_root: default_voice_pack_dir(),
+            whisper_cli,
+        }
     }
 
-    pub fn with_whisper_cli(whisper_cli: Option<PathBuf>) -> Self {
-        Self { whisper_cli }
+    pub fn with_root(pack_root: PathBuf, whisper_cli: Option<PathBuf>) -> Self {
+        Self {
+            pack_root,
+            whisper_cli,
+        }
     }
 
     pub fn active_provider_summary(&self) -> (SttProviderKind, String) {
+        if resolve_whisper_paths(&self.pack_root).is_some() {
+            return (
+                SttProviderKind::WhisperLocal,
+                "Whisper.cpp base.en (100% Local)".to_owned(),
+            );
+        }
         if let Some(bin) = &self.whisper_cli {
             let name = bin.file_name().map_or_else(
                 || "whisper-cli".to_owned(),
@@ -60,8 +79,8 @@ impl SpeechToTextEngine {
             return (SttProviderKind::WhisperCli, format!("Local {name} ($0)"));
         }
         (
-            SttProviderKind::WindowsNative,
-            "Windows Native Speech ($0 Offline)".to_owned(),
+            SttProviderKind::WhisperLocal,
+            "Not Installed (Click Install Local Voice Pack)".to_owned(),
         )
     }
 
@@ -80,39 +99,28 @@ impl SpeechToTextEngine {
         fs::write(&tmp_path, wav_bytes)?;
         let _guard = TempFileGuard(tmp_path.clone());
 
-        if let Some(bin) = &self.whisper_cli
-            && let Ok(text) = transcribe_with_whisper_cli(bin, &tmp_path).await
-        {
+        if let Some(paths) = resolve_whisper_paths(&self.pack_root) {
+            let text =
+                transcribe_with_whisper_cpp(&paths.binary, &paths.model_bin, &tmp_path).await?;
+            return Ok(SttResult {
+                text,
+                provider_used: SttProviderKind::WhisperLocal,
+            });
+        }
+
+        if let Some(bin) = &self.whisper_cli {
+            let text = transcribe_with_custom_whisper_cli(bin, &tmp_path).await?;
             return Ok(SttResult {
                 text,
                 provider_used: SttProviderKind::WhisperCli,
             });
         }
 
-        let text = transcribe_with_os_native(&tmp_path).await?;
-        Ok(SttResult {
-            text,
-            provider_used: SttProviderKind::WindowsNative,
+        Err(VoiceError::TranscriptionFailed {
+            provider: "whisper_local",
+            message: "Local Voice Pack is not installed yet — click 'Install Local Voice Pack' in Sparky Voice Settings.".to_owned(),
         })
     }
-}
-
-fn detect_whisper_cli_on_path() -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    let candidates: &[&str] = if cfg!(windows) {
-        &["whisper-cli.exe", "whisper.exe"]
-    } else {
-        &["whisper-cli", "whisper"]
-    };
-    for dir in std::env::split_paths(&path_var) {
-        for bin in candidates {
-            let full = dir.join(bin);
-            if full.is_file() {
-                return Some(full);
-            }
-        }
-    }
-    None
 }
 
 pub fn validate_wav_bytes(bytes: &[u8]) -> Result<(), VoiceError> {
@@ -134,9 +142,74 @@ pub fn validate_wav_bytes(bytes: &[u8]) -> Result<(), VoiceError> {
     Ok(())
 }
 
-async fn transcribe_with_whisper_cli(bin: &Path, wav_path: &Path) -> Result<String, VoiceError> {
+async fn transcribe_with_whisper_cpp(
+    bin: &Path,
+    model_bin: &Path,
+    wav_path: &Path,
+) -> Result<String, VoiceError> {
     let mut cmd = Command::new(bin);
-    cmd.arg(wav_path).arg("--output_format").arg("txt");
+    cmd.arg("-m")
+        .arg(model_bin)
+        .arg("-f")
+        .arg(wav_path)
+        .arg("--no-timestamps")
+        .arg("-np")
+        .arg("-l")
+        .arg("en")
+        .arg("-t")
+        .arg("4")
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = tokio::time::timeout(Duration::from_secs(STT_TIMEOUT_SECS), cmd.output())
+        .await
+        .map_err(|_| VoiceError::TranscriptionFailed {
+            provider: "whisper_local",
+            message: "local Whisper transcription timed out".to_owned(),
+        })?
+        .map_err(|err| VoiceError::TranscriptionFailed {
+            provider: "whisper_local",
+            message: err.to_string(),
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(VoiceError::TranscriptionFailed {
+            provider: "whisper_local",
+            message: if stderr.is_empty() {
+                format!("whisper-cli exited with {}", output.status)
+            } else {
+                stderr
+            },
+        });
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let cleaned = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.eq_ignore_ascii_case("[BLANK_AUDIO]")
+                && !line.eq_ignore_ascii_case("(silence)")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_owned();
+    Ok(cleaned)
+}
+
+async fn transcribe_with_custom_whisper_cli(
+    bin: &Path,
+    wav_path: &Path,
+) -> Result<String, VoiceError> {
+    let mut cmd = Command::new(bin);
+    cmd.arg(wav_path)
+        .arg("--output_format")
+        .arg("txt")
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -169,79 +242,6 @@ async fn transcribe_with_whisper_cli(bin: &Path, wav_path: &Path) -> Result<Stri
         return Ok(text);
     }
     Ok(String::new())
-}
-
-#[cfg(windows)]
-async fn transcribe_with_os_native(wav_path: &Path) -> Result<String, VoiceError> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let script = r"
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Speech
-$wav = $env:DARKHORSE_STT_WAV
-$engine = New-Object System.Speech.Recognition.SpeechRecognitionEngine
-try {
-    $engine.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
-    $engine.SetInputToWaveFile($wav)
-    $parts = @()
-    for ($i = 0; $i -lt 32; $i++) {
-        try {
-            $res = $engine.Recognize()
-            if ($null -eq $res) { break }
-            if ($res.Text) { $parts += $res.Text }
-        } catch {
-            break
-        }
-    }
-    [Console]::Out.Write(($parts -join ' ').Trim())
-} finally {
-    $engine.Dispose()
-}
-";
-    let mut cmd = Command::new("powershell");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        script,
-    ])
-    .env("DARKHORSE_STT_WAV", wav_path)
-    .creation_flags(CREATE_NO_WINDOW);
-
-    let output = tokio::time::timeout(Duration::from_secs(STT_TIMEOUT_SECS), cmd.output())
-        .await
-        .map_err(|_| VoiceError::TranscriptionFailed {
-            provider: "windows_native",
-            message: "Windows speech recognition timed out".to_owned(),
-        })?
-        .map_err(|err| VoiceError::TranscriptionFailed {
-            provider: "windows_native",
-            message: err.to_string(),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(VoiceError::TranscriptionFailed {
-            provider: "windows_native",
-            message: if stderr.is_empty() {
-                format!("speech recognition exited with {}", output.status)
-            } else {
-                stderr
-            },
-        });
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-#[cfg(not(windows))]
-async fn transcribe_with_os_native(_wav_path: &Path) -> Result<String, VoiceError> {
-    Err(VoiceError::TranscriptionFailed {
-        provider: "os_native",
-        message: "configure DARKHORSE_WHISPER_CLI for local speech-to-text on this platform"
-            .to_owned(),
-    })
 }
 
 #[cfg(test)]
@@ -286,7 +286,7 @@ mod tests {
     fn stt_result_round_trips_json() -> Result<(), serde_json::Error> {
         let res = SttResult {
             text: "check build status".to_owned(),
-            provider_used: SttProviderKind::WindowsNative,
+            provider_used: SttProviderKind::WhisperLocal,
         };
         let raw = serde_json::to_string(&res)?;
         let parsed: SttResult = serde_json::from_str(&raw)?;

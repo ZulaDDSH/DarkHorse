@@ -33,6 +33,7 @@ import {
 } from "../lib/sparkyMonitor";
 import type {
   AntigravitySessionSummary,
+  LocalVoicePackProgress,
   SparkyInboxEntry,
   SparkyPersonaFile,
   SparkyVoicePreferences,
@@ -75,6 +76,9 @@ interface SparkyDrawerProps {
   voiceInterimText?: string;
   voiceLevel?: number;
   voiceStatus?: SparkyVoiceStatus | null;
+  voicePackInstalling?: boolean;
+  voicePackProgress?: LocalVoicePackProgress | null;
+  onInstallVoicePack?: () => void;
   onUpdateVoicePrefs?: (next: SparkyVoicePreferences) => void;
   onToggleListening?: () => void;
   onCancelListening?: () => void;
@@ -132,6 +136,9 @@ export function SparkyDrawer({
   voiceInterimText = "",
   voiceLevel = 0,
   voiceStatus = null,
+  voicePackInstalling = false,
+  voicePackProgress = null,
+  onInstallVoicePack,
   onUpdateVoicePrefs,
   onToggleListening,
   onCancelListening,
@@ -485,15 +492,53 @@ export function SparkyDrawer({
             />
           </label>
           {voiceStatus && (
-            <div className="rounded-lg border border-[#2D313A] bg-[#141518] px-2.5 py-1.5 text-[10.5px] text-[#9AA2B1]">
+            <div className="space-y-1.5 rounded-lg border border-[#2D313A] bg-[#141518] px-2.5 py-2 text-[10.5px] text-[#9AA2B1]">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-[#ECEEF2]">100% Local Isolated Engine</span>
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                    voiceStatus.installed
+                      ? "bg-emerald-500/20 text-emerald-300"
+                      : "bg-amber-500/20 text-amber-300"
+                  }`}
+                >
+                  {voiceStatus.installed ? "Offline Ready" : "Setup Needed"}
+                </span>
+              </div>
               <div>
                 <span className="text-[#687080]">TTS:</span>{" "}
-                <span className="text-sky-300">{voiceStatus.tts_label}</span>
+                <span className={voiceStatus.tts_installed ? "text-sky-300" : "text-amber-300"}>
+                  {voiceStatus.tts_label}
+                </span>
               </div>
               <div>
                 <span className="text-[#687080]">STT:</span>{" "}
-                <span className="text-emerald-300">{voiceStatus.stt_label}</span>
+                <span className={voiceStatus.stt_installed ? "text-emerald-300" : "text-amber-300"}>
+                  {voiceStatus.stt_label}
+                </span>
               </div>
+              {!voiceStatus.installed && onInstallVoicePack && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    disabled={voicePackInstalling}
+                    onClick={onInstallVoicePack}
+                    className="w-full rounded-lg bg-sky-500 py-1.5 text-[11px] font-semibold text-white transition hover:bg-sky-400 disabled:opacity-60"
+                  >
+                    {voicePackInstalling
+                      ? `${voicePackProgress?.percent ?? 0}% — ${voicePackProgress?.message || "Downloading Local Voice Pack..."}`
+                      : "Install Local Voice Pack (~495 MB, $0 Offline)"}
+                  </button>
+                  {voicePackInstalling && (
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-black/40">
+                      <div
+                        className="h-full rounded-full bg-sky-400 transition-all duration-150"
+                        style={{ width: `${Math.max(4, voicePackProgress?.percent ?? 4)}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
           <div className="flex items-center gap-1.5">

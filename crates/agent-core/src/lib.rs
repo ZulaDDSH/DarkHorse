@@ -68,11 +68,15 @@ pub use truncation::{
     truncate_head_tail,
 };
 pub use voice::{
-    AudioFormat, DEFAULT_HEARTBEAT_MAX_AGE_SECS, DEFAULT_NEURAL_VOICE_ID, DesktopHeartbeat,
-    EdgeNeuralTtsProvider, ExternalCommandTtsProvider, LocalFallbackTtsProvider,
+    AudioFormat, DEFAULT_HEARTBEAT_MAX_AGE_SECS, DEFAULT_LOCAL_VOICE_ID, DEFAULT_NEURAL_VOICE_ID,
+    DesktopHeartbeat, EdgeNeuralTtsProvider, ExternalCommandTtsProvider, KokoroLocalTtsProvider,
+    KokoroPaths, LocalFallbackTtsProvider, LocalVoicePackProgress, LocalVoicePackStatus,
     MAX_INBOX_FILE_BYTES, MAX_INBOX_MESSAGE_BYTES, MAX_STT_AUDIO_BYTES, SparkyInboxEntry,
     SparkyInboxStore, SparkyPriority, SpeechToTextEngine, SttProviderKind, SttResult, TtsProvider,
     VoiceDescriptor, VoiceEngine, VoiceError, VoiceProviderKind, VoiceSynthesisOutput,
-    VoiceSynthesisRequest, clean_for_speech, curated_neural_voices, default_heartbeat_path,
-    default_inbox_path, play_audio_bytes_blocking, split_sentences, validate_wav_bytes,
+    VoiceSynthesisRequest, WhisperPaths, clean_for_speech, curated_local_kokoro_voices,
+    curated_neural_voices, default_heartbeat_path, default_inbox_path, default_voice_pack_dir,
+    inspect_local_voice_pack, install_local_voice_pack, kokoro_speaker_id,
+    play_audio_bytes_blocking, resolve_kokoro_paths, resolve_whisper_paths, split_sentences,
+    validate_wav_bytes,
 };

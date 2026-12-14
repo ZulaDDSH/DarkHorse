@@ -10,6 +10,9 @@ use super::{
     VoiceSynthesisRequest,
 };
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 const MAX_FALLBACK_AUDIO_BYTES: usize = 8 * 1024 * 1024;
 const FALLBACK_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -86,6 +89,10 @@ impl TtsProvider for ExternalCommandTtsProvider {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         let mut child = cmd.spawn().map_err(|err| VoiceError::SynthesisFailed {
             provider: self.name(),
@@ -175,7 +182,8 @@ async fn synthesize_local_offline(
         .env("DH_TTS_RATE", rate_percent.to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        .creation_flags(CREATE_NO_WINDOW);
 
     let output = tokio::time::timeout(FALLBACK_TIMEOUT, cmd.output())
         .await
@@ -239,6 +247,7 @@ pub fn play_audio_bytes_blocking(bytes: &[u8], format: AudioFormat) -> Result<()
 
 #[cfg(windows)]
 fn play_temp_file_blocking(path: &std::path::Path, format: AudioFormat) -> Result<(), VoiceError> {
+    use std::os::windows::process::CommandExt as _;
     let script = match format {
         AudioFormat::Wav => concat!(
             "$p = New-Object System.Media.SoundPlayer($env:DH_PLAY_PATH); ",
@@ -265,6 +274,7 @@ fn play_temp_file_blocking(path: &std::path::Path, format: AudioFormat) -> Resul
         .env("DH_PLAY_PATH", path)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map_err(|err| VoiceError::Playback(err.to_string()))?;
 

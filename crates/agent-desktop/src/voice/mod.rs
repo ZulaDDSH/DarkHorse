@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::{
-    DEFAULT_NEURAL_VOICE_ID, DesktopHeartbeat, SparkyInboxStore, SpeechToTextEngine,
-    SttProviderKind, VoiceDescriptor, VoiceEngine, VoiceProviderKind, clean_for_speech,
-    curated_neural_voices, default_heartbeat_path, default_inbox_path, split_sentences,
+    DEFAULT_NEURAL_VOICE_ID, DesktopHeartbeat, LocalVoicePackProgress, SparkyInboxStore,
+    SpeechToTextEngine, SttProviderKind, VoiceDescriptor, VoiceEngine, VoiceProviderKind,
+    clean_for_speech, curated_neural_voices, default_heartbeat_path, default_inbox_path,
+    default_voice_pack_dir, inspect_local_voice_pack, install_local_voice_pack, split_sentences,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -17,6 +18,7 @@ use tokio::sync::{RwLock, watch};
 use tracing::debug;
 
 pub const SPARKY_INBOX_EVENT: &str = "sparky-inbox-message";
+pub const SPARKY_VOICE_PACK_PROGRESS_EVENT: &str = "sparky-voice-pack-progress";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SparkyVoicePreferences {
@@ -32,9 +34,9 @@ impl Default for SparkyVoicePreferences {
     fn default() -> Self {
         Self {
             muted: false,
-            speak_proactive_alerts: true,
+            speak_proactive_alerts: false,
             voice_id: DEFAULT_NEURAL_VOICE_ID.to_owned(),
-            rate_percent: -8,
+            rate_percent: -6,
             conversation_mode: false,
             push_to_talk_hotkey: "Alt+V".to_owned(),
         }
@@ -63,6 +65,10 @@ pub struct SparkyTranscribedSpeech {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SparkyVoiceStatus {
+    pub installed: bool,
+    pub tts_installed: bool,
+    pub stt_installed: bool,
+    pub install_dir: String,
     pub tts_label: String,
     pub stt_provider: SttProviderKind,
     pub stt_label: String,
@@ -124,12 +130,28 @@ impl SparkyVoiceManager {
     }
 
     pub fn status(&self) -> SparkyVoiceStatus {
+        let pack = inspect_local_voice_pack(&default_voice_pack_dir());
         let (stt_provider, stt_label) = self.stt.active_provider_summary();
         SparkyVoiceStatus {
-            tts_label: "Edge Neural TTS ($0)".to_owned(),
+            installed: pack.installed,
+            tts_installed: pack.tts_installed,
+            stt_installed: pack.stt_installed,
+            install_dir: pack.install_dir,
+            tts_label: pack.tts_engine,
             stt_provider,
             stt_label,
         }
+    }
+
+    pub async fn install_local_pack(&self, app: AppHandle) -> Result<SparkyVoiceStatus, String> {
+        let root = default_voice_pack_dir();
+        let emitter = app.clone();
+        install_local_voice_pack(&root, move |progress: LocalVoicePackProgress| {
+            let _ = emitter.emit(SPARKY_VOICE_PACK_PROGRESS_EVENT, &progress);
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+        Ok(self.status())
     }
 
     pub fn clean_text(&self, raw: &str) -> SparkyCleanedSpeech {
@@ -241,7 +263,11 @@ pub fn load_voice_prefs_at(path: &Path) -> SparkyVoicePreferences {
     let Ok(raw) = fs::read_to_string(path) else {
         return SparkyVoicePreferences::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let mut prefs: SparkyVoicePreferences = serde_json::from_str(&raw).unwrap_or_default();
+    if !prefs.voice_id.starts_with("kokoro:") {
+        DEFAULT_NEURAL_VOICE_ID.clone_into(&mut prefs.voice_id);
+    }
+    prefs
 }
 
 pub fn save_voice_prefs_at(path: &Path, prefs: &SparkyVoicePreferences) -> Result<(), String> {
@@ -273,7 +299,7 @@ mod tests {
         let custom = SparkyVoicePreferences {
             muted: true,
             speak_proactive_alerts: false,
-            voice_id: "en-US-AndrewMultilingualNeural".to_owned(),
+            voice_id: "kokoro:bm_lewis".to_owned(),
             rate_percent: 15,
             conversation_mode: true,
             push_to_talk_hotkey: "Alt+V".to_owned(),

@@ -253,14 +253,8 @@ export function buildAllChatsContextSnapshot(
 }
 
 export function stripSparkyContext(text: string): string {
-  const trimmed = text.trimStart();
-  const fullEnd = trimmed.indexOf(SPARKY_CONTEXT_CLOSE);
-  if (trimmed.startsWith(SPARKY_CONTEXT_OPEN) && fullEnd !== -1) {
-    return trimmed.slice(fullEnd + SPARKY_CONTEXT_CLOSE.length).trim();
-  }
-  const simpleEnd = trimmed.indexOf(SPARKY_SIMPLE_CLOSE);
-  if (trimmed.startsWith(SPARKY_SIMPLE_OPEN) && simpleEnd !== -1) {
-    return trimmed.slice(simpleEnd + SPARKY_SIMPLE_CLOSE.length).trim();
-  }
-  return text;
+  return text
+    .replace(/\[SPARKY_ALL_CHATS_CONTEXT\][\s\S]*?\[\/SPARKY_ALL_CHATS_CONTEXT\]/g, "")
+    .replace(/\[SPARKY_SIMPLE_CHAT\][\s\S]*?\[\/SPARKY_SIMPLE_CHAT\]/g, "")
+    .trim();
 }

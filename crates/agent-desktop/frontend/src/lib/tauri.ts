@@ -5,6 +5,7 @@ import {
   FALLBACK_NEURAL_VOICES,
   type AntigravitySessionAlert,
   type AntigravitySessionSummary,
+  type LocalVoicePackProgress,
   type SparkyInboxEntry,
   type SparkyPersonaFile,
   type SparkySynthesizedAudio,
@@ -1589,12 +1590,32 @@ export async function sparkyVoiceTranscribe(
 export async function sparkyVoiceStatus(): Promise<SparkyVoiceStatus> {
   if (!isTauriRuntime()) {
     return {
-      tts_label: "Edge Neural TTS ($0)",
-      stt_provider: "windows_native",
-      stt_label: "Windows Native Speech ($0 Offline)",
+      installed: false,
+      tts_installed: false,
+      stt_installed: false,
+      install_dir: "",
+      tts_label: "Not Installed (Click Install Local Voice Pack)",
+      stt_provider: "whisper_local",
+      stt_label: "Not Installed (Click Install Local Voice Pack)",
     };
   }
   return invoke<SparkyVoiceStatus>("sparky_voice_status");
+}
+
+export async function sparkyVoiceInstallPack(): Promise<SparkyVoiceStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("Local Voice Pack installation requires the DarkHorse desktop app.");
+  }
+  return invoke<SparkyVoiceStatus>("sparky_voice_install_pack");
+}
+
+export async function listenSparkyVoicePackProgress(
+  onProgress: (progress: LocalVoicePackProgress) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<LocalVoicePackProgress>("sparky-voice-pack-progress", (event) => {
+    onProgress(event.payload);
+  });
 }
 
 export async function antigravityListSessions(): Promise<AntigravitySessionSummary[]> {

@@ -220,6 +220,7 @@ fn main() -> anyhow::Result<()> {
             commands::sparky_voice_synthesize,
             commands::sparky_voice_transcribe,
             commands::sparky_voice_status,
+            commands::sparky_voice_install_pack,
             commands::antigravity_list_sessions,
             commands::sparky_persona_list,
             commands::sparky_persona_save,

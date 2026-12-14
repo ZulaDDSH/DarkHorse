@@ -1,4 +1,4 @@
-export type VoiceProviderKind = "edge_neural" | "local_fallback" | "external_command";
+export type VoiceProviderKind = "kokoro_local" | "edge_neural" | "local_fallback" | "external_command";
 
 export interface VoiceDescriptor {
   id: string;
@@ -25,7 +25,7 @@ export interface SparkySynthesizedAudio {
   cleaned_text: string;
 }
 
-export type SttProviderKind = "whisper_cli" | "windows_native";
+export type SttProviderKind = "whisper_local" | "whisper_cli";
 
 export interface SparkyTranscribedSpeech {
   text: string;
@@ -33,9 +33,21 @@ export interface SparkyTranscribedSpeech {
 }
 
 export interface SparkyVoiceStatus {
+  installed: boolean;
+  tts_installed: boolean;
+  stt_installed: boolean;
+  install_dir: string;
   tts_label: string;
   stt_provider: SttProviderKind;
   stt_label: string;
+}
+
+export interface LocalVoicePackProgress {
+  stage: string;
+  message: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
 }
 
 export interface SparkyInboxEntry {
@@ -80,53 +92,61 @@ export interface SparkyPersonaFile {
 
 export const DEFAULT_SPARKY_VOICE_PREFS: SparkyVoicePreferences = {
   muted: false,
-  speak_proactive_alerts: true,
-  voice_id: "en-US-SteffanNeural",
-  rate_percent: -8,
+  speak_proactive_alerts: false,
+  voice_id: "kokoro:bm_george",
+  rate_percent: -6,
   conversation_mode: false,
   push_to_talk_hotkey: "Alt+V",
 };
 
 export const FALLBACK_NEURAL_VOICES: VoiceDescriptor[] = [
   {
-    id: "en-US-SteffanNeural",
-    name: "Steffan (Deep, Measured Control-Room)",
-    locale: "en-US",
+    id: "kokoro:bm_george",
+    name: "The Vault (George — Deep, Clinical, Measured)",
+    locale: "en-GB",
+    gender: "Male",
+    style: "Vault",
+    provider: "kokoro_local",
+  },
+  {
+    id: "kokoro:bm_lewis",
+    name: "Control Room (Lewis — Low, Calm, Steady)",
+    locale: "en-GB",
     gender: "Male",
     style: "Measured",
-    provider: "edge_neural",
+    provider: "kokoro_local",
   },
   {
-    id: "en-US-AndrewMultilingualNeural",
-    name: "Andrew (Calm, Steady)",
+    id: "kokoro:am_fenrir",
+    name: "Deep Bass (Fenrir — Heavy, Authoritative)",
     locale: "en-US",
     gender: "Male",
-    style: "Conversational",
-    provider: "edge_neural",
+    style: "Authoritative",
+    provider: "kokoro_local",
   },
   {
-    id: "en-US-AvaMultilingualNeural",
-    name: "Ava (Natural, Warm)",
-    locale: "en-US",
-    gender: "Female",
-    style: "Conversational",
-    provider: "edge_neural",
-  },
-  {
-    id: "en-US-AriaNeural",
-    name: "Aria (Friendly, Expressive)",
-    locale: "en-US",
-    gender: "Female",
-    style: "Friendly",
-    provider: "edge_neural",
-  },
-  {
-    id: "en-US-GuyNeural",
-    name: "Guy (Clear, Steady)",
+    id: "kokoro:am_michael",
+    name: "Operator (Michael — Clear, Grounded)",
     locale: "en-US",
     gender: "Male",
     style: "Clear",
-    provider: "edge_neural",
+    provider: "kokoro_local",
+  },
+  {
+    id: "kokoro:bf_emma",
+    name: "Archive (Emma — Cool, Composed)",
+    locale: "en-GB",
+    gender: "Female",
+    style: "Composed",
+    provider: "kokoro_local",
+  },
+  {
+    id: "kokoro:af_heart",
+    name: "Warm (Heart — Natural, Calm)",
+    locale: "en-US",
+    gender: "Female",
+    style: "Natural",
+    provider: "kokoro_local",
   },
 ];
 
@@ -340,31 +360,60 @@ export class SparkyVoicePlayer {
 
           const highpass = ctx.createBiquadFilter();
           highpass.type = "highpass";
-          highpass.frequency.value = 115;
+          highpass.frequency.value = 150;
 
-          const warmth = ctx.createBiquadFilter();
-          warmth.type = "peaking";
-          warmth.frequency.value = 260;
-          warmth.Q.value = 1.1;
-          warmth.gain.value = 2.6;
+          const body = ctx.createBiquadFilter();
+          body.type = "peaking";
+          body.frequency.value = 240;
+          body.Q.value = 1.2;
+          body.gain.value = 2.8;
+
+          const presence = ctx.createBiquadFilter();
+          presence.type = "peaking";
+          presence.frequency.value = 2150;
+          presence.Q.value = 1.4;
+          presence.gain.value = 2.5;
 
           const lowpass = ctx.createBiquadFilter();
           lowpass.type = "lowpass";
-          lowpass.frequency.value = 5400;
-          lowpass.Q.value = 0.7;
+          lowpass.frequency.value = 3750;
+          lowpass.Q.value = 0.8;
 
           const comp = ctx.createDynamicsCompressor();
-          comp.threshold.value = -20;
-          comp.knee.value = 12;
-          comp.ratio.value = 3.2;
-          comp.attack.value = 0.008;
-          comp.release.value = 0.16;
+          comp.threshold.value = -22;
+          comp.knee.value = 10;
+          comp.ratio.value = 3.8;
+          comp.attack.value = 0.006;
+          comp.release.value = 0.14;
+
+          const dryGain = ctx.createGain();
+          dryGain.gain.value = 0.88;
+
+          const wetGain = ctx.createGain();
+          wetGain.gain.value = 0.16;
+
+          const irLen = Math.max(1, Math.floor(ctx.sampleRate * 0.17));
+          const irBuf = ctx.createBuffer(2, irLen, ctx.sampleRate);
+          for (let ch = 0; ch < 2; ch += 1) {
+            const data = irBuf.getChannelData(ch);
+            for (let idx = 0; idx < irLen; idx += 1) {
+              const decay = Math.pow(1 - idx / irLen, 2.8);
+              data[idx] = (Math.random() * 2 - 1) * decay;
+            }
+          }
+          const convolver = ctx.createConvolver();
+          convolver.buffer = irBuf;
 
           source.connect(highpass);
-          highpass.connect(warmth);
-          warmth.connect(lowpass);
+          highpass.connect(body);
+          body.connect(presence);
+          presence.connect(lowpass);
           lowpass.connect(comp);
-          comp.connect(ctx.destination);
+          comp.connect(dryGain);
+          dryGain.connect(ctx.destination);
+          comp.connect(convolver);
+          convolver.connect(wetGain);
+          wetGain.connect(ctx.destination);
 
           this.activeSource = source;
           source.onended = () => {

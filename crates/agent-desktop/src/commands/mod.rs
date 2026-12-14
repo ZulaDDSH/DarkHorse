@@ -1612,6 +1612,14 @@ pub async fn sparky_voice_status(
 }
 
 #[tauri::command]
+pub async fn sparky_voice_install_pack(
+    app: tauri::AppHandle,
+    state: State<'_, TauriState>,
+) -> Result<SparkyVoiceStatus, String> {
+    state.voice.install_local_pack(app).await
+}
+
+#[tauri::command]
 pub async fn antigravity_list_sessions(
     state: State<'_, TauriState>,
 ) -> Result<Vec<AntigravitySessionSummary>, String> {

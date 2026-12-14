@@ -92,6 +92,7 @@ import {
   matchesHotkey,
   startAudioVoiceCapture,
   type AntigravitySessionSummary,
+  type LocalVoicePackProgress,
   type SparkyInboxEntry,
   type SparkyPersonaFile,
   type SparkyVoicePreferences,
@@ -124,6 +125,7 @@ import {
   listenHarnessEvents,
   listenHarnessPatches,
   listenSparkyInbox,
+  listenSparkyVoicePackProgress,
   listenUpdaterProgress,
   memoryAsk,
   memoryCommitmentsList,
@@ -149,6 +151,7 @@ import {
   sparkyPersonaReset,
   sparkyPersonaSave,
   sparkyVoiceGetPrefs,
+  sparkyVoiceInstallPack,
   sparkyVoiceListVoices,
   sparkyVoiceSetPrefs,
   sparkyVoiceStatus,
@@ -2073,6 +2076,8 @@ export function App() {
   const [voiceInterimText, setVoiceInterimText] = useState("");
   const [voiceLevel, setVoiceLevel] = useState(0);
   const [voiceStatus, setVoiceStatus] = useState<SparkyVoiceStatus | null>(null);
+  const [voicePackInstalling, setVoicePackInstalling] = useState(false);
+  const [voicePackProgress, setVoicePackProgress] = useState<LocalVoicePackProgress | null>(null);
   const [antigravitySessions, setAntigravitySessions] = useState<AntigravitySessionSummary[]>([]);
   const [sparkyInboxMessages, setSparkyInboxMessages] = useState<SparkyInboxEntry[]>([]);
   const [sparkyPersonaFiles, setSparkyPersonaFiles] = useState<SparkyPersonaFile[]>([]);
@@ -2114,6 +2119,29 @@ export function App() {
     },
     [],
   );
+
+  const handleInstallVoicePack = useCallback(() => {
+    if (voicePackInstalling) return;
+    setVoicePackInstalling(true);
+    setVoicePackProgress({
+      stage: "starting",
+      message: "Starting 100% local voice pack download...",
+      downloaded_bytes: 0,
+      total_bytes: 0,
+      percent: 2,
+    });
+    void sparkyVoiceInstallPack()
+      .then((status) => {
+        setVoiceStatus(status);
+        showToast("Local Voice Pack installed — Kokoro-82M & Whisper.cpp ready offline!");
+      })
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      })
+      .finally(() => {
+        setVoicePackInstalling(false);
+      });
+  }, [showToast, voicePackInstalling]);
 
   const handleTestSparkyVoice = useCallback(() => {
     const prefs = voicePrefsRef.current;
@@ -2263,6 +2291,13 @@ export function App() {
       if (!prefs.muted && (prefs.speak_proactive_alerts || entry.priority === "urgent")) {
         void voicePlayerRef.current?.speak(entry.message, prefs);
       }
+    }).then((unlisten) => {
+      if (active) cleanups.push(unlisten);
+      else unlisten();
+    });
+
+    void listenSparkyVoicePackProgress((progress) => {
+      if (active) setVoicePackProgress(progress);
     }).then((unlisten) => {
       if (active) cleanups.push(unlisten);
       else unlisten();
@@ -3648,6 +3683,9 @@ export function App() {
         voiceInterimText={voiceInterimText}
         voiceLevel={voiceLevel}
         voiceStatus={voiceStatus}
+        voicePackInstalling={voicePackInstalling}
+        voicePackProgress={voicePackProgress}
+        onInstallVoicePack={handleInstallVoicePack}
         onUpdateVoicePrefs={handleUpdateVoicePrefs}
         onToggleListening={handleToggleSparkyListening}
         onCancelListening={handleCancelSparkyListening}
