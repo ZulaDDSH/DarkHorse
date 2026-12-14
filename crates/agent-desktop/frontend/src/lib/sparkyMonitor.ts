@@ -52,7 +52,11 @@ export interface SparkyRadarSummary {
 
 export function isInternalHelperThread(title?: string | null): boolean {
   const trimmed = (title ?? "").trimStart().toLowerCase();
-  return trimmed.startsWith("[btw]") || trimmed.startsWith(SPARKY_THREAD_PREFIX);
+  return (
+    trimmed.startsWith("[btw]") ||
+    trimmed.startsWith(SPARKY_THREAD_PREFIX) ||
+    trimmed === "smoke thread"
+  );
 }
 
 function deriveCleanTitle(thread: ThreadView): string {

@@ -1635,9 +1635,19 @@ export interface SparkyLiveTranscriptEvent {
   finished: boolean;
 }
 
+export interface SparkyLiveToolEvent {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  status: "running" | "done" | "error";
+  summary: string;
+  needs_frontend: boolean;
+}
+
 export async function sparkyLiveStart(
   voiceName?: string,
   systemInstruction?: string,
+  knownProjects?: Array<{ name: string; path: string }>,
 ): Promise<SparkyLiveStateEvent> {
   if (!isTauriRuntime()) {
     throw new Error("Gemini Live voice requires the DarkHorse desktop app.");
@@ -1645,6 +1655,7 @@ export async function sparkyLiveStart(
   return invoke<SparkyLiveStateEvent>("sparky_live_start", {
     voice_name: voiceName ?? null,
     system_instruction: systemInstruction ?? null,
+    known_projects: knownProjects ?? null,
   });
 }
 
@@ -1656,6 +1667,15 @@ export async function sparkyLiveSendAudio(pcm16Base64: string): Promise<void> {
 export async function sparkyLiveSendText(text: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke<void>("sparky_live_send_text", { text });
+}
+
+export async function sparkyLiveSendToolResponse(
+  id: string,
+  name: string,
+  response: Record<string, unknown>,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("sparky_live_send_tool_response", { id, name, response });
 }
 
 export async function sparkyLiveStop(): Promise<void> {
@@ -1687,6 +1707,15 @@ export async function listenSparkyLiveState(
   if (!isTauriRuntime()) return () => {};
   return listen<SparkyLiveStateEvent>("sparky-live-state", (event) => {
     onState(event.payload);
+  });
+}
+
+export async function listenSparkyLiveTool(
+  onTool: (payload: SparkyLiveToolEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<SparkyLiveToolEvent>("sparky-live-tool", (event) => {
+    onTool(event.payload);
   });
 }
 

@@ -2076,7 +2076,7 @@ export function ChatView({
         </aside>
       )}
       {swarmPanel && swarmOpen && !browserOpen && (
-        <aside key={activeSession?.session.id ?? "no-session"} className="flex w-[46%] min-w-[340px] max-w-[640px] shrink-0 flex-col overflow-hidden border-l border-[#2D313A] bg-[#141518]">
+        <aside key={activeSession?.session.id ?? "no-session"} className="flex w-[60%] min-w-[520px] max-w-[1100px] shrink-0 flex-col overflow-hidden border-l border-[#2D313A] bg-[#141518]">
           <div className="flex shrink-0 items-center justify-between border-b border-[#2D313A] px-4 py-2.5">
             <span className="inline-flex items-center gap-2 text-[13px] font-semibold text-[#ECEEF2]">
               <Network className="h-4 w-4 text-violet-300" /> Swarm

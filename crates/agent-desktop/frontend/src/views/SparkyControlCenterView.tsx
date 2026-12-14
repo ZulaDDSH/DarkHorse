@@ -31,6 +31,7 @@ import {
   type MonitoredThreadState,
   type SparkyRadarSummary,
 } from "../lib/sparkyMonitor";
+import type { SparkyProjectLocation } from "../lib/sparkyProjects";
 import type { ApprovalDecision, StudioSnapshot, ThreadView } from "../lib/types";
 
 interface SparkyControlCenterViewProps {
@@ -58,6 +59,13 @@ interface SparkyControlCenterViewProps {
   onSendSparkyPrompt: (prompt: string) => Promise<void>;
   onCancelSparkyTurn: (threadId: string, turnId: string) => Promise<void>;
   onSendToActiveChat: (message: string) => Promise<void>;
+  projectLocations?: SparkyProjectLocation[];
+  onDispatchTask?: (input: {
+    title: string;
+    instructions: string;
+    projectFolder: string;
+    model: string;
+  }) => Promise<void>;
 }
 
 type StateFilter = "all" | MonitoredThreadState;
@@ -102,9 +110,15 @@ export function SparkyControlCenterView({
   onSendSparkyPrompt,
   onCancelSparkyTurn,
   onSendToActiveChat,
+  projectLocations = [],
+  onDispatchTask,
 }: SparkyControlCenterViewProps) {
   const [filter, setFilter] = useState<StateFilter>("all");
-  const [viewMode, setViewMode] = useState<ControlViewMode>("console");
+  const [viewMode, setViewMode] = useState<ControlViewMode>("chats");
+  const [dispatchText, setDispatchText] = useState("");
+  const [dispatchFolder, setDispatchFolder] = useState(projectLocations[0]?.path ?? "");
+  const [dispatchModel, setDispatchModel] = useState(sparkyModel || availableModels[0] || "");
+  const [dispatching, setDispatching] = useState(false);
   const [search, setSearch] = useState("");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -355,6 +369,83 @@ export function SparkyControlCenterView({
             </button>
           </div>
         </header>
+
+        {onDispatchTask && (
+          <div className="mt-3 flex flex-wrap items-center gap-2 rounded-2xl border border-sky-400/25 bg-[#0c101b]/85 p-3 backdrop-blur-md">
+            <input
+              type="text"
+              value={dispatchText}
+              onChange={(e) => setDispatchText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && dispatchText.trim() && !dispatching) {
+                  setDispatching(true);
+                  const txt = dispatchText.trim();
+                  const title = txt.length > 48 ? `${txt.slice(0, 48)}…` : txt;
+                  void onDispatchTask({
+                    title,
+                    instructions: txt,
+                    projectFolder: dispatchFolder || projectLocations[0]?.path || "",
+                    model: dispatchModel || sparkyModel || availableModels[0] || "",
+                  })
+                    .then(() => setDispatchText(""))
+                    .finally(() => setDispatching(false));
+                }
+              }}
+              placeholder="Dispatch a new coding task via Sparky (pick folder + model)…"
+              className="min-w-[240px] flex-1 rounded-lg border border-white/[0.1] bg-[#070910] px-3 py-1.5 text-[12.5px] text-white outline-none placeholder:text-slate-500 focus:border-sky-400/60"
+            />
+            {projectLocations.length > 0 && (
+              <select
+                value={dispatchFolder || projectLocations[0]?.path || ""}
+                onChange={(e) => setDispatchFolder(e.target.value)}
+                aria-label="Project folder"
+                className="rounded-lg border border-white/[0.1] bg-[#070910] px-2.5 py-1.5 text-[12px] text-slate-200 outline-none"
+              >
+                {projectLocations.map((p) => (
+                  <option key={p.id} value={p.path}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            {availableModels.length > 0 && (
+              <select
+                value={dispatchModel || sparkyModel || availableModels[0] || ""}
+                onChange={(e) => setDispatchModel(e.target.value)}
+                aria-label="Target model"
+                className="max-w-[200px] rounded-lg border border-white/[0.1] bg-[#070910] px-2.5 py-1.5 text-[12px] text-slate-200 outline-none"
+              >
+                {availableModels.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              type="button"
+              disabled={!dispatchText.trim() || dispatching}
+              onClick={() => {
+                if (!dispatchText.trim() || dispatching) return;
+                setDispatching(true);
+                const txt = dispatchText.trim();
+                const title = txt.length > 48 ? `${txt.slice(0, 48)}…` : txt;
+                void onDispatchTask({
+                  title,
+                  instructions: txt,
+                  projectFolder: dispatchFolder || projectLocations[0]?.path || "",
+                  model: dispatchModel || sparkyModel || availableModels[0] || "",
+                })
+                  .then(() => setDispatchText(""))
+                  .finally(() => setDispatching(false));
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-[12px] font-semibold text-[#0B0E14] transition hover:bg-emerald-400 disabled:opacity-40"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>{dispatching ? "Launching…" : "Launch Task"}</span>
+            </button>
+          </div>
+        )}
 
         <div className="mt-3 flex flex-wrap items-center gap-4 px-1 text-[12px] text-slate-400">
           <span>

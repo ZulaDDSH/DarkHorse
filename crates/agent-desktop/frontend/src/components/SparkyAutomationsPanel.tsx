@@ -14,6 +14,21 @@ interface SparkyAutomationsPanelProps {
   hasRealModels: boolean;
 }
 
+const SCHEDULE_PRESETS = [
+  { cron: "0 9 * * 1-5", label: "Weekdays at 9:00 AM" },
+  { cron: "0 8 * * *", label: "Every morning at 8:00 AM" },
+  { cron: "0 * * * *", label: "Every hour" },
+  { cron: "0 18 * * *", label: "Every evening at 6:00 PM" },
+  { cron: "0 9 * * 1", label: "Every Monday at 9:00 AM" },
+] as const;
+
+export function formatSchedulePlainEnglish(rawCron: string): string {
+  const trimmed = rawCron.trim();
+  const match = SCHEDULE_PRESETS.find((p) => p.cron === trimmed);
+  if (match) return match.label;
+  return trimmed;
+}
+
 export function SparkyAutomationsPanel({
   onSendSparkyPrompt,
   hasRealModels,
@@ -23,6 +38,7 @@ export function SparkyAutomationsPanel({
   const [runningId, setRunningId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [cron, setCron] = useState("0 9 * * 1-5");
+  const [customCronMode, setCustomCronMode] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [target, setTarget] = useState<ScheduleTarget>("thread");
   const [error, setError] = useState<string | null>(null);
@@ -102,8 +118,8 @@ export function SparkyAutomationsPanel({
 
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
         <p className="text-[12px] text-slate-400">
-          Scheduled automations run through Sparky on your cron schedule and post briefings to
-          Sparky&apos;s thread or park code work in the Auto Kanban lane.
+          Pick a simple schedule and tell Sparky what to check or build automatically — no cron
+          syntax required.
         </p>
 
         {error && (
@@ -120,13 +136,47 @@ export function SparkyAutomationsPanel({
             placeholder="Automation name"
             className="rounded-lg border border-white/[0.1] bg-[#0f1320] px-2.5 py-1.5 text-[12px] text-white outline-none focus:border-sky-400/60"
           />
-          <input
-            type="text"
-            value={cron}
-            onChange={(e) => setCron(e.target.value)}
-            placeholder="0 9 * * 1-5"
-            className="rounded-lg border border-white/[0.1] bg-[#0f1320] px-2.5 py-1.5 font-mono text-[12px] text-white outline-none focus:border-sky-400/60"
-          />
+          {customCronMode ? (
+            <div className="flex items-center gap-1">
+              <input
+                type="text"
+                value={cron}
+                onChange={(e) => setCron(e.target.value)}
+                placeholder="Custom cron (e.g. 0 9 * * 1-5)"
+                className="min-w-0 flex-1 rounded-lg border border-white/[0.1] bg-[#0f1320] px-2.5 py-1.5 font-mono text-[12px] text-white outline-none focus:border-sky-400/60"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomCronMode(false);
+                  setCron("0 9 * * 1-5");
+                }}
+                className="rounded-lg border border-white/[0.1] px-2 py-1.5 text-[11px] text-slate-300 hover:text-white"
+              >
+                Presets
+              </button>
+            </div>
+          ) : (
+            <select
+              value={cron}
+              onChange={(e) => {
+                if (e.target.value === "__custom__") {
+                  setCustomCronMode(true);
+                } else {
+                  setCron(e.target.value);
+                }
+              }}
+              aria-label="Schedule frequency"
+              className="rounded-lg border border-white/[0.1] bg-[#0f1320] px-2.5 py-1.5 text-[12px] text-white outline-none"
+            >
+              {SCHEDULE_PRESETS.map((preset) => (
+                <option key={preset.cron} value={preset.cron}>
+                  {preset.label}
+                </option>
+              ))}
+              <option value="__custom__">Custom schedule (advanced)…</option>
+            </select>
+          )}
           <input
             type="text"
             value={prompt}
@@ -169,8 +219,8 @@ export function SparkyAutomationsPanel({
                   <div className="flex flex-wrap items-center gap-2">
                     <Clock className="h-3.5 w-3.5 text-sky-400" />
                     <span className="text-[13px] font-semibold text-white">{job.name}</span>
-                    <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10.5px] text-sky-200">
-                      {job.cron}
+                    <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-200">
+                      {formatSchedulePlainEnglish(job.cron)}
                     </span>
                     <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
                       {job.target === "auto_kanban" ? "Auto Kanban" : "Sparky Thread"}

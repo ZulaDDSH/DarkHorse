@@ -99,6 +99,12 @@ interface SparkyDrawerProps {
   liveOutputLevel?: number;
   liveMicMuted?: boolean;
   liveTranscripts?: Array<{ id: string; role: "user" | "assistant"; text: string }>;
+  liveToolProgress?: Array<{
+    id: string;
+    name: string;
+    status: "running" | "done" | "error";
+    summary: string;
+  }>;
   onToggleLiveCall?: () => void;
   onToggleLiveMicMute?: () => void;
   voicePrefs?: SparkyVoicePreferences;
@@ -183,6 +189,7 @@ export function SparkyDrawer({
   liveOutputLevel = 0,
   liveMicMuted = false,
   liveTranscripts = [],
+  liveToolProgress = [],
   onToggleLiveCall,
   onToggleLiveMicMute,
   voicePrefs,
@@ -240,14 +247,25 @@ export function SparkyDrawer({
     }
   }, [open, tab]);
 
+  const lastTranscriptText = liveTranscripts[liveTranscripts.length - 1]?.text ?? "";
   useEffect(() => {
     if (!open || tab !== "ask" || !scrollRef.current) return;
-    if (brainSetupOpen || (!hasRealModels && items.length === 0)) {
+    if (brainSetupOpen || (!hasRealModels && items.length === 0 && !liveCallActive)) {
       scrollRef.current.scrollTop = 0;
       return;
     }
     scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [open, tab, items.length, sparkyStreaming, brainSetupOpen, hasRealModels]);
+  }, [
+    open,
+    tab,
+    items.length,
+    liveTranscripts.length,
+    lastTranscriptText,
+    liveCallActive,
+    sparkyStreaming,
+    brainSetupOpen,
+    hasRealModels,
+  ]);
 
   const activePersonaFile =
     personaFiles.find((f) => f.id === selectedPersonaId) ?? personaFiles[0] ?? null;
@@ -1152,17 +1170,30 @@ export function SparkyDrawer({
       ) : (
         <>
           <div ref={scrollRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
-            {liveCallActive && onToggleLiveCall && onToggleLiveMicMute && (
-              <SparkyVoiceOrb
-                state={liveCallState}
-                engineLabel={liveCallEngineLabel}
-                voiceLabel={liveCallVoiceLabel}
-                inputLevel={liveInputLevel}
-                outputLevel={liveOutputLevel}
-                micMuted={liveMicMuted}
-                onToggleMicMute={onToggleLiveMicMute}
-                onEndCall={onToggleLiveCall}
-              />
+            {liveToolProgress.length > 0 && (
+              <div className="space-y-1.5">
+                {liveToolProgress.slice(-5).map((tool) => (
+                  <div
+                    key={tool.id}
+                    className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-[11.5px] ${
+                      tool.status === "running"
+                        ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+                        : tool.status === "error"
+                          ? "border-rose-500/35 bg-rose-500/10 text-rose-200"
+                          : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                    }`}
+                  >
+                    {tool.status === "running" ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                    ) : tool.status === "error" ? (
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <Check className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="truncate">{tool.summary}</span>
+                  </div>
+                ))}
+              </div>
             )}
             {liveTranscripts.length > 0 && (
               <div className="space-y-2">
@@ -1328,7 +1359,22 @@ export function SparkyDrawer({
             )}
           </div>
 
-          <div className="border-t border-[#2D313A] bg-[#141518] p-2.5">
+          {liveCallActive && onToggleLiveCall && onToggleLiveMicMute && (
+            <div className="shrink-0 border-t border-[#2D313A] bg-[#141518] px-2.5 pt-2.5">
+              <SparkyVoiceOrb
+                state={liveCallState}
+                engineLabel={liveCallEngineLabel}
+                voiceLabel={liveCallVoiceLabel}
+                inputLevel={liveInputLevel}
+                outputLevel={liveOutputLevel}
+                micMuted={liveMicMuted}
+                onToggleMicMute={onToggleLiveMicMute}
+                onEndCall={onToggleLiveCall}
+              />
+            </div>
+          )}
+
+          <div className="shrink-0 border-t border-[#2D313A] bg-[#141518] p-2.5">
             {(onNewSparkyChat && (items.length > 0 || liveTranscripts.length > 0)) ||
             onOpenSparkySettings ? (
               <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5 text-[11px]">

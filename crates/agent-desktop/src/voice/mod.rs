@@ -21,8 +21,8 @@ use tokio::sync::{RwLock, watch};
 use tracing::debug;
 
 use self::gemini_live::{
-    DEFAULT_LIVE_VOICE_NAME, GeminiLiveSessionManager, SparkyLiveStatePayload,
-    resolve_gemini_api_key, sanitize_live_voice_name,
+    DEFAULT_LIVE_VOICE_NAME, GeminiLiveSessionManager, SparkyLiveProjectRef,
+    SparkyLiveStatePayload, resolve_gemini_api_key, sanitize_live_voice_name,
 };
 
 pub const SPARKY_INBOX_EVENT: &str = "sparky-inbox-message";
@@ -243,10 +243,16 @@ impl SparkyVoiceManager {
         app: AppHandle,
         voice_name: Option<String>,
         system_instruction: String,
+        known_projects: Vec<SparkyLiveProjectRef>,
     ) -> Result<SparkyLiveStatePayload, String> {
         let fallback_voice = self.prefs.read().await.live_voice_name.clone();
         self.live
-            .start(app, voice_name.or(Some(fallback_voice)), system_instruction)
+            .start(
+                app,
+                voice_name.or(Some(fallback_voice)),
+                system_instruction,
+                known_projects,
+            )
             .await
     }
 
@@ -256,6 +262,15 @@ impl SparkyVoiceManager {
 
     pub async fn live_send_text(&self, text: String) -> Result<(), String> {
         self.live.send_text(text).await
+    }
+
+    pub async fn live_send_tool_response(
+        &self,
+        id: String,
+        name: String,
+        response: serde_json::Value,
+    ) -> Result<(), String> {
+        self.live.send_tool_response(id, name, response).await
     }
 
     pub async fn live_stop(&self) {

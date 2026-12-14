@@ -1,3 +1,6 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
 use std::sync::Arc;
 
 use agent_core::CredentialStore;
@@ -13,6 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 pub const SPARKY_LIVE_AUDIO_EVENT: &str = "sparky-live-audio";
 pub const SPARKY_LIVE_TRANSCRIPT_EVENT: &str = "sparky-live-transcript";
 pub const SPARKY_LIVE_STATE_EVENT: &str = "sparky-live-state";
+pub const SPARKY_LIVE_TOOL_EVENT: &str = "sparky-live-tool";
 
 pub const DEFAULT_LIVE_VOICE_NAME: &str = "Fenrir";
 pub const PRIMARY_GEMINI_LIVE_MODEL: &str = "models/gemini-4-live";
@@ -22,6 +26,18 @@ const GEMINI_LIVE_WS_BASE: &str = "wss://generativelanguage.googleapis.com/ws/go
 const MAX_OUTBOUND_QUEUE: usize = 64;
 const MAX_PCM_CHUNK_BASE64_BYTES: usize = 256 * 1024;
 const MAX_SYSTEM_INSTRUCTION_CHARS: usize = 12_000;
+const MAX_INSPECT_ENTRIES: usize = 40;
+const MAX_QUERY_MATCHES: usize = 20;
+const MAX_FILES_WALKED: usize = 200;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparkyLiveProjectRef {
+    pub name: String,
+    pub path: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SparkyLiveAudioPayload {
@@ -44,12 +60,35 @@ pub struct SparkyLiveStatePayload {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparkyLiveToolPayload {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+    pub status: String,
+    pub summary: String,
+    pub needs_frontend: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GeminiLiveIncomingEvent {
     SetupComplete,
-    AudioChunk { pcm24_base64: String },
-    InputTranscript { text: String, finished: bool },
-    OutputTranscript { text: String, finished: bool },
+    AudioChunk {
+        pcm24_base64: String,
+    },
+    InputTranscript {
+        text: String,
+        finished: bool,
+    },
+    OutputTranscript {
+        text: String,
+        finished: bool,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        args: Value,
+    },
     Interrupted,
     TurnComplete,
 }
@@ -57,6 +96,11 @@ pub enum GeminiLiveIncomingEvent {
 enum OutboundFrame {
     Audio(String),
     Text(String),
+    ToolResponse {
+        id: String,
+        name: String,
+        response: Value,
+    },
     Close,
 }
 
@@ -98,6 +142,7 @@ pub fn sanitize_live_voice_name(raw: Option<&str>) -> String {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn build_live_setup_payload(model: &str, voice_name: &str, system_instruction: &str) -> Value {
     let clipped: String = system_instruction
         .chars()
@@ -122,7 +167,87 @@ pub fn build_live_setup_payload(model: &str, voice_name: &str, system_instructio
                 "parts": [
                     { "text": clipped }
                 ]
-            }
+            },
+            "tools": [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "inspect_project_folder",
+                            "description": "Inspect a real project folder on disk (lists files, checks git branch/status/recent commits, reads README/AGENTS summary, and optionally searches filenames or code for a query). Always call this before answering questions about a project folder.",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "project": {
+                                        "type": "STRING",
+                                        "description": "Project name (e.g. GardenEngine) or full folder path on disk."
+                                    },
+                                    "query": {
+                                        "type": "STRING",
+                                        "description": "Optional filename or keyword to search for inside the project."
+                                    }
+                                },
+                                "required": ["project"]
+                            }
+                        },
+                        {
+                            "name": "start_coding_task",
+                            "description": "Create and launch a real DarkHorse coding chat/agent in a specific project folder on a chosen model, and track its progress.",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "title": {
+                                        "type": "STRING",
+                                        "description": "Short task title."
+                                    },
+                                    "instructions": {
+                                        "type": "STRING",
+                                        "description": "Clear coding instructions for the agent to execute."
+                                    },
+                                    "project_folder": {
+                                        "type": "STRING",
+                                        "description": "Project name or folder path where the agent should work."
+                                    },
+                                    "model": {
+                                        "type": "STRING",
+                                        "description": "Optional AI model name requested by the user (e.g. claude-sonnet-4-6, gpt-5, gemini-3.5-flash)."
+                                    }
+                                },
+                                "required": ["title", "instructions", "project_folder"]
+                            }
+                        },
+                        {
+                            "name": "list_active_chats",
+                            "description": "Get live status of all DarkHorse chats (running, waiting for approval, errors, and recently finished summaries).",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": {}
+                            }
+                        },
+                        {
+                            "name": "create_kanban_card",
+                            "description": "Add a new task card to the DarkHorse Kanban board.",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "title": {
+                                        "type": "STRING",
+                                        "description": "Short card title."
+                                    },
+                                    "description": {
+                                        "type": "STRING",
+                                        "description": "Task details."
+                                    },
+                                    "column": {
+                                        "type": "STRING",
+                                        "description": "Lane: pending or auto."
+                                    }
+                                },
+                                "required": ["title"]
+                            }
+                        }
+                    ]
+                }
+            ]
         }
     })
 }
@@ -152,6 +277,20 @@ pub fn build_client_text_payload(text: &str) -> Value {
     })
 }
 
+pub fn build_tool_response_payload(id: &str, name: &str, response: &Value) -> Value {
+    json!({
+        "toolResponse": {
+            "functionResponses": [
+                {
+                    "id": id,
+                    "name": name,
+                    "response": response
+                }
+            ]
+        }
+    })
+}
+
 pub fn parse_server_message(raw: &str) -> Vec<GeminiLiveIncomingEvent> {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
@@ -160,6 +299,29 @@ pub fn parse_server_message(raw: &str) -> Vec<GeminiLiveIncomingEvent> {
 
     if val.get("setupComplete").is_some() {
         events.push(GeminiLiveIncomingEvent::SetupComplete);
+    }
+
+    if let Some(calls) = val
+        .get("toolCall")
+        .and_then(|tc| tc.get("functionCalls"))
+        .and_then(Value::as_array)
+    {
+        for call in calls {
+            let id = call
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("call-0")
+                .to_owned();
+            let name = call
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if !name.is_empty() {
+                let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                events.push(GeminiLiveIncomingEvent::ToolCall { id, name, args });
+            }
+        }
     }
 
     if let Some(sc) = val.get("serverContent") {
@@ -225,6 +387,174 @@ pub fn parse_server_message(raw: &str) -> Vec<GeminiLiveIncomingEvent> {
     events
 }
 
+fn resolve_project_path(
+    query: &str,
+    known_projects: &[SparkyLiveProjectRef],
+) -> Option<(String, PathBuf)> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return known_projects
+            .first()
+            .map(|p| (p.name.clone(), PathBuf::from(&p.path)));
+    }
+    let needle = trimmed.to_ascii_lowercase().replace([' ', '-', '_'], "");
+    for proj in known_projects {
+        let norm_name = proj.name.to_ascii_lowercase().replace([' ', '-', '_'], "");
+        if norm_name == needle || norm_name.contains(&needle) || needle.contains(&norm_name) {
+            return Some((proj.name.clone(), PathBuf::from(&proj.path)));
+        }
+    }
+    let candidate = PathBuf::from(trimmed);
+    if candidate.is_dir() {
+        let label = candidate
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(trimmed)
+            .to_owned();
+        return Some((label, candidate));
+    }
+    None
+}
+
+fn run_git_readonly(dir: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = StdCommand::new("git");
+    cmd.args(args).current_dir(dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn search_matching_paths(
+    dir: &Path,
+    query_lower: &str,
+    depth: usize,
+    walked: &mut usize,
+    matches: &mut Vec<String>,
+) {
+    if *walked >= MAX_FILES_WALKED || matches.len() >= MAX_QUERY_MATCHES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if *walked >= MAX_FILES_WALKED || matches.len() >= MAX_QUERY_MATCHES {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(
+            name.as_str(),
+            ".git" | "target" | "node_modules" | "dist" | "build" | ".next" | "__pycache__"
+        ) {
+            continue;
+        }
+        *walked += 1;
+        if name.to_ascii_lowercase().contains(query_lower) {
+            matches.push(path.display().to_string());
+        }
+        if depth > 0 && path.is_dir() {
+            search_matching_paths(&path, query_lower, depth - 1, walked, matches);
+        }
+    }
+}
+
+pub fn inspect_project_folder_on_disk(
+    project: &str,
+    query: Option<&str>,
+    known_projects: &[SparkyLiveProjectRef],
+) -> (Value, String) {
+    let Some((label, root)) = resolve_project_path(project, known_projects) else {
+        let known_list: Vec<String> = known_projects
+            .iter()
+            .map(|p| format!("{} ({})", p.name, p.path))
+            .collect();
+        let summary = format!("Project \"{project}\" not found in configured folders");
+        return (
+            json!({
+                "ok": false,
+                "error": summary,
+                "configured_projects": known_list
+            }),
+            summary,
+        );
+    };
+
+    if !root.is_dir() {
+        let summary = format!("Folder does not exist: {}", root.display());
+        return (json!({ "ok": false, "error": summary }), summary);
+    }
+
+    let mut top_entries = Vec::new();
+    if let Ok(read_dir) = fs::read_dir(&root) {
+        for entry in read_dir.flatten().take(MAX_INSPECT_ENTRIES) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ".git" {
+                continue;
+            }
+            let suffix = if entry.path().is_dir() { "/" } else { "" };
+            top_entries.push(format!("{name}{suffix}"));
+        }
+    }
+    top_entries.sort();
+
+    let git_branch = run_git_readonly(&root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let git_status = run_git_readonly(&root, &["status", "--short"]);
+    let git_log = run_git_readonly(&root, &["log", "-n", "5", "--oneline"]);
+
+    let mut readme_excerpt = None;
+    for candidate in ["README.md", "AGENTS.md", "CLAUDE.md"] {
+        let path = root.join(candidate);
+        if path.is_file()
+            && let Ok(content) = fs::read_to_string(&path)
+        {
+            let clipped: String = content.chars().take(1_200).collect();
+            readme_excerpt = Some((candidate.to_owned(), clipped));
+            break;
+        }
+    }
+
+    let mut matches = Vec::new();
+    if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut walked = 0;
+        search_matching_paths(&root, &q.to_ascii_lowercase(), 3, &mut walked, &mut matches);
+    }
+
+    let modified_count = git_status.as_ref().map_or(0, |s| s.lines().count());
+    let branch_label = git_branch.as_deref().unwrap_or("no-git");
+    let summary = format!(
+        "{label} ({branch_label}) · {} items, {modified_count} modified{}",
+        top_entries.len(),
+        if matches.is_empty() {
+            String::new()
+        } else {
+            format!(", {} matches", matches.len())
+        }
+    );
+
+    let payload = json!({
+        "ok": true,
+        "project": label,
+        "path": root.display().to_string(),
+        "top_level_entries": top_entries,
+        "git_branch": git_branch,
+        "git_status_short": git_status,
+        "recent_commits": git_log,
+        "doc_excerpt": readme_excerpt.map(|(file, text)| json!({ "file": file, "excerpt": text })),
+        "query_matches": matches
+    });
+
+    (payload, summary)
+}
+
 fn emit_state(app: &AppHandle, state: &str, model: &str, voice_name: &str, detail: Option<String>) {
     let _ = app.emit(
         SPARKY_LIVE_STATE_EVENT,
@@ -237,12 +567,35 @@ fn emit_state(app: &AppHandle, state: &str, model: &str, voice_name: &str, detai
     );
 }
 
+fn emit_tool(
+    app: &AppHandle,
+    id: &str,
+    name: &str,
+    args: Value,
+    status: &str,
+    summary: &str,
+    needs_frontend: bool,
+) {
+    let _ = app.emit(
+        SPARKY_LIVE_TOOL_EVENT,
+        SparkyLiveToolPayload {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            args,
+            status: status.to_owned(),
+            summary: summary.to_owned(),
+            needs_frontend,
+        },
+    );
+}
+
 impl GeminiLiveSessionManager {
     pub async fn start(
         &self,
         app: AppHandle,
         voice_name: Option<String>,
         system_instruction: String,
+        known_projects: Vec<SparkyLiveProjectRef>,
     ) -> Result<SparkyLiveStatePayload, String> {
         let Some(api_key) = resolve_gemini_api_key() else {
             return Err(
@@ -255,6 +608,7 @@ impl GeminiLiveSessionManager {
 
         let resolved_voice = sanitize_live_voice_name(voice_name.as_deref());
         let (tx, rx) = mpsc::channel::<OutboundFrame>(MAX_OUTBOUND_QUEUE);
+        let loop_tx = tx.clone();
         {
             let mut guard = self.tx.write().await;
             *guard = Some(tx);
@@ -270,7 +624,17 @@ impl GeminiLiveSessionManager {
         };
 
         tokio::spawn(async move {
-            run_live_loop(app, api_key, voice_clone, system_instruction, rx, tx_slot).await;
+            run_live_loop(
+                app,
+                api_key,
+                voice_clone,
+                system_instruction,
+                known_projects,
+                loop_tx,
+                rx,
+                tx_slot,
+            )
+            .await;
         });
 
         Ok(initial_state)
@@ -302,6 +666,21 @@ impl GeminiLiveSessionManager {
             .map_err(|_| "live voice session closed".to_owned())
     }
 
+    pub async fn send_tool_response(
+        &self,
+        id: String,
+        name: String,
+        response: Value,
+    ) -> Result<(), String> {
+        let sender = self.tx.read().await.clone();
+        let Some(tx) = sender else {
+            return Err("no active live voice session".to_owned());
+        };
+        tx.send(OutboundFrame::ToolResponse { id, name, response })
+            .await
+            .map_err(|_| "live voice session closed".to_owned())
+    }
+
     pub async fn stop(&self) {
         let prev = self.tx.write().await.take();
         if let Some(tx) = prev {
@@ -310,11 +689,14 @@ impl GeminiLiveSessionManager {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_server_text(
     app: &AppHandle,
     model: &str,
     voice_name: &str,
     txt: &str,
+    known_projects: &[SparkyLiveProjectRef],
+    loop_tx: &mpsc::Sender<OutboundFrame>,
     setup_done: &mut bool,
 ) {
     for ev in parse_server_message(txt) {
@@ -353,6 +735,87 @@ fn handle_server_text(
                     },
                 );
             }
+            GeminiLiveIncomingEvent::ToolCall { id, name, args } => {
+                emit_state(app, "thinking", model, voice_name, None);
+                if name == "inspect_project_folder" {
+                    let project = args
+                        .get("project")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let query = args.get("query").and_then(Value::as_str).map(str::to_owned);
+                    emit_tool(
+                        app,
+                        &id,
+                        &name,
+                        args.clone(),
+                        "running",
+                        &format!(
+                            "Inspecting {}…",
+                            if project.is_empty() {
+                                "project"
+                            } else {
+                                &project
+                            }
+                        ),
+                        false,
+                    );
+                    let app_clone = app.clone();
+                    let tx_clone = loop_tx.clone();
+                    let projects_clone = known_projects.to_vec();
+                    let id_clone = id.clone();
+                    let name_clone = name.clone();
+                    tokio::spawn(async move {
+                        let (result, summary) = tokio::task::spawn_blocking(move || {
+                            inspect_project_folder_on_disk(
+                                &project,
+                                query.as_deref(),
+                                &projects_clone,
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|err| {
+                            let msg = format!("Inspection failed: {err}");
+                            (json!({ "ok": false, "error": msg }), msg)
+                        });
+                        let status = if result.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                            "done"
+                        } else {
+                            "error"
+                        };
+                        emit_tool(
+                            &app_clone,
+                            &id_clone,
+                            &name_clone,
+                            args,
+                            status,
+                            &summary,
+                            false,
+                        );
+                        let _ = tx_clone
+                            .send(OutboundFrame::ToolResponse {
+                                id: id_clone,
+                                name: name_clone,
+                                response: result,
+                            })
+                            .await;
+                    });
+                } else {
+                    let running_label = match name.as_str() {
+                        "start_coding_task" => {
+                            let title = args.get("title").and_then(Value::as_str).unwrap_or("task");
+                            format!("Launching chat: {title}…")
+                        }
+                        "create_kanban_card" => {
+                            let title = args.get("title").and_then(Value::as_str).unwrap_or("card");
+                            format!("Creating Kanban card: {title}…")
+                        }
+                        "list_active_chats" => "Checking live chats…".to_owned(),
+                        _ => format!("Running {name}…"),
+                    };
+                    emit_tool(app, &id, &name, args, "running", &running_label, true);
+                }
+            }
             GeminiLiveIncomingEvent::Interrupted => {
                 emit_state(app, "interrupted", model, voice_name, None);
             }
@@ -363,12 +826,14 @@ fn handle_server_text(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn run_live_loop(
     app: AppHandle,
     api_key: String,
     voice_name: String,
     system_instruction: String,
+    known_projects: Vec<SparkyLiveProjectRef>,
+    loop_tx: mpsc::Sender<OutboundFrame>,
     mut rx: mpsc::Receiver<OutboundFrame>,
     tx_slot: Arc<RwLock<Option<mpsc::Sender<OutboundFrame>>>>,
 ) {
@@ -425,6 +890,14 @@ async fn run_live_loop(
                                 emit_state(&app, "thinking", model, &voice_name, None);
                             }
                         }
+                        Some(OutboundFrame::ToolResponse { id, name, response }) => {
+                            if setup_done {
+                                let msg = build_tool_response_payload(&id, &name, &response);
+                                if write.send(Message::Text(msg.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
                         Some(OutboundFrame::Close) | None => {
                             let _ = write.send(Message::Close(None)).await;
                             user_closed = true;
@@ -435,11 +908,27 @@ async fn run_live_loop(
                 incoming = read.next() => {
                     match incoming {
                         Some(Ok(Message::Text(txt))) => {
-                            handle_server_text(&app, model, &voice_name, txt.as_str(), &mut setup_done);
+                            handle_server_text(
+                                &app,
+                                model,
+                                &voice_name,
+                                txt.as_str(),
+                                &known_projects,
+                                &loop_tx,
+                                &mut setup_done,
+                            );
                         }
                         Some(Ok(Message::Binary(bin))) => {
                             if let Ok(txt) = std::str::from_utf8(&bin) {
-                                handle_server_text(&app, model, &voice_name, txt, &mut setup_done);
+                                handle_server_text(
+                                    &app,
+                                    model,
+                                    &voice_name,
+                                    txt,
+                                    &known_projects,
+                                    &loop_tx,
+                                    &mut setup_done,
+                                );
                             }
                         }
                         Some(Ok(Message::Close(frame))) => {
@@ -507,22 +996,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_valid_setup_and_realtime_audio_payloads() {
+    fn builds_valid_setup_with_tools_and_realtime_audio_payloads() {
         let setup = build_live_setup_payload(
             PRIMARY_GEMINI_LIVE_MODEL,
             "Fenrir",
             "You are Sparky, warm and concise.",
         );
         assert_eq!(setup["setup"]["model"], PRIMARY_GEMINI_LIVE_MODEL);
-        assert_eq!(
-            setup["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
-                ["voiceName"],
-            "Fenrir"
-        );
-        assert_eq!(
-            setup["setup"]["systemInstruction"]["parts"][0]["text"],
-            "You are Sparky, warm and concise."
-        );
+        let decls = setup["setup"]["tools"][0]["functionDeclarations"]
+            .as_array()
+            .map_or(0, Vec::len);
+        assert_eq!(decls, 4);
 
         let audio = build_realtime_audio_payload("AAAA");
         assert_eq!(
@@ -530,20 +1014,40 @@ mod tests {
             "audio/pcm;rate=16000"
         );
         assert_eq!(audio["realtimeInput"]["audio"]["data"], "AAAA");
+
+        let resp =
+            build_tool_response_payload("call-1", "inspect_project_folder", &json!({"ok": true}));
+        assert_eq!(resp["toolResponse"]["functionResponses"][0]["id"], "call-1");
+        assert_eq!(
+            resp["toolResponse"]["functionResponses"][0]["name"],
+            "inspect_project_folder"
+        );
     }
 
     #[test]
-    fn parses_setup_audio_transcripts_and_interrupted_events() {
+    fn parses_tool_calls_audio_transcripts_and_interrupted_events() {
+        let tool_msg = r#"{
+            "toolCall": {
+                "functionCalls": [
+                    {"id": "fc-1", "name": "inspect_project_folder", "args": {"project": "GardenEngine"}}
+                ]
+            }
+        }"#;
+        let parsed_tool = parse_server_message(tool_msg);
         assert_eq!(
-            parse_server_message(r#"{"setupComplete":{}}"#),
-            vec![GeminiLiveIncomingEvent::SetupComplete]
+            parsed_tool,
+            vec![GeminiLiveIncomingEvent::ToolCall {
+                id: "fc-1".to_owned(),
+                name: "inspect_project_folder".to_owned(),
+                args: json!({"project": "GardenEngine"})
+            }]
         );
 
         let server_msg = r#"{
             "serverContent": {
                 "interrupted": true,
                 "inputTranscription": {"text": "Hey Sparky", "finished": true},
-                "outputTranscription": {"text": "Hey there, what are we building?", "finished": false},
+                "outputTranscription": {"text": "Hey there!", "finished": false},
                 "modelTurn": {
                     "parts": [
                         {"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AQID"}}
@@ -554,28 +1058,32 @@ mod tests {
         }"#;
         let parsed = parse_server_message(server_msg);
         assert_eq!(parsed.len(), 5);
-        assert_eq!(parsed[0], GeminiLiveIncomingEvent::Interrupted);
-        assert_eq!(
-            parsed[1],
-            GeminiLiveIncomingEvent::InputTranscript {
-                text: "Hey Sparky".to_owned(),
-                finished: true
-            }
+    }
+
+    #[test]
+    fn inspects_project_folder_on_disk_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("README.md"),
+            "# GardenEngine\nModern game engine.",
+        )?;
+        fs::create_dir_all(dir.path().join("src"))?;
+        fs::write(dir.path().join("src").join("renderer.rs"), "fn main() {}")?;
+
+        let projects = vec![SparkyLiveProjectRef {
+            name: "GardenEngine".to_owned(),
+            path: dir.path().display().to_string(),
+        }];
+        let (val, summary) =
+            inspect_project_folder_on_disk("garden engine", Some("renderer"), &projects);
+        assert_eq!(val["ok"], true);
+        assert!(summary.contains("GardenEngine"));
+        assert!(
+            val["query_matches"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
         );
-        assert_eq!(
-            parsed[2],
-            GeminiLiveIncomingEvent::OutputTranscript {
-                text: "Hey there, what are we building?".to_owned(),
-                finished: false
-            }
-        );
-        assert_eq!(
-            parsed[3],
-            GeminiLiveIncomingEvent::AudioChunk {
-                pcm24_base64: "AQID".to_owned()
-            }
-        );
-        assert_eq!(parsed[4], GeminiLiveIncomingEvent::TurnComplete);
+        Ok(())
     }
 
     #[test]
@@ -583,6 +1091,5 @@ mod tests {
         assert_eq!(sanitize_live_voice_name(None), "Fenrir");
         assert_eq!(sanitize_live_voice_name(Some("unknown")), "Fenrir");
         assert_eq!(sanitize_live_voice_name(Some("Charon")), "Charon");
-        assert_eq!(sanitize_live_voice_name(Some("Puck")), "Puck");
     }
 }

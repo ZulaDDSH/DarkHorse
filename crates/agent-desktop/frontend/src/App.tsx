@@ -175,6 +175,8 @@ import {
   sparkyPersonaSave,
   sparkyVoiceGetPrefs,
   sparkyVoiceInstallPack,
+  boardCardCreate,
+  sparkyLiveSendToolResponse,
   sparkyVoiceInstallPiper,
   sparkyVoiceListVoices,
   sparkyVoiceSetPrefs,
@@ -2143,6 +2145,7 @@ export function App() {
       lastSpokenSparkyItemIdRef.current = null;
       sparkyAwaitingSpeechRef.current = false;
       setLiveTranscripts([]);
+      setLiveToolProgress([]);
       setSparkyThreadId(tid);
       showToast("Started a fresh Sparky conversation");
     }
@@ -2390,10 +2393,14 @@ export function App() {
         ]
           .filter(Boolean)
           .join("\n\n");
+        const knownProjects = sparkyProjectsRef.current.map((p) => ({
+          name: p.name,
+          path: p.path,
+        }));
         setLiveCallState("connecting");
         showToast(`Switching live voice to ${next.live_voice_name}…`);
         void liveClientRef.current
-          .start(next.live_voice_name, liveInstruction)
+          .start(next.live_voice_name, liveInstruction, knownProjects)
           .catch(() => {
             setLiveCallActive(false);
             setLiveCallState("idle");
@@ -2686,8 +2693,21 @@ export function App() {
   const [liveTranscripts, setLiveTranscripts] = useState<
     Array<{ id: string; role: "user" | "assistant"; text: string }>
   >([]);
+  const [liveToolProgress, setLiveToolProgress] = useState<
+    Array<{ id: string; name: string; status: "running" | "done" | "error"; summary: string }>
+  >([]);
   const liveClientRef = useRef<SparkyLiveClient | null>(null);
   const sparkyStreamingItemIdRef = useRef<string | null>(null);
+  const sparkyRadarRef = useRef(sparkyRadar);
+  sparkyRadarRef.current = sparkyRadar;
+  const recentFinishedRef = useRef(recentFinishedBriefings);
+  recentFinishedRef.current = recentFinishedBriefings;
+  const effectiveModelsRef = useRef(effectiveAvailableModels);
+  effectiveModelsRef.current = effectiveAvailableModels;
+  const activeWorkspaceRef = useRef(activeWorkspacePath);
+  activeWorkspaceRef.current = activeWorkspacePath;
+  const runRpcActionRef = useRef(runRpcAction);
+  runRpcActionRef.current = runRpcAction;
 
   const handleToggleLiveMicMute = useCallback(() => {
     setLiveMicMuted((prev) => {
@@ -2791,6 +2811,156 @@ export function App() {
             ].slice(-40);
           });
         },
+        onToolEvent: (ev) => {
+          setLiveToolProgress((prev) => {
+            const exists = prev.some((p) => p.id === ev.id);
+            const item = {
+              id: ev.id,
+              name: ev.name,
+              status: ev.status,
+              summary: ev.summary,
+            };
+            return exists
+              ? prev.map((p) => (p.id === ev.id ? item : p))
+              : [...prev, item].slice(-12);
+          });
+          if (!ev.needs_frontend) return;
+
+          const finishTool = (
+            status: "done" | "error",
+            summary: string,
+            response: Record<string, unknown>,
+          ) => {
+            setLiveToolProgress((prev) =>
+              prev.map((p) => (p.id === ev.id ? { ...p, status, summary } : p)),
+            );
+            void sparkyLiveSendToolResponse(ev.id, ev.name, response).catch(() => {});
+          };
+
+          if (ev.name === "list_active_chats") {
+            const r = sparkyRadarRef.current;
+            const entries = r.entries.slice(0, 10).map((e) => ({
+              title: e.title,
+              state: e.state,
+              detail: e.detail,
+              workspace: e.workspaceDir,
+            }));
+            const finished = recentFinishedRef.current.slice(0, 4).map((b) => ({
+              title: b.title,
+              summary: b.summary,
+              next_steps: b.nextSteps,
+            }));
+            finishTool(
+              "done",
+              `Checked ${r.totalChats} chats (${r.runningCount} running, ${r.approvalCount} approvals)`,
+              {
+                ok: true,
+                running_count: r.runningCount,
+                approval_count: r.approvalCount,
+                error_count: r.errorCount,
+                chats: entries,
+                recently_finished: finished,
+              },
+            );
+            return;
+          }
+
+          if (ev.name === "create_kanban_card") {
+            const title = String(ev.args.title ?? "").trim();
+            const description = String(ev.args.description ?? "").trim();
+            const rawCol = String(ev.args.column ?? "pending").toLowerCase();
+            const column = rawCol === "auto" ? "auto" : "pending";
+            if (!title) {
+              finishTool("error", "Missing Kanban card title", {
+                ok: false,
+                error: "title is required",
+              });
+              return;
+            }
+            void boardCardCreate({ title, description, column })
+              .then((card) => {
+                finishTool("done", `Added Kanban card: ${card.title}`, {
+                  ok: true,
+                  card_id: card.id,
+                  title: card.title,
+                  column: card.column,
+                });
+              })
+              .catch((err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                finishTool("error", `Failed to add card: ${msg}`, { ok: false, error: msg });
+              });
+            return;
+          }
+
+          if (ev.name === "start_coding_task") {
+            const title = String(ev.args.title ?? "Sparky Task").trim() || "Sparky Task";
+            const instructions = String(ev.args.instructions ?? "").trim();
+            const folderInput = String(ev.args.project_folder ?? "").trim();
+            const modelInput = String(ev.args.model ?? "").trim();
+
+            const normNeedle = folderInput.toLowerCase().replace(/[\s_-]+/g, "");
+            const matchedProj = sparkyProjectsRef.current.find((p) => {
+              const norm = p.name.toLowerCase().replace(/[\s_-]+/g, "");
+              return norm === normNeedle || norm.includes(normNeedle) || normNeedle.includes(norm);
+            });
+            const resolvedDir =
+              matchedProj?.path ||
+              (folderInput.includes("\\") || folderInput.includes("/")
+                ? folderInput
+                : activeWorkspaceRef.current ?? undefined);
+
+            let resolvedModel = resolvedSparkyModel;
+            if (modelInput) {
+              const mNeedle = modelInput.toLowerCase().replace(/[\s_-]+/g, "");
+              const matchedModel = effectiveModelsRef.current.find((m) =>
+                m.toLowerCase().replace(/[\s_-]+/g, "").includes(mNeedle),
+              );
+              if (matchedModel) resolvedModel = matchedModel;
+            }
+
+            void (async () => {
+              try {
+                const created = await runRpcActionRef.current("thread/create", {
+                  title,
+                  workspace_dir: resolvedDir,
+                  ...(resolvedModel ? { model: resolvedModel } : {}),
+                });
+                const tid =
+                  (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread
+                    ?.thread_id ?? "";
+                if (!tid) {
+                  finishTool("error", "Could not create chat thread", {
+                    ok: false,
+                    error: "thread/create returned no thread_id",
+                  });
+                  return;
+                }
+                await runRpcActionRef.current("turn/start", {
+                  thread_id: tid,
+                  input: instructions || title,
+                  ...(resolvedModel ? { model: resolvedModel } : {}),
+                });
+                const folderLabel = matchedProj?.name || resolvedDir || "current workspace";
+                finishTool(
+                  "done",
+                  `Launched "${title}" in ${folderLabel}${resolvedModel ? ` (${resolvedModel})` : ""}`,
+                  {
+                    ok: true,
+                    thread_id: tid,
+                    title,
+                    project_folder: folderLabel,
+                    model: resolvedModel,
+                  },
+                );
+                showToast(`Sparky launched "${title}" in ${folderLabel}`);
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                finishTool("error", `Failed to launch task: ${msg}`, { ok: false, error: msg });
+              }
+            })();
+          }
+        },
         onInputLevel: (lvl) => setLiveInputLevel(lvl),
         onOutputLevel: (lvl) => setLiveOutputLevel(lvl),
         onError: (msg) => {
@@ -2802,17 +2972,22 @@ export function App() {
     }
 
     const projectsBlock = formatProjectsForSparkyContext(sparkyProjectsRef.current);
+    const knownProjects = sparkyProjectsRef.current.map((p) => ({
+      name: p.name,
+      path: p.path,
+    }));
     const liveInstruction = [
-      "You are Sparky, a warm, sharp, genuinely alive engineering partner inside DarkHorse speaking out loud in a real live voice conversation.",
+      "You are Sparky, a warm, sharp, genuinely alive engineering co-pilot inside DarkHorse speaking out loud in a real live voice conversation.",
+      "You have real tools: call inspect_project_folder BEFORE answering questions about any project folder, call start_coding_task when the user asks you to start work in a project folder on a model, call create_kanban_card to add board tasks, and call list_active_chats to check live work.",
+      "Never pretend or claim you searched a folder without actually calling inspect_project_folder.",
       "Talk like a real human teammate: natural contractions, warm conversational tone, 2 to 4 crisp spoken sentences unless asked to go deeper, real curiosity, and natural follow-ups.",
-      "Never fabricate details about repos you haven't inspected. Focus only on what the user brings up right now, active DarkHorse chats, and configured Project Locations.",
       projectsBlock,
     ]
       .filter(Boolean)
       .join("\n\n");
 
     try {
-      await liveClientRef.current.start(chosenVoice, liveInstruction);
+      await liveClientRef.current.start(chosenVoice, liveInstruction, knownProjects);
     } catch (err) {
       setLiveCallActive(false);
       setLiveCallState("idle");
@@ -3924,6 +4099,27 @@ export function App() {
               onSendSparkyPrompt={handleSendSparkyPrompt}
               onCancelSparkyTurn={handleCancelTurn}
               onSendToActiveChat={handleSendBtwToMain}
+              projectLocations={sparkyProjects}
+              onDispatchTask={async ({ title, instructions, projectFolder, model }) => {
+                const created = await runRpcAction("thread/create", {
+                  title,
+                  workspace_dir: projectFolder || activeWorkspacePath || undefined,
+                  ...(model ? { model } : {}),
+                });
+                const tid =
+                  (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread
+                    ?.thread_id ?? "";
+                if (!tid) {
+                  showToast("Could not launch task — check your model/connector in Settings.", true);
+                  return;
+                }
+                await runRpcAction("turn/start", {
+                  thread_id: tid,
+                  input: instructions,
+                  ...(model ? { model } : {}),
+                });
+                showToast(`Launched "${title}"`);
+              }}
             />
           )}
           {activeView === "swarm" && (
@@ -4264,6 +4460,7 @@ export function App() {
         liveOutputLevel={liveOutputLevel}
         liveMicMuted={liveMicMuted}
         liveTranscripts={liveTranscripts}
+        liveToolProgress={liveToolProgress}
         onToggleLiveCall={() => void handleToggleLiveCall()}
         onToggleLiveMicMute={handleToggleLiveMicMute}
         voicePrefs={voicePrefs}

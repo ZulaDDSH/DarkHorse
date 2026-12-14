@@ -227,6 +227,7 @@ fn main() -> anyhow::Result<()> {
             commands::sparky_live_start,
             commands::sparky_live_send_audio,
             commands::sparky_live_send_text,
+            commands::sparky_live_send_tool_response,
             commands::sparky_live_stop,
             commands::antigravity_list_sessions,
             commands::sparky_persona_list,

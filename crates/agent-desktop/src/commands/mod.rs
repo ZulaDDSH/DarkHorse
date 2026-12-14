@@ -45,7 +45,7 @@ use crate::sparky_persona::{
 use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
 use crate::terminal::{TerminalManager, TerminalSpawnResult};
 use crate::updater::{UpdateCheckResult, UpdatePreferences, UpdateStateSnapshot, UpdaterManager};
-use crate::voice::gemini_live::SparkyLiveStatePayload;
+use crate::voice::gemini_live::{SparkyLiveProjectRef, SparkyLiveStatePayload};
 use crate::voice::{
     SparkyCleanedSpeech, SparkySynthesizedAudio, SparkyTranscribedSpeech, SparkyVoiceManager,
     SparkyVoicePreferences, SparkyVoiceStatus,
@@ -1633,6 +1633,7 @@ pub async fn sparky_voice_install_piper(
 pub async fn sparky_live_start(
     voice_name: Option<String>,
     system_instruction: Option<String>,
+    known_projects: Option<Vec<SparkyLiveProjectRef>>,
     app: tauri::AppHandle,
     state: State<'_, TauriState>,
 ) -> Result<SparkyLiveStatePayload, String> {
@@ -1644,7 +1645,15 @@ pub async fn sparky_live_start(
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-    state.voice.live_start(app, voice_name, combined).await
+    state
+        .voice
+        .live_start(
+            app,
+            voice_name,
+            combined,
+            known_projects.unwrap_or_default(),
+        )
+        .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1661,6 +1670,19 @@ pub async fn sparky_live_send_text(
     state: State<'_, TauriState>,
 ) -> Result<(), String> {
     state.voice.live_send_text(text).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sparky_live_send_tool_response(
+    id: String,
+    name: String,
+    response: Value,
+    state: State<'_, TauriState>,
+) -> Result<(), String> {
+    state
+        .voice
+        .live_send_tool_response(id, name, response)
+        .await
 }
 
 #[tauri::command]

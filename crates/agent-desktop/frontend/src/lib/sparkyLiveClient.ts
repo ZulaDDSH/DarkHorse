@@ -1,12 +1,14 @@
 import {
   listenSparkyLiveAudio,
   listenSparkyLiveState,
+  listenSparkyLiveTool,
   listenSparkyLiveTranscript,
   sparkyLiveSendAudio,
   sparkyLiveSendText,
   sparkyLiveStart,
   sparkyLiveStop,
   type SparkyLiveStateEvent,
+  type SparkyLiveToolEvent,
   type SparkyLiveTranscriptEvent,
 } from "./tauri";
 
@@ -22,6 +24,7 @@ export type LiveCallState =
 export interface SparkyLiveClientCallbacks {
   onStateChange: (state: SparkyLiveStateEvent) => void;
   onTranscript: (event: SparkyLiveTranscriptEvent) => void;
+  onToolEvent?: (event: SparkyLiveToolEvent) => void;
   onInputLevel: (level: number) => void;
   onOutputLevel: (level: number) => void;
   onError: (message: string) => void;
@@ -114,7 +117,11 @@ export class SparkyLiveClient {
     this.cb.onOutputLevel(0);
   }
 
-  async start(voiceName: string, systemInstruction: string): Promise<void> {
+  async start(
+    voiceName: string,
+    systemInstruction: string,
+    knownProjects: Array<{ name: string; path: string }> = [],
+  ): Promise<void> {
     await this.stop();
     this.active = true;
     this.micMuted = false;
@@ -167,10 +174,14 @@ export class SparkyLiveClient {
         void this.stop(true);
       }
     });
-    this.unlisteners.push(uAudio, uTr, uState);
+    const uTool = await listenSparkyLiveTool((ev) => {
+      if (!this.active) return;
+      this.cb.onToolEvent?.(ev);
+    });
+    this.unlisteners.push(uAudio, uTr, uState, uTool);
 
     try {
-      const initial = await sparkyLiveStart(voiceName, systemInstruction);
+      const initial = await sparkyLiveStart(voiceName, systemInstruction, knownProjects);
       this.cb.onStateChange(initial);
     } catch (err) {
       await this.stop(true);
