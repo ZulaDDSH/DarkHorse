@@ -7,7 +7,35 @@
     <title>DarkHorse</title>
   </head>
   <body class="bg-[#141518] text-[#ECEEF2] antialiased selection:bg-[#262A32] selection:text-[#ECEEF2]">
-    <div id="root"></div>
+    <div id="root">
+      <div
+        id="dh-boot-screen"
+        style="display:flex;height:100vh;width:100vw;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:#141518;color:#ECEEF2;font-family:system-ui,sans-serif;"
+      >
+        <img src="/darkhorse-logo.jpeg" alt="DarkHorse" style="width:56px;height:56px;border-radius:14px;object-fit:cover;" />
+        <div id="dh-boot-label" style="font-size:13px;color:#9AA2B1;">Starting DarkHorse Studio...</div>
+      </div>
+    </div>
+    <script>
+      window.__dhBootMounted = false;
+      window.setTimeout(function () {
+        if (window.__dhBootMounted) return;
+        var label = document.getElementById("dh-boot-label");
+        if (label) {
+          label.textContent = "DarkHorse UI failed to initialize. Click Reload or check logs.";
+          label.style.color = "#FDA4AF";
+        }
+        var screen = document.getElementById("dh-boot-screen");
+        if (screen && !document.getElementById("dh-boot-reload")) {
+          var btn = document.createElement("button");
+          btn.id = "dh-boot-reload";
+          btn.textContent = "Reload Studio";
+          btn.style.cssText = "padding:8px 16px;border-radius:8px;border:none;background:#38BDF8;color:#0B0E14;font-weight:600;font-size:12px;cursor:pointer;";
+          btn.onclick = function () { window.location.reload(); };
+          screen.appendChild(btn);
+        }
+      }, 4500);
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

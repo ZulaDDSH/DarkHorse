@@ -219,11 +219,13 @@ fn main() -> anyhow::Result<()> {
             commands::sparky_voice_clean_text,
             commands::sparky_voice_synthesize,
             commands::sparky_voice_transcribe,
+            commands::sparky_voice_status,
             commands::antigravity_list_sessions,
             commands::sparky_persona_list,
             commands::sparky_persona_save,
             commands::sparky_persona_reset,
-            commands::sparky_persona_context
+            commands::sparky_persona_context,
+            commands::window_ready_show
         ])
         .setup(move |app| {
             let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
@@ -240,24 +242,28 @@ fn main() -> anyhow::Result<()> {
                 .inner_size(1400.0, 900.0)
                 .min_inner_size(960.0, 640.0)
                 .center()
-                .visible(true)
+                .visible(false)
                 .decorations(false)
                 .build()?,
             };
             main_win.set_title("DarkHorse Studio")?;
-            let _ = main_win.unminimize();
-            let _ = main_win.center();
-            let _ = main_win.maximize();
-            main_win.show()?;
-            let _ = main_win.set_always_on_top(true);
-            main_win.set_focus()?;
-            let _ = main_win.set_always_on_top(false);
+            let fallback_win = main_win.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                if !fallback_win.is_visible().unwrap_or(false) {
+                    let _ = fallback_win.unminimize();
+                    let _ = fallback_win.maximize();
+                    let _ = fallback_win.show();
+                    let _ = fallback_win.set_focus();
+                    info!("main window shown via startup fallback timer");
+                }
+            });
             info!(
                 title = ?main_win.title(),
                 visible = ?main_win.is_visible(),
                 size = ?main_win.inner_size(),
                 url = ?main_win.url(),
-                "main window ready"
+                "main window initialized (awaiting frontend mount)"
             );
 
             let app_handle = app.handle().clone();

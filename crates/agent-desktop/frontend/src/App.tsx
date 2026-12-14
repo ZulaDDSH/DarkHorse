@@ -95,6 +95,7 @@ import {
   type SparkyInboxEntry,
   type SparkyPersonaFile,
   type SparkyVoicePreferences,
+  type SparkyVoiceStatus,
   type SpeechSessionHandle,
   type VoiceDescriptor,
 } from "./lib/sparkyVoice";
@@ -150,6 +151,7 @@ import {
   sparkyVoiceGetPrefs,
   sparkyVoiceListVoices,
   sparkyVoiceSetPrefs,
+  sparkyVoiceStatus,
   sparkyVoiceSynthesize,
   sparkyVoiceTranscribe,
   threadFork,
@@ -2069,6 +2071,8 @@ export function App() {
   const [voiceSpeaking, setVoiceSpeaking] = useState(false);
   const [voiceListening, setVoiceListening] = useState(false);
   const [voiceInterimText, setVoiceInterimText] = useState("");
+  const [voiceLevel, setVoiceLevel] = useState(0);
+  const [voiceStatus, setVoiceStatus] = useState<SparkyVoiceStatus | null>(null);
   const [antigravitySessions, setAntigravitySessions] = useState<AntigravitySessionSummary[]>([]);
   const [sparkyInboxMessages, setSparkyInboxMessages] = useState<SparkyInboxEntry[]>([]);
   const [sparkyPersonaFiles, setSparkyPersonaFiles] = useState<SparkyPersonaFile[]>([]);
@@ -2149,6 +2153,16 @@ export function App() {
     [showToast],
   );
 
+  const handleCancelSparkyListening = useCallback(() => {
+    if (speechSessionRef.current) {
+      speechSessionRef.current.cancel();
+      speechSessionRef.current = null;
+    }
+    setVoiceListening(false);
+    setVoiceInterimText("");
+    setVoiceLevel(0);
+  }, []);
+
   const handleToggleSparkyListening = useCallback(() => {
     voicePlayerRef.current?.stop();
     if (speechSessionRef.current) {
@@ -2161,13 +2175,16 @@ export function App() {
       return;
     }
     setVoiceListening(true);
-    setVoiceInterimText("Listening... speak now (click Mic to stop)");
+    setVoiceLevel(0);
+    setVoiceInterimText("Listening... speak now (click Mic to send)");
     const session = startAudioVoiceCapture({
       transcribe: sparkyVoiceTranscribe,
       autoStopOnSilence: true,
       onStatus: (status) => setVoiceInterimText(status),
+      onLevel: (lvl) => setVoiceLevel(lvl),
       onFinal: (text) => {
         setVoiceInterimText("");
+        setVoiceLevel(0);
         setVoiceListening(false);
         speechSessionRef.current = null;
         if (text.trim()) {
@@ -2178,18 +2195,21 @@ export function App() {
       onError: (msg) => {
         setVoiceListening(false);
         setVoiceInterimText("");
+        setVoiceLevel(0);
         speechSessionRef.current = null;
         showToast(msg, true);
       },
       onEnd: () => {
         setVoiceListening(false);
         setVoiceInterimText("");
+        setVoiceLevel(0);
         speechSessionRef.current = null;
       },
     });
     if (!session) {
       setVoiceListening(false);
       setVoiceInterimText("");
+      setVoiceLevel(0);
       return;
     }
     speechSessionRef.current = session;
@@ -2211,6 +2231,11 @@ export function App() {
     void sparkyVoiceListVoices()
       .then((voices) => {
         if (active && voices.length > 0) setAvailableVoices(voices);
+      })
+      .catch(() => {});
+    void sparkyVoiceStatus()
+      .then((status) => {
+        if (active) setVoiceStatus(status);
       })
       .catch(() => {});
     void antigravityListSessions()
@@ -3621,8 +3646,11 @@ export function App() {
         voiceSpeaking={voiceSpeaking}
         voiceListening={voiceListening}
         voiceInterimText={voiceInterimText}
+        voiceLevel={voiceLevel}
+        voiceStatus={voiceStatus}
         onUpdateVoicePrefs={handleUpdateVoicePrefs}
         onToggleListening={handleToggleSparkyListening}
+        onCancelListening={handleCancelSparkyListening}
         onStopSpeaking={handleStopSparkySpeaking}
         onTestVoice={handleTestSparkyVoice}
         antigravitySessions={antigravitySessions}

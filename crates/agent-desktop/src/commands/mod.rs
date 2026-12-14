@@ -47,7 +47,7 @@ use crate::terminal::{TerminalManager, TerminalSpawnResult};
 use crate::updater::{UpdateCheckResult, UpdatePreferences, UpdateStateSnapshot, UpdaterManager};
 use crate::voice::{
     SparkyCleanedSpeech, SparkySynthesizedAudio, SparkyTranscribedSpeech, SparkyVoiceManager,
-    SparkyVoicePreferences,
+    SparkyVoicePreferences, SparkyVoiceStatus,
 };
 
 pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
@@ -1604,6 +1604,14 @@ pub async fn sparky_voice_transcribe(
 }
 
 #[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn sparky_voice_status(
+    state: State<'_, TauriState>,
+) -> Result<SparkyVoiceStatus, String> {
+    Ok(state.voice.status())
+}
+
+#[tauri::command]
 pub async fn antigravity_list_sessions(
     state: State<'_, TauriState>,
 ) -> Result<Vec<AntigravitySessionSummary>, String> {
@@ -1626,6 +1634,17 @@ pub async fn sparky_persona_save(id: String, content: String) -> Result<SparkyPe
 #[allow(clippy::unused_async)]
 pub async fn sparky_persona_reset(id: String) -> Result<SparkyPersonaFile, String> {
     reset_persona_file_at(&default_sparky_persona_dir(), &id)
+}
+
+#[tauri::command]
+#[allow(clippy::unused_async)]
+pub async fn window_ready_show(window: tauri::WebviewWindow) -> Result<(), String> {
+    let _ = window.unminimize();
+    let _ = window.maximize();
+    window.show().map_err(|err| err.to_string())?;
+    let _ = window.set_focus();
+    tracing::info!(label = %window.label(), "frontend mounted; main window shown");
+    Ok(())
 }
 
 #[tauri::command]

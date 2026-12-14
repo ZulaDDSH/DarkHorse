@@ -36,6 +36,7 @@ import type {
   SparkyInboxEntry,
   SparkyPersonaFile,
   SparkyVoicePreferences,
+  SparkyVoiceStatus,
   VoiceDescriptor,
 } from "../lib/sparkyVoice";
 import type { ApprovalDecision, ThreadView } from "../lib/types";
@@ -72,8 +73,11 @@ interface SparkyDrawerProps {
   voiceSpeaking?: boolean;
   voiceListening?: boolean;
   voiceInterimText?: string;
+  voiceLevel?: number;
+  voiceStatus?: SparkyVoiceStatus | null;
   onUpdateVoicePrefs?: (next: SparkyVoicePreferences) => void;
   onToggleListening?: () => void;
+  onCancelListening?: () => void;
   onStopSpeaking?: () => void;
   onTestVoice?: () => void;
   antigravitySessions?: AntigravitySessionSummary[];
@@ -126,8 +130,11 @@ export function SparkyDrawer({
   voiceSpeaking = false,
   voiceListening = false,
   voiceInterimText = "",
+  voiceLevel = 0,
+  voiceStatus = null,
   onUpdateVoicePrefs,
   onToggleListening,
+  onCancelListening,
   onStopSpeaking,
   onTestVoice,
   antigravitySessions = [],
@@ -477,15 +484,42 @@ export function SparkyDrawer({
               className="h-3.5 w-3.5 accent-sky-400"
             />
           </label>
-          {onTestVoice && (
-            <button
-              type="button"
-              onClick={onTestVoice}
-              className="w-full rounded-lg border border-sky-500/35 bg-sky-500/15 py-1.5 text-[11.5px] font-medium text-sky-200 transition hover:bg-sky-500/25"
-            >
-              Test Voice
-            </button>
+          {voiceStatus && (
+            <div className="rounded-lg border border-[#2D313A] bg-[#141518] px-2.5 py-1.5 text-[10.5px] text-[#9AA2B1]">
+              <div>
+                <span className="text-[#687080]">TTS:</span>{" "}
+                <span className="text-sky-300">{voiceStatus.tts_label}</span>
+              </div>
+              <div>
+                <span className="text-[#687080]">STT:</span>{" "}
+                <span className="text-emerald-300">{voiceStatus.stt_label}</span>
+              </div>
+            </div>
           )}
+          <div className="flex items-center gap-1.5">
+            {onTestVoice && (
+              <button
+                type="button"
+                onClick={onTestVoice}
+                className="flex-1 rounded-lg border border-sky-500/35 bg-sky-500/15 py-1.5 text-[11.5px] font-medium text-sky-200 transition hover:bg-sky-500/25"
+              >
+                Test Voice
+              </button>
+            )}
+            {onToggleListening && (
+              <button
+                type="button"
+                onClick={onToggleListening}
+                className={`flex-1 rounded-lg border py-1.5 text-[11.5px] font-medium transition ${
+                  voiceListening
+                    ? "border-emerald-400/50 bg-emerald-500/25 text-emerald-100"
+                    : "border-emerald-500/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                }`}
+              >
+                {voiceListening ? "Stop & Send" : "Test Mic"}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -951,19 +985,38 @@ export function SparkyDrawer({
               )}
             </div>
             {voiceListening && (
-              <div className="mb-1.5 flex items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11.5px] text-emerald-200">
-                <span className="truncate">
-                  {voiceInterimText ? `Listening: "${voiceInterimText}"` : "Listening… speak now"}
-                </span>
-                {onToggleListening && (
-                  <button
-                    type="button"
-                    onClick={onToggleListening}
-                    className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-medium hover:bg-emerald-500/30"
-                  >
-                    Stop
-                  </button>
-                )}
+              <div className="mb-1.5 space-y-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11.5px] text-emerald-200">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate">
+                    {voiceInterimText || "Listening… speak now"}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {onToggleListening && (
+                      <button
+                        type="button"
+                        onClick={onToggleListening}
+                        className="rounded bg-emerald-500/25 px-1.5 py-0.5 text-[10px] font-medium hover:bg-emerald-500/35"
+                      >
+                        Send
+                      </button>
+                    )}
+                    {onCancelListening && (
+                      <button
+                        type="button"
+                        onClick={onCancelListening}
+                        className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-[#C5CBD6] hover:bg-white/20"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/30">
+                  <div
+                    className="h-full rounded-full bg-emerald-400 transition-all duration-75"
+                    style={{ width: `${Math.max(8, Math.round(voiceLevel * 100))}%` }}
+                  />
+                </div>
               </div>
             )}
             <div className="flex items-end gap-2 rounded-xl border border-[#2D313A] bg-[#1C1F26] p-2">

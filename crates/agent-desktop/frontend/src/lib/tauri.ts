@@ -10,6 +10,7 @@ import {
   type SparkySynthesizedAudio,
   type SparkyTranscribedSpeech,
   type SparkyVoicePreferences,
+  type SparkyVoiceStatus,
   type VoiceDescriptor,
 } from "./sparkyVoice";
 import {
@@ -1583,6 +1584,17 @@ export async function sparkyVoiceTranscribe(
   return invoke<SparkyTranscribedSpeech>("sparky_voice_transcribe", {
     audio_base64: audioBase64,
   });
+}
+
+export async function sparkyVoiceStatus(): Promise<SparkyVoiceStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      tts_label: "Edge Neural TTS ($0)",
+      stt_provider: "windows_native",
+      stt_label: "Windows Native Speech ($0 Offline)",
+    };
+  }
+  return invoke<SparkyVoiceStatus>("sparky_voice_status");
 }
 
 export async function antigravityListSessions(): Promise<AntigravitySessionSummary[]> {

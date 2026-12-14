@@ -61,6 +61,13 @@ pub struct SparkyTranscribedSpeech {
     pub provider_used: SttProviderKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparkyVoiceStatus {
+    pub tts_label: String,
+    pub stt_provider: SttProviderKind,
+    pub stt_label: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SparkyVoiceManager {
     engine: Arc<VoiceEngine>,
@@ -114,6 +121,15 @@ impl SparkyVoiceManager {
 
     pub fn list_voices(&self) -> Vec<VoiceDescriptor> {
         curated_neural_voices()
+    }
+
+    pub fn status(&self) -> SparkyVoiceStatus {
+        let (stt_provider, stt_label) = self.stt.active_provider_summary();
+        SparkyVoiceStatus {
+            tts_label: "Edge Neural TTS ($0)".to_owned(),
+            stt_provider,
+            stt_label,
+        }
     }
 
     pub fn clean_text(&self, raw: &str) -> SparkyCleanedSpeech {

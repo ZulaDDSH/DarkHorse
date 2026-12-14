@@ -42,12 +42,27 @@ impl SpeechToTextEngine {
     pub fn new() -> Self {
         let whisper_cli = std::env::var_os("DARKHORSE_WHISPER_CLI")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+            .map(PathBuf::from)
+            .or_else(detect_whisper_cli_on_path);
         Self { whisper_cli }
     }
 
     pub fn with_whisper_cli(whisper_cli: Option<PathBuf>) -> Self {
         Self { whisper_cli }
+    }
+
+    pub fn active_provider_summary(&self) -> (SttProviderKind, String) {
+        if let Some(bin) = &self.whisper_cli {
+            let name = bin.file_name().map_or_else(
+                || "whisper-cli".to_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            return (SttProviderKind::WhisperCli, format!("Local {name} ($0)"));
+        }
+        (
+            SttProviderKind::WindowsNative,
+            "Windows Native Speech ($0 Offline)".to_owned(),
+        )
     }
 
     pub async fn transcribe_wav_bytes(&self, wav_bytes: &[u8]) -> Result<SttResult, VoiceError> {
@@ -80,6 +95,24 @@ impl SpeechToTextEngine {
             provider_used: SttProviderKind::WindowsNative,
         })
     }
+}
+
+fn detect_whisper_cli_on_path() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let candidates: &[&str] = if cfg!(windows) {
+        &["whisper-cli.exe", "whisper.exe"]
+    } else {
+        &["whisper-cli", "whisper"]
+    };
+    for dir in std::env::split_paths(&path_var) {
+        for bin in candidates {
+            let full = dir.join(bin);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
 }
 
 pub fn validate_wav_bytes(bytes: &[u8]) -> Result<(), VoiceError> {

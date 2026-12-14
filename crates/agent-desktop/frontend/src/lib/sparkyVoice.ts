@@ -32,6 +32,12 @@ export interface SparkyTranscribedSpeech {
   provider_used: SttProviderKind;
 }
 
+export interface SparkyVoiceStatus {
+  tts_label: string;
+  stt_provider: SttProviderKind;
+  stt_label: string;
+}
+
 export interface SparkyInboxEntry {
   id: string;
   message: string;
@@ -491,6 +497,7 @@ export function startAudioVoiceCapture(opts: {
   transcribe: (audioBase64: string) => Promise<SparkyTranscribedSpeech>;
   autoStopOnSilence?: boolean;
   onStatus?: (status: string) => void;
+  onLevel?: (level: number) => void;
   onFinal: (text: string) => void;
   onError?: (message: string) => void;
   onEnd?: () => void;
@@ -515,6 +522,7 @@ export function startAudioVoiceCapture(opts: {
   let heardSpeech = false;
   let speechFrames = 0;
   let lastVoiceAt = 0;
+  let lastLevelEmit = 0;
 
   const cleanupAudio = () => {
     if (maxTimer !== null) {
@@ -552,6 +560,7 @@ export function startAudioVoiceCapture(opts: {
   const finishAndTranscribe = () => {
     if (closed) return;
     closed = true;
+    opts.onLevel?.(0);
     cleanupAudio();
 
     if (cancelled) {
@@ -622,6 +631,10 @@ export function startAudioVoiceCapture(opts: {
         }
         const rms = Math.sqrt(sumSq / Math.max(1, input.length));
         const now = Date.now();
+        if (now - lastLevelEmit >= 65) {
+          lastLevelEmit = now;
+          opts.onLevel?.(Math.min(1, rms * 10));
+        }
         if (rms > 0.016) {
           speechFrames += 1;
           lastVoiceAt = now;

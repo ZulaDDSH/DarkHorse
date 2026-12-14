@@ -77,6 +77,7 @@ window.addEventListener("unhandledrejection", (event) => {
 
 const rootEl = document.getElementById("root");
 if (rootEl) {
+  (window as unknown as { __dhBootMounted?: boolean }).__dhBootMounted = true;
   createRoot(rootEl).render(
     <StrictMode>
       <AppErrorBoundary>
@@ -84,4 +85,11 @@ if (rootEl) {
       </AppErrorBoundary>
     </StrictMode>,
   );
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    window.setTimeout(() => {
+      import("@tauri-apps/api/core")
+        .then(({ invoke }) => invoke("window_ready_show"))
+        .catch(() => {});
+    }, 0);
+  }
 }
