@@ -4,6 +4,7 @@ import {
   Check,
   Download,
   FileText,
+  FolderPlus,
   Loader2,
   MessageSquare,
   Mic,
@@ -17,6 +18,7 @@ import {
 import { SparkyAvatar } from "./SparkyAvatar";
 import { SparkyModelPicker } from "./SparkyModelPicker";
 import { extractLearnedBullets, removeLearnedBullet } from "../lib/sparkyLearning";
+import type { SparkyProjectLocation } from "../lib/sparkyProjects";
 import type {
   LocalVoicePackProgress,
   SparkyAudioProfile,
@@ -46,6 +48,9 @@ interface SparkySettingsPanelProps {
   onInstallPiperVoice: (voiceId: string) => void;
   onSavePersonaFile: (id: string, content: string) => Promise<void>;
   onResetPersonaFile: (id: string) => Promise<void>;
+  projectLocations: SparkyProjectLocation[];
+  onAddProjectLocation: () => void;
+  onRemoveProjectLocation: (id: string) => void;
 }
 
 const AUDIO_PROFILES: Array<{
@@ -79,6 +84,9 @@ export function SparkySettingsPanel({
   onInstallPiperVoice,
   onSavePersonaFile,
   onResetPersonaFile,
+  projectLocations,
+  onAddProjectLocation,
+  onRemoveProjectLocation,
 }: SparkySettingsPanelProps) {
   const [voiceFilter, setVoiceFilter] = useState<"all" | "kokoro" | "piper">("all");
   const [activePersonaId, setActivePersonaId] = useState<string>("soul");
@@ -195,6 +203,59 @@ export function SparkySettingsPanel({
             <span>{voiceListening ? "Stop & Send" : "Test Mic"}</span>
           </button>
         </div>
+      </div>
+
+      <div className="space-y-3 rounded-2xl border border-[#2D313A] bg-[#181B22] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[#ECEEF2]">
+              <FolderPlus className="h-4 w-4 text-emerald-400" />
+              <span>Project Locations for Chats ({projectLocations.length})</span>
+            </div>
+            <p className="mt-0.5 text-[11.5px] text-[#9AA2B1]">
+              Tell Sparky where your projects live on disk so it can help organize chats and answer
+              questions about any repo.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onAddProjectLocation}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-[12px] font-semibold text-[#0B0E14] transition hover:bg-emerald-400"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            <span>Add Project Folder</span>
+          </button>
+        </div>
+        {projectLocations.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[#2D313A] bg-[#141518] p-3 text-[12px] text-[#687080]">
+            No project folders linked yet. Click &ldquo;Add Project Folder&rdquo; to map a
+            repository folder (e.g. GardenEngine, DarkHorse) for Sparky.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">
+            {projectLocations.map((proj) => (
+              <div
+                key={proj.id}
+                className="flex items-center justify-between gap-2 rounded-xl border border-[#2D313A] bg-[#141518] px-3 py-2"
+              >
+                <div className="min-w-0">
+                  <div className="truncate text-[12.5px] font-medium text-[#ECEEF2]">
+                    {proj.name}
+                  </div>
+                  <div className="truncate font-mono text-[10.5px] text-[#687080]">{proj.path}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onRemoveProjectLocation(proj.id)}
+                  title="Remove project folder"
+                  className="shrink-0 rounded p-1 text-[#687080] hover:bg-rose-500/15 hover:text-rose-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="grid w-full grid-cols-1 gap-4 xl:grid-cols-2">
@@ -576,6 +637,59 @@ export function SparkySettingsPanel({
             );
           })}
         </div>
+      </div>
+
+      <div className="space-y-3 rounded-2xl border border-[#2D313A] bg-[#181B22] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[#ECEEF2]">
+              <FolderPlus className="h-4 w-4 text-emerald-400" />
+              <span>Project Locations for Chats ({projectLocations.length})</span>
+            </div>
+            <p className="mt-0.5 text-[11.5px] text-[#9AA2B1]">
+              Tell Sparky where your projects live on disk so it can help organize chats and answer
+              questions about any repo.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onAddProjectLocation}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-[12px] font-semibold text-[#0B0E14] transition hover:bg-emerald-400"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            <span>Add Project Folder</span>
+          </button>
+        </div>
+        {projectLocations.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[#2D313A] bg-[#141518] p-3 text-[12px] text-[#687080]">
+            No project folders linked yet. Click &ldquo;Add Project Folder&rdquo; to map a
+            repository folder (e.g. GardenEngine, DarkHorse) for Sparky.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">
+            {projectLocations.map((proj) => (
+              <div
+                key={proj.id}
+                className="flex items-center justify-between gap-2 rounded-xl border border-[#2D313A] bg-[#141518] px-3 py-2"
+              >
+                <div className="min-w-0">
+                  <div className="truncate text-[12.5px] font-medium text-[#ECEEF2]">
+                    {proj.name}
+                  </div>
+                  <div className="truncate font-mono text-[10.5px] text-[#687080]">{proj.path}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onRemoveProjectLocation(proj.id)}
+                  title="Remove project folder"
+                  className="shrink-0 rounded p-1 text-[#687080] hover:bg-rose-500/15 hover:text-rose-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="grid w-full grid-cols-1 gap-4 xl:grid-cols-2">

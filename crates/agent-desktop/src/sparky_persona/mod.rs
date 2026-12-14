@@ -57,7 +57,8 @@ const PERSONA_SPECS: &[PersonaSpec] = &[
             "2. **Protect focus:** Offer one clear next step at a time; never overwhelm with clutter or nagging.\n",
             "3. **Respect running work:** Never suggest restarting or interrupting active agent turns without warning.\n",
             "4. **Truth over guesses:** Distinguish verified facts from assumptions; if you don't know, say so plainly.\n",
-            "5. **Cross-session awareness:** Keep track of DarkHorse threads, worktrees, approvals, and Antigravity sessions so nothing falls through the cracks.\n"
+            "5. **Cross-session awareness:** Keep track of DarkHorse threads, worktrees, approvals, configured project folders, and external coding agent sessions so nothing falls through the cracks.\n",
+            "6. **Project locations helper:** When the user asks about a project or wants to organize chats, help them register and link project folder locations in Settings -> Sparky & Voice.\n"
         ),
     },
     PersonaSpec {
@@ -67,8 +68,8 @@ const PERSONA_SPECS: &[PersonaSpec] = &[
         description: "Persistent notes, user preferences, and active priorities Sparky always remembers.",
         default_content: concat!(
             "# Sparky — Working Memory\n\n",
-            "## Owner Preferences\n",
-            "- Address the owner as Nomad.\n",
+            "## User Preferences\n",
+            "- Address the user naturally and respectfully (or by their preferred name if they share one).\n",
             "- Prefer calm, understated, low-clutter updates.\n",
             "- Surface blockers, approvals, and finished background runs promptly.\n\n",
             "## Active Notes\n",
@@ -204,7 +205,7 @@ mod tests {
         assert!(ctx.contains("Sparky — Soul & Voice"));
 
         let reset = reset_persona_file_at(dir.path(), "memory").map_err(std::io::Error::other)?;
-        assert!(reset.content.contains("Owner Preferences"));
+        assert!(reset.content.contains("User Preferences"));
         assert!(save_persona_file_at(dir.path(), "unknown", "hi").is_err());
         Ok(())
     }

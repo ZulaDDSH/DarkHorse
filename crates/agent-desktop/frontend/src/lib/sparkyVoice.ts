@@ -76,6 +76,7 @@ export type AntigravitySessionStatus = "active" | "finished" | "stalled" | "idle
 
 export interface AntigravitySessionSummary {
   conversation_id: string;
+  source?: string;
   title: string;
   status: AntigravitySessionStatus;
   last_activity_at: string;
@@ -675,6 +676,7 @@ export function startAudioVoiceCapture(opts: {
   let speechFrames = 0;
   let lastVoiceAt = 0;
   let lastLevelEmit = 0;
+  let lastLevelValue = -1;
 
   const cleanupAudio = () => {
     if (maxTimer !== null) {
@@ -783,9 +785,13 @@ export function startAudioVoiceCapture(opts: {
         }
         const rms = Math.sqrt(sumSq / Math.max(1, input.length));
         const now = Date.now();
-        if (now - lastLevelEmit >= 65) {
-          lastLevelEmit = now;
-          opts.onLevel?.(Math.min(1, rms * 10));
+        if (now - lastLevelEmit >= 160) {
+          const nextLvl = Math.min(1, rms * 10);
+          if (Math.abs(nextLvl - lastLevelValue) >= 0.06) {
+            lastLevelEmit = now;
+            lastLevelValue = nextLvl;
+            opts.onLevel?.(nextLvl);
+          }
         }
         if (rms > 0.016) {
           speechFrames += 1;

@@ -32,9 +32,15 @@ pub enum AntigravitySessionStatus {
     Idle,
 }
 
+fn default_source() -> String {
+    "Antigravity".to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AntigravitySessionSummary {
     pub conversation_id: String,
+    #[serde(default = "default_source")]
+    pub source: String,
     pub title: String,
     pub status: AntigravitySessionStatus,
     pub last_activity_at: String,
@@ -167,7 +173,7 @@ impl AntigravityWatcher {
         let root = self.brain_root.clone();
         let now = unix_now_secs();
         let scanned = tokio::task::spawn_blocking(move || {
-            scan_antigravity_sessions_in(&root, now, MAX_SCAN_SESSIONS)
+            scan_all_external_sessions(&root, now, MAX_SCAN_SESSIONS)
         })
         .await
         .unwrap_or_default();
@@ -183,7 +189,7 @@ impl AntigravityWatcher {
     ) -> tokio::task::JoinHandle<()> {
         let watcher = self.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(3));
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             loop {
@@ -197,7 +203,7 @@ impl AntigravityWatcher {
                         let root = watcher.brain_root.clone();
                         let now = unix_now_secs();
                         let scanned = tokio::task::spawn_blocking(move || {
-                            scan_antigravity_sessions_in(&root, now, MAX_SCAN_SESSIONS)
+                            scan_all_external_sessions(&root, now, MAX_SCAN_SESSIONS)
                         })
                         .await
                         .unwrap_or_default();
@@ -360,12 +366,87 @@ fn summarize_transcript(
 
     AntigravitySessionSummary {
         conversation_id: conv_id.to_owned(),
+        source: "Antigravity".to_owned(),
         title,
         status,
         last_activity_at,
         last_activity_epoch_secs: mtime_secs,
         last_event_summary,
         transcript_path: transcript_path.display().to_string(),
+    }
+}
+
+fn scan_all_external_sessions(
+    brain_root: &Path,
+    now_secs: u64,
+    limit: usize,
+) -> Vec<AntigravitySessionSummary> {
+    let mut all = scan_antigravity_sessions_in(brain_root, now_secs, limit);
+    if let Some(base) = BaseDirs::new() {
+        let home = base.home_dir();
+        all.extend(scan_jsonl_agent_sessions(
+            &home.join(".claude").join("projects"),
+            "Claude Code",
+            now_secs,
+            4,
+        ));
+        all.extend(scan_jsonl_agent_sessions(
+            &home.join(".codex").join("sessions"),
+            "Codex CLI",
+            now_secs,
+            4,
+        ));
+    }
+    all.sort_by_key(|s| std::cmp::Reverse(s.last_activity_epoch_secs));
+    all.truncate(limit);
+    all
+}
+
+fn scan_jsonl_agent_sessions(
+    root: &Path,
+    source_label: &str,
+    now_secs: u64,
+    limit: usize,
+) -> Vec<AntigravitySessionSummary> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut found: Vec<(u64, PathBuf)> = Vec::new();
+    collect_recent_jsonl(root, 3, &mut found);
+    found.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+    found.truncate(limit);
+    found
+        .into_iter()
+        .map(|(mtime, path)| {
+            let conv_id = path.file_stem().map_or_else(
+                || "session".to_owned(),
+                |s| s.to_string_lossy().into_owned(),
+            );
+            let mut summary = summarize_transcript(&conv_id, &path, mtime, now_secs);
+            source_label.clone_into(&mut summary.source);
+            if summary.title.starts_with("Antigravity ") {
+                let short: String = conv_id.chars().take(12).collect();
+                summary.title = format!("{source_label} {short}");
+            }
+            summary
+        })
+        .collect()
+}
+
+fn collect_recent_jsonl(dir: &Path, depth: usize, out: &mut Vec<(u64, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
+            let mtime = file_mtime_secs(&path);
+            if mtime > 0 {
+                out.push((mtime, path));
+            }
+        } else if depth > 0 && path.is_dir() {
+            collect_recent_jsonl(&path, depth - 1, out);
+        }
     }
 }
 
@@ -493,8 +574,13 @@ fn inspect_tail_lines(tail: &str) -> (bool, String) {
             .map(|s| {
                 s.lines()
                     .map(str::trim)
-                    .find(|l| !l.is_empty() && !l.starts_with('<'))
-                    .unwrap_or(&s)
+                    .find(|l| {
+                        !l.is_empty()
+                            && !l.starts_with('<')
+                            && !l.starts_with("Created At:")
+                            && !l.eq_ignore_ascii_case("No gaps.")
+                    })
+                    .unwrap_or("")
                     .chars()
                     .take(90)
                     .collect::<String>()
@@ -562,6 +648,7 @@ mod tests {
         let make = |status: AntigravitySessionStatus| {
             vec![AntigravitySessionSummary {
                 conversation_id: "c1".to_owned(),
+                source: "Antigravity".to_owned(),
                 title: "Voice Bridge".to_owned(),
                 status,
                 last_activity_at: "2026-12-14T00:00:00Z".to_owned(),

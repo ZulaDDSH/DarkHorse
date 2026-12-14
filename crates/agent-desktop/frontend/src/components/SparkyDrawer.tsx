@@ -82,6 +82,8 @@ interface SparkyDrawerProps {
   onOpenWorktreeLogger?: () => void;
   onOpenControlCenter?: () => void;
   onOpenSparkySettings?: () => void;
+  onAddProjectLocation?: () => void;
+  projectLocationCount?: number;
   onSpeakMessage?: (text: string) => void;
   voicePrefs?: SparkyVoicePreferences;
   availableVoices?: VoiceDescriptor[];
@@ -151,6 +153,8 @@ export function SparkyDrawer({
   onOpenWorktreeLogger,
   onOpenControlCenter,
   onOpenSparkySettings,
+  onAddProjectLocation,
+  projectLocationCount = 0,
   onSpeakMessage,
   voicePrefs,
   availableVoices = [],
@@ -179,6 +183,8 @@ export function SparkyDrawer({
     if (brainSetupOpen) setTab("ask");
   }, [brainSetupOpen]);
   const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
+  const [showIdleChats, setShowIdleChats] = useState(false);
+  const [showAllExternal, setShowAllExternal] = useState(false);
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>("soul");
   const [personaDraft, setPersonaDraft] = useState<string>("");
   const [savingPersona, setSavingPersona] = useState(false);
@@ -759,72 +765,96 @@ export function SparkyDrawer({
             </div>
           )}
 
+          {onAddProjectLocation && (
+            <button
+              type="button"
+              onClick={onAddProjectLocation}
+              className="flex w-full items-center justify-between rounded-xl border border-[#2D313A] bg-[#191B1F] px-3 py-2 text-[12px] text-[#DCE4F0] transition hover:border-sky-500/40 hover:bg-[#1F232B]"
+            >
+              <span className="inline-flex items-center gap-2">
+                <FolderGit2 className="h-3.5 w-3.5 text-emerald-400" />
+                <span>
+                  {projectLocationCount > 0
+                    ? `Project Locations (${projectLocationCount}) — Add Folder`
+                    : "Add Project Location for Chats"}
+                </span>
+              </span>
+              <ArrowRight className="h-3.5 w-3.5 text-[#9AA2B1]" />
+            </button>
+          )}
+
           {antigravitySessions.length > 0 && (
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               <div className="flex items-center justify-between px-0.5 text-[11px] font-semibold uppercase tracking-wider text-violet-300">
-                <span>Antigravity Sessions</span>
+                <span>External Agents</span>
                 <span className="font-mono text-[10px] text-[#9AA2B1]">
                   {antigravitySessions.length}
                 </span>
               </div>
-              {antigravitySessions.slice(0, 6).map((session) => (
-                <div
-                  key={session.conversation_id}
-                  className={`rounded-xl border p-2.5 transition ${
-                    session.status === "stalled"
-                      ? "border-amber-500/35 bg-amber-500/[0.06]"
-                      : session.status === "active"
-                        ? "border-violet-500/35 bg-violet-500/[0.06]"
-                        : "border-[#2D313A] bg-[#1C1F26]"
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
+              {(showAllExternal ? antigravitySessions : antigravitySessions.slice(0, 4)).map(
+                (session) => (
+                  <div
+                    key={`${session.source ?? "Antigravity"}-${session.conversation_id}`}
+                    className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 transition ${
+                      session.status === "stalled"
+                        ? "border-amber-500/35 bg-amber-500/[0.06]"
+                        : session.status === "active"
+                          ? "border-violet-500/35 bg-violet-500/[0.06]"
+                          : "border-[#2D313A] bg-[#1C1F26]"
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
-                        <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-violet-200">
-                          Antigravity
+                        <span className="shrink-0 rounded bg-violet-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold text-violet-200">
+                          {session.source || "Antigravity"}
                         </span>
-                        <span className="truncate text-[12.5px] font-medium text-[#ECEEF2]">
+                        <span className="truncate text-[12px] font-medium text-[#ECEEF2]">
                           {session.title}
                         </span>
                       </div>
-                      <p className="mt-1 truncate text-[11px] text-[#9AA2B1]">
-                        {session.last_event_summary}
-                      </p>
                     </div>
-                    <span
-                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium capitalize ${
-                        session.status === "active"
-                          ? "bg-sky-500/15 text-sky-300"
-                          : session.status === "stalled"
-                            ? "bg-amber-500/15 text-amber-300"
-                            : session.status === "finished"
-                              ? "bg-emerald-500/15 text-emerald-300"
-                              : "bg-[#262A32] text-[#9AA2B1]"
-                      }`}
-                    >
-                      {session.status}
-                    </span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium capitalize ${
+                          session.status === "active"
+                            ? "bg-sky-500/15 text-sky-300"
+                            : session.status === "stalled"
+                              ? "bg-amber-500/15 text-amber-300"
+                              : session.status === "finished"
+                                ? "bg-emerald-500/15 text-emerald-300"
+                                : "bg-[#262A32] text-[#9AA2B1]"
+                        }`}
+                      >
+                        {session.status}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={!hasRealModels || sending}
+                        onClick={() => {
+                          setTab("ask");
+                          void handleSend(
+                            `Give me a quick update on ${session.source || "external"} session "${session.title}" (${session.status}): ${session.last_event_summary}`,
+                          );
+                        }}
+                        className="rounded-md border border-[#2D313A] bg-[#202329] px-1.5 py-0.5 text-[10.5px] text-[#C5CBD6] transition hover:text-[#ECEEF2] disabled:opacity-50"
+                      >
+                        Ask
+                      </button>
+                    </div>
                   </div>
-                  <div className="mt-2 flex items-center justify-between text-[10.5px] text-[#687080]">
-                    <span>{formatShortTime(session.last_activity_at)}</span>
-                    <button
-                      type="button"
-                      disabled={!hasRealModels || sending}
-                      onClick={() => {
-                        setTab("ask");
-                        void handleSend(
-                          `Give me a quick update on Antigravity session "${session.title}" (${session.status}): ${session.last_event_summary}`,
-                        );
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border border-[#2D313A] bg-[#202329] px-2 py-0.5 text-[11px] text-[#C5CBD6] transition hover:text-[#ECEEF2] disabled:opacity-50"
-                    >
-                      <span>Discuss</span>
-                      <ArrowRight className="h-3 w-3" />
-                    </button>
-                  </div>
-                </div>
-              ))}
+                ),
+              )}
+              {antigravitySessions.length > 4 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllExternal((v) => !v)}
+                  className="w-full rounded-lg border border-[#2D313A] bg-[#191B1F] py-1 text-[11px] text-[#9AA2B1] hover:text-[#ECEEF2]"
+                >
+                  {showAllExternal
+                    ? "Show fewer external sessions"
+                    : `Show all ${antigravitySessions.length} external sessions`}
+                </button>
+              )}
             </div>
           )}
 
@@ -851,17 +881,43 @@ export function SparkyDrawer({
             </div>
           )}
 
-          {radar.entries.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[#2D313A] px-4 py-8 text-center">
-              <MessageSquare className="mb-2 h-5 w-5 text-[#687080]" />
-              <div className="text-[13px] font-medium text-[#ECEEF2]">No chats yet</div>
-              <p className="mt-1 text-[12px] text-[#9AA2B1]">
-                Start any chat and Sparky will monitor it live here.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-2">{radar.entries.map(renderEntryCard)}</div>
-          )}
+          {(() => {
+            const activeEntries = radar.entries.filter((e) => e.state !== "idle");
+            const idleEntries = radar.entries.filter(
+              (e) => e.state === "idle" && e.title.toLowerCase() !== "smoke thread",
+            );
+            return (
+              <div className="space-y-2">
+                {activeEntries.length > 0 ? (
+                  <div className="space-y-1.5">
+                    <div className="px-0.5 text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                      Active & Attention ({activeEntries.length})
+                    </div>
+                    {activeEntries.map(renderEntryCard)}
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-[#2D313A] bg-[#191B1F] px-3 py-2.5 text-[12px] text-[#9AA2B1]">
+                    All DarkHorse chats are quiet right now.
+                  </div>
+                )}
+                {idleEntries.length > 0 && (
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowIdleChats((v) => !v)}
+                      className="flex w-full items-center justify-between rounded-lg border border-[#2D313A] bg-[#191B1F] px-2.5 py-1.5 text-[11.5px] text-[#9AA2B1] hover:text-[#ECEEF2]"
+                    >
+                      <span>Idle Chats ({idleEntries.length})</span>
+                      <span>{showIdleChats ? "Hide" : "Show"}</span>
+                    </button>
+                    {showIdleChats && (
+                      <div className="space-y-1.5">{idleEntries.map(renderEntryCard)}</div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       ) : tab === "mind" ? (
         <div className="flex min-h-0 flex-1 flex-col space-y-2.5 p-3">
@@ -1078,25 +1134,7 @@ export function SparkyDrawer({
                   );
                 }
                 if (item.kind === "tool_call") {
-                  return (
-                    <div
-                      key={item.item_id}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-[#2D313A] bg-[#14161C] px-2.5 py-1.5 font-mono text-[11px] text-[#9AA2B1]"
-                    >
-                      <span className="truncate">{item.tool_name}</span>
-                      <span
-                        className={
-                          !item.completed
-                            ? "text-sky-300"
-                            : item.is_error
-                              ? "text-rose-300"
-                              : "text-emerald-300"
-                        }
-                      >
-                        {!item.completed ? "running…" : item.is_error ? "failed" : "done"}
-                      </span>
-                    </div>
-                  );
+                  return null;
                 }
                 return null;
               })

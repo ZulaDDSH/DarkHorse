@@ -190,9 +190,9 @@ async fn transcribe_with_whisper_cpp(
         .lines()
         .map(str::trim)
         .filter(|line| {
-            !line.is_empty()
-                && !line.eq_ignore_ascii_case("[BLANK_AUDIO]")
-                && !line.eq_ignore_ascii_case("(silence)")
+            let is_bracketed = line.starts_with('[') && line.ends_with(']');
+            let is_paren = line.starts_with('(') && line.ends_with(')');
+            !line.is_empty() && !is_bracketed && !is_paren
         })
         .collect::<Vec<_>>()
         .join(" ")

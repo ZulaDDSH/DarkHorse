@@ -43,6 +43,13 @@ import { SparkyDrawer } from "./components/SparkyDrawer";
 import { SparkySettingsPanel } from "./components/SparkySettingsPanel";
 import { analyzeSparkySelfLearning, appendLearnedBullet } from "./lib/sparkyLearning";
 import {
+  deriveProjectNameFromPath,
+  formatProjectsForSparkyContext,
+  loadSparkyProjects,
+  saveSparkyProjects,
+  type SparkyProjectLocation,
+} from "./lib/sparkyProjects";
+import {
   SPARKY_THREAD_PREFIX,
   buildAllChatsContextSnapshot,
   buildSimpleSparkyContext,
@@ -148,6 +155,7 @@ import {
   memorySearch,
   memoryVoiceIngest,
   openExternalUrl,
+  pickFolder,
   pluginInstall,
   pluginListAvailable,
   pluginListInstalled,
@@ -2159,11 +2167,13 @@ export function App() {
         setSparkyThreadId(tid);
       }
       const personaBlock = await sparkyPersonaContext().catch(() => "");
+      const projectsBlock = formatProjectsForSparkyContext(sparkyProjectsRef.current);
+      const combinedMeta = [personaBlock.trim(), projectsBlock.trim()].filter(Boolean).join("\n\n");
       const baseContext = shouldAttachAllChatsContext(prompt)
         ? buildAllChatsContextSnapshot(snapshot, sparkyRadar, selectedThreadId)
         : buildSimpleSparkyContext();
-      const contextPrefix = personaBlock.trim()
-        ? `[SPARKY_SIMPLE_CHAT]\n${personaBlock.trim()}\n[/SPARKY_SIMPLE_CHAT]\n\n${baseContext}`
+      const contextPrefix = combinedMeta
+        ? `[SPARKY_SIMPLE_CHAT]\n${combinedMeta}\n[/SPARKY_SIMPLE_CHAT]\n\n${baseContext}`
         : baseContext;
       const wrappedInput = applyAdhdPromptPrefix(`${contextPrefix}\n\n${prompt}`, adhdPrefs);
       sparkyAwaitingSpeechRef.current = true;
@@ -2203,6 +2213,48 @@ export function App() {
   const [antigravitySessions, setAntigravitySessions] = useState<AntigravitySessionSummary[]>([]);
   const [sparkyInboxMessages, setSparkyInboxMessages] = useState<SparkyInboxEntry[]>([]);
   const [sparkyPersonaFiles, setSparkyPersonaFiles] = useState<SparkyPersonaFile[]>([]);
+  const [sparkyProjects, setSparkyProjects] = useState<SparkyProjectLocation[]>(() =>
+    loadSparkyProjects(),
+  );
+  const sparkyProjectsRef = useRef<SparkyProjectLocation[]>(sparkyProjects);
+  sparkyProjectsRef.current = sparkyProjects;
+
+  const handleAddSparkyProjectLocation = useCallback(() => {
+    void pickFolder()
+      .then((folder) => {
+        if (!folder) return;
+        const trimmed = folder.trim();
+        if (!trimmed) return;
+        setSparkyProjects((prev) => {
+          if (prev.some((p) => p.path.toLowerCase() === trimmed.toLowerCase())) {
+            showToast("That project folder is already linked.");
+            return prev;
+          }
+          const next = [
+            ...prev,
+            {
+              id: `proj-${Date.now()}`,
+              name: deriveProjectNameFromPath(trimmed),
+              path: trimmed,
+            },
+          ];
+          saveSparkyProjects(next);
+          showToast(`Linked project folder: ${deriveProjectNameFromPath(trimmed)}`);
+          return next;
+        });
+      })
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      });
+  }, [showToast]);
+
+  const handleRemoveSparkyProjectLocation = useCallback((id: string) => {
+    setSparkyProjects((prev) => {
+      const next = prev.filter((p) => p.id !== id);
+      saveSparkyProjects(next);
+      return next;
+    });
+  }, []);
 
   const voicePrefsRef = useRef<SparkyVoicePreferences>(voicePrefs);
   voicePrefsRef.current = voicePrefs;
@@ -2302,7 +2354,7 @@ export function App() {
   const handlePreviewVoice = useCallback((voiceId: string) => {
     const prefs = { ...voicePrefsRef.current, voice_id: voiceId };
     void voicePlayerRef.current?.speak(
-      "Systems steady, Nomad. Sparky is online and ready to work.",
+      "Systems steady. Sparky is online and ready to work.",
       prefs,
     );
   }, []);
@@ -2315,7 +2367,7 @@ export function App() {
   const handleTestSparkyVoice = useCallback(() => {
     const prefs = voicePrefsRef.current;
     void voicePlayerRef.current?.speak(
-      "Systems steady, Nomad. Sparky is online and tracking your sessions.",
+      "Systems steady. Sparky is online and tracking your sessions.",
       prefs,
     );
   }, []);
@@ -3672,6 +3724,9 @@ export function App() {
                     onInstallPiperVoice={handleInstallPiperVoice}
                     onSavePersonaFile={handleSaveSparkyPersonaFile}
                     onResetPersonaFile={handleResetSparkyPersonaFile}
+                    projectLocations={sparkyProjects}
+                    onAddProjectLocation={handleAddSparkyProjectLocation}
+                    onRemoveProjectLocation={handleRemoveSparkyProjectLocation}
                   />
                 ),
                 connectors: (
@@ -3889,6 +3944,8 @@ export function App() {
           setSettingsCategorySeq((n) => n + 1);
           navigateView("settings");
         }}
+        onAddProjectLocation={handleAddSparkyProjectLocation}
+        projectLocationCount={sparkyProjects.length}
         onSpeakMessage={handleSpeakSingleMessage}
         voicePrefs={voicePrefs}
         availableVoices={availableVoices}
