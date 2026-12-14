@@ -807,6 +807,7 @@ export function FirstRunOnboardingModal({
         )}
       </main>
 
+      {currentStep !== "welcome" && (
       <footer className="flex shrink-0 items-center justify-between border-t border-[#232730] px-8 py-4">
         <button
           type="button"
@@ -827,7 +828,7 @@ export function FirstRunOnboardingModal({
               }
               className="inline-flex items-center gap-2 rounded-xl bg-indigo-500 px-6 py-2.5 text-[14px] font-semibold text-white transition hover:bg-indigo-400"
             >
-              <span>{currentStep === "welcome" ? "Start Setup" : "Continue"}</span>
+              <span>Continue</span>
               <ArrowRight className="h-4 w-4" />
             </button>
           ) : (
@@ -864,6 +865,7 @@ export function FirstRunOnboardingModal({
           )}
         </div>
       </footer>
+      )}
     </div>
   );
 }

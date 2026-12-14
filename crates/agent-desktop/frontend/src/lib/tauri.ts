@@ -527,6 +527,79 @@ export async function agentInstructionsDelete(
   });
 }
 
+export interface ComputerUseSettings {
+  enabled: boolean;
+  allow_input: boolean;
+  require_confirmation: boolean;
+  screenshot_retention: number;
+}
+
+export interface ComputerUseStatus {
+  platform: string;
+  available: boolean;
+  settings: ComputerUseSettings;
+}
+
+export interface OsWindowInfo {
+  pid: number;
+  process_name: string;
+  title: string;
+}
+
+export interface ComputerScreenshotResult {
+  path: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  data_url: string | null;
+}
+
+export async function computerUseStatus(): Promise<ComputerUseStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      platform: "web",
+      available: false,
+      settings: {
+        enabled: false,
+        allow_input: false,
+        require_confirmation: true,
+        screenshot_retention: 10,
+      },
+    };
+  }
+  return invoke<ComputerUseStatus>("computer_use_status");
+}
+
+export async function computerUseSetSettings(
+  settings: ComputerUseSettings,
+): Promise<ComputerUseSettings> {
+  if (!isTauriRuntime()) {
+    return settings;
+  }
+  return invoke<ComputerUseSettings>("computer_use_set_settings", { settings });
+}
+
+export async function computerUseListWindows(): Promise<OsWindowInfo[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<OsWindowInfo[]>("computer_use_list_windows");
+}
+
+export async function computerUseFocusWindow(pid: number): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is required for Computer Use.");
+  }
+  return invoke<string>("computer_use_focus_window", { pid });
+}
+
+export async function computerUseScreenshot(): Promise<ComputerScreenshotResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is required for Computer Use.");
+  }
+  return invoke<ComputerScreenshotResult>("computer_use_screenshot");
+}
+
 export interface RepoAgentsInspection {
   has_skills: boolean;
   has_mcp: boolean;

@@ -23,6 +23,10 @@ use tracing::warn;
 
 use crate::bridge::DesktopApp;
 use crate::browser::{self, BrowserTab, BrowserTabList, BrowserTabManager, BrowserViewportBounds};
+use crate::computer_use::{
+    self, ComputerInputAction, ComputerScreenshotResult, ComputerUseSettings, ComputerUseStatus,
+    OsWindowInfo,
+};
 use crate::git::{
     WorkspaceDiffFile, WorktreeCleanupResult, WorktreeInfo, accept_workspace_file,
     cleanup_merged_worktrees, list_git_worktrees, list_workspace_diffs, prune_git_worktrees,
@@ -659,6 +663,44 @@ pub async fn agent_instructions_delete(
     })
     .await
     .map_err(|err| format!("failed to delete instruction file: {err}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn computer_use_status() -> ComputerUseStatus {
+    let base = computer_use::default_base_dir();
+    computer_use::get_status_at(&base)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn computer_use_set_settings(
+    settings: ComputerUseSettings,
+) -> Result<ComputerUseSettings, String> {
+    let base = computer_use::default_base_dir();
+    computer_use::save_settings_at(&base, settings)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn computer_use_list_windows() -> Result<Vec<OsWindowInfo>, String> {
+    let base = computer_use::default_base_dir();
+    computer_use::list_visible_windows(&base).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn computer_use_focus_window(pid: u32) -> Result<String, String> {
+    let base = computer_use::default_base_dir();
+    computer_use::focus_window(&base, pid).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn computer_use_screenshot() -> Result<ComputerScreenshotResult, String> {
+    let base = computer_use::default_base_dir();
+    computer_use::capture_screen(&base).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn computer_use_input(action: ComputerInputAction) -> Result<String, String> {
+    let base = computer_use::default_base_dir();
+    computer_use::execute_input(&base, action).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

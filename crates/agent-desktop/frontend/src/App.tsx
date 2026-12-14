@@ -9,8 +9,8 @@ import {
   FolderOpen,
   Globe,
   KeyRound,
+  LayoutGrid,
   MessageSquare,
-  MessageSquareDashed,
   Minus,
   Network,
   PanelLeftOpen,
@@ -144,6 +144,13 @@ import {
   resetOnboardingState,
 } from "./lib/onboarding";
 import {
+  applyAdhdDocumentAttributes,
+  applyAdhdPromptPrefix,
+  loadAdhdPrefs,
+  saveAdhdPrefs,
+  type AdhdPrefs,
+} from "./lib/adhdMode";
+import {
   displayNameFor,
   getEntityColorDef,
   getEntityIconDef,
@@ -253,6 +260,7 @@ export function App() {
   const [onboardingOpen, setOnboardingOpen] = useState<boolean>(
     () => !loadOnboardingState().completed,
   );
+  const [adhdPrefs, setAdhdPrefs] = useState<AdhdPrefs>(() => loadAdhdPrefs());
   const [sparkyDrawerOpen, setSparkyDrawerOpen] = useState(false);
   const [worktreeSummary, setWorktreeSummary] = useState<{
     total: number;
@@ -1045,6 +1053,15 @@ export function App() {
   );
 
   useEffect(() => {
+    applyAdhdDocumentAttributes(adhdPrefs);
+  }, [adhdPrefs]);
+
+  const handleAdhdPrefsChange = useCallback((next: AdhdPrefs) => {
+    setAdhdPrefs(next);
+    saveAdhdPrefs(next);
+  }, []);
+
+  useEffect(() => {
     if (!isTauriRuntime() || !snapshot.workspace) return;
     let cancelled = false;
     void gitWorktreeList(snapshot.workspace)
@@ -1167,7 +1184,7 @@ export function App() {
         "turn/start",
         {
           thread_id: threadId,
-          input: slashResolved ? slashResolved.prompt : prompt,
+          input: applyAdhdPromptPrefix(slashResolved ? slashResolved.prompt : prompt, adhdPrefs),
           access_mode: slashResolved?.accessModeOverride ?? accessMode,
           ...(resolvedModel ? { model: resolvedModel } : {}),
           ...(customCompact != null
@@ -1542,7 +1559,7 @@ export function App() {
         setBtwThreadByMain((prev) => ({ ...prev, [mainBtwKey]: btwTid }));
       }
       const contextPrefix = buildMainChatContextSnapshot(activeThread);
-      const wrappedInput = `${contextPrefix}\n\n${prompt}`;
+      const wrappedInput = applyAdhdPromptPrefix(`${contextPrefix}\n\n${prompt}`, adhdPrefs);
       await runRpcAction("turn/start", {
         thread_id: btwTid,
         input: wrappedInput,
@@ -1807,7 +1824,7 @@ export function App() {
       const contextPrefix = shouldAttachAllChatsContext(prompt)
         ? buildAllChatsContextSnapshot(snapshot, sparkyRadar, selectedThreadId)
         : buildSimpleSparkyContext();
-      const wrappedInput = `${contextPrefix}\n\n${prompt}`;
+      const wrappedInput = applyAdhdPromptPrefix(`${contextPrefix}\n\n${prompt}`, adhdPrefs);
       await runRpcAction("turn/start", {
         thread_id: tid,
         input: wrappedInput,
@@ -2522,6 +2539,19 @@ export function App() {
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
+              onClick={() => navigateView("swarm")}
+              title="Open Kanban Board to view all active boards and tasks"
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12.5px] font-medium transition ${
+                activeView === "swarm"
+                  ? "border-indigo-400/50 bg-indigo-500/20 text-indigo-200"
+                  : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+              }`}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+              <span>Kanban Board</span>
+            </button>
+            <button
+              type="button"
               onClick={(e) => {
                 if (e.shiftKey) {
                   setSparkyDrawerOpen(false);
@@ -2549,29 +2579,6 @@ export function App() {
                       ? `Sparky · ${worktreeSummary.dirty} dirty wt`
                       : "Sparky · On Track"}
               </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (btwOpen) {
-                  setBtwOpen(false);
-                } else {
-                  setInspectorOpen(false);
-                  setBtwOpen(true);
-                }
-              }}
-              title="Toggle /btw Side Chat (watches main chat without interrupting it)"
-              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[13px] font-medium transition ${
-                btwOpen
-                  ? "border-indigo-400/45 bg-indigo-500/20 text-indigo-200"
-                  : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
-              }`}
-            >
-              <MessageSquareDashed className="h-3.5 w-3.5" />
-              <span className="font-mono text-[12px]">/btw</span>
-              {activeBtwThread?.active_turn_id && (
-                <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-400" />
-              )}
             </button>
             <button
               type="button"
@@ -2911,6 +2918,9 @@ export function App() {
               onRefreshCategory={handleRefreshSettingsCategory}
               appearancePrefs={appearancePrefs}
               onAppearanceChange={handleAppearanceChange}
+              adhdPrefs={adhdPrefs}
+              onAdhdPrefsChange={handleAdhdPrefsChange}
+              onOpenBrowserView={() => navigateView("browser")}
               onBackToChat={() => navigateView("chat")}
               workspace={snapshot.workspace}
               onWorktreeSummaryChange={setWorktreeSummary}

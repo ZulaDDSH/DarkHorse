@@ -3,6 +3,7 @@
 pub mod bridge;
 pub mod browser;
 pub mod commands;
+pub mod computer_use;
 pub mod error;
 pub mod git;
 pub mod harness;
@@ -27,8 +28,10 @@ pub use commands::{
     browser_close_tab, browser_dock_active_tab, browser_focus_tab, browser_hide_all_tabs,
     browser_list_tabs, browser_navigate_tab, browser_open_tab, browser_reload_tab,
     browser_set_muted, budget_acknowledge, budget_reset, budget_set_limit, budget_status,
-    clear_app_logs, discover_external_chats, get_app_logs, get_config, get_health,
-    get_notification_prefs, get_snapshot, git_accept_file, git_revert_file, git_workspace_diffs,
+    clear_app_logs, computer_use_focus_window, computer_use_input, computer_use_list_windows,
+    computer_use_screenshot, computer_use_set_settings, computer_use_status,
+    discover_external_chats, get_app_logs, get_config, get_health, get_notification_prefs,
+    get_snapshot, git_accept_file, git_revert_file, git_workspace_diffs,
     git_worktree_cleanup_merged, git_worktree_list, git_worktree_prune, git_worktree_remove,
     hooks_delete, hooks_discover, hooks_import, hooks_list, hooks_save, hooks_toggle,
     inspect_repo_agents_dir, inspect_repo_agents_dir_at, memory_ask, memory_commitments_list,
@@ -42,6 +45,10 @@ pub use commands::{
     skill_set_enabled, spawn_event_forwarder, spawn_tauri_event_bridge, terminal_kill,
     terminal_resize, terminal_spawn, terminal_write, thread_fork, thread_rewind,
     thread_session_path, thread_set_model, upload_logs_github_issue, workspace_list_files,
+};
+pub use computer_use::{
+    ComputerInputAction, ComputerScreenshotResult, ComputerUseSettings, ComputerUseStatus,
+    OsWindowInfo,
 };
 pub use error::DesktopError;
 pub use git::{WorkspaceDiffFile, WorktreeCleanupResult, WorktreeInfo};

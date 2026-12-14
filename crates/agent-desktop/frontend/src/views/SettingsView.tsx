@@ -10,6 +10,7 @@ import {
   FolderGit2,
   Globe,
   KeyRound,
+  Monitor,
   Palette,
   RefreshCw,
   RotateCcw,
@@ -21,9 +22,12 @@ import {
   Webhook,
   X,
 } from "lucide-react";
+import { AdhdModePanel } from "../components/AdhdModePanel";
 import { AgentInstructionsPanel } from "../components/AgentInstructionsPanel";
 import AppearanceSettingsPanel from "../components/AppearanceSettingsPanel";
 import { AutomationsAndProfilesPanel } from "../components/AutomationsAndProfilesPanel";
+import { BrowserSettingsPanel } from "../components/BrowserSettingsPanel";
+import { ComputerUseSettingsPanel } from "../components/ComputerUseSettingsPanel";
 import { LogsSettingsPanel } from "../components/LogsSettingsPanel";
 import { QuotasAndNotificationsPanel } from "../components/QuotasAndNotificationsPanel";
 import { WorktreeLoggerPanel } from "../components/WorktreeLoggerPanel";
@@ -34,6 +38,7 @@ import {
   filterSettings,
   type SettingSchemaItem,
 } from "../lib/settingsRegistry";
+import type { AdhdPrefs } from "../lib/adhdMode";
 import type { AppearancePrefs } from "../lib/themes";
 import type { AppSettingsState } from "../lib/types";
 
@@ -50,6 +55,7 @@ export interface SettingsSections {
 
 export type SettingsCategory =
   | "general"
+  | "adhd"
   | "models"
   | "instructions"
   | "appearance"
@@ -60,6 +66,7 @@ export type SettingsCategory =
   | "diffs"
   | "worktrees"
   | "browser"
+  | "computer_use"
   | "archive"
   | "logs";
 
@@ -81,6 +88,9 @@ interface SettingsViewProps {
   onRefreshCategory?: (category: SettingsCategory) => Promise<void> | void;
   appearancePrefs?: AppearancePrefs;
   onAppearanceChange?: (prefs: AppearancePrefs) => void;
+  adhdPrefs?: AdhdPrefs;
+  onAdhdPrefsChange?: (prefs: AdhdPrefs) => void;
+  onOpenBrowserView?: () => void;
   sections?: SettingsSections;
   workspace?: string | null;
   onWorktreeSummaryChange?: (summary: {
@@ -98,6 +108,7 @@ interface SettingsViewProps {
 
 const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <SlidersHorizontal className="h-4 w-4" /> },
+  { id: "adhd", label: "ADHD Mode", icon: <Sparkles className="h-4 w-4" /> },
   { id: "models", label: "Models", icon: <Cpu className="h-4 w-4" /> },
   { id: "instructions", label: "Instructions (.md)", icon: <FileCode2 className="h-4 w-4" /> },
   { id: "appearance", label: "Appearance", icon: <Palette className="h-4 w-4" /> },
@@ -108,6 +119,7 @@ const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
   { id: "diffs", label: "Diffs & Approvals", icon: <FileDiff className="h-4 w-4" /> },
   { id: "worktrees", label: "Worktree Logger", icon: <FolderGit2 className="h-4 w-4" /> },
   { id: "browser", label: "Browser", icon: <Globe className="h-4 w-4" /> },
+  { id: "computer_use", label: "Computer Use", icon: <Monitor className="h-4 w-4" /> },
   { id: "archive", label: "Archive & Import", icon: <Archive className="h-4 w-4" /> },
   { id: "logs", label: "Logs", icon: <ScrollText className="h-4 w-4" /> },
 ];
@@ -476,6 +488,9 @@ export function SettingsView({
   onRefreshCategory,
   appearancePrefs,
   onAppearanceChange,
+  adhdPrefs,
+  onAdhdPrefsChange,
+  onOpenBrowserView,
   sections,
   workspace,
   onWorktreeSummaryChange,
@@ -758,6 +773,19 @@ export function SettingsView({
               onShowAllModels={onShowAllModels}
             />
           </div>
+        ) : category === "adhd" ? (
+          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
+            {adhdPrefs && onAdhdPrefsChange ? (
+              <AdhdModePanel
+                prefs={adhdPrefs}
+                workspace={workspace}
+                onChange={onAdhdPrefsChange}
+                onNotify={onNotify}
+              />
+            ) : (
+              <EmptyCategory label="ADHD Mode" />
+            )}
+          </div>
         ) : category === "instructions" ? (
           <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
             <AgentInstructionsPanel
@@ -800,8 +828,12 @@ export function SettingsView({
             />
           </div>
         ) : category === "browser" ? (
-          <div className="min-h-0 w-full flex-1 overflow-hidden">
-            {sections?.browser ?? <EmptyCategory label="Browser" />}
+          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
+            <BrowserSettingsPanel onOpenBrowserView={onOpenBrowserView} onNotify={onNotify} />
+          </div>
+        ) : category === "computer_use" ? (
+          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
+            <ComputerUseSettingsPanel onNotify={onNotify} />
           </div>
         ) : category === "archive" ? (
           <div className="min-h-0 w-full flex-1 overflow-hidden">
