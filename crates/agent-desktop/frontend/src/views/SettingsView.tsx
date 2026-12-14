@@ -26,7 +26,7 @@ import { AdhdModePanel } from "../components/AdhdModePanel";
 import { AgentInstructionsPanel } from "../components/AgentInstructionsPanel";
 import AppearanceSettingsPanel from "../components/AppearanceSettingsPanel";
 import { AutomationsAndProfilesPanel } from "../components/AutomationsAndProfilesPanel";
-import { BrowserSettingsPanel } from "../components/BrowserSettingsPanel";
+import { BrowserSettingsPanel, type BrowserPrefs } from "../components/BrowserSettingsPanel";
 import { ComputerUseSettingsPanel } from "../components/ComputerUseSettingsPanel";
 import { LogsSettingsPanel } from "../components/LogsSettingsPanel";
 import { QuotasAndNotificationsPanel } from "../components/QuotasAndNotificationsPanel";
@@ -90,6 +90,8 @@ interface SettingsViewProps {
   onAppearanceChange?: (prefs: AppearancePrefs) => void;
   adhdPrefs?: AdhdPrefs;
   onAdhdPrefsChange?: (prefs: AdhdPrefs) => void;
+  browserPrefs?: BrowserPrefs;
+  onBrowserPrefsChange?: (prefs: BrowserPrefs) => void;
   onOpenBrowserView?: () => void;
   sections?: SettingsSections;
   workspace?: string | null;
@@ -490,6 +492,8 @@ export function SettingsView({
   onAppearanceChange,
   adhdPrefs,
   onAdhdPrefsChange,
+  browserPrefs,
+  onBrowserPrefsChange,
   onOpenBrowserView,
   sections,
   workspace,
@@ -829,7 +833,16 @@ export function SettingsView({
           </div>
         ) : category === "browser" ? (
           <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
-            <BrowserSettingsPanel onOpenBrowserView={onOpenBrowserView} onNotify={onNotify} />
+            {browserPrefs && onBrowserPrefsChange ? (
+              <BrowserSettingsPanel
+                prefs={browserPrefs}
+                onChange={onBrowserPrefsChange}
+                onOpenBrowserView={onOpenBrowserView}
+                onNotify={onNotify}
+              />
+            ) : (
+              <EmptyCategory label="Browser" />
+            )}
           </div>
         ) : category === "computer_use" ? (
           <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">

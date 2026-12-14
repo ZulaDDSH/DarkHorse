@@ -314,12 +314,21 @@ Write-Output "$($bounds.Width)x$($bounds.Height)"
 }
 
 #[cfg_attr(not(windows), allow(clippy::unused_async))]
-pub async fn execute_input(base_dir: &Path, action: ComputerInputAction) -> Result<String, String> {
+pub async fn execute_input(
+    base_dir: &Path,
+    action: ComputerInputAction,
+    confirmed: bool,
+) -> Result<String, String> {
     let settings = load_settings_at(base_dir);
     if !settings.enabled || !settings.allow_input {
         return Err(
             "Computer Use input is disabled. Enable both Computer Use and Mouse/Keyboard Input in Settings."
                 .to_owned(),
+        );
+    }
+    if settings.require_confirmation && !confirmed {
+        return Err(
+            "Confirmation is required before executing Computer Use input actions.".to_owned(),
         );
     }
     #[cfg(windows)]
@@ -449,7 +458,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blocks_actions_when_disabled() {
+    async fn blocks_actions_when_disabled_or_unconfirmed() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let err = execute_input(
             tmp.path(),
@@ -458,8 +467,31 @@ mod tests {
                 y: 10,
                 button: None,
             },
+            true,
         )
         .await;
         assert!(err.is_err());
+
+        save_settings_at(
+            tmp.path(),
+            ComputerUseSettings {
+                enabled: true,
+                allow_input: true,
+                require_confirmation: true,
+                screenshot_retention: 5,
+            },
+        )
+        .expect("enable");
+        let unconfirmed = execute_input(
+            tmp.path(),
+            ComputerInputAction::Click {
+                x: 10,
+                y: 10,
+                button: None,
+            },
+            false,
+        )
+        .await;
+        assert!(unconfirmed.is_err());
     }
 }

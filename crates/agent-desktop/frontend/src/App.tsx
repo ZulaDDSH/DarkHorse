@@ -151,6 +151,11 @@ import {
   type AdhdPrefs,
 } from "./lib/adhdMode";
 import {
+  loadBrowserPrefs,
+  saveBrowserPrefs,
+  type BrowserPrefs,
+} from "./components/BrowserSettingsPanel";
+import {
   displayNameFor,
   getEntityColorDef,
   getEntityIconDef,
@@ -261,6 +266,7 @@ export function App() {
     () => !loadOnboardingState().completed,
   );
   const [adhdPrefs, setAdhdPrefs] = useState<AdhdPrefs>(() => loadAdhdPrefs());
+  const [browserPrefs, setBrowserPrefs] = useState<BrowserPrefs>(() => loadBrowserPrefs());
   const [sparkyDrawerOpen, setSparkyDrawerOpen] = useState(false);
   const [worktreeSummary, setWorktreeSummary] = useState<{
     total: number;
@@ -1059,6 +1065,11 @@ export function App() {
   const handleAdhdPrefsChange = useCallback((next: AdhdPrefs) => {
     setAdhdPrefs(next);
     saveAdhdPrefs(next);
+  }, []);
+
+  const handleBrowserPrefsChange = useCallback((next: BrowserPrefs) => {
+    setBrowserPrefs(next);
+    saveBrowserPrefs(next);
   }, []);
 
   useEffect(() => {
@@ -2805,7 +2816,9 @@ export function App() {
                 <BrowserView
                   tabs={browserTabs}
                   activeTabId={activeBrowserTabId}
-                  muteNewTabsByDefault={false}
+                  defaultHomeUrl={browserPrefs.homeUrl}
+                  maxOpenTabs={browserPrefs.maxOpenTabs}
+                  muteNewTabsByDefault={browserPrefs.muteNewTabs}
                   muteShortcutEnabled={activeView === "chat"}
                   onChangeTabs={handleChangeBrowserTabs}
                   onNotify={showToast}
@@ -2924,6 +2937,8 @@ export function App() {
               onAppearanceChange={handleAppearanceChange}
               adhdPrefs={adhdPrefs}
               onAdhdPrefsChange={handleAdhdPrefsChange}
+              browserPrefs={browserPrefs}
+              onBrowserPrefsChange={handleBrowserPrefsChange}
               onOpenBrowserView={() => navigateView("browser")}
               onBackToChat={() => navigateView("chat")}
               workspace={snapshot.workspace}
@@ -3053,7 +3068,9 @@ export function App() {
             <BrowserView
               tabs={browserTabs}
               activeTabId={activeBrowserTabId}
-              muteNewTabsByDefault={false}
+              defaultHomeUrl={browserPrefs.homeUrl}
+              maxOpenTabs={browserPrefs.maxOpenTabs}
+              muteNewTabsByDefault={browserPrefs.muteNewTabs}
               muteShortcutEnabled={activeView === "browser"}
               onChangeTabs={handleChangeBrowserTabs}
               onNotify={showToast}

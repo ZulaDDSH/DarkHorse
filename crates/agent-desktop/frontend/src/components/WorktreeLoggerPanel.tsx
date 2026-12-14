@@ -462,7 +462,7 @@ export function WorktreeLoggerPanel({
                       <button
                         type="button"
                         disabled={isBusy}
-                        onClick={() => void handleRemoveOne(wt, wt.category === "prunable")}
+                        onClick={() => void handleRemoveOne(wt, false)}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#141518] px-3 py-1.5 text-[12px] font-medium text-[#ECEEF2] transition hover:border-emerald-500/40 hover:bg-emerald-500/15 hover:text-emerald-200 disabled:opacity-50"
                       >
                         {isBusy ? (

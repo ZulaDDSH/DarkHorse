@@ -142,7 +142,7 @@ export function AgentInstructionsPanel({
   const isDirty = selectedFile ? draft !== selectedFile.content : false;
 
   const handleSave = useCallback(async () => {
-    if (!selectedFile || saving) return;
+    if (!selectedFile || saving || selectedFile.read_only) return;
     setSaving(true);
     try {
       const updated = await agentInstructionsSave(selectedFile.id, draft, workspace);
@@ -402,7 +402,7 @@ export function AgentInstructionsPanel({
 
                   <button
                     type="button"
-                    disabled={saving || (!isDirty && selectedFile.exists)}
+                    disabled={saving || selectedFile.read_only || (!isDirty && selectedFile.exists)}
                     onClick={() => void handleSave()}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-[12px] font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-40"
                   >
@@ -445,10 +445,18 @@ export function AgentInstructionsPanel({
               </div>
 
               <div className="min-h-0 flex-1 overflow-hidden">
+                {selectedFile.read_only && selectedFile.read_error && (
+                  <div className="border-b border-amber-500/35 bg-amber-950/30 px-4 py-2 text-[12px] text-amber-200">
+                    Read-only: {selectedFile.read_error}
+                  </div>
+                )}
                 {mode === "edit" ? (
                   <textarea
                     value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
+                    readOnly={selectedFile.read_only}
+                    onChange={(e) => {
+                      if (!selectedFile.read_only) setDraft(e.target.value);
+                    }}
                     spellCheck={false}
                     placeholder={`Write ${selectedFile.label} instructions here, or click "Starter Template"...`}
                     className="h-full min-h-[300px] w-full resize-none bg-[#101216] p-4 font-mono text-[12.5px] leading-relaxed text-[#ECEEF2] outline-none placeholder:text-[#687080]"

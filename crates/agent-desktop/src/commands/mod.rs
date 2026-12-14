@@ -698,9 +698,12 @@ pub async fn computer_use_screenshot() -> Result<ComputerScreenshotResult, Strin
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn computer_use_input(action: ComputerInputAction) -> Result<String, String> {
+pub async fn computer_use_input(
+    action: ComputerInputAction,
+    confirmed: Option<bool>,
+) -> Result<String, String> {
     let base = computer_use::default_base_dir();
-    computer_use::execute_input(&base, action).await
+    computer_use::execute_input(&base, action, confirmed.unwrap_or(false)).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

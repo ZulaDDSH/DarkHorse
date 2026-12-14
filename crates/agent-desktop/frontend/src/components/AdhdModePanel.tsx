@@ -4,7 +4,7 @@ import {
   DEFAULT_ADHD_SKILL_TEXT,
   type AdhdPrefs,
 } from "../lib/adhdMode";
-import { agentInstructionsSave } from "../lib/tauri";
+import { agentInstructionsList, agentInstructionsSave } from "../lib/tauri";
 
 interface AdhdModePanelProps {
   prefs: AdhdPrefs;
@@ -36,9 +36,27 @@ export function AdhdModePanel({
   const handleSyncToGlobalInstructions = async () => {
     setSyncingGlobal(true);
     try {
-      const content = `# DarkHorse ADHD Communication Skill\n\n${skillDraft.trim() || DEFAULT_ADHD_SKILL_TEXT}\n`;
-      await agentInstructionsSave("global:darkhorse", content, workspace);
-      onNotify?.("Saved ADHD skill to ~/.darkhorse/AGENTS.md");
+      const startMarker = "<!-- darkhorse:adhd-skill:start -->";
+      const endMarker = "<!-- darkhorse:adhd-skill:end -->";
+      const block = `${startMarker}\n# DarkHorse ADHD Communication Skill\n\n${skillDraft.trim() || DEFAULT_ADHD_SKILL_TEXT}\n${endMarker}`;
+      const existingList = await agentInstructionsList(workspace);
+      const current = existingList.find((f) => f.id === "global:darkhorse");
+      if (current?.read_only) {
+        throw new Error(current.read_error ?? "~/.darkhorse/AGENTS.md is read-only");
+      }
+      const prev = current?.exists ? current.content : "";
+      const startIdx = prev.indexOf(startMarker);
+      const endIdx = prev.indexOf(endMarker);
+      let merged: string;
+      if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+        merged = `${prev.slice(0, startIdx)}${block}${prev.slice(endIdx + endMarker.length)}`;
+      } else if (prev.trim().length > 0) {
+        merged = `${prev.trimEnd()}\n\n${block}\n`;
+      } else {
+        merged = `${block}\n`;
+      }
+      await agentInstructionsSave("global:darkhorse", merged, workspace);
+      onNotify?.("Synced ADHD skill section to ~/.darkhorse/AGENTS.md");
     } catch (err) {
       onNotify?.(err instanceof Error ? err.message : String(err), true);
     } finally {

@@ -155,7 +155,12 @@ async fn resolve_default_base_ref(root: &Path) -> Option<String> {
 }
 
 async fn inspect_dirty_status(wt_path: &Path) -> (bool, usize, Vec<String>) {
-    let Ok(out) = run_git(wt_path, &["status", "--porcelain=v1"]).await else {
+    let Ok(out) = run_git(
+        wt_path,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    )
+    .await
+    else {
         return (false, 0, Vec::new());
     };
     if !out.status.success() {
@@ -296,7 +301,7 @@ pub async fn remove_git_worktree(
         );
     }
 
-    let mut args = vec!["worktree", "remove"];
+    let mut args = vec!["-c", "status.showUntrackedFiles=all", "worktree", "remove"];
     if force {
         args.push("--force");
     }
@@ -351,19 +356,56 @@ pub async fn prune_git_worktrees(root: &Path) -> Result<String, String> {
     }
 }
 
+async fn remove_merged_worktree_verified(
+    root: &Path,
+    target_path: &str,
+    expected_head_sha: &str,
+    delete_branch: bool,
+) -> Result<String, String> {
+    let entries = list_git_worktrees(root).await?;
+    let target_key = normalize_path_key(target_path);
+    let matched = entries
+        .into_iter()
+        .find(|e| normalize_path_key(&e.path) == target_key)
+        .ok_or_else(|| format!("worktree `{target_path}` is no longer registered"))?;
+
+    if matched.is_main {
+        return Err("cannot remove the main repository worktree".to_owned());
+    }
+    if matched.head_sha != expected_head_sha {
+        return Err("worktree HEAD changed during cleanup; skipping".to_owned());
+    }
+    if matched.category != "merged_clean" {
+        return Err("worktree is no longer merged and clean; skipping".to_owned());
+    }
+
+    remove_git_worktree(root, &matched.path, false, delete_branch).await
+}
+
 pub async fn cleanup_merged_worktrees(
     root: &Path,
     delete_branches: bool,
 ) -> Result<WorktreeCleanupResult, String> {
     let entries = list_git_worktrees(root).await?;
+    let active_key = normalize_path_key(&root.display().to_string());
+    let active_canon_key = std::fs::canonicalize(root)
+        .ok()
+        .map(|p| normalize_path_key(&p.display().to_string()));
     let mut removed = Vec::new();
     let mut failed = Vec::new();
 
     for entry in entries {
-        if entry.is_main || entry.category != "merged_clean" {
+        let entry_key = normalize_path_key(&entry.path);
+        let is_active_root = entry_key == active_key
+            || active_canon_key
+                .as_deref()
+                .is_some_and(|ck| ck == entry_key);
+        if entry.is_main || is_active_root || entry.category != "merged_clean" {
             continue;
         }
-        match remove_git_worktree(root, &entry.path, false, delete_branches).await {
+        match remove_merged_worktree_verified(root, &entry.path, &entry.head_sha, delete_branches)
+            .await
+        {
             Ok(_) => removed.push(entry.path),
             Err(err) => failed.push(format!("{}: {err}", entry.path)),
         }

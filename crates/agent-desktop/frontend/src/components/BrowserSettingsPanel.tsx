@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { ExternalLink, Globe, RotateCcw, Save } from "lucide-react";
 
 export const BROWSER_PREFS_STORAGE_KEY = "darkhorse.browser.prefs.v1";
@@ -59,28 +58,28 @@ export function saveBrowserPrefs(prefs: BrowserPrefs): void {
 }
 
 interface BrowserSettingsPanelProps {
+  prefs: BrowserPrefs;
+  onChange: (next: BrowserPrefs) => void;
   onOpenBrowserView?: () => void;
   onNotify?: (message: string, isError?: boolean) => void;
 }
 
 export function BrowserSettingsPanel({
+  prefs,
+  onChange,
   onOpenBrowserView,
   onNotify,
 }: BrowserSettingsPanelProps) {
-  const [prefs, setPrefs] = useState<BrowserPrefs>(() => loadBrowserPrefs());
-
   const update = <K extends keyof BrowserPrefs>(key: K, value: BrowserPrefs[K]) => {
-    setPrefs((prev) => {
-      const next = { ...prev, [key]: value };
-      saveBrowserPrefs(next);
-      return next;
-    });
+    const next = { ...prefs, [key]: value };
+    saveBrowserPrefs(next);
+    onChange(next);
   };
 
   const handleReset = () => {
     const defaults = createDefaultBrowserPrefs();
-    setPrefs(defaults);
     saveBrowserPrefs(defaults);
+    onChange(defaults);
     onNotify?.("Browser settings reset to defaults");
   };
 

@@ -24,6 +24,8 @@ pub struct AgentInstructionFile {
     pub line_count: usize,
     pub modified_epoch_secs: Option<u64>,
     pub content: String,
+    pub read_only: bool,
+    pub read_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +34,7 @@ struct InstructionCandidate {
     scope: &'static str,
     tool: &'static str,
     label: &'static str,
+    base: PathBuf,
     path: PathBuf,
 }
 
@@ -124,6 +127,7 @@ fn build_candidates(
                 scope: "project",
                 tool,
                 label,
+                base: root.to_path_buf(),
                 path: root.join(rel),
             });
         }
@@ -140,6 +144,7 @@ fn build_candidates(
                 scope: "global",
                 tool,
                 label,
+                base: home.to_path_buf(),
                 path: full,
             });
         }
@@ -148,30 +153,93 @@ fn build_candidates(
     list
 }
 
+fn validate_no_symlink_components(base: &Path, full: &Path) -> Result<(), String> {
+    let rel = full
+        .strip_prefix(base)
+        .map_err(|_| format!("path `{}` is outside base directory", full.display()))?;
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "symlinked instruction path `{}` is blocked for security",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!("failed to inspect `{}`: {err}", cur.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_candidate(candidate: &InstructionCandidate) -> AgentInstructionFile {
-    let exists = candidate.path.is_file();
-    let (content, size_bytes, modified_epoch_secs) = if exists {
-        let meta = std::fs::metadata(&candidate.path).ok();
-        let modified = meta
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs());
+    if let Err(err) = validate_no_symlink_components(&candidate.base, &candidate.path) {
+        return AgentInstructionFile {
+            id: candidate.id.to_owned(),
+            scope: candidate.scope.to_owned(),
+            tool: candidate.tool.to_owned(),
+            label: candidate.label.to_owned(),
+            path: candidate.path.display().to_string(),
+            exists: false,
+            size_bytes: 0,
+            line_count: 0,
+            modified_epoch_secs: None,
+            content: String::new(),
+            read_only: true,
+            read_error: Some(err),
+        };
+    }
+
+    let meta = std::fs::symlink_metadata(&candidate.path).ok();
+    let exists = meta.as_ref().is_some_and(std::fs::Metadata::is_file);
+    let modified_epoch_secs = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+
+    let (content, size_bytes, read_only, read_error) = if exists {
         match std::fs::read(&candidate.path) {
             Ok(bytes) => {
                 let total_len = bytes.len();
-                let slice = if total_len > MAX_INSTRUCTION_BYTES {
-                    &bytes[..MAX_INSTRUCTION_BYTES]
+                if total_len > MAX_INSTRUCTION_BYTES {
+                    let preview =
+                        String::from_utf8_lossy(&bytes[..MAX_INSTRUCTION_BYTES]).into_owned();
+                    (
+                        preview,
+                        total_len,
+                        true,
+                        Some(format!(
+                            "File exceeds {MAX_INSTRUCTION_BYTES} bytes and is shown read-only to prevent truncation."
+                        )),
+                    )
                 } else {
-                    &bytes[..]
-                };
-                let text = String::from_utf8_lossy(slice).into_owned();
-                (text, total_len, modified)
+                    match String::from_utf8(bytes) {
+                        Ok(text) => (text, total_len, false, None),
+                        Err(err) => (
+                            String::from_utf8_lossy(err.as_bytes()).into_owned(),
+                            total_len,
+                            true,
+                            Some("File contains non-UTF-8 bytes and is read-only to prevent corruption.".to_owned()),
+                        ),
+                    }
+                }
             }
-            Err(_) => (String::new(), 0, modified),
+            Err(err) => (
+                String::new(),
+                0,
+                true,
+                Some(format!("Unable to read file: {err}")),
+            ),
         }
     } else {
-        (String::new(), 0, None)
+        (String::new(), 0, false, None)
     };
 
     let line_count = if content.is_empty() {
@@ -191,6 +259,8 @@ fn read_candidate(candidate: &InstructionCandidate) -> AgentInstructionFile {
         line_count,
         modified_epoch_secs,
         content,
+        read_only,
+        read_error,
     }
 }
 
@@ -221,10 +291,12 @@ pub fn save_instruction_file_at(
         .find(|c| c.id == id.trim())
         .ok_or_else(|| format!("unknown instruction file id `{id}`"))?;
 
+    validate_no_symlink_components(&candidate.base, &candidate.path)?;
     if let Some(parent) = candidate.path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create directory `{}`: {err}", parent.display()))?;
     }
+    validate_no_symlink_components(&candidate.base, &candidate.path)?;
     std::fs::write(&candidate.path, content.as_bytes())
         .map_err(|err| format!("failed to write `{}`: {err}", candidate.path.display()))?;
 
@@ -242,6 +314,7 @@ pub fn delete_instruction_file_at(
         .find(|c| c.id == id.trim())
         .ok_or_else(|| format!("unknown instruction file id `{id}`"))?;
 
+    validate_no_symlink_components(&candidate.base, &candidate.path)?;
     if !candidate.path.is_file() {
         return Ok(format!("{} did not exist", candidate.label));
     }

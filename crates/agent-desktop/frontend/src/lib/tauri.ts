@@ -486,6 +486,8 @@ export interface AgentInstructionFile {
   line_count: number;
   modified_epoch_secs: number | null;
   content: string;
+  read_only: boolean;
+  read_error: string | null;
 }
 
 export async function agentInstructionsList(
