@@ -595,6 +595,58 @@ export function SparkySettingsPanel({
             </div>
           )}
 
+          <div className="space-y-3 rounded-2xl border border-[#2D313A] bg-[#181B22] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-[13.5px] font-semibold text-[#ECEEF2]">
+                  Speaking Speed ({(1 + voicePrefs.rate_percent / 100).toFixed(2)}x)
+                </div>
+                <p className="mt-0.5 text-[11.5px] text-[#9AA2B1]">
+                  Speed up or slow down how fast Sparky talks — applies immediately on Live Calls
+                  and Offline Local Voice.
+                </p>
+              </div>
+              <div className="flex items-center gap-1">
+                {[
+                  { label: "0.9x", pct: -10 },
+                  { label: "1.0x", pct: 0 },
+                  { label: "1.15x", pct: 15 },
+                  { label: "1.3x", pct: 30 },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    onClick={() =>
+                      onUpdateVoicePrefs({ ...voicePrefs, rate_percent: preset.pct })
+                    }
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                      voicePrefs.rate_percent === preset.pct
+                        ? "border-sky-500/55 bg-sky-500/20 text-sky-200"
+                        : "border-[#2D313A] bg-[#141518] text-[#9AA2B1] hover:text-white"
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <input
+              type="range"
+              min={-25}
+              max={40}
+              step={5}
+              value={voicePrefs.rate_percent}
+              onChange={(e) =>
+                onUpdateVoicePrefs({
+                  ...voicePrefs,
+                  rate_percent: Number(e.target.value),
+                })
+              }
+              aria-label="Sparky speaking speed"
+              className="w-full accent-sky-400"
+            />
+          </div>
+
           <div className="grid grid-cols-1 gap-3 rounded-2xl border border-[#2D313A] bg-[#181B22] p-4 md:grid-cols-2">
             <label className="flex cursor-pointer items-center justify-between rounded-xl border border-[#2D313A] bg-[#141518] px-3.5 py-2.5 text-[12px]">
               <div>

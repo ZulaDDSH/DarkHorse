@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp, Clock, Loader2, Paperclip, Square, Terminal, Wand2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ArrowUp, Clock, Loader2, Mic, Paperclip, PhoneOff, Square, Terminal, Wand2 } from "lucide-react";
 import { AccessControlPicker } from "./AccessControlPicker";
 import {
   AttachmentStrip,
@@ -75,6 +75,9 @@ interface ComposerCardProps {
   mcpServers?: McpServerConfig[];
   onToggleMcp?: (name: string, enabled: boolean) => Promise<void>;
   onRefreshMcp?: () => Promise<void>;
+  liveVoiceActive?: boolean;
+  onToggleLiveVoice?: () => void;
+  liveVoiceBanner?: ReactNode;
 }
 
 function formatResetShort(iso?: string | null): string | null {
@@ -136,6 +139,9 @@ export function ComposerCard({
   mcpServers = [],
   onToggleMcp,
   onRefreshMcp,
+  liveVoiceActive = false,
+  onToggleLiveVoice,
+  liveVoiceBanner,
 }: ComposerCardProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -390,6 +396,8 @@ export function ComposerCard({
         />
       )}
 
+      {liveVoiceBanner && <div className="mb-2">{liveVoiceBanner}</div>}
+
       <AttachmentStrip
         attachments={attachments}
         onRemove={(id) => onRemoveAttachment?.(id)}
@@ -640,6 +648,30 @@ export function ComposerCard({
             </>
           )}
 
+        <div className="flex items-center gap-1.5">
+          {onToggleLiveVoice && (
+            <button
+              type="button"
+              onClick={onToggleLiveVoice}
+              title={
+                liveVoiceActive
+                  ? "End Live Voice Call in this chat"
+                  : "Talk live with this chat via Sparky (voice dictation + live reply)"
+              }
+              className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium transition ${
+                liveVoiceActive
+                  ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-rose-500/25 hover:text-rose-200"
+                  : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:border-sky-500/45 hover:text-sky-200"
+              }`}
+            >
+              {liveVoiceActive ? (
+                <PhoneOff className="h-3.5 w-3.5" />
+              ) : (
+                <Mic className="h-3.5 w-3.5" />
+              )}
+              <span>{liveVoiceActive ? "Live" : "Voice"}</span>
+            </button>
+          )}
           {isStreaming && onStop ? (
             <button
               type="button"
@@ -665,6 +697,7 @@ export function ComposerCard({
               <ArrowUp className="h-4 w-4" />
             </button>
           )}
+        </div>
         </div>
       </div>
     </div>

@@ -370,6 +370,56 @@ export function buildFinishedThreadBriefing(thread: ThreadView): FinishedThreadB
   };
 }
 
+export interface ResolvedModelMatch {
+  model: string | null;
+  matchedByRequest: boolean;
+}
+
+export function resolveRequestedModel(
+  requested: string,
+  availableModels: readonly string[],
+  defaultModel: string,
+): ResolvedModelMatch {
+  const trimmed = requested.trim();
+  if (!trimmed) {
+    return { model: defaultModel || availableModels[0] || null, matchedByRequest: false };
+  }
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  const needle = norm(trimmed);
+
+  const exact = availableModels.find((m) => norm(m) === needle);
+  if (exact) return { model: exact, matchedByRequest: true };
+
+  const substr = availableModels.find((m) => norm(m).includes(needle));
+  if (substr) return { model: substr, matchedByRequest: true };
+
+  const tokens = trimmed
+    .toLowerCase()
+    .split(/[^a-z0-9.]+/)
+    .filter((t) => t.length >= 2 && !["the", "one", "model", "use", "with"].includes(t));
+
+  if (tokens.length > 0) {
+    let bestModel: string | null = null;
+    let bestScore = 0;
+    const primaryToken = tokens[0];
+    for (const candidate of availableModels) {
+      const lower = candidate.toLowerCase();
+      if (!lower.includes(primaryToken)) continue;
+      let score = 2;
+      for (const tok of tokens.slice(1)) {
+        if (lower.includes(tok)) score += 1;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestModel = candidate;
+      }
+    }
+    if (bestModel) return { model: bestModel, matchedByRequest: true };
+  }
+
+  return { model: null, matchedByRequest: false };
+}
+
 export function stripSparkyContext(text: string): string {
   return text
     .replace(/\[SPARKY_ALL_CHATS_CONTEXT\][\s\S]*?\[\/SPARKY_ALL_CHATS_CONTEXT\]/g, "")

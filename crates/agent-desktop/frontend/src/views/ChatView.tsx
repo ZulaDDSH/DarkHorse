@@ -170,6 +170,9 @@ interface ChatViewProps {
   onSnoozeCommitment?: (commitment: Commitment) => void;
   onOpenMemoryNote?: (noteId: string) => void;
   onOpenMemoryView?: () => void;
+  liveVoiceActive?: boolean;
+  onToggleLiveVoice?: () => void;
+  liveVoiceBanner?: ReactNode;
 }
 
 const STARTER_PROMPTS = [
@@ -936,6 +939,9 @@ export function ChatView({
   onSnoozeCommitment,
   onOpenMemoryNote,
   onOpenMemoryView,
+  liveVoiceActive = false,
+  onToggleLiveVoice,
+  liveVoiceBanner,
 }: ChatViewProps) {
   const [chatSubtab, setChatSubtab] = useState<"chat" | "tools">("chat");
   const [followChat, setFollowChat] = useState<boolean>(() => {
@@ -2017,6 +2023,9 @@ export function ChatView({
             mcpServers={mcpServers}
             onToggleMcp={onToggleMcp}
             onRefreshMcp={onRefreshMcp}
+            liveVoiceActive={liveVoiceActive}
+            onToggleLiveVoice={onToggleLiveVoice}
+            liveVoiceBanner={liveVoiceBanner}
           />
           <div className="mt-4 flex w-full flex-wrap items-center justify-center gap-2">
             {STARTER_PROMPTS.map((starter) => (
@@ -2543,6 +2552,9 @@ export function ChatView({
               mcpServers={mcpServers}
               onToggleMcp={onToggleMcp}
               onRefreshMcp={onRefreshMcp}
+              liveVoiceActive={liveVoiceActive}
+              onToggleLiveVoice={onToggleLiveVoice}
+              liveVoiceBanner={liveVoiceBanner}
             />
             <div className="mt-4 flex w-full flex-wrap items-center justify-center gap-2">
               {STARTER_PROMPTS.map((starter) => (

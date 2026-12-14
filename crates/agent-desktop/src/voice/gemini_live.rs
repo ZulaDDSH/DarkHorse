@@ -244,6 +244,20 @@ pub fn build_live_setup_payload(model: &str, voice_name: &str, system_instructio
                                 },
                                 "required": ["title"]
                             }
+                        },
+                        {
+                            "name": "send_to_current_chat",
+                            "description": "Send a user's coding request, follow-up, or instruction directly into the currently open individual DarkHorse chat session so that chat's coding agent executes it.",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "prompt": {
+                                        "type": "STRING",
+                                        "description": "The exact instruction or message to submit into the active chat session."
+                                    }
+                                },
+                                "required": ["prompt"]
+                            }
                         }
                     ]
                 }
@@ -689,7 +703,22 @@ impl GeminiLiveSessionManager {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn emit_state_if_changed(
+    app: &AppHandle,
+    last_state: &mut String,
+    state: &str,
+    model: &str,
+    voice_name: &str,
+    detail: Option<String>,
+) {
+    if state != "closed" && detail.is_none() && last_state == state {
+        return;
+    }
+    state.clone_into(last_state);
+    emit_state(app, state, model, voice_name, detail);
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn handle_server_text(
     app: &AppHandle,
     model: &str,
@@ -698,15 +727,16 @@ fn handle_server_text(
     known_projects: &[SparkyLiveProjectRef],
     loop_tx: &mpsc::Sender<OutboundFrame>,
     setup_done: &mut bool,
+    last_state: &mut String,
 ) {
     for ev in parse_server_message(txt) {
         match ev {
             GeminiLiveIncomingEvent::SetupComplete => {
                 *setup_done = true;
-                emit_state(app, "listening", model, voice_name, None);
+                emit_state_if_changed(app, last_state, "listening", model, voice_name, None);
             }
             GeminiLiveIncomingEvent::AudioChunk { pcm24_base64 } => {
-                emit_state(app, "speaking", model, voice_name, None);
+                emit_state_if_changed(app, last_state, "speaking", model, voice_name, None);
                 let _ = app.emit(
                     SPARKY_LIVE_AUDIO_EVENT,
                     SparkyLiveAudioPayload {
@@ -736,7 +766,7 @@ fn handle_server_text(
                 );
             }
             GeminiLiveIncomingEvent::ToolCall { id, name, args } => {
-                emit_state(app, "thinking", model, voice_name, None);
+                emit_state_if_changed(app, last_state, "thinking", model, voice_name, None);
                 if name == "inspect_project_folder" {
                     let project = args
                         .get("project")
@@ -811,16 +841,17 @@ fn handle_server_text(
                             format!("Creating Kanban card: {title}…")
                         }
                         "list_active_chats" => "Checking live chats…".to_owned(),
+                        "send_to_current_chat" => "Sending to current chat…".to_owned(),
                         _ => format!("Running {name}…"),
                     };
                     emit_tool(app, &id, &name, args, "running", &running_label, true);
                 }
             }
             GeminiLiveIncomingEvent::Interrupted => {
-                emit_state(app, "interrupted", model, voice_name, None);
+                emit_state_if_changed(app, last_state, "interrupted", model, voice_name, None);
             }
             GeminiLiveIncomingEvent::TurnComplete => {
-                emit_state(app, "listening", model, voice_name, None);
+                emit_state_if_changed(app, last_state, "listening", model, voice_name, None);
             }
         }
     }
@@ -866,6 +897,7 @@ async fn run_live_loop(
         }
 
         let mut setup_done = false;
+        let mut last_state = "connecting".to_owned();
         let mut should_try_fallback = false;
         let mut user_closed = false;
 
@@ -887,7 +919,14 @@ async fn run_live_loop(
                                 if write.send(Message::Text(msg.to_string().into())).await.is_err() {
                                     break;
                                 }
-                                emit_state(&app, "thinking", model, &voice_name, None);
+                                emit_state_if_changed(
+                                    &app,
+                                    &mut last_state,
+                                    "thinking",
+                                    model,
+                                    &voice_name,
+                                    None,
+                                );
                             }
                         }
                         Some(OutboundFrame::ToolResponse { id, name, response }) => {
@@ -916,6 +955,7 @@ async fn run_live_loop(
                                 &known_projects,
                                 &loop_tx,
                                 &mut setup_done,
+                                &mut last_state,
                             );
                         }
                         Some(Ok(Message::Binary(bin))) => {
@@ -928,6 +968,7 @@ async fn run_live_loop(
                                     &known_projects,
                                     &loop_tx,
                                     &mut setup_done,
+                                    &mut last_state,
                                 );
                             }
                         }
@@ -1006,7 +1047,7 @@ mod tests {
         let decls = setup["setup"]["tools"][0]["functionDeclarations"]
             .as_array()
             .map_or(0, Vec::len);
-        assert_eq!(decls, 4);
+        assert_eq!(decls, 5);
 
         let audio = build_realtime_audio_payload("AAAA");
         assert_eq!(

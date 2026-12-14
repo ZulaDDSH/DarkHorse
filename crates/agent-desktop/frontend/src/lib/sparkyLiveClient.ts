@@ -84,6 +84,9 @@ export class SparkyLiveClient {
   private unlisteners: Array<() => void> = [];
   private lastInputEmit = 0;
   private lastOutputEmit = 0;
+  private lastInputVal = 0;
+  private lastOutputVal = 0;
+  private playbackRate = 1;
   private pendingPcm: number[] = [];
 
   constructor(callbacks: SparkyLiveClientCallbacks) {
@@ -92,6 +95,18 @@ export class SparkyLiveClient {
 
   isActive(): boolean {
     return this.active;
+  }
+
+  setPlaybackRate(rate: number): void {
+    const clamped = Math.max(0.75, Math.min(1.5, Number.isFinite(rate) ? rate : 1));
+    this.playbackRate = clamped;
+    for (const src of this.activeSources) {
+      try {
+        src.playbackRate.value = clamped;
+      } catch {
+        void 0;
+      }
+    }
   }
 
   setMicMuted(muted: boolean): void {
@@ -121,10 +136,12 @@ export class SparkyLiveClient {
     voiceName: string,
     systemInstruction: string,
     knownProjects: Array<{ name: string; path: string }> = [],
+    initialPlaybackRate = 1,
   ): Promise<void> {
     await this.stop();
     this.active = true;
     this.micMuted = false;
+    this.playbackRate = Math.max(0.75, Math.min(1.5, Number.isFinite(initialPlaybackRate) ? initialPlaybackRate : 1));
     this.pendingPcm = [];
 
     const AudioCtxCtor =
@@ -205,8 +222,9 @@ export class SparkyLiveClient {
       }
       const rms = Math.min(1, Math.sqrt(sumSq / input.length) * 4.5);
       const now = performance.now();
-      if (now - this.lastInputEmit > 90) {
+      if (now - this.lastInputEmit > 180 && Math.abs(rms - this.lastInputVal) >= 0.08) {
         this.lastInputEmit = now;
+        this.lastInputVal = rms;
         this.cb.onInputLevel(rms);
       }
       if (rms > 0.24 && this.activeSources.size > 0) {
@@ -248,8 +266,9 @@ export class SparkyLiveClient {
     }
     const rms = Math.min(1, Math.sqrt(sumSq / floats.length) * 3.8);
     const nowMs = performance.now();
-    if (nowMs - this.lastOutputEmit > 70) {
+    if (nowMs - this.lastOutputEmit > 180 && Math.abs(rms - this.lastOutputVal) >= 0.08) {
       this.lastOutputEmit = nowMs;
+      this.lastOutputVal = rms;
       this.cb.onOutputLevel(rms);
     }
 
@@ -257,10 +276,11 @@ export class SparkyLiveClient {
     buffer.copyToChannel(floats, 0);
     const src = ctx.createBufferSource();
     src.buffer = buffer;
+    src.playbackRate.value = this.playbackRate;
     src.connect(ctx.destination);
 
     const startAt = Math.max(ctx.currentTime + 0.02, this.nextPlayTime);
-    this.nextPlayTime = startAt + buffer.duration;
+    this.nextPlayTime = startAt + buffer.duration / this.playbackRate;
     this.activeSources.add(src);
     src.onended = () => {
       this.activeSources.delete(src);

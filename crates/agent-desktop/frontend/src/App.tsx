@@ -41,6 +41,7 @@ import {
 } from "./components/SparkyCompanion";
 import { SparkyDrawer } from "./components/SparkyDrawer";
 import { SparkySettingsPanel } from "./components/SparkySettingsPanel";
+import { SparkyVoiceOrb } from "./components/SparkyVoiceOrb";
 import { analyzeSparkySelfLearning, appendLearnedBullet } from "./lib/sparkyLearning";
 import {
   deriveProjectNameFromPath,
@@ -56,6 +57,7 @@ import {
   buildSimpleSparkyContext,
   computeSparkyRadar,
   isInternalHelperThread,
+  resolveRequestedModel,
   shouldAttachAllChatsContext,
   type FinishedThreadBriefing,
 } from "./lib/sparkyMonitor";
@@ -2368,6 +2370,9 @@ export function App() {
       if (next.live_voice_name) {
         setLiveCallVoiceLabel(next.live_voice_name);
       }
+      if (next.rate_percent !== prev.rate_percent) {
+        liveClientRef.current?.setPlaybackRate(1 + next.rate_percent / 100);
+      }
       if (next.muted) {
         voicePlayerRef.current?.stop();
       }
@@ -2762,8 +2767,10 @@ export function App() {
     if (!liveClientRef.current) {
       liveClientRef.current = new SparkyLiveClient({
         onStateChange: (ev) => {
-          setLiveCallState(ev.state);
-          if (ev.voice_name) setLiveCallVoiceLabel(ev.voice_name);
+          setLiveCallState((prev) => (prev === ev.state ? prev : ev.state));
+          if (ev.voice_name) {
+            setLiveCallVoiceLabel((prev) => (prev === ev.voice_name ? prev : ev.voice_name));
+          }
           if (ev.state === "closed") {
             setLiveCallActive(false);
             if (ev.detail) {
@@ -2910,14 +2917,25 @@ export function App() {
                 ? folderInput
                 : activeWorkspaceRef.current ?? undefined);
 
-            let resolvedModel = resolvedSparkyModel;
-            if (modelInput) {
-              const mNeedle = modelInput.toLowerCase().replace(/[\s_-]+/g, "");
-              const matchedModel = effectiveModelsRef.current.find((m) =>
-                m.toLowerCase().replace(/[\s_-]+/g, "").includes(mNeedle),
+            const match = resolveRequestedModel(
+              modelInput,
+              effectiveModelsRef.current,
+              resolvedSparkyModel,
+            );
+            if (modelInput && !match.model) {
+              const sample = effectiveModelsRef.current.slice(0, 8).join(", ");
+              finishTool(
+                "error",
+                `No connected model matches "${modelInput}"`,
+                {
+                  ok: false,
+                  error: `No connected model matches "${modelInput}". Ask the user which of these connected models to use instead: ${sample || "none connected"}.`,
+                  available_models: effectiveModelsRef.current.slice(0, 16),
+                },
               );
-              if (matchedModel) resolvedModel = matchedModel;
+              return;
             }
+            const resolvedModel = match.model ?? resolvedSparkyModel;
 
             void (async () => {
               try {
@@ -2959,10 +2977,39 @@ export function App() {
                 finishTool("error", `Failed to launch task: ${msg}`, { ok: false, error: msg });
               }
             })();
+            return;
+          }
+
+          if (ev.name === "send_to_current_chat") {
+            const promptText = String(ev.args.prompt ?? "").trim();
+            if (!promptText) {
+              finishTool("error", "Empty prompt for current chat", {
+                ok: false,
+                error: "prompt is required",
+              });
+              return;
+            }
+            void handleSendBtwToMain(promptText)
+              .then(() => {
+                finishTool("done", `Sent to active chat: ${promptText.slice(0, 60)}`, {
+                  ok: true,
+                  sent: true,
+                });
+              })
+              .catch((err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                finishTool("error", `Failed to send to chat: ${msg}`, { ok: false, error: msg });
+              });
           }
         },
-        onInputLevel: (lvl) => setLiveInputLevel(lvl),
-        onOutputLevel: (lvl) => setLiveOutputLevel(lvl),
+        onInputLevel: (lvl) => {
+          const q = Math.round(lvl * 10) / 10;
+          setLiveInputLevel((prev) => (prev === q ? prev : q));
+        },
+        onOutputLevel: (lvl) => {
+          const q = Math.round(lvl * 10) / 10;
+          setLiveOutputLevel((prev) => (prev === q ? prev : q));
+        },
         onError: (msg) => {
           setLiveCallActive(false);
           setLiveCallState("idle");
@@ -2976,18 +3023,34 @@ export function App() {
       name: p.name,
       path: p.path,
     }));
+    const connectedModelList = effectiveModelsRef.current.slice(0, 20).join(", ");
+    const speedNote =
+      prefs.rate_percent >= 15
+        ? "Speak at a brisk, energetic pace."
+        : prefs.rate_percent <= -10
+          ? "Speak at a relaxed, unhurried pace."
+          : "";
     const liveInstruction = [
       "You are Sparky, a warm, sharp, genuinely alive engineering co-pilot inside DarkHorse speaking out loud in a real live voice conversation.",
-      "You have real tools: call inspect_project_folder BEFORE answering questions about any project folder, call start_coding_task when the user asks you to start work in a project folder on a model, call create_kanban_card to add board tasks, and call list_active_chats to check live work.",
+      "You have real tools: call inspect_project_folder BEFORE answering questions about any project folder, call start_coding_task when the user asks you to start a new chat/task in a project folder on a specific model, call send_to_current_chat when the user gives a coding instruction for the individual chat session they currently have open, call create_kanban_card to add board tasks, and call list_active_chats to check live work.",
+      connectedModelList
+        ? `Connected models you can pass to start_coding_task: ${connectedModelList}. Always pick the exact matching model ID from this list when the user names a model (like DeepSeek, Claude, GPT, or Gemini).`
+        : "",
       "Never pretend or claim you searched a folder without actually calling inspect_project_folder.",
       "Talk like a real human teammate: natural contractions, warm conversational tone, 2 to 4 crisp spoken sentences unless asked to go deeper, real curiosity, and natural follow-ups.",
+      speedNote,
       projectsBlock,
     ]
       .filter(Boolean)
       .join("\n\n");
 
     try {
-      await liveClientRef.current.start(chosenVoice, liveInstruction, knownProjects);
+      await liveClientRef.current.start(
+        chosenVoice,
+        liveInstruction,
+        knownProjects,
+        1 + (prefs.rate_percent || 0) / 100,
+      );
     } catch (err) {
       setLiveCallActive(false);
       setLiveCallState("idle");
@@ -4071,6 +4134,34 @@ export function App() {
               onSnoozeCommitment={handleSnoozeCommitment}
               onOpenMemoryNote={handleOpenMemoryNote}
               onOpenMemoryView={() => navigateView("memory")}
+              liveVoiceActive={liveCallActive}
+              onToggleLiveVoice={() => void handleToggleLiveCall()}
+              liveVoiceBanner={
+                liveCallActive ? (
+                  <div className="space-y-1.5">
+                    <SparkyVoiceOrb
+                      state={liveCallState}
+                      engineLabel={liveCallEngineLabel}
+                      voiceLabel={liveCallVoiceLabel}
+                      inputLevel={liveInputLevel}
+                      outputLevel={liveOutputLevel}
+                      micMuted={liveMicMuted}
+                      onToggleMicMute={handleToggleLiveMicMute}
+                      onEndCall={() => void handleToggleLiveCall()}
+                    />
+                    {liveTranscripts.length > 0 && (
+                      <div className="max-h-20 overflow-y-auto rounded-xl border border-white/[0.07] bg-[#111319] px-3 py-1.5 text-[12px] leading-snug text-[#D6DCE8]">
+                        <span className="mr-1.5 font-semibold text-sky-300">
+                          {liveTranscripts[liveTranscripts.length - 1].role === "user"
+                            ? "You:"
+                            : "Sparky:"}
+                        </span>
+                        <span>{liveTranscripts[liveTranscripts.length - 1].text}</span>
+                      </div>
+                    )}
+                  </div>
+                ) : undefined
+              }
             />
           )}
           {activeView === "sparky" && (

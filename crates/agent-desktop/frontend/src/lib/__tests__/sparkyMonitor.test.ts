@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildFinishedThreadBriefing, stripSparkyContext } from "../sparkyMonitor.ts";
+import {
+  buildFinishedThreadBriefing,
+  resolveRequestedModel,
+  stripSparkyContext,
+} from "../sparkyMonitor.ts";
 import type { ThreadView } from "../types.ts";
 
 function makeThread(overrides: Partial<ThreadView> = {}): ThreadView {
@@ -74,4 +78,20 @@ test("stripSparkyContext strips multiple sparky context blocks cleanly", () => {
   const raw =
     "[SPARKY_SIMPLE_CHAT]meta[/SPARKY_SIMPLE_CHAT]\n\n[SPARKY_SIMPLE_CHAT]extra[/SPARKY_SIMPLE_CHAT]\n\nHello Sparky";
   assert.equal(stripSparkyContext(raw), "Hello Sparky");
+});
+
+test("resolveRequestedModel matches DeepSeek variants and refuses silent fallback when unavailable", () => {
+  const models = ["claude-sonnet-4-6", "freebuff/deepseek-v4.1-flash", "gemini-3.5-flash-lite"];
+  assert.equal(
+    resolveRequestedModel("deepseek-chat", models, "gemini-3.5-flash-lite").model,
+    "freebuff/deepseek-v4.1-flash",
+  );
+  assert.equal(
+    resolveRequestedModel("DeepSeek", models, "gemini-3.5-flash-lite").model,
+    "freebuff/deepseek-v4.1-flash",
+  );
+  assert.equal(
+    resolveRequestedModel("grok-4", models, "gemini-3.5-flash-lite").model,
+    null,
+  );
 });
