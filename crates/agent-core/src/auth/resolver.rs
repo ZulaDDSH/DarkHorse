@@ -58,6 +58,11 @@ impl AuthResolver {
         self
     }
 
+    pub fn with_http_client(mut self, http: Client) -> Self {
+        self.http = http;
+        self
+    }
+
     pub fn store(&self) -> &CredentialStore {
         &self.store
     }

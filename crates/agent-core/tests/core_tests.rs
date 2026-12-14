@@ -91,7 +91,7 @@ async fn oauth_pkce_loopback_and_token_exchange() -> TestResult {
         scopes: vec!["openid".to_owned(), "offline_access".to_owned()],
         extra_params: BTreeMap::new(),
     };
-    let flow = OAuthFlow::new(config);
+    let flow = OAuthFlow::with_client(config, reqwest::Client::new());
     let auth_url = flow.build_authorize_url(&state, &pkce)?;
     let query: BTreeMap<String, String> = auth_url.query_pairs().into_owned().collect();
     assert_eq!(
@@ -128,6 +128,7 @@ async fn oauth_pkce_loopback_and_token_exchange() -> TestResult {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn credential_store_and_auth_precedence() -> TestResult {
     let dir = tempdir()?;
     let store = CredentialStore::new(dir.path().join("creds.json"));
@@ -218,6 +219,7 @@ async fn credential_store_and_auth_precedence() -> TestResult {
         },
     )?;
     let refresh_resolver = AuthResolver::new(store.clone(), AuthOverrides::default())
+        .with_http_client(reqwest::Client::new())
         .with_env_override(BTreeMap::new())
         .with_oauth_config(
             &ProviderKind::OpenAi,
