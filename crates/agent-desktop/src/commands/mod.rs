@@ -24,6 +24,7 @@ use crate::git::{
 };
 use crate::logs::{AppLogEntry, AppLogStore};
 use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
+use crate::terminal::TerminalManager;
 
 pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
 
@@ -32,6 +33,7 @@ pub struct TauriState {
     pub bridge: DesktopApp,
     pub browser: BrowserTabManager,
     pub logs: AppLogStore,
+    pub terminal: TerminalManager,
 }
 
 #[tauri::command]
@@ -42,6 +44,55 @@ pub async fn get_snapshot(state: State<'_, TauriState>) -> Result<StudioSnapshot
 #[tauri::command]
 pub async fn get_health(state: State<'_, TauriState>) -> Result<HealthResponse, String> {
     Ok(state.bridge.health().await)
+}
+
+#[tauri::command]
+pub async fn terminal_spawn(
+    app: AppHandle,
+    session_id: String,
+    cwd: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    command: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<bool, String> {
+    let terminal = state.terminal.clone();
+    tokio::task::spawn_blocking(move || {
+        terminal.spawn(
+            &app,
+            &session_id,
+            cwd.as_deref(),
+            cols.unwrap_or(120),
+            rows.unwrap_or(32),
+            command.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| format!("terminal spawn task failed: {err}"))?
+}
+
+#[tauri::command]
+pub async fn terminal_write(
+    session_id: String,
+    data: String,
+    state: State<'_, TauriState>,
+) -> Result<(), String> {
+    state.terminal.write(&session_id, &data)
+}
+
+#[tauri::command]
+pub async fn terminal_resize(
+    session_id: String,
+    cols: u16,
+    rows: u16,
+    state: State<'_, TauriState>,
+) -> Result<(), String> {
+    state.terminal.resize(&session_id, cols, rows)
+}
+
+#[tauri::command]
+pub async fn terminal_kill(session_id: String, state: State<'_, TauriState>) -> Result<(), String> {
+    state.terminal.kill(&session_id)
 }
 
 #[tauri::command]

@@ -6,18 +6,20 @@ use agent_core::{CoreError, ProviderEventStream, StreamEvent};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::sync::mpsc;
 
-const PTY_COLS: u16 = 120;
+const PTY_COLS: u16 = 200;
 const PTY_ROWS: u16 = 40;
-const MAX_SCROLLBACK_LINES: usize = 400;
+const MAX_SCROLLBACK_LINES: usize = 1_200;
+const MAX_EMITTED_LINES: usize = 4_000;
+const MAX_FREEBUFF_TURN_BYTES: usize = 512 * 1024;
 const PTY_READ_BUF_BYTES: usize = 4096;
 const PTY_EXTRACT_INTERVAL: Duration = Duration::from_millis(75);
 const STARTUP_MAX_WAIT: Duration = Duration::from_secs(20);
 const STARTUP_QUIET_SETTLE: Duration = Duration::from_millis(500);
-const RESPONSE_IDLE_SETTLE: Duration = Duration::from_millis(2_500);
+const RESPONSE_IDLE_SETTLE: Duration = Duration::from_secs(12);
 const RESPONSE_DONE_SETTLE: Duration = Duration::from_millis(2_200);
 const RESPONSE_FOLLOWUPS_SETTLE: Duration = Duration::from_millis(350);
-const RESPONSE_STALL_TIMEOUT: Duration = Duration::from_secs(45);
-const RESPONSE_BUSY_STALL_TIMEOUT: Duration = Duration::from_secs(90);
+const RESPONSE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const RESPONSE_BUSY_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_PTY_PROMPT_CHARS: usize = 6_000;
 
 pub(super) fn is_freebuff_model(model: &str) -> bool {
@@ -767,6 +769,10 @@ fn compute_novel_lines(
     }
 
     emitted_lines.extend(novel.iter().cloned());
+    if emitted_lines.len() > MAX_EMITTED_LINES {
+        let excess = emitted_lines.len() - MAX_EMITTED_LINES;
+        emitted_lines.drain(0..excess);
+    }
     Some(format!("\n{}", novel.join("\n")))
 }
 
@@ -777,11 +783,17 @@ fn detect_blocking_screen_notice(lines: &[String]) -> Option<String> {
         "run `freebuff login`",
         "not logged in",
         "no active session",
+        "session expired",
         "waiting room",
         "in queue",
         "position in queue",
         "rate limit",
         "sign in",
+        "network error",
+        "failed to fetch",
+        "connection lost",
+        "econnreset",
+        "etimedout",
     ];
     for line in lines {
         let cleaned = strip_box_edges(line);
@@ -979,6 +991,16 @@ pub(super) fn strip_ansi_and_tui_chrome(raw: &str, submitted_prompt: &str) -> St
 fn resolve_freebuff_bin() -> String {
     #[cfg(windows)]
     {
+        if let Some(base) = directories::BaseDirs::new() {
+            let native_exe = base
+                .home_dir()
+                .join(".config")
+                .join("manicode")
+                .join("freebuff.exe");
+            if native_exe.is_file() {
+                return native_exe.to_string_lossy().into_owned();
+            }
+        }
         if let Ok(appdata) = std::env::var("APPDATA") {
             let npm_cmd = PathBuf::from(&appdata).join("npm").join("freebuff.cmd");
             if npm_cmd.is_file() {
@@ -987,7 +1009,7 @@ fn resolve_freebuff_bin() -> String {
         }
         if let Ok(path_env) = std::env::var("PATH") {
             for dir in std::env::split_paths(&path_env) {
-                for name in ["freebuff.cmd", "freebuff.exe", "freebuff.bat"] {
+                for name in ["freebuff.exe", "freebuff.cmd", "freebuff.bat"] {
                     let cand = dir.join(name);
                     if cand.is_file() {
                         return cand.to_string_lossy().into_owned();
@@ -1015,7 +1037,11 @@ fn build_freebuff_command(cwd: &Path) -> CommandBuilder {
     let abs_cwd = normalize_cwd(cwd);
     let cwd_str = abs_cwd.to_string_lossy().into_owned();
     let bin = resolve_freebuff_bin();
-    let mut cmd = if cfg!(windows) {
+    let needs_cmd_wrapper = cfg!(windows)
+        && (bin.to_ascii_lowercase().ends_with(".cmd")
+            || bin.to_ascii_lowercase().ends_with(".bat")
+            || bin.eq_ignore_ascii_case("freebuff"));
+    let mut cmd = if needs_cmd_wrapper {
         let mut c = CommandBuilder::new("cmd.exe");
         c.args(["/C", &bin, "--cwd", &cwd_str, "--trust-agents"]);
         c
@@ -1223,6 +1249,7 @@ pub(super) fn stream_freebuff_pty(
         }
 
         let mut emitted_lines: Vec<String> = Vec::new();
+        let mut emitted_bytes: usize = 0;
         let mut last_extracted_snapshot = String::new();
         let mut emitted_any = false;
         let mut saw_prompt_anchor = false;
@@ -1303,12 +1330,14 @@ pub(super) fn stream_freebuff_pty(
                     }
                     if (!thinking || saw_done_footer)
                         && !extracted.is_empty()
+                        && emitted_bytes < MAX_FREEBUFF_TURN_BYTES
                         && let Some(delta) = compute_novel_lines(
                             &mut emitted_lines,
                             &extracted,
                             !saw_done_footer,
                         )
                     {
+                        emitted_bytes = emitted_bytes.saturating_add(delta.len());
                         emitted_any = true;
                         if tx.send(Ok(StreamEvent::TextDelta(delta))).await.is_err() {
                             proc_guard.kill_now();
@@ -1339,17 +1368,19 @@ pub(super) fn stream_freebuff_pty(
 
         proc_guard.kill_now();
         let _ = child.kill();
-        if emitted_any {
-            let _ = tx
-                .send(Ok(StreamEvent::Finished {
-                    stop_reason: Some("end_turn".to_owned()),
-                }))
-                .await;
-        } else if let Some(notice) = detect_blocking_screen_notice(&final_visible) {
+        if let Some(notice) = detect_blocking_screen_notice(&final_visible)
+            && !saw_done_footer
+        {
             let _ = tx
                 .send(Err(CoreError::InvalidConfig(format!(
                     "Freebuff CLI: {notice}"
                 ))))
+                .await;
+        } else if emitted_any {
+            let _ = tx
+                .send(Ok(StreamEvent::Finished {
+                    stop_reason: Some("end_turn".to_owned()),
+                }))
                 .await;
         } else {
             let status_hint = final_visible

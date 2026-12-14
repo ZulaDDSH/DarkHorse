@@ -15,6 +15,7 @@ import {
   MessageSquare,
   PanelLeftClose,
   Pencil,
+  Pin,
   Plus,
   RotateCcw,
   Search,
@@ -38,6 +39,11 @@ import {
   type EntityMetaStore,
 } from "../lib/entityMeta";
 import { deduplicateProjects, folderBasename } from "./NewThreadModal";
+import {
+  buildThreadMarkdown,
+  SidebarContextMenu,
+  type SidebarContextMenuState,
+} from "./SidebarContextMenu";
 import { UsageMeterPopover } from "./UsageMeterPopover";
 import type { StudioSnapshot, StudioViewId, ThreadView } from "../lib/types";
 
@@ -73,6 +79,8 @@ interface SidebarProps {
   onToggleSparkyFloating?: () => void;
   onResetSparkyPosition?: () => void;
   onToggleForkTree?: () => void;
+  onForkThread?: (threadId: string, frameId: string) => Promise<void> | void;
+  onNotify?: (message: string, isError?: boolean) => void;
 }
 
 type SidebarGroupBy = "project" | "status" | "none";
@@ -429,9 +437,12 @@ export function Sidebar({
   onToggleSparkyFloating,
   onResetSparkyPosition,
   onToggleForkTree,
+  onForkThread,
+  onNotify,
 }: SidebarProps) {
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [customizeTarget, setCustomizeTarget] = useState<CustomizeTarget | null>(null);
+  const [contextMenu, setContextMenu] = useState<SidebarContextMenuState | null>(null);
   const [internalMetaStore, setInternalMetaStore] = useState<EntityMetaStore>(
     () => entityMetaStore ?? loadEntityMetaStore(),
   );
@@ -483,9 +494,88 @@ export function Sidebar({
 
   const allProjects = deduplicateProjects(snapshot.hierarchy?.projects ?? []);
   const projects = allProjects.filter((pv) => {
-    const isArchived = Boolean(metaStore.projects[pv.project.id]?.archived);
+    const meta = metaStore.projects[pv.project.id];
+    if (meta?.deleted) return false;
+    const isArchived = Boolean(meta?.archived);
     return viewPrefs.archivedOnly ? isArchived : !isArchived;
   });
+  const togglePinEntity = (kind: EntityMetaKind, id: string, label?: string) => {
+    const existing =
+      kind === "project" ? metaStore.projects[id] : metaStore.threads[id];
+    const nextPinned = !existing?.pinned;
+    const next = setEntityMeta(kind, id, {
+      ...existing,
+      pinned: nextPinned,
+      pinnedAt: nextPinned ? new Date().toISOString() : undefined,
+    });
+    applyMetaStore(next);
+    if (label) {
+      onNotify?.(nextPinned ? `Pinned ${label}` : `Unpinned ${label}`);
+    }
+  };
+  const toggleUnreadThread = (id: string) => {
+    const existing = metaStore.threads[id];
+    const nextUnread = !existing?.unread;
+    const next = setEntityMeta("thread", id, {
+      ...existing,
+      unread: nextUnread,
+    });
+    applyMetaStore(next);
+  };
+  const clearUnreadThread = (id: string) => {
+    const existing = metaStore.threads[id];
+    if (!existing?.unread) return;
+    const next = setEntityMeta("thread", id, {
+      ...existing,
+      unread: false,
+    });
+    applyMetaStore(next);
+  };
+  const deleteEntity = (kind: EntityMetaKind, id: string, label: string) => {
+    const existing =
+      kind === "project" ? metaStore.projects[id] : metaStore.threads[id];
+    const next = setEntityMeta(kind, id, {
+      ...existing,
+      deleted: true,
+      pinned: false,
+      pinnedAt: undefined,
+    });
+    applyMetaStore(next);
+    onNotify?.(`Deleted ${label}`);
+  };
+  const copyToClipboard = (label: string, text: string) => {
+    if (!text) {
+      onNotify?.(`Nothing to copy for ${label}`, true);
+      return;
+    }
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).then(
+        () => onNotify?.(`Copied ${label}`),
+        () => onNotify?.(`Failed to copy ${label}`, true),
+      );
+    } else {
+      onNotify?.(`Clipboard unavailable`, true);
+    }
+  };
+  const exportThreadMarkdown = (title: string, thread?: ThreadView | null) => {
+    const md = buildThreadMarkdown(title, thread);
+    const slug =
+      title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 48) || "conversation";
+    const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${slug}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    onNotify?.(`Exported ${slug}.md`);
+  };
   const archiveEntity = (kind: EntityMetaKind, id: string) => {
     const existing =
       kind === "project" ? metaStore.projects[id] : metaStore.threads[id];
@@ -497,6 +587,27 @@ export function Sidebar({
     });
     applyMetaStore(next);
   };
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey && event.altKey && event.key.toLowerCase() === "a")) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (!selectedThreadId) return;
+      event.preventDefault();
+      archiveEntity("thread", selectedThreadId);
+      onNotify?.("Archived conversation");
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
   const restoreEntity = (kind: EntityMetaKind, id: string) => {
     const existing =
       kind === "project" ? metaStore.projects[id] : metaStore.threads[id];
@@ -557,25 +668,29 @@ export function Sidebar({
     }
   }
   const sortThreadViews = (list: ThreadView[]): ThreadView[] => {
-    if (viewPrefs.sortBy === "recent") {
-      return [...list].sort(
-        (a, b) => new Date(b.summary.updated_at).getTime() - new Date(a.summary.updated_at).getTime(),
-      );
-    }
-    if (viewPrefs.sortBy === "alpha") {
-      return [...list].sort((a, b) => {
+    const compareBase = (a: ThreadView, b: ThreadView): number => {
+      const aPinned = Boolean(metaStore.threads[a.summary.thread_id]?.pinned);
+      const bPinned = Boolean(metaStore.threads[b.summary.thread_id]?.pinned);
+      if (aPinned !== bPinned) return aPinned ? -1 : 1;
+      if (viewPrefs.sortBy === "recent") {
+        return new Date(b.summary.updated_at).getTime() - new Date(a.summary.updated_at).getTime();
+      }
+      if (viewPrefs.sortBy === "alpha") {
         const na = metaStore.threads[a.summary.thread_id]?.customName?.trim() || deriveThreadTitle(a);
         const nb = metaStore.threads[b.summary.thread_id]?.customName?.trim() || deriveThreadTitle(b);
         return na.localeCompare(nb);
-      });
-    }
-    return list;
+      }
+      return 0;
+    };
+    return [...list].sort(compareBase);
   };
 
   const visibleConversations = sortThreadViews(
     snapshot.threads.filter((t) => {
       if (isHiddenHelper(t.summary.title)) return false;
-      const isArchived = Boolean(metaStore.threads[t.summary.thread_id]?.archived);
+      const meta = metaStore.threads[t.summary.thread_id];
+      if (meta?.deleted) return false;
+      const isArchived = Boolean(meta?.archived);
       if (viewPrefs.archivedOnly ? !isArchived : isArchived) return false;
       if (viewPrefs.groupBy === "project" && !viewPrefs.archivedOnly) {
         return !projectThreadIds.has(t.summary.thread_id);
@@ -584,18 +699,21 @@ export function Sidebar({
     }),
   );
 
-  const sortedProjects =
-    viewPrefs.sortBy === "alpha"
-      ? [...projects].sort((a, b) => {
-          const na =
-            metaStore.projects[a.project.id]?.customName?.trim() ||
-            folderBasename(a.project.workspace_root || a.project.name);
-          const nb =
-            metaStore.projects[b.project.id]?.customName?.trim() ||
-            folderBasename(b.project.workspace_root || b.project.name);
-          return na.localeCompare(nb);
-        })
-      : projects;
+  const sortedProjects = [...projects].sort((a, b) => {
+    const aPinned = Boolean(metaStore.projects[a.project.id]?.pinned);
+    const bPinned = Boolean(metaStore.projects[b.project.id]?.pinned);
+    if (aPinned !== bPinned) return aPinned ? -1 : 1;
+    if (viewPrefs.sortBy === "alpha") {
+      const na =
+        metaStore.projects[a.project.id]?.customName?.trim() ||
+        folderBasename(a.project.workspace_root || a.project.name);
+      const nb =
+        metaStore.projects[b.project.id]?.customName?.trim() ||
+        folderBasename(b.project.workspace_root || b.project.name);
+      return na.localeCompare(nb);
+    }
+    return 0;
+  });
 
   const pendingApprovalThreadIds = new Set(snapshot.pending_approvals.map((a) => a.thread_id));
 
@@ -944,22 +1062,41 @@ export function Sidebar({
                 ].filter(
                   (entry) =>
                     !isHiddenHelper(entry.thread.title) &&
+                    !metaStore.threads[entry.thread.id]?.deleted &&
                     (viewPrefs.archivedOnly
                       ? Boolean(metaStore.threads[entry.thread.id]?.archived)
                       : !metaStore.threads[entry.thread.id]?.archived),
                 );
-                if (viewPrefs.sortBy === "recent") {
-                  projThreads.sort(
-                    (a, b) => new Date(b.thread.updated_at).getTime() - new Date(a.thread.updated_at).getTime(),
-                  );
-                } else if (viewPrefs.sortBy === "alpha") {
-                  projThreads.sort((a, b) => a.thread.title.localeCompare(b.thread.title));
-                }
+                projThreads.sort((a, b) => {
+                  const aPinned = Boolean(metaStore.threads[a.thread.id]?.pinned);
+                  const bPinned = Boolean(metaStore.threads[b.thread.id]?.pinned);
+                  if (aPinned !== bPinned) return aPinned ? -1 : 1;
+                  if (viewPrefs.sortBy === "recent") {
+                    return new Date(b.thread.updated_at).getTime() - new Date(a.thread.updated_at).getTime();
+                  }
+                  if (viewPrefs.sortBy === "alpha") {
+                    return a.thread.title.localeCompare(b.thread.title);
+                  }
+                  return 0;
+                });
                 const projSelected = selectedProjectId === pv.project.id;
 
               return (
                 <div key={pv.project.id}>
                   <div
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setContextMenu({
+                        kind: "project",
+                        id: pv.project.id,
+                        x: e.clientX,
+                        y: e.clientY,
+                        title: displayName,
+                        projectId: pv.project.id,
+                        projectName: folderBasename(pv.project.workspace_root || pv.project.name),
+                        workspacePath: pv.project.workspace_root,
+                      });
+                    }}
                     className={`relative group flex w-full items-center justify-between gap-1 rounded-lg px-2 py-1.5 text-[13px] transition ${
                       projMeta?.restoredHighlight
                         ? "bg-amber-400/15 text-amber-100 ring-1 ring-amber-400/35 hover:bg-amber-400/20"
@@ -999,6 +1136,9 @@ export function Sidebar({
                         <span className={`h-2 w-2 shrink-0 rounded-full ${projColorDef.dotClass}`} title={projColorDef.label} />
                       )}
                       <span style={projMeta?.color && projMeta.color !== "default" ? { color: projColorDef.hex } : undefined} className="truncate font-medium">{displayName}</span>
+                      {projMeta?.pinned && (
+                        <Pin className="h-3 w-3 shrink-0 text-amber-300/85" aria-label="Pinned project" />
+                      )}
                     </button>
                     <button
                       type="button"
@@ -1075,12 +1215,34 @@ export function Sidebar({
                           ? deriveThreadTitle(fullView)
                           : thread.title || "Untitled";
                         return (
-                          <div key={thread.id} className="group relative flex w-full items-center gap-1">
+                          <div
+                            key={thread.id}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              const thMeta = metaStore.threads[thread.id];
+                              const thTitle = thMeta?.customName?.trim() || label;
+                              setContextMenu({
+                                kind: "thread",
+                                id: thread.id,
+                                x: e.clientX,
+                                y: e.clientY,
+                                title: thTitle,
+                                projectId: pv.project.id,
+                                projectName: displayName,
+                                workspacePath: fullView?.summary.workspace_dir ?? pv.project.workspace_root,
+                                updatedAt: fullView?.summary.updated_at ?? thread.updated_at,
+                                isRunning: Boolean(fullView?.active_turn_id),
+                                thread: fullView ?? null,
+                              });
+                            }}
+                            className="group relative flex w-full items-center gap-1"
+                          >
                             <button
                               type="button"
                               style={{ paddingLeft: `${10 + depth * 14}px` }}
                               onClick={() => {
                                 clearRestoredHighlight("thread", thread.id);
+                                clearUnreadThread(thread.id);
                                 onSelectSession(pv.project.id, sessionId);
                                 onSelectThread(thread.id);
                                 onNavigateView("chat");
@@ -1112,7 +1274,13 @@ export function Sidebar({
                                       {thMeta?.color && thMeta.color !== "default" && (
                                         <span className={`h-2 w-2 shrink-0 rounded-full ${thColor.dotClass}`} title={thColor.label} />
                                       )}
-                                      <span style={thMeta?.color && thMeta.color !== "default" ? { color: thColor.hex } : undefined} className="truncate">{thName}</span>
+                                      <span style={thMeta?.color && thMeta.color !== "default" ? { color: thColor.hex } : undefined} className={`truncate ${thMeta?.unread ? "font-semibold text-[#ECEEF2]" : ""}`}>{thName}</span>
+                                      {thMeta?.pinned && (
+                                        <Pin className="h-3 w-3 shrink-0 text-amber-300/85" aria-label="Pinned conversation" />
+                                      )}
+                                      {thMeta?.unread && (
+                                        <span className="h-2 w-2 shrink-0 rounded-full bg-sky-400" title="Unread" />
+                                      )}
                                     </>
                                   );
                                 })()}
@@ -1214,11 +1382,40 @@ export function Sidebar({
                       ? thMeta.customName.trim()
                       : fallbackName;
                     return (
-                      <div key={id} className="group flex w-full items-center gap-1">
+                      <div
+                        key={id}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          const ws = th.summary.workspace_dir ?? snapshot.workspace;
+                          const matchedProj = allProjects.find(
+                            (pv) => normalizePath(pv.project.workspace_root) === normalizePath(ws),
+                          );
+                          setContextMenu({
+                            kind: "thread",
+                            id,
+                            x: e.clientX,
+                            y: e.clientY,
+                            title: thDisplayName,
+                            projectId: matchedProj?.project.id ?? null,
+                            projectName: matchedProj
+                              ? metaStore.projects[matchedProj.project.id]?.customName?.trim() ||
+                                folderBasename(matchedProj.project.workspace_root || matchedProj.project.name)
+                              : ws
+                                ? folderBasename(ws)
+                                : null,
+                            workspacePath: ws,
+                            updatedAt: th.summary.updated_at,
+                            isRunning: Boolean(th.active_turn_id),
+                            thread: th,
+                          });
+                        }}
+                        className="group flex w-full items-center gap-1"
+                      >
                         <button
                           type="button"
                           onClick={() => {
                             clearRestoredHighlight("thread", id);
+                            clearUnreadThread(id);
                             onSelectThread(id);
                             onNavigateView("chat");
                           }}
@@ -1228,7 +1425,17 @@ export function Sidebar({
                               : "text-[#9AA2B1] hover:bg-[#202329] hover:text-[#ECEEF2]"
                           }`}
                         >
-                          <span className="truncate">{thDisplayName}</span>
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span className={`truncate ${thMeta?.unread ? "font-semibold text-[#ECEEF2]" : ""}`}>
+                              {thDisplayName}
+                            </span>
+                            {thMeta?.pinned && (
+                              <Pin className="h-3 w-3 shrink-0 text-amber-300/85" aria-label="Pinned conversation" />
+                            )}
+                            {thMeta?.unread && (
+                              <span className="h-2 w-2 shrink-0 rounded-full bg-sky-400" title="Unread" />
+                            )}
+                          </span>
                           <span className="shrink-0 font-mono text-[11px] text-[#687080]">
                             {formatRelativeTime(th.summary.updated_at)}
                           </span>
@@ -1280,12 +1487,41 @@ export function Sidebar({
               const thDisplayName = thMeta?.customName?.trim() ? thMeta.customName.trim() : fallbackName;
               const thCustomizing = customizeTarget?.kind === "thread" && customizeTarget.id === id;
               return (
-                <div key={id} className="group relative flex w-full items-center gap-1">
+                <div
+                  key={id}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    const ws = th.summary.workspace_dir ?? snapshot.workspace;
+                    const matchedProj = allProjects.find(
+                      (pv) => normalizePath(pv.project.workspace_root) === normalizePath(ws),
+                    );
+                    setContextMenu({
+                      kind: "thread",
+                      id,
+                      x: e.clientX,
+                      y: e.clientY,
+                      title: thDisplayName,
+                      projectId: matchedProj?.project.id ?? null,
+                      projectName: matchedProj
+                        ? metaStore.projects[matchedProj.project.id]?.customName?.trim() ||
+                          folderBasename(matchedProj.project.workspace_root || matchedProj.project.name)
+                        : ws
+                          ? folderBasename(ws)
+                          : null,
+                      workspacePath: ws,
+                      updatedAt: th.summary.updated_at,
+                      isRunning: Boolean(th.active_turn_id),
+                      thread: th,
+                    });
+                  }}
+                  className="group relative flex w-full items-center gap-1"
+                >
                   <button
                     type="button"
                     style={{ paddingLeft: `${10 + depth * 14}px` }}
                     onClick={() => {
                       clearRestoredHighlight("thread", id);
+                      clearUnreadThread(id);
                       onSelectThread(id);
                       onNavigateView("chat");
                     }}
@@ -1309,7 +1545,13 @@ export function Sidebar({
                       {thMeta?.color && thMeta.color !== "default" && (
                         <span className={`h-2 w-2 shrink-0 rounded-full ${thColorDef.dotClass}`} title={thColorDef.label} />
                       )}
-                      <span style={thMeta?.color && thMeta.color !== "default" ? { color: thColorDef.hex } : undefined} className="truncate">{thDisplayName}</span>
+                      <span style={thMeta?.color && thMeta.color !== "default" ? { color: thColorDef.hex } : undefined} className={`truncate ${thMeta?.unread ? "font-semibold text-[#ECEEF2]" : ""}`}>{thDisplayName}</span>
+                      {thMeta?.pinned && (
+                        <Pin className="h-3 w-3 shrink-0 text-amber-300/85" aria-label="Pinned conversation" />
+                      )}
+                      {thMeta?.unread && (
+                        <span className="h-2 w-2 shrink-0 rounded-full bg-sky-400" title="Unread" />
+                      )}
                     </span>
                     <span className="shrink-0 font-mono text-[11px] text-[#687080]">
                       {formatRelativeTime(th.summary.updated_at)}
@@ -1379,6 +1621,93 @@ export function Sidebar({
           {approvalCount > 0 && <span title={`${approvalCount} pending approvals`} className="ml-auto h-2 w-2 shrink-0 rounded-full bg-amber-400" />}
         </button>
       </div>
+      {contextMenu && (
+        <SidebarContextMenu
+          menu={contextMenu}
+          meta={
+            contextMenu.kind === "project"
+              ? metaStore.projects[contextMenu.id]
+              : metaStore.threads[contextMenu.id]
+          }
+          projectMeta={
+            contextMenu.projectId ? metaStore.projects[contextMenu.projectId] : undefined
+          }
+          onClose={() => setContextMenu(null)}
+          onRename={() =>
+            setCustomizeTarget({
+              kind: contextMenu.kind,
+              id: contextMenu.id,
+              fallbackName: contextMenu.title,
+            })
+          }
+          onTogglePin={() => togglePinEntity(contextMenu.kind, contextMenu.id, contextMenu.title)}
+          onTogglePinProject={
+            contextMenu.projectId
+              ? () =>
+                  togglePinEntity(
+                    "project",
+                    contextMenu.projectId!,
+                    contextMenu.projectName ?? "project",
+                  )
+              : undefined
+          }
+          onToggleUnread={
+            contextMenu.kind === "thread" ? () => toggleUnreadThread(contextMenu.id) : undefined
+          }
+          onCopyText={copyToClipboard}
+          onFork={
+            contextMenu.kind === "thread" && onForkThread
+              ? () => {
+                  const items = contextMenu.thread?.items ?? [];
+                  const lastFrameId = items[items.length - 1]?.item_id ?? "latest";
+                  void onForkThread(contextMenu.id, lastFrameId);
+                }
+              : undefined
+          }
+          onExportMarkdown={
+            contextMenu.kind === "thread"
+              ? () => exportThreadMarkdown(contextMenu.title, contextMenu.thread)
+              : undefined
+          }
+          onCopyPath={() => {
+            const base = (contextMenu.workspacePath ?? snapshot.workspace ?? "").replace(/[\\/]+$/, "");
+            const path =
+              contextMenu.kind === "thread" && base
+                ? `${base}/.darkhorse/sessions/${contextMenu.id}.jsonl`
+                : base || contextMenu.id;
+            copyToClipboard(
+              contextMenu.kind === "project" ? "project path" : "conversation path",
+              path,
+            );
+          }}
+          onArchiveOrRestore={() => {
+            const isArch = Boolean(
+              (contextMenu.kind === "project"
+                ? metaStore.projects[contextMenu.id]
+                : metaStore.threads[contextMenu.id]
+              )?.archived,
+            );
+            if (isArch) {
+              restoreEntity(contextMenu.kind, contextMenu.id);
+              onNotify?.(`Restored ${contextMenu.title}`);
+            } else {
+              archiveEntity(contextMenu.kind, contextMenu.id);
+              onNotify?.(`Archived ${contextMenu.title}`);
+            }
+          }}
+          onDelete={() => deleteEntity(contextMenu.kind, contextMenu.id, contextMenu.title)}
+          onNewThreadInProject={
+            contextMenu.kind === "project"
+              ? () => onNewThreadInProject(contextMenu.id)
+              : undefined
+          }
+          onNewConversationInProject={
+            contextMenu.kind === "project"
+              ? () => onNewConversationInProject(contextMenu.id)
+              : undefined
+          }
+        />
+      )}
     </aside>
   );
 }

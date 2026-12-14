@@ -193,3 +193,20 @@ test("keeps final summary mentioning code symbols visible instead of folding as 
   assert.ok(mdText.includes("All three follow-ups are done and verified."));
   assert.ok(!mdText.includes("DONE after ~70s"));
 });
+
+test("folds wrapped shell command fragments like -sh target/debug/build 2>/dev/null into Tools", () => {
+  const sample = [
+    "• Run du -sh target/debug/build",
+    "-sh target/debug/build 2>/dev/null (2m timeout)",
+    "",
+    "All checks passed.",
+  ].join("\n");
+
+  const { blocks } = parseRichTranscript(sample, "item-wrapped-shell");
+  const mdText = blocks
+    .filter((b) => b.type === "markdown")
+    .map((b) => (b.type === "markdown" ? b.content : ""))
+    .join("\n");
+  assert.ok(!mdText.includes("2>/dev/null"));
+  assert.ok(mdText.includes("All checks passed."));
+});

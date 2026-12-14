@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use agent_desktop::{
     AppLogLayer, AppLogStore, BrowserTabManager, DesktopApp, DesktopConfig, LocalHarness,
-    TauriState, commands, spawn_tauri_event_bridge,
+    TauriState, TerminalManager, commands, spawn_tauri_event_bridge,
 };
 use clap::Parser;
 use tauri::Manager;
@@ -89,11 +89,14 @@ fn main() -> anyhow::Result<()> {
     let setup_bridge = bridge.clone();
     let browser_manager = BrowserTabManager::with_default_storage();
     let setup_browser = browser_manager.clone();
+    let terminal_manager = TerminalManager::new();
+    let cleanup_terminal = terminal_manager.clone();
     let result = tauri::Builder::default()
         .manage(TauriState {
             bridge,
             browser: browser_manager,
             logs: log_store,
+            terminal: terminal_manager,
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
@@ -147,7 +150,11 @@ fn main() -> anyhow::Result<()> {
             commands::hooks_save,
             commands::hooks_import,
             commands::hooks_toggle,
-            commands::hooks_delete
+            commands::hooks_delete,
+            commands::terminal_spawn,
+            commands::terminal_write,
+            commands::terminal_resize,
+            commands::terminal_kill
         ])
         .setup(move |app| {
             let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
@@ -212,6 +219,7 @@ fn main() -> anyhow::Result<()> {
         .run(tauri::generate_context!())
         .map_err(|err| anyhow::anyhow!("DarkHorse Studio failed: {err}"));
 
+    cleanup_terminal.kill_all();
     let _ = shutdown_tx.send(true);
     result
 }
