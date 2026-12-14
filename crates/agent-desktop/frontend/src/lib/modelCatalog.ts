@@ -37,7 +37,7 @@ export function fallbackModelsForConnector(key: string): string[] {
       return ["deepseek-chat", "deepseek-reasoner"];
     case "custom:gemini":
     case "custom:google":
-      return ["gemini-2.5-pro", "gemini-2.5-flash"];
+      return ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.5-pro"];
     case "custom:xai":
     case "custom:grok":
       return ["grok-3", "grok-3-mini"];

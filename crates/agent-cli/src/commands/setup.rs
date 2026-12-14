@@ -149,7 +149,7 @@ fn env_var_for_provider(provider: &str) -> &'static str {
 fn default_models_for_provider(provider: &str) -> (&'static str, &'static str) {
     match provider.trim().to_ascii_lowercase().as_str() {
         "openai" => ("gpt-4.1", "gpt-4.1-mini"),
-        "gemini" => ("gemini-2.5-pro", "gemini-2.5-flash"),
+        "gemini" => ("gemini-3.5-pro", "gemini-3.5-flash-lite"),
         "openai-compatible" => ("local-model", "local-model"),
         _ => ("claude-sonnet-4-20250514", "claude-3-5-haiku-latest"),
     }

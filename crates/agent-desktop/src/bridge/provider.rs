@@ -1223,7 +1223,7 @@ pub(super) fn resolve_default_configured_model(cred_store: &CredentialStore) -> 
         return "gpt-5.4".to_owned();
     }
     if has_env("GEMINI_API_KEY") || has_cred(&ProviderKind::Custom("gemini".to_owned())) {
-        return "gemini-2.5-flash".to_owned();
+        return "gemini-3.5-flash-lite".to_owned();
     }
     if has_env("GROQ_API_KEY") || has_cred(&ProviderKind::Custom("groq".to_owned())) {
         return "groq/llama-3.3-70b-versatile".to_owned();

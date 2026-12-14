@@ -15,11 +15,11 @@ export interface SparkyFreeProviderPreset {
 export const GOOGLE_AI_STUDIO_PRESET: SparkyFreeProviderPreset = {
   id: "gemini",
   label: "Google AI Studio (Free)",
-  tagline: "Smart Gemini 2.5 Flash · 1M context · Free key, no credit card",
+  tagline: "Fast Gemini 3.5 Flash-Lite · Free key, no credit card",
   keyUrl: "https://aistudio.google.com/apikey",
   keyPlaceholder: "AIzaSy...",
   baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
-  defaultModel: "gemini-2.5-flash",
+  defaultModel: "gemini-3.5-flash-lite",
   providerName: "gemini",
   privacyNote:
     "Google's free tier may use prompts to improve models. You can switch Sparky to any private or paid provider anytime.",
@@ -54,7 +54,7 @@ export const SPARKY_SETUP_SCRIPTS = {
   intro:
     "I can run on a free Google AI Studio key with no credit card, or switch to any model you already have in DarkHorse. Pick whichever path you want and I will walk you through it.",
   googleOpen:
-    "I opened Google AI Studio in your browser. Sign in with Google, click Create API key, copy it, and paste it right here. I will switch myself over to Gemini 2.5 Flash automatically.",
+    "I opened Google AI Studio in your browser. Sign in with Google, click Create API key, copy it, and paste it right here. I will switch myself over to Gemini 3.5 Flash-Lite automatically.",
   googleReady:
     "Paste your Google AI Studio key below and click Connect and Switch. I will save it and switch myself over right away.",
   ownModel:
@@ -144,10 +144,9 @@ export function matchAvailableModel(
       continue;
     }
 
-    // Prefer gemini-2.5-flash when user simply asks for "gemini" or "google ai studio"
     if (
       (normalizedQuery.includes("gemini") || normalizedQuery.includes("ai studio")) &&
-      lower === "gemini-2.5-flash"
+      lower === "gemini-3.5-flash-lite"
     ) {
       score += 4;
     }

@@ -74,9 +74,9 @@ const FIRST_CLASS_API_KEY_PROVIDERS: &[(&str, &str, &[&str])] = &[
         "gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai",
         &[
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-2.5-pro",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-3.5-pro",
         ],
     ),
     ("xai", "https://api.x.ai/v1", &["grok-3", "grok-3-mini"]),
@@ -3028,7 +3028,7 @@ mod tests {
             (
                 "gemini",
                 "https://generativelanguage.googleapis.com/v1beta/openai",
-                "gemini-2.5-flash",
+                "gemini-3.5-flash-lite",
             ),
             ("xai", "https://api.x.ai/v1", "grok-3"),
             (

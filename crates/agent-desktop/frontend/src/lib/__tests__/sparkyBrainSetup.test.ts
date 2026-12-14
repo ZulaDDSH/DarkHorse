@@ -10,8 +10,8 @@ const sampleModels = [
   "claude-haiku-4-5",
   "claude-sonnet-4-6",
   "gpt-4o",
-  "gemini-2.5-flash",
-  "gemini-2.5-pro",
+  "gemini-3.5-flash-lite",
+  "gemini-3.5-pro",
   "groq/llama-3.3-70b-versatile",
   "openrouter/free",
 ];
@@ -19,7 +19,7 @@ const sampleModels = [
 test("detectSparkyBrainCommand matches connected models from natural language requests", () => {
   assert.deepEqual(detectSparkyBrainCommand("switch to gemini flash", sampleModels), {
     kind: "switch_model",
-    model: "gemini-2.5-flash",
+    model: "gemini-3.5-flash-lite",
   });
   assert.deepEqual(detectSparkyBrainCommand("Sparky, use claude haiku", sampleModels), {
     kind: "switch_model",
@@ -67,15 +67,15 @@ test("detectSparkyBrainCommand does not hijack normal git, UI, or coding prompts
   assert.equal(detectSparkyBrainCommand("use strict mode in tsconfig", sampleModels), null);
 });
 
-test("matchAvailableModel prefers gemini-2.5-flash when user says gemini", () => {
+test("matchAvailableModel prefers gemini-3.5-flash-lite when user says gemini", () => {
   assert.equal(
-    matchAvailableModel("gemini", ["gemini-2.5-pro", "gemini-2.5-flash"]),
-    "gemini-2.5-flash",
+    matchAvailableModel("gemini", ["gemini-3.5-pro", "gemini-3.5-flash-lite"]),
+    "gemini-3.5-flash-lite",
   );
 });
 
 test("formatFriendlyModelName formats friendly spoken model names", () => {
-  assert.equal(formatFriendlyModelName("gemini-2.5-flash"), "Gemini 2.5 Flash");
+  assert.equal(formatFriendlyModelName("gemini-3.5-flash-lite"), "Gemini 3.5 Flash Lite");
   assert.equal(
     formatFriendlyModelName("groq/llama-3.3-70b-versatile"),
     "Llama 3.3 70b Versatile",
