@@ -23,9 +23,18 @@ use tracing::warn;
 
 use crate::bridge::DesktopApp;
 use crate::browser::{self, BrowserTab, BrowserTabList, BrowserTabManager, BrowserViewportBounds};
+use crate::computer_use::{
+    self, ComputerInputAction, ComputerScreenshotResult, ComputerUseSettings, ComputerUseStatus,
+    OsWindowInfo,
+};
 use crate::git::{
-    WorkspaceDiffFile, accept_workspace_file, list_workspace_diffs, resolve_workspace_root,
-    revert_workspace_file,
+    WorkspaceDiffFile, WorktreeCleanupResult, WorktreeInfo, accept_workspace_file,
+    cleanup_merged_worktrees, list_git_worktrees, list_workspace_diffs, prune_git_worktrees,
+    remove_git_worktree, resolve_workspace_root, revert_workspace_file,
+};
+use crate::instructions::{
+    AgentInstructionFile, delete_instruction_file_at, list_instruction_files_at, resolve_home_dir,
+    save_instruction_file_at,
 };
 use crate::logs::{AppLogEntry, AppLogStore};
 use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
@@ -564,6 +573,137 @@ pub async fn git_revert_file(
     let fallback = state.bridge.snapshot().await.workspace;
     let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
     revert_workspace_file(&root, &path, untracked).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_worktree_list(
+    workspace: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<Vec<WorktreeInfo>, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
+    list_git_worktrees(&root).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_worktree_remove(
+    workspace: Option<String>,
+    path: String,
+    force: bool,
+    delete_branch: bool,
+    state: State<'_, TauriState>,
+) -> Result<String, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
+    remove_git_worktree(&root, &path, force, delete_branch).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_worktree_prune(
+    workspace: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<String, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
+    prune_git_worktrees(&root).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn git_worktree_cleanup_merged(
+    workspace: Option<String>,
+    delete_branches: bool,
+    state: State<'_, TauriState>,
+) -> Result<WorktreeCleanupResult, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref())?;
+    cleanup_merged_worktrees(&root, delete_branches).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn agent_instructions_list(
+    workspace: Option<String>,
+    state: State<'_, TauriState>,
+) -> Result<Vec<AgentInstructionFile>, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref()).ok();
+    let home = resolve_home_dir();
+    tokio::task::spawn_blocking(move || list_instruction_files_at(root.as_deref(), home.as_deref()))
+        .await
+        .map_err(|err| format!("failed to scan instruction files: {err}"))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn agent_instructions_save(
+    workspace: Option<String>,
+    id: String,
+    content: String,
+    state: State<'_, TauriState>,
+) -> Result<AgentInstructionFile, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref()).ok();
+    let home = resolve_home_dir();
+    tokio::task::spawn_blocking(move || {
+        save_instruction_file_at(root.as_deref(), home.as_deref(), &id, &content)
+    })
+    .await
+    .map_err(|err| format!("failed to save instruction file: {err}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn agent_instructions_delete(
+    workspace: Option<String>,
+    id: String,
+    state: State<'_, TauriState>,
+) -> Result<String, String> {
+    let fallback = state.bridge.snapshot().await.workspace;
+    let root = resolve_workspace_root(workspace.as_deref(), fallback.as_deref()).ok();
+    let home = resolve_home_dir();
+    tokio::task::spawn_blocking(move || {
+        delete_instruction_file_at(root.as_deref(), home.as_deref(), &id)
+    })
+    .await
+    .map_err(|err| format!("failed to delete instruction file: {err}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn computer_use_status() -> ComputerUseStatus {
+    let base = computer_use::default_base_dir();
+    computer_use::get_status_at(&base)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn computer_use_set_settings(
+    settings: ComputerUseSettings,
+) -> Result<ComputerUseSettings, String> {
+    let base = computer_use::default_base_dir();
+    computer_use::save_settings_at(&base, settings)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn computer_use_list_windows() -> Result<Vec<OsWindowInfo>, String> {
+    let base = computer_use::default_base_dir();
+    computer_use::list_visible_windows(&base).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn computer_use_focus_window(pid: u32) -> Result<String, String> {
+    let base = computer_use::default_base_dir();
+    computer_use::focus_window(&base, pid).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn computer_use_screenshot() -> Result<ComputerScreenshotResult, String> {
+    let base = computer_use::default_base_dir();
+    computer_use::capture_screen(&base).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn computer_use_input(
+    action: ComputerInputAction,
+    confirmed: Option<bool>,
+) -> Result<String, String> {
+    let base = computer_use::default_base_dir();
+    computer_use::execute_input(&base, action, confirmed.unwrap_or(false)).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

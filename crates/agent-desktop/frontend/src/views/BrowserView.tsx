@@ -26,6 +26,8 @@ import type { BrowserTab, BrowserViewportBounds } from "../lib/types";
 interface BrowserViewProps {
   tabs: BrowserTab[];
   activeTabId: string | null;
+  defaultHomeUrl?: string;
+  maxOpenTabs?: number;
   muteNewTabsByDefault: boolean;
   muteShortcutEnabled: boolean;
   onChangeTabs: (tabs: BrowserTab[], activeTabId: string | null) => void;
@@ -63,6 +65,8 @@ const MUTE_SHORTCUT_LABEL = IS_MACOS ? "Cmd+M" : "Ctrl+M";
 export function BrowserView({
   tabs,
   activeTabId,
+  defaultHomeUrl = "https://www.google.com",
+  maxOpenTabs = 8,
   muteNewTabsByDefault,
   muteShortcutEnabled,
   onChangeTabs,
@@ -224,7 +228,11 @@ export function BrowserView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeTab, handleToggleMute, muteShortcutEnabled]);
 
-  const handleOpenTab = async (rawUrl = "https://docs.anthropic.com") => {
+  const handleOpenTab = async (rawUrl = defaultHomeUrl) => {
+    if (tabs.length >= maxOpenTabs) {
+      onNotify(`Tab limit reached (${maxOpenTabs}). Close a tab or raise the limit in Settings -> Browser.`, true);
+      return;
+    }
     const url = normalizeUrl(rawUrl);
     try {
       let created = await browserOpenTab(url, hostnameLabel(url));

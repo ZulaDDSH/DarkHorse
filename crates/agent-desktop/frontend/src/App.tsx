@@ -9,8 +9,8 @@ import {
   FolderOpen,
   Globe,
   KeyRound,
+  LayoutGrid,
   MessageSquare,
-  MessageSquareDashed,
   Minus,
   Network,
   PanelLeftOpen,
@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { ApprovalModal } from "./components/ApprovalModal";
 import { ArchiveSettingsPanel } from "./components/ArchiveSettingsPanel";
+import { FirstRunOnboardingModal } from "./components/FirstRunOnboardingModal";
 import { RepoTrustBanner } from "./components/RepoTrustBanner";
 import { resolveLocalSlashPrompt } from "./lib/slashCommands";
 import { HooksSettingsPanel } from "./components/HooksSettingsPanel";
@@ -31,6 +32,7 @@ import {
   BtwSideChatDrawer,
   buildMainChatContextSnapshot,
 } from "./components/BtwSideChatDrawer";
+import { SparkyAvatar } from "./components/SparkyAvatar";
 import {
   SparkyCompanion,
   type SparkySpeechBubble,
@@ -73,6 +75,7 @@ import {
   browserListTabs,
   createOfflineSnapshot,
   getSnapshot,
+  gitWorktreeList,
   hooksDelete,
   hooksImport,
   hooksList,
@@ -135,6 +138,23 @@ import {
   loadWorkspaceState,
   saveWorkspaceState,
 } from "./lib/workspaceState";
+import {
+  loadOnboardingState,
+  markOnboardingCompleted,
+  resetOnboardingState,
+} from "./lib/onboarding";
+import {
+  applyAdhdDocumentAttributes,
+  applyAdhdPromptPrefix,
+  loadAdhdPrefs,
+  saveAdhdPrefs,
+  type AdhdPrefs,
+} from "./lib/adhdMode";
+import {
+  loadBrowserPrefs,
+  saveBrowserPrefs,
+  type BrowserPrefs,
+} from "./components/BrowserSettingsPanel";
 import {
   displayNameFor,
   getEntityColorDef,
@@ -242,7 +262,18 @@ export function App() {
   const [isMaximized, setIsMaximized] = useState(false);
   const [splashFading, setSplashFading] = useState(false);
   const [splashMounted, setSplashMounted] = useState(true);
+  const [onboardingOpen, setOnboardingOpen] = useState<boolean>(
+    () => !loadOnboardingState().completed,
+  );
+  const [adhdPrefs, setAdhdPrefs] = useState<AdhdPrefs>(() => loadAdhdPrefs());
+  const [browserPrefs, setBrowserPrefs] = useState<BrowserPrefs>(() => loadBrowserPrefs());
   const [sparkyDrawerOpen, setSparkyDrawerOpen] = useState(false);
+  const [worktreeSummary, setWorktreeSummary] = useState<{
+    total: number;
+    mergedClean: number;
+    dirty: number;
+    prunable: number;
+  }>({ total: 0, mergedClean: 0, dirty: 0, prunable: 0 });
   const [sparkyFloatingVisible, setSparkyFloatingVisible] = useState<boolean>(() => {
     if (typeof window === "undefined" || !window.localStorage) return true;
     try {
@@ -1027,6 +1058,48 @@ export function App() {
     [navigateView],
   );
 
+  useEffect(() => {
+    applyAdhdDocumentAttributes(adhdPrefs);
+  }, [adhdPrefs]);
+
+  const handleAdhdPrefsChange = useCallback((next: AdhdPrefs) => {
+    setAdhdPrefs(next);
+    saveAdhdPrefs(next);
+  }, []);
+
+  const handleBrowserPrefsChange = useCallback((next: BrowserPrefs) => {
+    setBrowserPrefs(next);
+    saveBrowserPrefs(next);
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime() || !snapshot.workspace) return;
+    let cancelled = false;
+    void gitWorktreeList(snapshot.workspace)
+      .then((list) => {
+        if (cancelled) return;
+        setWorktreeSummary({
+          total: list.length,
+          mergedClean: list.filter((w) => w.category === "merged_clean").length,
+          dirty: list.filter((w) => w.category === "dirty").length,
+          prunable: list.filter((w) => w.category === "prunable").length,
+        });
+      })
+      .catch(() => {
+        void 0;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [snapshot.workspace]);
+
+  const handleOpenWorktreeLogger = useCallback(() => {
+    setSparkyDrawerOpen(false);
+    setSettingsCategory("worktrees");
+    setSettingsCategorySeq((n) => n + 1);
+    navigateView("settings");
+  }, [navigateView]);
+
   const handleRefreshConnectors = useCallback(async () => {
     await runRpcAction("connector/status", {});
   }, [runRpcAction]);
@@ -1122,7 +1195,7 @@ export function App() {
         "turn/start",
         {
           thread_id: threadId,
-          input: slashResolved ? slashResolved.prompt : prompt,
+          input: applyAdhdPromptPrefix(slashResolved ? slashResolved.prompt : prompt, adhdPrefs),
           access_mode: slashResolved?.accessModeOverride ?? accessMode,
           ...(resolvedModel ? { model: resolvedModel } : {}),
           ...(customCompact != null
@@ -1497,7 +1570,7 @@ export function App() {
         setBtwThreadByMain((prev) => ({ ...prev, [mainBtwKey]: btwTid }));
       }
       const contextPrefix = buildMainChatContextSnapshot(activeThread);
-      const wrappedInput = `${contextPrefix}\n\n${prompt}`;
+      const wrappedInput = applyAdhdPromptPrefix(`${contextPrefix}\n\n${prompt}`, adhdPrefs);
       await runRpcAction("turn/start", {
         thread_id: btwTid,
         input: wrappedInput,
@@ -1762,7 +1835,7 @@ export function App() {
       const contextPrefix = shouldAttachAllChatsContext(prompt)
         ? buildAllChatsContextSnapshot(snapshot, sparkyRadar, selectedThreadId)
         : buildSimpleSparkyContext();
-      const wrappedInput = `${contextPrefix}\n\n${prompt}`;
+      const wrappedInput = applyAdhdPromptPrefix(`${contextPrefix}\n\n${prompt}`, adhdPrefs);
       await runRpcAction("turn/start", {
         thread_id: tid,
         input: wrappedInput,
@@ -2477,27 +2550,48 @@ export function App() {
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
-              onClick={() => {
-                if (btwOpen) {
-                  setBtwOpen(false);
-                } else {
-                  setInspectorOpen(false);
-                  setBtwOpen(true);
-                }
-              }}
-              title="Toggle /btw Side Chat (watches main chat without interrupting it)"
-              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[13px] font-medium transition ${
-                btwOpen
-                  ? "border-indigo-400/45 bg-indigo-500/20 text-indigo-200"
+              onClick={() => navigateView("swarm")}
+              title="Open Kanban Board to view all active boards and tasks"
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12.5px] font-medium transition ${
+                activeView === "swarm"
+                  ? "border-indigo-400/50 bg-indigo-500/20 text-indigo-200"
                   : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
               }`}
             >
-              <MessageSquareDashed className="h-3.5 w-3.5" />
-              <span className="font-mono text-[12px]">/btw</span>
-              {activeBtwThread?.active_turn_id && (
-                <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-400" />
-              )}
+              <LayoutGrid className="h-3.5 w-3.5" />
+              <span>Kanban Board</span>
             </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                if (e.shiftKey) {
+                  setSparkyDrawerOpen(false);
+                  navigateView("sparky");
+                } else {
+                  setSparkyDrawerOpen((prev) => !prev);
+                }
+              }}
+              title="Sparky Master Control — click to open Sparky Drawer, Shift+click for full Control Center"
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12.5px] font-medium transition ${
+                sparkyDrawerOpen || activeView === "sparky"
+                  ? "border-sky-400/50 bg-sky-500/20 text-sky-200"
+                  : sparkyRadar.approvalCount > 0 || worktreeSummary.dirty > 0
+                    ? "border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+                    : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+              }`}
+            >
+              <SparkyAvatar mood={sparkyRadar.mood} className="h-4 w-4 shrink-0" />
+              <span>
+                {sparkyRadar.approvalCount > 0
+                  ? `Sparky · ${sparkyRadar.approvalCount} approval${sparkyRadar.approvalCount === 1 ? "" : "s"}`
+                  : sparkyRadar.runningCount > 0
+                    ? `Sparky · ${sparkyRadar.runningCount} running`
+                    : worktreeSummary.dirty > 0
+                      ? `Sparky · ${worktreeSummary.dirty} dirty wt`
+                      : "Sparky · On Track"}
+              </span>
+            </button>
+            {(!(adhdPrefs.enabled && adhdPrefs.calmTopBar) || liveDiffCount > 0) && (
             <button
               type="button"
               onClick={() => {
@@ -2524,6 +2618,8 @@ export function App() {
                 </span>
               )}
             </button>
+            )}
+            {!(adhdPrefs.enabled && adhdPrefs.calmTopBar) && (
             <button
               type="button"
               onClick={() => {
@@ -2550,6 +2646,7 @@ export function App() {
                 </span>
               )}
             </button>
+            )}
 
             {inTauri && (
               <div className="ml-2 flex items-center gap-0.5 border-l border-[#2D313A] pl-2">
@@ -2719,7 +2816,9 @@ export function App() {
                 <BrowserView
                   tabs={browserTabs}
                   activeTabId={activeBrowserTabId}
-                  muteNewTabsByDefault={false}
+                  defaultHomeUrl={browserPrefs.homeUrl}
+                  maxOpenTabs={browserPrefs.maxOpenTabs}
+                  muteNewTabsByDefault={browserPrefs.muteNewTabs}
                   muteShortcutEnabled={activeView === "chat"}
                   onChangeTabs={handleChangeBrowserTabs}
                   onNotify={showToast}
@@ -2836,7 +2935,26 @@ export function App() {
               onRefreshCategory={handleRefreshSettingsCategory}
               appearancePrefs={appearancePrefs}
               onAppearanceChange={handleAppearanceChange}
+              adhdPrefs={adhdPrefs}
+              onAdhdPrefsChange={handleAdhdPrefsChange}
+              browserPrefs={browserPrefs}
+              onBrowserPrefsChange={handleBrowserPrefsChange}
+              onOpenBrowserView={() => navigateView("browser")}
               onBackToChat={() => navigateView("chat")}
+              workspace={snapshot.workspace}
+              onWorktreeSummaryChange={setWorktreeSummary}
+              onAskInstructionInChat={async (prompt) => {
+                navigateView("chat");
+                await handleSendBtwToMain(prompt);
+              }}
+              onAskInstructionSparky={async (prompt) => {
+                setSparkyDrawerOpen(true);
+                await handleSendSparkyPrompt(prompt);
+              }}
+              onReplayOnboarding={() => {
+                resetOnboardingState();
+                setOnboardingOpen(true);
+              }}
               onNotify={showToast}
               sections={{
                 connectors: (
@@ -2950,7 +3068,9 @@ export function App() {
             <BrowserView
               tabs={browserTabs}
               activeTabId={activeBrowserTabId}
-              muteNewTabsByDefault={false}
+              defaultHomeUrl={browserPrefs.homeUrl}
+              maxOpenTabs={browserPrefs.maxOpenTabs}
+              muteNewTabsByDefault={browserPrefs.muteNewTabs}
               muteShortcutEnabled={activeView === "browser"}
               onChangeTabs={handleChangeBrowserTabs}
               onNotify={showToast}
@@ -3014,6 +3134,12 @@ export function App() {
         onSendSparkyPrompt={handleSendSparkyPrompt}
         onCancelSparkyTurn={handleCancelTurn}
         onSendToActiveChat={handleSendBtwToMain}
+        worktreeSummary={worktreeSummary}
+        onOpenWorktreeLogger={handleOpenWorktreeLogger}
+        onOpenControlCenter={() => {
+          setSparkyDrawerOpen(false);
+          navigateView("sparky");
+        }}
         onClose={() => setSparkyDrawerOpen(false)}
       />
 
@@ -3133,6 +3259,31 @@ export function App() {
         defaultWorkspace={snapshot.workspace}
         onClose={() => setNewConvOpen(false)}
         onSubmit={handleConfirmNewConversation}
+      />
+
+      <FirstRunOnboardingModal
+        open={onboardingOpen && !splashMounted}
+        connectors={snapshot.connectors}
+        sparkyModel={resolvedSparkyModel}
+        availableSparkyModels={sparkySelectableModels}
+        onChangeSparkyModel={handleChangeSparkyModel}
+        sparkyFloatingVisible={sparkyFloatingVisible}
+        onToggleSparkyFloating={handleToggleSparkyFloating}
+        onRefreshConnectors={handleRefreshConnectors}
+        onConfigureConnector={handleConfigureConnector}
+        onStartOAuth={handleStartOAuth}
+        onComplete={({ skipped, destinationView, greetFromSparky }) => {
+          markOnboardingCompleted(skipped);
+          setOnboardingOpen(false);
+          navigateView(destinationView);
+          if (greetFromSparky) {
+            setSparkySpeechBubble({
+              id: `sparky-welcome-${Date.now()}`,
+              text: "Welcome to DarkHorse! Click me anytime to check on your chats or get a quick briefing.",
+              threadId: null,
+            });
+          }
+        }}
       />
 
       {folderModalOpen && (

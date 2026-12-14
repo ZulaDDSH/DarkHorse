@@ -403,6 +403,205 @@ export async function gitRevertFile(
   });
 }
 
+export interface WorktreeInfo {
+  path: string;
+  branch: string | null;
+  head_sha: string;
+  is_main: boolean;
+  is_detached: boolean;
+  is_prunable: boolean;
+  is_locked: boolean;
+  exists: boolean;
+  is_dirty: boolean;
+  dirty_count: number;
+  dirty_files: string[];
+  merged_into_main: boolean;
+  category: "main" | "merged_clean" | "clean" | "dirty" | "prunable" | string;
+  last_commit_subject: string;
+  last_commit_age: string;
+}
+
+export interface WorktreeCleanupResult {
+  removed: string[];
+  failed: string[];
+  pruned: boolean;
+}
+
+export async function gitWorktreeList(workspace?: string | null): Promise<WorktreeInfo[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<WorktreeInfo[]>("git_worktree_list", {
+    workspace: workspace ?? null,
+  });
+}
+
+export async function gitWorktreeRemove(
+  path: string,
+  force: boolean,
+  deleteBranch: boolean,
+  workspace?: string | null,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is required to remove git worktrees.");
+  }
+  return invoke<string>("git_worktree_remove", {
+    workspace: workspace ?? null,
+    path,
+    force,
+    delete_branch: deleteBranch,
+  });
+}
+
+export async function gitWorktreePrune(workspace?: string | null): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is required to prune git worktrees.");
+  }
+  return invoke<string>("git_worktree_prune", {
+    workspace: workspace ?? null,
+  });
+}
+
+export async function gitWorktreeCleanupMerged(
+  deleteBranches: boolean,
+  workspace?: string | null,
+): Promise<WorktreeCleanupResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is required to clean merged git worktrees.");
+  }
+  return invoke<WorktreeCleanupResult>("git_worktree_cleanup_merged", {
+    workspace: workspace ?? null,
+    delete_branches: deleteBranches,
+  });
+}
+
+export interface AgentInstructionFile {
+  id: string;
+  scope: "project" | "global" | string;
+  tool: string;
+  label: string;
+  path: string;
+  exists: boolean;
+  size_bytes: number;
+  line_count: number;
+  modified_epoch_secs: number | null;
+  content: string;
+  read_only: boolean;
+  read_error: string | null;
+}
+
+export async function agentInstructionsList(
+  workspace?: string | null,
+): Promise<AgentInstructionFile[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<AgentInstructionFile[]>("agent_instructions_list", {
+    workspace: workspace ?? null,
+  });
+}
+
+export async function agentInstructionsSave(
+  id: string,
+  content: string,
+  workspace?: string | null,
+): Promise<AgentInstructionFile> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is required to save instruction files.");
+  }
+  return invoke<AgentInstructionFile>("agent_instructions_save", {
+    workspace: workspace ?? null,
+    id,
+    content,
+  });
+}
+
+export async function agentInstructionsDelete(
+  id: string,
+  workspace?: string | null,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is required to delete instruction files.");
+  }
+  return invoke<string>("agent_instructions_delete", {
+    workspace: workspace ?? null,
+    id,
+  });
+}
+
+export interface ComputerUseSettings {
+  enabled: boolean;
+  allow_input: boolean;
+  require_confirmation: boolean;
+  screenshot_retention: number;
+}
+
+export interface ComputerUseStatus {
+  platform: string;
+  available: boolean;
+  settings: ComputerUseSettings;
+}
+
+export interface OsWindowInfo {
+  pid: number;
+  process_name: string;
+  title: string;
+}
+
+export interface ComputerScreenshotResult {
+  path: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  data_url: string | null;
+}
+
+export async function computerUseStatus(): Promise<ComputerUseStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      platform: "web",
+      available: false,
+      settings: {
+        enabled: false,
+        allow_input: false,
+        require_confirmation: true,
+        screenshot_retention: 10,
+      },
+    };
+  }
+  return invoke<ComputerUseStatus>("computer_use_status");
+}
+
+export async function computerUseSetSettings(
+  settings: ComputerUseSettings,
+): Promise<ComputerUseSettings> {
+  if (!isTauriRuntime()) {
+    return settings;
+  }
+  return invoke<ComputerUseSettings>("computer_use_set_settings", { settings });
+}
+
+export async function computerUseListWindows(): Promise<OsWindowInfo[]> {
+  if (!isTauriRuntime()) {
+    return [];
+  }
+  return invoke<OsWindowInfo[]>("computer_use_list_windows");
+}
+
+export async function computerUseFocusWindow(pid: number): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is required for Computer Use.");
+  }
+  return invoke<string>("computer_use_focus_window", { pid });
+}
+
+export async function computerUseScreenshot(): Promise<ComputerScreenshotResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Tauri desktop runtime is required for Computer Use.");
+  }
+  return invoke<ComputerScreenshotResult>("computer_use_screenshot");
+}
+
 export interface RepoAgentsInspection {
   has_skills: boolean;
   has_mcp: boolean;

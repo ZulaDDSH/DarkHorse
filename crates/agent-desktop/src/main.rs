@@ -117,6 +117,19 @@ fn main() -> anyhow::Result<()> {
             commands::git_workspace_diffs,
             commands::git_accept_file,
             commands::git_revert_file,
+            commands::git_worktree_list,
+            commands::git_worktree_remove,
+            commands::git_worktree_prune,
+            commands::git_worktree_cleanup_merged,
+            commands::agent_instructions_list,
+            commands::agent_instructions_save,
+            commands::agent_instructions_delete,
+            commands::computer_use_status,
+            commands::computer_use_set_settings,
+            commands::computer_use_list_windows,
+            commands::computer_use_focus_window,
+            commands::computer_use_screenshot,
+            commands::computer_use_input,
             commands::workspace_list_files,
             commands::inspect_repo_agents_dir,
             commands::set_git_commit_user_only,
@@ -207,6 +220,7 @@ fn main() -> anyhow::Result<()> {
             main_win.set_title("DarkHorse Studio")?;
             let _ = main_win.unminimize();
             let _ = main_win.center();
+            let _ = main_win.maximize();
             main_win.show()?;
             let _ = main_win.set_always_on_top(true);
             main_win.set_focus()?;

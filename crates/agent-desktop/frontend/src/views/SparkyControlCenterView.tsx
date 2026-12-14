@@ -7,9 +7,7 @@ import {
   EyeOff,
   Loader2,
   MessageSquare,
-  Network,
   Radar,
-  RotateCcw,
   Search,
   Send,
   ShieldAlert,
@@ -51,28 +49,12 @@ interface SparkyControlCenterViewProps {
 }
 
 type StateFilter = "all" | MonitoredThreadState;
-type ControlViewMode = "split" | "chats" | "console" | "automations";
-
-const QUICK_BRIEF_ACTIONS = [
-  {
-    label: "Brief All Chats",
-    prompt: "Give me a full status briefing across all my chats",
-  },
-  {
-    label: "What's Blocked?",
-    prompt: "What is blocked or waiting on my approval?",
-  },
-  {
-    label: "Recent Errors",
-    prompt: "Are any chats hitting build or test errors?",
-  },
-] as const;
+type ControlViewMode = "console" | "chats" | "automations";
 
 const BRIEFING_PROMPTS = [
-  "Give me a full status briefing across all my chats",
+  "Keep me on track — what should I focus on next?",
+  "Give me a quick status briefing across all my chats",
   "What is blocked or waiting on my approval?",
-  "Summarize what finished recently across chats",
-  "Are any chats hitting build or test errors?",
 ];
 
 function formatShortTime(iso: string): string {
@@ -96,16 +78,14 @@ export function SparkyControlCenterView({
   hasRealModels,
   floatingVisible,
   onToggleFloating,
-  onResetPosition,
   onJumpToThread,
-  onOpenSwarmBoard,
   onResolveApproval,
   onSendSparkyPrompt,
   onCancelSparkyTurn,
   onSendToActiveChat,
 }: SparkyControlCenterViewProps) {
   const [filter, setFilter] = useState<StateFilter>("all");
-  const [viewMode, setViewMode] = useState<ControlViewMode>("split");
+  const [viewMode, setViewMode] = useState<ControlViewMode>("console");
   const [search, setSearch] = useState("");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
@@ -316,14 +296,13 @@ export function SparkyControlCenterView({
           <div className="flex flex-wrap items-center gap-2">
             <div
               role="tablist"
-              aria-label="Sparky Control Center layout"
-              className="flex items-center rounded-lg border border-white/[0.1] bg-[#090c14]/90 p-0.5 text-[11.5px]"
+              aria-label="Sparky Control Center view"
+              className="flex items-center rounded-lg border border-white/[0.1] bg-[#090c14]/90 p-0.5 text-[12px]"
             >
               {(
                 [
-                  ["split", "Split"],
-                  ["chats", "Chats"],
-                  ["console", "Console"],
+                  ["console", "Briefing"],
+                  ["chats", `Chats (${radar.totalChats})`],
                   ["automations", "Automations"],
                 ] as [ControlViewMode, string][]
               ).map(([mode, label]) => (
@@ -333,7 +312,7 @@ export function SparkyControlCenterView({
                   role="tab"
                   aria-selected={viewMode === mode}
                   onClick={() => setViewMode(mode)}
-                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                  className={`rounded-md px-3 py-1 font-medium transition ${
                     viewMode === mode
                       ? "bg-sky-500/25 text-sky-100"
                       : "text-slate-400 hover:text-white"
@@ -345,14 +324,6 @@ export function SparkyControlCenterView({
             </div>
             <button
               type="button"
-              onClick={onOpenSwarmBoard}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#121726]/90 px-3 py-1.5 text-[12px] font-medium text-slate-200 transition hover:border-indigo-400/40 hover:text-white"
-            >
-              <Network className="h-3.5 w-3.5 text-indigo-300" />
-              <span>Swarm Board</span>
-            </button>
-            <button
-              type="button"
               onClick={onToggleFloating}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition ${
                 floatingVisible
@@ -361,71 +332,46 @@ export function SparkyControlCenterView({
               }`}
             >
               {floatingVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-              <span>{floatingVisible ? "Floating Bot: On" : "Floating Bot: Off"}</span>
+              <span>{floatingVisible ? "Floating: On" : "Floating: Off"}</span>
             </button>
-            {floatingVisible && (
-              <button
-                type="button"
-                onClick={onResetPosition}
-                title="Reset floating Sparky position"
-                className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] bg-[#121726]/90 px-2.5 py-1.5 text-[12px] text-slate-300 transition hover:text-white"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                <span>Reset Pos</span>
-              </button>
-            )}
           </div>
         </header>
 
-        <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-5">
-          <div className="rounded-xl border border-white/[0.08] bg-[#0c101b]/75 px-3.5 py-2.5 backdrop-blur-md">
-            <div className="text-[11px] uppercase tracking-wider text-slate-400">Monitored Chats</div>
-            <div className="mt-0.5 font-mono text-[20px] font-semibold text-white">
-              {radar.totalChats}
-            </div>
-          </div>
-          <div className="rounded-xl border border-white/[0.08] bg-[#0c101b]/75 px-3.5 py-2.5 backdrop-blur-md">
-            <div className="text-[11px] uppercase tracking-wider text-slate-400">Running Now</div>
-            <div className="mt-0.5 font-mono text-[20px] font-semibold text-sky-300">
-              {radar.runningCount}
-            </div>
-          </div>
-          <div className="rounded-xl border border-white/[0.08] bg-[#0c101b]/75 px-3.5 py-2.5 backdrop-blur-md">
-            <div className="text-[11px] uppercase tracking-wider text-slate-400">Approvals</div>
-            <div className="mt-0.5 font-mono text-[20px] font-semibold text-amber-300">
-              {radar.approvalCount}
-            </div>
-          </div>
-          <div className="rounded-xl border border-white/[0.08] bg-[#0c101b]/75 px-3.5 py-2.5 backdrop-blur-md">
-            <div className="text-[11px] uppercase tracking-wider text-slate-400">Chat Errors</div>
-            <div className="mt-0.5 font-mono text-[20px] font-semibold text-rose-300">
-              {radar.errorCount}
-            </div>
-          </div>
-          <div className="rounded-xl border border-white/[0.08] bg-[#0c101b]/75 px-3.5 py-2.5 backdrop-blur-md">
-            <div className="text-[11px] uppercase tracking-wider text-slate-400">Swarm Active</div>
-            <div className="mt-0.5 font-mono text-[20px] font-semibold text-emerald-300">
+        <div className="mt-3 flex flex-wrap items-center gap-4 px-1 text-[12px] text-slate-400">
+          <span>
+            <strong className="font-mono text-white">{radar.totalChats}</strong> chats
+          </span>
+          <span>
+            <strong className="font-mono text-sky-300">{radar.runningCount}</strong> running
+          </span>
+          <span>
+            <strong className="font-mono text-amber-300">{radar.approvalCount}</strong> approvals
+          </span>
+          <span>
+            <strong className="font-mono text-rose-300">{radar.errorCount}</strong> errors
+          </span>
+          <span>
+            <strong className="font-mono text-emerald-300">
               {runningSwarmTasks}/{snapshot.tasks.length}
-            </div>
-          </div>
+            </strong>{" "}
+            swarm
+          </span>
         </div>
 
-        <div
-          className={`mt-4 grid min-h-0 flex-1 grid-cols-1 gap-4 ${
-            viewMode === "split" ? "xl:grid-cols-[1.15fr_0.85fr]" : ""
-          }`}
-        >
+        <div className="mt-3 flex min-h-0 flex-1 flex-col">
           {viewMode === "automations" && (
-            <SparkyAutomationsPanel
-              onSendSparkyPrompt={async (prompt) => {
-                setViewMode("console");
-                await onSendSparkyPrompt(prompt);
-              }}
-              hasRealModels={hasRealModels}
-            />
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <SparkyAutomationsPanel
+                onSendSparkyPrompt={async (prompt) => {
+                  setViewMode("console");
+                  await onSendSparkyPrompt(prompt);
+                }}
+                hasRealModels={hasRealModels}
+              />
+            </div>
           )}
-          {viewMode !== "console" && (
-          <section className="flex min-h-0 flex-col rounded-2xl border border-white/[0.09] bg-[#0c101b]/78 backdrop-blur-md">
+          {viewMode === "chats" && (
+          <section className="flex min-h-0 flex-1 flex-col rounded-2xl border border-white/[0.09] bg-[#0c101b]/78 backdrop-blur-md">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] px-4 py-3">
               <div className="flex items-center gap-2">
                 <Radar className="h-4 w-4 text-sky-400" />
@@ -478,8 +424,8 @@ export function SparkyControlCenterView({
           </section>
           )}
 
-          {viewMode !== "chats" && (
-          <section className="flex min-h-0 flex-col rounded-2xl border border-white/[0.09] bg-[#0c101b]/82 backdrop-blur-md">
+          {viewMode === "console" && (
+          <section className="flex min-h-0 flex-1 flex-col rounded-2xl border border-white/[0.09] bg-[#0c101b]/82 backdrop-blur-md">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] px-4 py-3">
               <div className="flex items-center gap-2">
                 <Sparkles className="h-4 w-4 text-sky-400" />
@@ -497,23 +443,6 @@ export function SparkyControlCenterView({
                   />
                 </div>
               )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5 border-b border-white/[0.06] bg-[#090c14]/65 px-4 py-2">
-              <span className="mr-1 text-[10.5px] font-semibold uppercase tracking-wider text-slate-500">
-                Quick Brief
-              </span>
-              {QUICK_BRIEF_ACTIONS.map((action) => (
-                <button
-                  key={action.label}
-                  type="button"
-                  disabled={!hasRealModels || sending}
-                  onClick={() => void handleSend(action.prompt)}
-                  className="rounded-full border border-white/[0.1] bg-[#121726]/90 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-sky-400/45 hover:bg-sky-500/15 hover:text-white disabled:cursor-not-allowed disabled:opacity-45"
-                >
-                  {action.label}
-                </button>
-              ))}
             </div>
 
             <div ref={scrollRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">

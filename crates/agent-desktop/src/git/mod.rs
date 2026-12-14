@@ -1,3 +1,10 @@
+pub mod worktrees;
+
+pub use worktrees::{
+    WorktreeCleanupResult, WorktreeInfo, cleanup_merged_worktrees, list_git_worktrees,
+    prune_git_worktrees, remove_git_worktree,
+};
+
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};

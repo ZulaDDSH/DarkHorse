@@ -5,23 +5,32 @@ import {
   Brain,
   Boxes,
   Cpu,
+  FileCode2,
   FileDiff,
+  FolderGit2,
   Globe,
   KeyRound,
+  Monitor,
   Palette,
   RefreshCw,
   RotateCcw,
   ScrollText,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Star,
   Webhook,
   X,
 } from "lucide-react";
+import { AdhdModePanel } from "../components/AdhdModePanel";
+import { AgentInstructionsPanel } from "../components/AgentInstructionsPanel";
 import AppearanceSettingsPanel from "../components/AppearanceSettingsPanel";
 import { AutomationsAndProfilesPanel } from "../components/AutomationsAndProfilesPanel";
+import { BrowserSettingsPanel, type BrowserPrefs } from "../components/BrowserSettingsPanel";
+import { ComputerUseSettingsPanel } from "../components/ComputerUseSettingsPanel";
 import { LogsSettingsPanel } from "../components/LogsSettingsPanel";
 import { QuotasAndNotificationsPanel } from "../components/QuotasAndNotificationsPanel";
+import { WorktreeLoggerPanel } from "../components/WorktreeLoggerPanel";
 import { PROVIDER_ORDER, providerForModel, shortModelName } from "../components/ModelPicker";
 import {
   SETTINGS_REGISTRY,
@@ -29,6 +38,7 @@ import {
   filterSettings,
   type SettingSchemaItem,
 } from "../lib/settingsRegistry";
+import type { AdhdPrefs } from "../lib/adhdMode";
 import type { AppearancePrefs } from "../lib/themes";
 import type { AppSettingsState } from "../lib/types";
 
@@ -45,14 +55,18 @@ export interface SettingsSections {
 
 export type SettingsCategory =
   | "general"
+  | "adhd"
   | "models"
+  | "instructions"
   | "appearance"
   | "connectors"
   | "hooks"
   | "memory"
   | "plugins"
   | "diffs"
+  | "worktrees"
   | "browser"
+  | "computer_use"
   | "archive"
   | "logs";
 
@@ -74,21 +88,40 @@ interface SettingsViewProps {
   onRefreshCategory?: (category: SettingsCategory) => Promise<void> | void;
   appearancePrefs?: AppearancePrefs;
   onAppearanceChange?: (prefs: AppearancePrefs) => void;
+  adhdPrefs?: AdhdPrefs;
+  onAdhdPrefsChange?: (prefs: AdhdPrefs) => void;
+  browserPrefs?: BrowserPrefs;
+  onBrowserPrefsChange?: (prefs: BrowserPrefs) => void;
+  onOpenBrowserView?: () => void;
   sections?: SettingsSections;
+  workspace?: string | null;
+  onWorktreeSummaryChange?: (summary: {
+    total: number;
+    mergedClean: number;
+    dirty: number;
+    prunable: number;
+  }) => void;
+  onAskInstructionInChat?: (prompt: string) => Promise<void> | void;
+  onAskInstructionSparky?: (prompt: string) => Promise<void> | void;
   onBackToChat?: () => void;
+  onReplayOnboarding?: () => void;
   onNotify?: (message: string, isError?: boolean) => void;
 }
 
 const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <SlidersHorizontal className="h-4 w-4" /> },
+  { id: "adhd", label: "ADHD Mode", icon: <Sparkles className="h-4 w-4" /> },
   { id: "models", label: "Models", icon: <Cpu className="h-4 w-4" /> },
+  { id: "instructions", label: "Instructions (.md)", icon: <FileCode2 className="h-4 w-4" /> },
   { id: "appearance", label: "Appearance", icon: <Palette className="h-4 w-4" /> },
   { id: "connectors", label: "Connectors & MCP", icon: <KeyRound className="h-4 w-4" /> },
   { id: "hooks", label: "Hooks", icon: <Webhook className="h-4 w-4" /> },
   { id: "memory", label: "Memory", icon: <Brain className="h-4 w-4" /> },
   { id: "plugins", label: "Plugins", icon: <Boxes className="h-4 w-4" /> },
   { id: "diffs", label: "Diffs & Approvals", icon: <FileDiff className="h-4 w-4" /> },
+  { id: "worktrees", label: "Worktree Logger", icon: <FolderGit2 className="h-4 w-4" /> },
   { id: "browser", label: "Browser", icon: <Globe className="h-4 w-4" /> },
+  { id: "computer_use", label: "Computer Use", icon: <Monitor className="h-4 w-4" /> },
   { id: "archive", label: "Archive & Import", icon: <Archive className="h-4 w-4" /> },
   { id: "logs", label: "Logs", icon: <ScrollText className="h-4 w-4" /> },
 ];
@@ -457,8 +490,18 @@ export function SettingsView({
   onRefreshCategory,
   appearancePrefs,
   onAppearanceChange,
+  adhdPrefs,
+  onAdhdPrefsChange,
+  browserPrefs,
+  onBrowserPrefsChange,
+  onOpenBrowserView,
   sections,
+  workspace,
+  onWorktreeSummaryChange,
+  onAskInstructionInChat,
+  onAskInstructionSparky,
   onBackToChat,
+  onReplayOnboarding,
   onNotify,
 }: SettingsViewProps) {
   const [query, setQuery] = useState("");
@@ -637,6 +680,17 @@ export function SettingsView({
                 Refresh
               </button>
             )}
+            {onReplayOnboarding && (
+              <button
+                type="button"
+                onClick={onReplayOnboarding}
+                title="Replay the first-run account setup, studio tour, and Sparky intro"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-indigo-500/35 bg-indigo-500/15 px-3 py-1.5 text-[12px] font-medium text-indigo-200 transition hover:bg-indigo-500/25"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Setup &amp; Tour
+              </button>
+            )}
             <button
               type="button"
               onClick={onResetSettings}
@@ -723,6 +777,28 @@ export function SettingsView({
               onShowAllModels={onShowAllModels}
             />
           </div>
+        ) : category === "adhd" ? (
+          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
+            {adhdPrefs && onAdhdPrefsChange ? (
+              <AdhdModePanel
+                prefs={adhdPrefs}
+                workspace={workspace}
+                onChange={onAdhdPrefsChange}
+                onNotify={onNotify}
+              />
+            ) : (
+              <EmptyCategory label="ADHD Mode" />
+            )}
+          </div>
+        ) : category === "instructions" ? (
+          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
+            <AgentInstructionsPanel
+              workspace={workspace}
+              onNotify={onNotify}
+              onAskInChat={onAskInstructionInChat}
+              onAskSparky={onAskInstructionSparky}
+            />
+          </div>
         ) : category === "appearance" ? (
           <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
             {appearancePrefs && onAppearanceChange ? (
@@ -747,9 +823,30 @@ export function SettingsView({
           <div className="min-h-0 w-full flex-1 overflow-hidden">
             {sections?.plugins ?? <EmptyCategory label="Plugins" />}
           </div>
+        ) : category === "worktrees" ? (
+          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
+            <WorktreeLoggerPanel
+              workspace={workspace}
+              onNotify={onNotify}
+              onWorktreeSummaryChange={onWorktreeSummaryChange}
+            />
+          </div>
         ) : category === "browser" ? (
-          <div className="min-h-0 w-full flex-1 overflow-hidden">
-            {sections?.browser ?? <EmptyCategory label="Browser" />}
+          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
+            {browserPrefs && onBrowserPrefsChange ? (
+              <BrowserSettingsPanel
+                prefs={browserPrefs}
+                onChange={onBrowserPrefsChange}
+                onOpenBrowserView={onOpenBrowserView}
+                onNotify={onNotify}
+              />
+            ) : (
+              <EmptyCategory label="Browser" />
+            )}
+          </div>
+        ) : category === "computer_use" ? (
+          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
+            <ComputerUseSettingsPanel onNotify={onNotify} />
           </div>
         ) : category === "archive" ? (
           <div className="min-h-0 w-full flex-1 overflow-hidden">

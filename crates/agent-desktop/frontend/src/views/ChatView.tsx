@@ -2292,6 +2292,16 @@ export function ChatView({
               <span>{stoppingGoal ? "Stopping…" : "Stop Goal"}</span>
             </button>
           )}
+          {onOpenBtw && (
+            <button
+              type="button"
+              onClick={() => void onOpenBtw()}
+              title="Open /btw Side Chat for this conversation"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#2D313A] bg-[#191B1F] px-2.5 py-1.5 text-xs font-medium text-[#9AA2B1] transition hover:border-indigo-400/45 hover:bg-indigo-500/15 hover:text-indigo-200"
+            >
+              <span className="font-mono">/btw</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void onCreateThread()}

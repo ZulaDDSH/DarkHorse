@@ -261,3 +261,8 @@ html[data-doc-hidden="true"] *::after {
 .sparky-root[data-mood="done"] .bot-body { animation: sparky-happy 1.4s ease-in-out infinite; }
 .sparky-root[data-mood="done"] .star-pupil { animation: sparky-star-twinkle 0.8s ease-in-out infinite; }
 .sparky-root[data-mood="done"] .arm-right { animation: sparky-arm-wave 0.8s ease-in-out infinite; }
+
+html[data-adhd-reduce-motion="true"] .animate-pulse,
+html[data-adhd-reduce-motion="true"] .animate-bounce {
+  animation: none !important;
+}
