@@ -68,11 +68,18 @@ pub struct OAuthFlow {
     http: Client,
 }
 
+pub(crate) fn no_redirect_http_client() -> Client {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
 impl OAuthFlow {
     pub fn new(config: OAuthConfig) -> Self {
         Self {
             config,
-            http: Client::new(),
+            http: no_redirect_http_client(),
         }
     }
 
