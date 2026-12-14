@@ -42,8 +42,12 @@ export interface EntityMeta {
   customName?: string;
   color?: EntityColor;
   icon?: EntityIcon;
+  pinned?: boolean;
+  pinnedAt?: string;
+  unread?: boolean;
   archived?: boolean;
   archivedAt?: string;
+  deleted?: boolean;
   restoredHighlight?: boolean;
 }
 
@@ -100,11 +104,23 @@ export function sanitizeEntityMeta(raw: unknown): EntityMeta | undefined {
   if (typeof source.icon === "string" && ICON_IDS.has(source.icon)) {
     meta.icon = source.icon as EntityIcon;
   }
+  if (source.pinned === true) {
+    meta.pinned = true;
+    if (typeof source.pinnedAt === "string" && source.pinnedAt.trim()) {
+      meta.pinnedAt = source.pinnedAt.trim();
+    }
+  }
+  if (source.unread === true) {
+    meta.unread = true;
+  }
   if (source.archived === true) {
     meta.archived = true;
     if (typeof source.archivedAt === "string" && source.archivedAt.trim()) {
       meta.archivedAt = source.archivedAt.trim();
     }
+  }
+  if (source.deleted === true) {
+    meta.deleted = true;
   }
   if (source.restoredHighlight === true) {
     meta.restoredHighlight = true;
@@ -169,18 +185,7 @@ export function subscribeEntityMeta(listener: (store: EntityMetaStore) => void):
 }
 
 export function setEntityMeta(kind: EntityMetaKind, id: string, meta: EntityMeta): EntityMetaStore {
-  const trimmedName = meta.customName?.trim();
-  const clean: EntityMeta = {};
-  if (trimmedName) clean.customName = trimmedName.slice(0, 120);
-  if (meta.color && COLOR_IDS.has(meta.color)) clean.color = meta.color;
-  if (meta.icon && ICON_IDS.has(meta.icon)) clean.icon = meta.icon;
-  if (meta.archived === true) {
-    clean.archived = true;
-    if (meta.archivedAt?.trim()) clean.archivedAt = meta.archivedAt.trim();
-  }
-  if (meta.restoredHighlight === true) {
-    clean.restoredHighlight = true;
-  }
+  const clean = sanitizeEntityMeta(meta) ?? {};
   const bucket = kind === "project" ? "projects" : "threads";
   const prev = getCachedStore();
   const nextBucket = { ...prev[bucket] };

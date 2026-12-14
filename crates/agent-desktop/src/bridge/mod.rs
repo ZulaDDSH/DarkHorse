@@ -143,6 +143,16 @@ impl DesktopApp {
         &self.config
     }
 
+    pub fn thread_session_path(&self, thread_id: &ThreadId) -> PathBuf {
+        let workspace_dir = self
+            .config
+            .workspace
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        JsonlSessionStore::new(workspace_dir.join(".darkhorse").join("sessions"))
+            .thread_path(thread_id)
+    }
+
     pub fn metrics(&self) -> &RuntimeMetrics {
         &self.metrics
     }

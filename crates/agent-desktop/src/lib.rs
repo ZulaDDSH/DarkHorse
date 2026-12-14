@@ -11,6 +11,7 @@ pub mod importer;
 pub mod logs;
 pub mod notifications;
 pub mod state;
+pub mod terminal;
 
 pub use bridge::{DesktopApp, EmbeddedHarness, HARNESS_DISCONNECTED_CODE, UPSTREAM_TIMEOUT_CODE};
 pub use browser::{
@@ -32,8 +33,9 @@ pub use commands::{
     memory_search, memory_voice_ingest, open_external_url, pick_folder, plugin_install,
     plugin_list_available, plugin_list_installed, plugin_registry_sync, plugin_set_enabled,
     plugin_uninstall, read_external_chat, send_native_notification, send_rpc,
-    set_notification_prefs, spawn_event_forwarder, spawn_tauri_event_bridge, thread_fork,
-    thread_rewind, thread_set_model, upload_logs_github_issue, workspace_list_files,
+    set_notification_prefs, spawn_event_forwarder, spawn_tauri_event_bridge, terminal_kill,
+    terminal_resize, terminal_spawn, terminal_write, thread_fork, thread_rewind,
+    thread_session_path, thread_set_model, upload_logs_github_issue, workspace_list_files,
 };
 pub use error::DesktopError;
 pub use git::WorkspaceDiffFile;
@@ -46,4 +48,8 @@ pub use state::{
     HarnessConnectionState, HealthResponse, MAX_BOARD_MESSAGES, MAX_DIFF_ENTRIES,
     MAX_ITEMS_PER_THREAD, PendingApproval, StudioSnapshot, StudioStore, SwarmTaskItem, TaskStatus,
     TeamMember, ThreadItem, ThreadTelemetry, ThreadView,
+};
+pub use terminal::{
+    DEFAULT_IDLE_EVICT_SECS, TERMINAL_EXIT_EVENT, TERMINAL_OUTPUT_EVENT, TerminalExitEvent,
+    TerminalManager, TerminalOutputEvent, TerminalSpawnResult,
 };

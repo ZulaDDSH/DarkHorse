@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use agent_desktop::{
     AppLogLayer, AppLogStore, BrowserTabManager, DesktopApp, DesktopConfig, LocalHarness,
-    TauriState, commands, spawn_tauri_event_bridge,
+    TauriState, TerminalManager, commands, spawn_tauri_event_bridge,
 };
 use clap::Parser;
 use tauri::Manager;
@@ -89,12 +89,17 @@ fn main() -> anyhow::Result<()> {
     let setup_bridge = bridge.clone();
     let browser_manager = BrowserTabManager::with_default_storage();
     let setup_browser = browser_manager.clone();
+    let terminal_manager = TerminalManager::new();
+    let reaper_terminal = terminal_manager.clone();
+    let cleanup_terminal = terminal_manager.clone();
+    let exit_shutdown_tx = shutdown_tx.clone();
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .manage(TauriState {
             bridge,
             browser: browser_manager,
             logs: log_store,
+            terminal: terminal_manager,
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
@@ -160,7 +165,12 @@ fn main() -> anyhow::Result<()> {
             commands::budget_reset,
             commands::get_notification_prefs,
             commands::set_notification_prefs,
-            commands::send_native_notification
+            commands::send_native_notification,
+            commands::terminal_spawn,
+            commands::terminal_write,
+            commands::terminal_resize,
+            commands::terminal_kill,
+            commands::thread_session_path
         ])
         .setup(move |app| {
             let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
@@ -213,6 +223,13 @@ fn main() -> anyhow::Result<()> {
                         ),
                     )
                     .await;
+                    let term_for_evict = reaper_terminal.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        term_for_evict.evict_idle(std::time::Duration::from_secs(
+                            agent_desktop::DEFAULT_IDLE_EVICT_SECS,
+                        ));
+                    })
+                    .await;
                 }
             });
             let bridge_for_ws = setup_bridge.clone();
@@ -222,8 +239,16 @@ fn main() -> anyhow::Result<()> {
             });
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .map_err(|err| anyhow::anyhow!("DarkHorse Studio failed: {err}"));
+        .build(tauri::generate_context!())
+        .map_err(|err| anyhow::anyhow!("DarkHorse Studio failed: {err}"))
+        .map(|app| {
+            app.run(move |_handle, event| {
+                if matches!(event, tauri::RunEvent::Exit) {
+                    cleanup_terminal.kill_all();
+                    let _ = exit_shutdown_tx.send(true);
+                }
+            });
+        });
 
     let _ = shutdown_tx.send(true);
     result
