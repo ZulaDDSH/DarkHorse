@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use agent_core::{
     AuthResolver, ChatMessage, CheckpointStore, CompletionRequest, ContextCompactor,
     JsonlSessionStore, LlmProvider, MemoryStore, PluginStore, SessionRecord, SkillLoader,
-    StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, load_effective_hooks,
+    StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, load_hooks_toml, parse_hooks_toml_str,
     truncate_head_tail,
 };
 use agent_protocol::{
@@ -690,35 +690,62 @@ impl HarnessRuntime {
             }
         }
 
-        let effective_hooks = load_effective_hooks(&self.skills_global_dir(), &thread_workspace)?;
-        if !effective_hooks.is_empty() {
-            let project_hooks_path = thread_workspace.join(".darkhorse").join("hooks.json");
-            if project_hooks_path.is_file() {
-                let raw_bytes = std::fs::read(&project_hooks_path).map_err(|err| {
-                    HarnessError::InvalidState(format!(
-                        "failed to read project hooks config `{}`: {err}",
-                        project_hooks_path.display()
-                    ))
-                })?;
+        let mut cancel_rx = self
+            .active_turns
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(turn_id).map(|(_, tx)| tx.subscribe()));
+
+        let mut effective_hooks = load_hooks_toml(&self.skills_global_dir().join("hooks.toml"))?;
+        effective_hooks.retain(|h| h.enabled);
+        effective_hooks.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let project_hooks_path = thread_workspace.join(".darkhorse").join("hooks.toml");
+        if project_hooks_path.is_file() {
+            let raw_bytes = std::fs::read(&project_hooks_path).map_err(|err| {
+                HarnessError::InvalidState(format!(
+                    "failed to read project hooks config `{}`: {err}",
+                    project_hooks_path.display()
+                ))
+            })?;
+            let raw_str = String::from_utf8(raw_bytes.clone()).map_err(|err| {
+                HarnessError::InvalidState(format!(
+                    "project hooks config `{}` is not valid UTF-8: {err}",
+                    project_hooks_path.display()
+                ))
+            })?;
+            let mut project_hooks = parse_hooks_toml_str(&project_hooks_path, &raw_str)?;
+            project_hooks.retain(|h| h.enabled);
+            project_hooks.sort_by(|a, b| a.name.cmp(&b.name));
+
+            if !project_hooks.is_empty() {
                 let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
                 for &b in &raw_bytes {
                     hash ^= u64::from(b);
                     hash = hash.wrapping_mul(0x0100_0000_01b3);
                 }
                 let digest = format!("{hash:016x}");
+                let approval_key = std::fs::canonicalize(&project_hooks_path)
+                    .unwrap_or_else(|_| project_hooks_path.clone());
                 let already_approved = self
                     .approved_project_hooks
                     .lock()
                     .ok()
-                    .and_then(|g| g.get(&project_hooks_path).cloned())
+                    .and_then(|g| g.get(&approval_key).cloned())
                     .is_some_and(|prev| prev == digest);
                 if !already_approved {
+                    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        return Err(HarnessError::TurnCancelled {
+                            turn_id: turn_id.clone(),
+                        });
+                    }
                     let summary = format!(
                         "Approve project lifecycle hooks in {} (hash {digest})",
-                        project_hooks_path.display()
+                        approval_key.display()
                     );
                     let details = serde_json::json!({
-                        "hooks_file": project_hooks_path.display().to_string(),
+                        "command": format!("hooks:{}:{digest}", approval_key.display()),
+                        "hooks_file": approval_key.display().to_string(),
                         "digest": digest,
                     });
                     if let Some((request, rx)) = self.approvals.create_pending(
@@ -735,10 +762,21 @@ impl HarnessRuntime {
                         let _ = self
                             .sessions
                             .append(thread_id, &SessionRecord::Event(approval_event));
-                        let approval_decision = self
-                            .approvals
-                            .await_pending(thread_id, turn_id, request.clone(), rx, &self.event_tx)
-                            .await?;
+                        let approval_decision = tokio::select! {
+                            biased;
+                            () = wait_for_optional_cancel(&mut cancel_rx) => {
+                                return Err(HarnessError::TurnCancelled {
+                                    turn_id: turn_id.clone(),
+                                });
+                            }
+                            res = self.approvals.await_pending(
+                                thread_id,
+                                turn_id,
+                                request.clone(),
+                                rx,
+                                &self.event_tx,
+                            ) => res?,
+                        };
                         let resolved_event = HarnessEvent::ApprovalResolved {
                             thread_id: thread_id.clone(),
                             turn_id: turn_id.clone(),
@@ -756,19 +794,35 @@ impl HarnessRuntime {
                         }
                     }
                     if let Ok(mut g) = self.approved_project_hooks.lock() {
-                        g.insert(project_hooks_path, digest);
+                        g.insert(approval_key, digest);
                     }
                 }
+                effective_hooks.extend(project_hooks);
             }
-            let pre_outcome = crate::hooks::run_lifecycle_hooks(
-                &effective_hooks,
-                HookEvent::PreToolUse,
-                tool_name,
-                &arguments,
-                &thread_workspace,
-                None,
-            )
-            .await?;
+        }
+
+        if !effective_hooks.is_empty() {
+            if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Err(HarnessError::TurnCancelled {
+                    turn_id: turn_id.clone(),
+                });
+            }
+            let pre_outcome = tokio::select! {
+                biased;
+                () = wait_for_optional_cancel(&mut cancel_rx) => {
+                    return Err(HarnessError::TurnCancelled {
+                        turn_id: turn_id.clone(),
+                    });
+                }
+                res = crate::hooks::run_lifecycle_hooks(
+                    &effective_hooks,
+                    HookEvent::PreToolUse,
+                    tool_name,
+                    &arguments,
+                    &thread_workspace,
+                    None,
+                ) => res?,
+            };
             for record in pre_outcome.records {
                 let hook_evt = HarnessEvent::HookExecuted {
                     thread_id: thread_id.clone(),
@@ -782,12 +836,21 @@ impl HarnessRuntime {
                     .sessions
                     .append(thread_id, &SessionRecord::Event(hook_evt));
             }
+            if let Some(err) = pre_outcome.terminal_error {
+                return Err(err);
+            }
             if let Some(reason) = pre_outcome.denied_reason {
                 return Err(HarnessError::PolicyDenied {
                     action: tool_name.to_owned(),
                     reason,
                 });
             }
+        }
+
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(HarnessError::TurnCancelled {
+                turn_id: turn_id.clone(),
+            });
         }
 
         let started_event = HarnessEvent::ToolCallStarted {
@@ -850,6 +913,9 @@ impl HarnessRuntime {
                 let _ = self
                     .sessions
                     .append(thread_id, &SessionRecord::Event(hook_evt));
+            }
+            if let Some(err) = post_outcome.terminal_error {
+                return Err(err);
             }
         }
 
@@ -1550,6 +1616,14 @@ impl HarnessRuntime {
         env.stdout = out_t.content;
         env.stderr = err_t.content;
         env
+    }
+}
+
+async fn wait_for_optional_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = cancel_rx.as_mut() {
+        wait_for_cancel(rx).await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 

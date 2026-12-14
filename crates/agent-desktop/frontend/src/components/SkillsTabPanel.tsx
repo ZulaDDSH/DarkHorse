@@ -6,6 +6,7 @@ import type { SkillScope, SkillSummary } from "../lib/types";
 export function SkillsTabPanel() {
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [loading, setLoading] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<{
     name: string;
@@ -41,6 +42,7 @@ export function SkillsTabPanel() {
   };
 
   const handleEdit = async (skill: SkillSummary) => {
+    if (savingEdit) return;
     setError(null);
     try {
       const full = await skillRead(skill.name);
@@ -74,14 +76,25 @@ export function SkillsTabPanel() {
   };
 
   const handleSaveEdit = async () => {
-    if (!editing) return;
+    if (!editing || savingEdit) return;
+    const submitted = editing;
+    setSavingEdit(true);
     setError(null);
     try {
-      await skillSave(editing);
-      setEditing(null);
+      await skillSave(submitted);
+      setEditing((current) =>
+        current &&
+        current.name === submitted.name &&
+        current.scope === submitted.scope &&
+        current.markdown === submitted.markdown
+          ? null
+          : current,
+      );
       await loadSkills();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -95,15 +108,17 @@ export function SkillsTabPanel() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() =>
+            disabled={savingEdit}
+            onClick={() => {
+              if (savingEdit) return;
               setEditing({
                 name: "new-skill",
                 scope: "project",
                 markdown:
                   '---\nname: new-skill\ndescription: "Describe when to use this skill"\ntags: ["custom"]\n---\n\n# New Skill\n\n## Procedure\n1. Step one\n',
-              })
-            }
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-indigo-400"
+              });
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-1.5 text-[12px] font-semibold text-white hover:bg-indigo-400 disabled:opacity-40"
           >
             <Plus className="h-3.5 w-3.5" />
             New Skill
@@ -129,40 +144,45 @@ export function SkillsTabPanel() {
           <div className="flex flex-wrap gap-2">
             <input
               type="text"
+              disabled={savingEdit}
               value={editing.name}
               onChange={(e) => setEditing({ ...editing, name: e.target.value })}
               placeholder="skill-slug"
-              className="flex-1 rounded-lg border border-white/[0.1] bg-[#0b0d12] px-3 py-1.5 font-mono text-[12px] text-white"
+              className="flex-1 rounded-lg border border-white/[0.1] bg-[#0b0d12] px-3 py-1.5 font-mono text-[12px] text-white disabled:opacity-50"
             />
             <select
+              disabled={savingEdit}
               value={editing.scope}
               onChange={(e) => setEditing({ ...editing, scope: e.target.value as SkillScope })}
-              className="rounded-lg border border-white/[0.1] bg-[#0b0d12] px-2.5 py-1.5 text-[12px] text-white"
+              className="rounded-lg border border-white/[0.1] bg-[#0b0d12] px-2.5 py-1.5 text-[12px] text-white disabled:opacity-50"
             >
               <option value="project">Project (.darkhorse/skills)</option>
               <option value="global">Global (~/.darkhorse/skills)</option>
             </select>
           </div>
           <textarea
+            disabled={savingEdit}
             value={editing.markdown}
             onChange={(e) => setEditing({ ...editing, markdown: e.target.value })}
             rows={10}
-            className="w-full rounded-lg border border-white/[0.1] bg-[#0b0d12] p-3 font-mono text-[12px] text-slate-200"
+            className="w-full rounded-lg border border-white/[0.1] bg-[#0b0d12] p-3 font-mono text-[12px] text-slate-200 disabled:opacity-50"
           />
           <div className="flex justify-end gap-2">
             <button
               type="button"
+              disabled={savingEdit}
               onClick={() => setEditing(null)}
-              className="rounded-lg border border-white/[0.1] px-3 py-1 text-[12px] text-slate-300"
+              className="rounded-lg border border-white/[0.1] px-3 py-1 text-[12px] text-slate-300 disabled:opacity-40"
             >
               Cancel
             </button>
             <button
               type="button"
+              disabled={savingEdit}
               onClick={() => void handleSaveEdit()}
-              className="rounded-lg bg-indigo-500 px-3.5 py-1 text-[12px] font-semibold text-white hover:bg-indigo-400"
+              className="rounded-lg bg-indigo-500 px-3.5 py-1 text-[12px] font-semibold text-white hover:bg-indigo-400 disabled:opacity-40"
             >
-              Save SKILL.md
+              {savingEdit ? "Saving…" : "Save SKILL.md"}
             </button>
           </div>
         </div>
@@ -199,8 +219,9 @@ export function SkillsTabPanel() {
               <div className="flex shrink-0 items-center gap-2">
                 <button
                   type="button"
+                  disabled={savingEdit}
                   onClick={() => void handleEdit(skill)}
-                  className="rounded-md border border-white/[0.1] px-2.5 py-1 text-[11.5px] text-slate-200 hover:bg-white/[0.08]"
+                  className="rounded-md border border-white/[0.1] px-2.5 py-1 text-[11.5px] text-slate-200 hover:bg-white/[0.08] disabled:opacity-40"
                 >
                   Edit
                 </button>

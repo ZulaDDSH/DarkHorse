@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use agent_protocol::{PluginKind, SkillScope, SkillSummary};
 
 use crate::error::CoreError;
 use crate::plugins::PluginStore;
+
+static DISABLED_SKILLS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
@@ -66,6 +69,15 @@ impl SkillLoader {
         path: PathBuf,
         content: &str,
         scope: SkillScope,
+    ) -> Result<Skill, CoreError> {
+        Self::parse_skill_markdown_with_fallback(path, content, scope, None)
+    }
+
+    fn parse_skill_markdown_with_fallback(
+        path: PathBuf,
+        content: &str,
+        scope: SkillScope,
+        fallback_name: Option<String>,
     ) -> Result<Skill, CoreError> {
         let normalized = content.replace("\r\n", "\n");
         let (frontmatter, body) = split_frontmatter(&normalized);
@@ -133,6 +145,7 @@ impl SkillLoader {
         }
 
         let resolved_name = name
+            .or(fallback_name)
             .or_else(|| {
                 path.parent()
                     .and_then(Path::file_name)
@@ -236,14 +249,17 @@ impl SkillLoader {
                         if let Some(spec) = info.manifest.skill_pack.as_ref() {
                             for rel in &spec.instructions {
                                 let candidate = root.join(rel);
+                                let fallback =
+                                    plugin_instruction_fallback_name(&info.manifest.id, rel);
                                 if candidate.is_file()
                                     && let Ok(canon_file) = fs::canonicalize(&candidate)
                                     && canon_file.starts_with(&canon_root)
                                     && let Ok(content) = fs::read_to_string(&canon_file)
-                                    && let Ok(mut skill) = Self::parse_skill_markdown_with_scope(
+                                    && let Ok(mut skill) = Self::parse_skill_markdown_with_fallback(
                                         canon_file,
                                         &content,
                                         SkillScope::Plugin,
+                                        Some(fallback),
                                     )
                                 {
                                     skill.enabled = !disabled.contains(&skill.name);
@@ -312,9 +328,21 @@ impl SkillLoader {
         use std::io::Write as _;
 
         let slug = sanitize_skill_name(name)?;
-        let base_dir = match scope {
-            SkillScope::Global => global_dir.join("skills"),
-            SkillScope::Project => workspace_dir.join(".darkhorse").join("skills"),
+        let (canon_root, ancestors, base_dir) = match scope {
+            SkillScope::Global => {
+                if !global_dir.exists() {
+                    fs::create_dir_all(global_dir)?;
+                }
+                let canon_root = fs::canonicalize(global_dir)?;
+                let base_dir = global_dir.join("skills");
+                (canon_root, vec![base_dir.clone()], base_dir)
+            }
+            SkillScope::Project => {
+                let canon_root = fs::canonicalize(workspace_dir)?;
+                let dot_darkhorse = workspace_dir.join(".darkhorse");
+                let base_dir = dot_darkhorse.join("skills");
+                (canon_root, vec![dot_darkhorse, base_dir.clone()], base_dir)
+            }
             SkillScope::Plugin | _ => {
                 return Err(CoreError::InvalidConfig(
                     "cannot save custom skills into plugin scope; use global or project".to_owned(),
@@ -323,31 +351,48 @@ impl SkillLoader {
         };
         let skill_dir = base_dir.join(&slug);
         let path = skill_dir.join("SKILL.md");
-        let parsed = Self::parse_skill_markdown_with_scope(path.clone(), markdown, scope)?;
+        let mut parsed = Self::parse_skill_markdown_with_scope(path.clone(), markdown, scope)?;
         if parsed.name != slug {
             return Err(CoreError::InvalidConfig(format!(
                 "skill frontmatter name `{}` does not match target slug `{slug}`",
                 parsed.name
             )));
         }
+        for ancestor in &ancestors {
+            reject_if_symlink(ancestor)?;
+            if ancestor.exists() {
+                let canon_ancestor = fs::canonicalize(ancestor)?;
+                if !canon_ancestor.starts_with(&canon_root) {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "refusing to write skill outside root via `{}`",
+                        ancestor.display()
+                    )));
+                }
+            }
+        }
+        reject_if_symlink(&skill_dir)?;
+        if skill_dir.exists() {
+            let canon_existing = fs::canonicalize(&skill_dir)?;
+            if !canon_existing.starts_with(&canon_root) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "refusing to write skill outside root via `{}`",
+                    skill_dir.display()
+                )));
+            }
+        }
+        reject_if_symlink(&path)?;
         fs::create_dir_all(&skill_dir)?;
-        if let Ok(meta) = fs::symlink_metadata(&skill_dir)
-            && meta.file_type().is_symlink()
-        {
+        reject_if_symlink(&skill_dir)?;
+        let canon_skill_dir = fs::canonicalize(&skill_dir)?;
+        if !canon_skill_dir.starts_with(&canon_root) {
             return Err(CoreError::InvalidConfig(format!(
-                "refusing to write skill into symlink directory `{}`",
-                skill_dir.display()
+                "refusing to write skill outside root `{}`",
+                canon_skill_dir.display()
             )));
         }
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(CoreError::InvalidConfig(format!(
-                "refusing to overwrite symlink `{}`",
-                path.display()
-            )));
-        }
-        let tmp = skill_dir.join(format!(".SKILL.{}.tmp", uuid::Uuid::new_v4()));
+        let target_path = canon_skill_dir.join("SKILL.md");
+        reject_if_symlink(&target_path)?;
+        let tmp = canon_skill_dir.join(format!(".SKILL.{}.tmp", uuid::Uuid::new_v4()));
         let write_result = (|| -> std::io::Result<()> {
             let mut file = fs::OpenOptions::new()
                 .write(true)
@@ -361,10 +406,12 @@ impl SkillLoader {
             let _ = fs::remove_file(&tmp);
             return Err(err.into());
         }
-        if let Err(err) = fs::rename(&tmp, &path) {
+        if let Err(err) = fs::rename(&tmp, &target_path) {
             let _ = fs::remove_file(&tmp);
             return Err(err.into());
         }
+        let disabled = load_disabled_skills(global_dir);
+        parsed.enabled = !disabled.contains(&parsed.name);
         Ok(parsed)
     }
 
@@ -373,7 +420,10 @@ impl SkillLoader {
         name: &str,
         enabled: bool,
     ) -> Result<(), CoreError> {
-        let mut disabled = load_disabled_skills(global_dir);
+        use std::io::Write as _;
+
+        let _guard = lock_disabled_skills();
+        let mut disabled = read_disabled_skills_unlocked(global_dir);
         if enabled {
             disabled.remove(name);
         } else {
@@ -383,7 +433,24 @@ impl SkillLoader {
         fs::create_dir_all(&dir)?;
         let path = dir.join(".disabled.json");
         let body = serde_json::to_vec_pretty(&disabled)?;
-        fs::write(&path, body)?;
+        let tmp = dir.join(format!(".disabled.{}.tmp", uuid::Uuid::new_v4()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            file.write_all(&body)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -400,12 +467,67 @@ impl SkillLoader {
     }
 }
 
-fn load_disabled_skills(global_dir: &Path) -> BTreeSet<String> {
+fn lock_disabled_skills() -> MutexGuard<'static, ()> {
+    match DISABLED_SKILLS_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn read_disabled_skills_unlocked(global_dir: &Path) -> BTreeSet<String> {
     let path = global_dir.join("skills").join(".disabled.json");
     fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<BTreeSet<String>>(&raw).ok())
         .unwrap_or_default()
+}
+
+fn load_disabled_skills(global_dir: &Path) -> BTreeSet<String> {
+    let _guard = lock_disabled_skills();
+    read_disabled_skills_unlocked(global_dir)
+}
+
+fn reject_if_symlink(path: &Path) -> Result<(), CoreError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "refusing to write skill through symlink `{}`",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn slugify_segment(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_owned()
+}
+
+fn plugin_instruction_fallback_name(plugin_id: &str, rel_path: &str) -> String {
+    let plugin_slug = slugify_segment(plugin_id);
+    let normalized = rel_path.trim().replace('\\', "/");
+    let without_ext = normalized
+        .strip_suffix(".md")
+        .or_else(|| normalized.strip_suffix(".MD"))
+        .unwrap_or(&normalized);
+    let rel_slug = slugify_segment(without_ext);
+    match (plugin_slug.is_empty(), rel_slug.is_empty()) {
+        (false, false) => format!("{plugin_slug}-{rel_slug}"),
+        (false, true) => plugin_slug,
+        (true, false) => rel_slug,
+        (true, true) => "plugin-skill".to_owned(),
+    }
 }
 
 fn sanitize_skill_name(raw: &str) -> Result<String, CoreError> {
@@ -444,11 +566,50 @@ fn parse_inline_list(raw: &str) -> Vec<String> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
-    inner
-        .split(',')
-        .map(|item| item.trim().trim_matches('"').trim_matches('\'').to_owned())
-        .filter(|s| !s.is_empty())
-        .collect()
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in inner.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if quote.is_some() && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' if current.trim().is_empty() => {
+                current.clear();
+                quote = Some(ch);
+            }
+            ',' => {
+                let token = current.trim().to_owned();
+                if !token.is_empty() {
+                    items.push(token);
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+
+    let tail = current.trim().to_owned();
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    items
 }
 
 fn split_frontmatter(content: &str) -> (Option<&str>, &str) {

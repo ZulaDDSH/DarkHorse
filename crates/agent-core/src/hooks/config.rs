@@ -13,18 +13,22 @@ pub struct HooksConfigFile {
     pub hooks: Vec<HookDefinition>,
 }
 
-pub fn load_hooks_toml(path: &Path) -> Result<Vec<HookDefinition>, CoreError> {
-    if !path.is_file() {
-        return Ok(Vec::new());
-    }
-    let raw = fs::read_to_string(path)?;
-    let parsed: HooksConfigFile = toml::from_str(&raw).map_err(|err| {
+pub fn parse_hooks_toml_str(path: &Path, raw: &str) -> Result<Vec<HookDefinition>, CoreError> {
+    let parsed: HooksConfigFile = toml::from_str(raw).map_err(|err| {
         CoreError::InvalidConfig(format!(
             "failed to parse hooks config `{}`: {err}",
             path.display()
         ))
     })?;
     Ok(parsed.hooks)
+}
+
+pub fn load_hooks_toml(path: &Path) -> Result<Vec<HookDefinition>, CoreError> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path)?;
+    parse_hooks_toml_str(path, &raw)
 }
 
 pub fn save_hooks_toml(path: &Path, hooks: &[HookDefinition]) -> Result<(), CoreError> {

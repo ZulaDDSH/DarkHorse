@@ -957,7 +957,9 @@ export function ChatView({
   const [activeAtIndex, setActiveAtIndex] = useState(0);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [goalMode, setGoalMode] = useState(false);
-  const [skillDraft, setSkillDraft] = useState<SkillDraft | null>(null);
+  const [skillDraft, setSkillDraft] = useState<{ draft: SkillDraft; threadId: string } | null>(
+    null,
+  );
   const [draftingSkill, setDraftingSkill] = useState(false);
   const [stoppingGoal, setStoppingGoal] = useState(false);
   const [autoResponder, setAutoResponder] = useState(false);
@@ -2975,10 +2977,18 @@ export function ChatView({
                   type="button"
                   disabled={draftingSkill}
                   onClick={() => {
+                    const originatingThreadId = thread.summary.thread_id;
                     setDraftingSkill(true);
-                    void skillDraftFromThread(thread.summary.thread_id)
-                      .then(setSkillDraft)
-                      .catch(() => {})
+                    void skillDraftFromThread(originatingThreadId)
+                      .then((draft) =>
+                        setSkillDraft({ draft, threadId: originatingThreadId }),
+                      )
+                      .catch((err) => {
+                        setSlashNotice({
+                          title: "Failed to draft skill",
+                          body: err instanceof Error ? err.message : String(err),
+                        });
+                      })
                       .finally(() => setDraftingSkill(false));
                   }}
                   title="Distill this thread into a reusable SKILL.md draft"
@@ -3208,7 +3218,11 @@ export function ChatView({
         </div>
       )}
       {skillDraft && (
-        <SkillDraftModal draft={skillDraft} onClose={() => setSkillDraft(null)} />
+        <SkillDraftModal
+          draft={skillDraft.draft}
+          threadId={skillDraft.threadId}
+          onClose={() => setSkillDraft(null)}
+        />
       )}
     </>,
   );

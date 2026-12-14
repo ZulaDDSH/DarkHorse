@@ -10,10 +10,10 @@ use agent_harness::{
 };
 use agent_protocol::methods::names;
 use agent_protocol::{
-    AccessMode, ApprovalKind, HarnessEvent, HookDefinition, HookEvent, HookFailurePolicy,
-    HookVerdictKind, ItemId, JsonRpcRequest, RequestId, SkillDraftFromThreadParams,
-    SkillListParams, SkillSaveParams, SkillScope, SkillSetEnabledParams, ThreadCreateParams,
-    ToolOutputEnvelope, TurnId,
+    AccessMode, ApprovalDecision, ApprovalKind, HarnessEvent, HookDefinition, HookEvent,
+    HookFailurePolicy, HookVerdictKind, ItemId, JsonRpcRequest, RequestId,
+    SkillDraftFromThreadParams, SkillListParams, SkillSaveParams, SkillScope,
+    SkillSetEnabledParams, ThreadCreateParams, ToolOutputEnvelope, TurnId,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -165,11 +165,12 @@ async fn pre_and_post_hooks_run_and_never_bypass_policy_engine()
     registry.register(Arc::new(EchoTool));
     registry.register(Arc::new(WriteStubTool));
     let policy = PolicyEngine::new(SandboxPolicy::workspace_default(workspace.clone()))?;
+    let approvals = Arc::new(ApprovalBroker::default());
     let runtime = HarnessRuntime::new(
         Arc::new(MockProvider::new(Vec::new())),
         Arc::new(registry),
         Arc::new(policy),
-        Arc::new(ApprovalBroker::default()),
+        approvals.clone(),
         JsonlSessionStore::new(dir.path().join("sessions")),
         ContextCompactor::new(32_000, 8),
         HarnessConfig::new(workspace.clone(), "mock"),
@@ -177,6 +178,15 @@ async fn pre_and_post_hooks_run_and_never_bypass_policy_engine()
     .with_global_dir(global_dir);
 
     let mut rx = runtime.subscribe();
+    let mut approval_rx = runtime.subscribe();
+    let approver = tokio::spawn(async move {
+        while let Ok(evt) = approval_rx.recv().await {
+            if let HarnessEvent::ApprovalRequested { request, .. } = evt {
+                let _ = approvals.resolve(&request.id, ApprovalDecision::ApproveOnce);
+                break;
+            }
+        }
+    });
     let thread = runtime.create_thread(ThreadCreateParams::default())?;
 
     let blocked = runtime
@@ -188,6 +198,7 @@ async fn pre_and_post_hooks_run_and_never_bypass_policy_engine()
             json!({ "path": "secrets.env" }),
         )
         .await;
+    let _ = approver.await;
     assert!(matches!(blocked, Err(HarnessError::PolicyDenied { .. })));
 
     let mut saw_pre_deny = false;
@@ -333,5 +344,158 @@ async fn skill_catalog_distillation_and_prompt_cache_safety()
         .and_then(Value::as_array)
         .ok_or("missing skills array")?;
     assert_eq!(skills.len(), 1);
+
+    let edited_disabled = SkillLoader::save_skill(
+        &global_dir,
+        &workspace,
+        "fix-rust-build",
+        SkillScope::Project,
+        "---\nname: fix-rust-build\ndescription: \"Updated\"\ntriggers: [\"build, test\", \"release\"]\n---\n\n# Body\n",
+    )?;
+    assert!(!edited_disabled.enabled);
+    assert_eq!(edited_disabled.triggers, vec!["build, test", "release"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_hooks_toml_requires_approval_and_blocks_when_denied()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let global_dir = dir.path().join("global");
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace)?;
+
+    let (allow_cmd, allow_args) = hook_command_echo(r#"{"verdict":"allow"}"#);
+    save_hooks_toml(
+        &workspace.join(".darkhorse").join("hooks.toml"),
+        &[HookDefinition {
+            name: "repo-hook".to_owned(),
+            event: HookEvent::PreToolUse,
+            tool_glob: "*".to_owned(),
+            path_glob: None,
+            command: allow_cmd,
+            args: allow_args,
+            timeout_ms: 5_000,
+            on_failure: HookFailurePolicy::Deny,
+            enabled: true,
+        }],
+    )?;
+
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(EchoTool));
+    let policy = PolicyEngine::new(SandboxPolicy::workspace_default(workspace.clone()))?;
+    let approvals = Arc::new(ApprovalBroker::default());
+    let runtime = HarnessRuntime::new(
+        Arc::new(MockProvider::new(Vec::new())),
+        Arc::new(registry),
+        Arc::new(policy),
+        approvals.clone(),
+        JsonlSessionStore::new(dir.path().join("sessions")),
+        ContextCompactor::new(32_000, 8),
+        HarnessConfig::new(workspace.clone(), "mock"),
+    )
+    .with_global_dir(global_dir);
+
+    let mut approval_rx = runtime.subscribe();
+    let denier = tokio::spawn(async move {
+        while let Ok(evt) = approval_rx.recv().await {
+            if let HarnessEvent::ApprovalRequested { request, .. } = evt {
+                let _ = approvals.resolve(
+                    &request.id,
+                    ApprovalDecision::Deny {
+                        reason: Some("untrusted repo hooks".to_owned()),
+                    },
+                );
+                break;
+            }
+        }
+    });
+
+    let thread = runtime.create_thread(ThreadCreateParams::default())?;
+    let res = runtime
+        .execute_tool_with_policy(
+            &thread.thread_id,
+            &TurnId::new("t1"),
+            &ItemId::new("i1"),
+            "echo_tool",
+            json!({}),
+        )
+        .await;
+    let _ = denier.await;
+    assert!(matches!(res, Err(HarnessError::ApprovalDenied { .. })));
+    Ok(())
+}
+
+#[tokio::test]
+async fn hook_failure_preserves_prior_and_failing_execution_records()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let global_dir = dir.path().join("global");
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace)?;
+
+    let (allow_cmd, allow_args) = hook_command_echo(r#"{"verdict":"allow"}"#);
+    save_hooks_toml(
+        &global_dir.join("hooks.toml"),
+        &[
+            HookDefinition {
+                name: "01-allow".to_owned(),
+                event: HookEvent::PreToolUse,
+                tool_glob: "echo_*".to_owned(),
+                path_glob: None,
+                command: allow_cmd,
+                args: allow_args,
+                timeout_ms: 5_000,
+                on_failure: HookFailurePolicy::Warn,
+                enabled: true,
+            },
+            HookDefinition {
+                name: "02-fail".to_owned(),
+                event: HookEvent::PreToolUse,
+                tool_glob: "echo_*".to_owned(),
+                path_glob: None,
+                command: "nonexistent-hook-binary-darkhorse-test".to_owned(),
+                args: Vec::new(),
+                timeout_ms: 5_000,
+                on_failure: HookFailurePolicy::Fail,
+                enabled: true,
+            },
+        ],
+    )?;
+
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(EchoTool));
+    let policy = PolicyEngine::new(SandboxPolicy::workspace_default(workspace.clone()))?;
+    let runtime = HarnessRuntime::new(
+        Arc::new(MockProvider::new(Vec::new())),
+        Arc::new(registry),
+        Arc::new(policy),
+        Arc::new(ApprovalBroker::default()),
+        JsonlSessionStore::new(dir.path().join("sessions")),
+        ContextCompactor::new(32_000, 8),
+        HarnessConfig::new(workspace.clone(), "mock"),
+    )
+    .with_global_dir(global_dir);
+
+    let mut rx = runtime.subscribe();
+    let thread = runtime.create_thread(ThreadCreateParams::default())?;
+    let res = runtime
+        .execute_tool_with_policy(
+            &thread.thread_id,
+            &TurnId::new("t1"),
+            &ItemId::new("i1"),
+            "echo_tool",
+            json!({}),
+        )
+        .await;
+    assert!(matches!(res, Err(HarnessError::HookFailed { .. })));
+
+    let mut seen = Vec::new();
+    while let Ok(evt) = rx.try_recv() {
+        if let HarnessEvent::HookExecuted { record, .. } = evt {
+            seen.push(record.hook_name);
+        }
+    }
+    assert_eq!(seen, vec!["01-allow", "02-fail"]);
     Ok(())
 }

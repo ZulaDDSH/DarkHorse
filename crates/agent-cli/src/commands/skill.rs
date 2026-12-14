@@ -56,7 +56,8 @@ pub fn execute_skill<W: Write>(
                 ContextCompactor::new(32_000, 8),
                 HarnessConfig::new(ws, "mock"),
             )
-            .with_global_dir(paths.config_dir().to_path_buf());
+            .with_global_dir(paths.config_dir().to_path_buf())
+            .with_hierarchy_store(paths.hierarchy_store());
             let draft = runtime.skill_draft_from_thread(&SkillDraftFromThreadParams {
                 thread_id: ThreadId::new(thread.clone()),
                 name: name.clone(),

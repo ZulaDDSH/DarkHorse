@@ -26,7 +26,8 @@ pub use compaction::{
 pub use error::CoreError;
 pub use hierarchy::{HierarchyStore, MAX_LIST_LIMIT, ThreadRecord};
 pub use hooks::{
-    HooksConfigFile, load_effective_hooks, load_hooks_toml, matches_hook, save_hooks_toml,
+    HooksConfigFile, load_effective_hooks, load_hooks_toml, matches_hook, parse_hooks_toml_str,
+    save_hooks_toml,
 };
 pub use memory::{
     DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_LIST_LIMIT, DEFAULT_MAX_PINNED_BLOCK_BYTES,

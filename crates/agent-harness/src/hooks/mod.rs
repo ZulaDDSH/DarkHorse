@@ -26,11 +26,17 @@ pub struct HookInputContext<'a> {
     pub result_summary: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct HookRunOutcome {
     pub records: Vec<HookExecutionRecord>,
     pub denied_reason: Option<String>,
     pub messages: Vec<String>,
+    pub terminal_error: Option<HarnessError>,
+}
+
+struct SingleHookOutcome {
+    record: HookExecutionRecord,
+    fatal_error: Option<HarnessError>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,10 +69,14 @@ pub async fn run_lifecycle_hooks(
         if !matches_hook(hook, event, tool_name, target_path) {
             continue;
         }
-        let record = execute_single_hook(hook, event, tool_name, workspace, &stdin_bytes).await?;
-        let is_denied = record.verdict == HookVerdictKind::Deny;
-        let msg = record.message.clone();
-        outcome.records.push(record);
+        let single = execute_single_hook(hook, event, tool_name, workspace, &stdin_bytes).await;
+        let is_denied = single.record.verdict == HookVerdictKind::Deny;
+        let msg = single.record.message.clone();
+        outcome.records.push(single.record);
+        if let Some(err) = single.fatal_error {
+            outcome.terminal_error = Some(err);
+            break;
+        }
         if let Some(m) = msg {
             if !m.trim().is_empty() {
                 outcome.messages.push(m.clone());
@@ -116,6 +126,77 @@ async fn read_bounded_stream<R: AsyncRead + Unpin>(
     Ok((kept, truncated))
 }
 
+#[cfg(windows)]
+fn kill_hook_process_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let pid_str = pid.to_string();
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+#[cfg(not(windows))]
+fn kill_hook_process_tree(pid: u32) {
+    let group_target = format!("-{pid}");
+    let pid_str = pid.to_string();
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &group_target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &group_target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pid_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+struct HookProcessGuard {
+    pid: Option<u32>,
+}
+
+impl HookProcessGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            kill_hook_process_tree(pid);
+        }
+    }
+}
+
+impl Drop for HookProcessGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn execute_single_hook(
     hook: &HookDefinition,
@@ -123,7 +204,7 @@ async fn execute_single_hook(
     tool_name: &str,
     workspace: &Path,
     stdin_bytes: &[u8],
-) -> Result<HookExecutionRecord, HarnessError> {
+) -> SingleHookOutcome {
     let started = Instant::now();
     let timeout_ms = hook.timeout_ms.max(100);
 
@@ -134,6 +215,8 @@ async fn execute_single_hook(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -150,32 +233,42 @@ async fn execute_single_hook(
         }
     };
 
+    let mut proc_guard = HookProcessGuard::new(child.id());
+
     let mut stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let run_io = async {
-        let write_fut = async move {
-            if let Some(mut stdin) = stdin_pipe.take() {
-                stdin.write_all(stdin_bytes).await?;
-                stdin.shutdown().await?;
-            }
-            Ok::<(), std::io::Error>(())
+    let waited = {
+        let child_ref = &mut child;
+        let run_io = async move {
+            let write_fut = async move {
+                if let Some(mut stdin) = stdin_pipe.take() {
+                    stdin.write_all(stdin_bytes).await?;
+                    stdin.shutdown().await?;
+                }
+                Ok::<(), std::io::Error>(())
+            };
+            let stdout_fut = read_bounded_stream(stdout_pipe, MAX_HOOK_OUTPUT_BYTES);
+            let stderr_fut = read_bounded_stream(stderr_pipe, MAX_HOOK_OUTPUT_BYTES);
+            let (write_res, stdout_res, stderr_res) =
+                tokio::join!(write_fut, stdout_fut, stderr_fut);
+            let status = child_ref.wait().await?;
+            Ok::<_, std::io::Error>((write_res, stdout_res?, stderr_res?, status))
         };
-        let stdout_fut = read_bounded_stream(stdout_pipe, MAX_HOOK_OUTPUT_BYTES);
-        let stderr_fut = read_bounded_stream(stderr_pipe, MAX_HOOK_OUTPUT_BYTES);
-        let (write_res, stdout_res, stderr_res) = tokio::join!(write_fut, stdout_fut, stderr_fut);
-        let status = child.wait().await?;
-        Ok::<_, std::io::Error>((write_res, stdout_res?, stderr_res?, status))
+        timeout(Duration::from_millis(timeout_ms), run_io).await
     };
-
-    let waited = timeout(Duration::from_millis(timeout_ms), run_io).await;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let (write_res, (stdout_bytes, stdout_truncated), (stderr_bytes, _stderr_truncated), status) =
         match waited {
-            Ok(Ok(tuple)) => tuple,
+            Ok(Ok(tuple)) => {
+                proc_guard.disarm();
+                tuple
+            }
             Ok(Err(err)) => {
+                proc_guard.kill_now();
+                let _ = timeout(Duration::from_secs(2), child.wait()).await;
                 return handle_hook_failure(
                     hook,
                     event,
@@ -187,37 +280,52 @@ async fn execute_single_hook(
                 );
             }
             Err(_) => {
+                proc_guard.kill_now();
+                let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                let msg = format!("hook `{}` timed out after {timeout_ms}ms", hook.name);
                 return match hook.on_failure {
-                    HookFailurePolicy::Fail => Err(HarnessError::HookTimeout {
-                        hook: hook.name.clone(),
-                        timeout_ms,
-                    }),
-                    HookFailurePolicy::Deny => Ok(HookExecutionRecord {
-                        hook_name: hook.name.clone(),
-                        event,
-                        tool_name: tool_name.to_owned(),
-                        verdict: HookVerdictKind::Deny,
-                        message: Some(format!(
-                            "hook `{}` timed out after {timeout_ms}ms",
-                            hook.name
-                        )),
-                        duration_ms,
-                        exit_code: None,
-                        timed_out: true,
-                    }),
-                    HookFailurePolicy::Warn | _ => Ok(HookExecutionRecord {
-                        hook_name: hook.name.clone(),
-                        event,
-                        tool_name: tool_name.to_owned(),
-                        verdict: HookVerdictKind::Message,
-                        message: Some(format!(
-                            "hook `{}` timed out after {timeout_ms}ms",
-                            hook.name
-                        )),
-                        duration_ms,
-                        exit_code: None,
-                        timed_out: true,
-                    }),
+                    HookFailurePolicy::Fail => SingleHookOutcome {
+                        record: HookExecutionRecord {
+                            hook_name: hook.name.clone(),
+                            event,
+                            tool_name: tool_name.to_owned(),
+                            verdict: HookVerdictKind::Deny,
+                            message: Some(msg),
+                            duration_ms,
+                            exit_code: None,
+                            timed_out: true,
+                        },
+                        fatal_error: Some(HarnessError::HookTimeout {
+                            hook: hook.name.clone(),
+                            timeout_ms,
+                        }),
+                    },
+                    HookFailurePolicy::Deny => SingleHookOutcome {
+                        record: HookExecutionRecord {
+                            hook_name: hook.name.clone(),
+                            event,
+                            tool_name: tool_name.to_owned(),
+                            verdict: HookVerdictKind::Deny,
+                            message: Some(msg),
+                            duration_ms,
+                            exit_code: None,
+                            timed_out: true,
+                        },
+                        fatal_error: None,
+                    },
+                    HookFailurePolicy::Warn | _ => SingleHookOutcome {
+                        record: HookExecutionRecord {
+                            hook_name: hook.name.clone(),
+                            event,
+                            tool_name: tool_name.to_owned(),
+                            verdict: HookVerdictKind::Message,
+                            message: Some(msg),
+                            duration_ms,
+                            exit_code: None,
+                            timed_out: true,
+                        },
+                        fatal_error: None,
+                    },
                 };
             }
         };
@@ -270,16 +378,19 @@ async fn execute_single_hook(
                     );
                 }
             };
-            return Ok(HookExecutionRecord {
-                hook_name: hook.name.clone(),
-                event,
-                tool_name: tool_name.to_owned(),
-                verdict,
-                message: parsed.message,
-                duration_ms,
-                exit_code,
-                timed_out: false,
-            });
+            return SingleHookOutcome {
+                record: HookExecutionRecord {
+                    hook_name: hook.name.clone(),
+                    event,
+                    tool_name: tool_name.to_owned(),
+                    verdict,
+                    message: parsed.message,
+                    duration_ms,
+                    exit_code,
+                    timed_out: false,
+                },
+                fatal_error: None,
+            };
         }
     }
 
@@ -294,16 +405,19 @@ async fn execute_single_hook(
         } else {
             HookVerdictKind::Allow
         };
-        return Ok(HookExecutionRecord {
-            hook_name: hook.name.clone(),
-            event,
-            tool_name: tool_name.to_owned(),
-            verdict,
-            message: msg,
-            duration_ms,
-            exit_code,
-            timed_out: false,
-        });
+        return SingleHookOutcome {
+            record: HookExecutionRecord {
+                hook_name: hook.name.clone(),
+                event,
+                tool_name: tool_name.to_owned(),
+                verdict,
+                message: msg,
+                duration_ms,
+                exit_code,
+                timed_out: false,
+            },
+            fatal_error: None,
+        };
     }
 
     let detail = if !stderr_str.trim().is_empty() {
@@ -324,33 +438,51 @@ fn handle_hook_failure(
     exit_code: Option<i32>,
     timed_out: bool,
     reason: String,
-) -> Result<HookExecutionRecord, HarnessError> {
+) -> SingleHookOutcome {
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match hook.on_failure {
-        HookFailurePolicy::Fail => Err(HarnessError::HookFailed {
-            hook: hook.name.clone(),
-            reason,
-        }),
-        HookFailurePolicy::Deny => Ok(HookExecutionRecord {
-            hook_name: hook.name.clone(),
-            event,
-            tool_name: tool_name.to_owned(),
-            verdict: HookVerdictKind::Deny,
-            message: Some(reason),
-            duration_ms,
-            exit_code,
-            timed_out,
-        }),
-        HookFailurePolicy::Warn | _ => Ok(HookExecutionRecord {
-            hook_name: hook.name.clone(),
-            event,
-            tool_name: tool_name.to_owned(),
-            verdict: HookVerdictKind::Message,
-            message: Some(reason),
-            duration_ms,
-            exit_code,
-            timed_out,
-        }),
+        HookFailurePolicy::Fail => SingleHookOutcome {
+            record: HookExecutionRecord {
+                hook_name: hook.name.clone(),
+                event,
+                tool_name: tool_name.to_owned(),
+                verdict: HookVerdictKind::Deny,
+                message: Some(reason.clone()),
+                duration_ms,
+                exit_code,
+                timed_out,
+            },
+            fatal_error: Some(HarnessError::HookFailed {
+                hook: hook.name.clone(),
+                reason,
+            }),
+        },
+        HookFailurePolicy::Deny => SingleHookOutcome {
+            record: HookExecutionRecord {
+                hook_name: hook.name.clone(),
+                event,
+                tool_name: tool_name.to_owned(),
+                verdict: HookVerdictKind::Deny,
+                message: Some(reason),
+                duration_ms,
+                exit_code,
+                timed_out,
+            },
+            fatal_error: None,
+        },
+        HookFailurePolicy::Warn | _ => SingleHookOutcome {
+            record: HookExecutionRecord {
+                hook_name: hook.name.clone(),
+                event,
+                tool_name: tool_name.to_owned(),
+                verdict: HookVerdictKind::Message,
+                message: Some(reason),
+                duration_ms,
+                exit_code,
+                timed_out,
+            },
+            fatal_error: None,
+        },
     }
 }
 
