@@ -858,29 +858,28 @@ export function App() {
         setUpdaterPrefs(state.preferences);
         if (state.last_check) setUpdaterLastCheck(state.last_check);
         if (state.preferences.auto_check) {
-          startupTimer = window.setTimeout(() => {
+          const runBackgroundCheck = () => {
             void updaterCheck(false)
               .then((res) => {
                 if (!active) return;
                 setUpdaterCurrentVersion(res.current_version);
                 setUpdaterLastCheck(res);
                 setUpdaterPrefs((prev) => ({ ...prev, last_checked_at: res.checked_at }));
+                if (
+                  state.preferences.auto_download &&
+                  res.available &&
+                  res.can_auto_install
+                ) {
+                  setUpdaterInstalling(true);
+                  void updaterDownloadAndInstall(false).catch(() => {
+                    if (active) setUpdaterInstalling(false);
+                  });
+                }
               })
               .catch(() => {});
-          }, 5000);
-          intervalTimer = window.setInterval(
-            () => {
-              void updaterCheck(false)
-                .then((res) => {
-                  if (!active) return;
-                  setUpdaterCurrentVersion(res.current_version);
-                  setUpdaterLastCheck(res);
-                  setUpdaterPrefs((prev) => ({ ...prev, last_checked_at: res.checked_at }));
-                })
-                .catch(() => {});
-            },
-            6 * 60 * 60 * 1000,
-          );
+          };
+          startupTimer = window.setTimeout(runBackgroundCheck, 5000);
+          intervalTimer = window.setInterval(runBackgroundCheck, 6 * 60 * 60 * 1000);
         }
       })
       .catch(() => {});

@@ -369,7 +369,12 @@ async fn check_via_tauri_updater(
     channel: UpdateChannel,
 ) -> Result<Option<tauri_plugin_updater::Update>, String> {
     let endpoint = match channel {
-        UpdateChannel::Stable | UpdateChannel::Beta => STABLE_LATEST_JSON_URL,
+        UpdateChannel::Stable => STABLE_LATEST_JSON_URL.to_owned(),
+        UpdateChannel::Beta => {
+            resolve_beta_latest_json_url(&app.package_info().version.to_string())
+                .await
+                .unwrap_or_else(|| STABLE_LATEST_JSON_URL.to_owned())
+        }
     };
     let parsed_url = endpoint
         .parse()
@@ -388,12 +393,41 @@ async fn check_via_tauri_updater(
 }
 
 #[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
     body: Option<String>,
     published_at: Option<String>,
     html_url: String,
     draft: bool,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+async fn resolve_beta_latest_json_url(current_version: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent(format!("DarkHorse/{current_version}"))
+        .build()
+        .ok()?;
+    let url =
+        format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases?per_page=10");
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let releases = resp.json::<Vec<GitHubRelease>>().await.ok()?;
+    let newest = releases.into_iter().find(|r| !r.draft)?;
+    newest
+        .assets
+        .into_iter()
+        .find(|a| a.name.eq_ignore_ascii_case("latest.json"))
+        .map(|a| a.browser_download_url)
 }
 
 async fn check_via_github_releases(
