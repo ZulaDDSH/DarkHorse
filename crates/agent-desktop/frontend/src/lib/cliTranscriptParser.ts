@@ -60,11 +60,18 @@ const WC_OR_GREP_LINE_RE =
 const WRAPPED_SHELL_FRAGMENT_RE =
   /(?:2>\/dev\/null|2>&1|\(\d+[smh]\s+timeout\)|\s\|\s*(?:head|tail|grep|rg|wc|sed|awk)\b)/i;
 
+const WRAPPED_SHELL_CONTINUATION_START_RE =
+  /^(?:--?[A-Za-z0-9]|(?:\||&&|;)\s*|[./~]|\S+\/\S+)/;
+
 function isWrappedShellFragment(line: string): boolean {
   const t = line.trim();
   if (!t || t.length > 220) return false;
   if (FINAL_ANSWER_START_RE.test(t)) return false;
-  if (WRAPPED_SHELL_FRAGMENT_RE.test(t) && (t.startsWith("-") || t.includes("/") || t.includes("--"))) {
+  if (/^[-*]\s+/.test(t)) return false;
+  if (
+    WRAPPED_SHELL_FRAGMENT_RE.test(t) &&
+    (WRAPPED_SHELL_CONTINUATION_START_RE.test(t) || /\(\d+[smh]\s+timeout\)/i.test(t))
+  ) {
     return true;
   }
   return false;

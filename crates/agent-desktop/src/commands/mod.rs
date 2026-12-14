@@ -24,7 +24,7 @@ use crate::git::{
 };
 use crate::logs::{AppLogEntry, AppLogStore};
 use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
-use crate::terminal::TerminalManager;
+use crate::terminal::{TerminalManager, TerminalSpawnResult};
 
 pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
 
@@ -55,7 +55,7 @@ pub async fn terminal_spawn(
     rows: Option<u16>,
     command: Option<String>,
     state: State<'_, TauriState>,
-) -> Result<bool, String> {
+) -> Result<TerminalSpawnResult, String> {
     let terminal = state.terminal.clone();
     tokio::task::spawn_blocking(move || {
         terminal.spawn(
@@ -77,7 +77,10 @@ pub async fn terminal_write(
     data: String,
     state: State<'_, TauriState>,
 ) -> Result<(), String> {
-    state.terminal.write(&session_id, &data)
+    let terminal = state.terminal.clone();
+    tokio::task::spawn_blocking(move || terminal.write(&session_id, &data))
+        .await
+        .map_err(|err| format!("terminal write task failed: {err}"))?
 }
 
 #[tauri::command]
@@ -92,7 +95,20 @@ pub async fn terminal_resize(
 
 #[tauri::command]
 pub async fn terminal_kill(session_id: String, state: State<'_, TauriState>) -> Result<(), String> {
-    state.terminal.kill(&session_id)
+    let terminal = state.terminal.clone();
+    tokio::task::spawn_blocking(move || terminal.kill(&session_id))
+        .await
+        .map_err(|err| format!("terminal kill task failed: {err}"))?
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+pub fn thread_session_path(thread_id: String, state: State<'_, TauriState>) -> String {
+    state
+        .bridge
+        .thread_session_path(&ThreadId::new(thread_id))
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[tauri::command]

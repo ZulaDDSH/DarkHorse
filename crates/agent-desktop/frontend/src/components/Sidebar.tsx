@@ -45,6 +45,7 @@ import {
   type SidebarContextMenuState,
 } from "./SidebarContextMenu";
 import { UsageMeterPopover } from "./UsageMeterPopover";
+import { getThreadSessionPath } from "../lib/tauri";
 import type { StudioSnapshot, StudioViewId, ThreadView } from "../lib/types";
 
 interface SidebarProps {
@@ -488,6 +489,40 @@ export function Sidebar({
     onEntityMetaChange?.(store);
   };
 
+  const archiveEntity = (kind: EntityMetaKind, id: string) => {
+    const existing =
+      kind === "project" ? metaStore.projects[id] : metaStore.threads[id];
+    const next = setEntityMeta(kind, id, {
+      ...existing,
+      archived: true,
+      archivedAt: new Date().toISOString(),
+      restoredHighlight: false,
+    });
+    applyMetaStore(next);
+  };
+
+  useEffect(() => {
+    if (collapsed) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey && event.altKey && event.key.toLowerCase() === "a")) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (!selectedThreadId) return;
+      event.preventDefault();
+      archiveEntity("thread", selectedThreadId);
+      onNotify?.("Archived conversation");
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
+
   if (collapsed) {
     return null;
   }
@@ -522,12 +557,13 @@ export function Sidebar({
     });
     applyMetaStore(next);
   };
-  const clearUnreadThread = (id: string) => {
+  const clearThreadSelectionIndicators = (id: string) => {
     const existing = metaStore.threads[id];
-    if (!existing?.unread) return;
+    if (!existing?.unread && !existing?.restoredHighlight) return;
     const next = setEntityMeta("thread", id, {
       ...existing,
       unread: false,
+      restoredHighlight: false,
     });
     applyMetaStore(next);
   };
@@ -576,38 +612,6 @@ export function Sidebar({
     URL.revokeObjectURL(url);
     onNotify?.(`Exported ${slug}.md`);
   };
-  const archiveEntity = (kind: EntityMetaKind, id: string) => {
-    const existing =
-      kind === "project" ? metaStore.projects[id] : metaStore.threads[id];
-    const next = setEntityMeta(kind, id, {
-      ...existing,
-      archived: true,
-      archivedAt: new Date().toISOString(),
-      restoredHighlight: false,
-    });
-    applyMetaStore(next);
-  };
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey && event.altKey && event.key.toLowerCase() === "a")) return;
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if (!selectedThreadId) return;
-      event.preventDefault();
-      archiveEntity("thread", selectedThreadId);
-      onNotify?.("Archived conversation");
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  });
   const restoreEntity = (kind: EntityMetaKind, id: string) => {
     const existing =
       kind === "project" ? metaStore.projects[id] : metaStore.threads[id];
@@ -1241,8 +1245,7 @@ export function Sidebar({
                               type="button"
                               style={{ paddingLeft: `${10 + depth * 14}px` }}
                               onClick={() => {
-                                clearRestoredHighlight("thread", thread.id);
-                                clearUnreadThread(thread.id);
+                                clearThreadSelectionIndicators(thread.id);
                                 onSelectSession(pv.project.id, sessionId);
                                 onSelectThread(thread.id);
                                 onNavigateView("chat");
@@ -1381,6 +1384,8 @@ export function Sidebar({
                     const thDisplayName = thMeta?.customName?.trim()
                       ? thMeta.customName.trim()
                       : fallbackName;
+                    const thCustomizing =
+                      customizeTarget?.kind === "thread" && customizeTarget.id === id;
                     return (
                       <div
                         key={id}
@@ -1409,13 +1414,12 @@ export function Sidebar({
                             thread: th,
                           });
                         }}
-                        className="group flex w-full items-center gap-1"
+                        className="group relative flex w-full items-center gap-1"
                       >
                         <button
                           type="button"
                           onClick={() => {
-                            clearRestoredHighlight("thread", id);
-                            clearUnreadThread(id);
+                            clearThreadSelectionIndicators(id);
                             onSelectThread(id);
                             onNavigateView("chat");
                           }}
@@ -1465,6 +1469,14 @@ export function Sidebar({
                             <Archive className="h-3.5 w-3.5" />
                           )}
                         </button>
+                        {thCustomizing && (
+                          <EntityMetaPopover
+                            target={{ kind: "thread", id, fallbackName }}
+                            store={metaStore}
+                            onApply={applyMetaStore}
+                            onClose={() => setCustomizeTarget(null)}
+                          />
+                        )}
                       </div>
                     );
                   })}
@@ -1520,8 +1532,7 @@ export function Sidebar({
                     type="button"
                     style={{ paddingLeft: `${10 + depth * 14}px` }}
                     onClick={() => {
-                      clearRestoredHighlight("thread", id);
-                      clearUnreadThread(id);
+                      clearThreadSelectionIndicators(id);
                       onSelectThread(id);
                       onNavigateView("chat");
                     }}
@@ -1656,10 +1667,13 @@ export function Sidebar({
           }
           onCopyText={copyToClipboard}
           onFork={
-            contextMenu.kind === "thread" && onForkThread
+            contextMenu.kind === "thread" &&
+            onForkThread &&
+            (contextMenu.thread?.items?.length ?? 0) > 0
               ? () => {
                   const items = contextMenu.thread?.items ?? [];
-                  const lastFrameId = items[items.length - 1]?.item_id ?? "latest";
+                  const lastFrameId = items[items.length - 1]?.item_id;
+                  if (!lastFrameId) return;
                   void onForkThread(contextMenu.id, lastFrameId);
                 }
               : undefined
@@ -1670,15 +1684,15 @@ export function Sidebar({
               : undefined
           }
           onCopyPath={() => {
+            if (contextMenu.kind === "thread") {
+              void getThreadSessionPath(contextMenu.id, snapshot.workspace).then(
+                (path) => copyToClipboard("conversation path", path),
+                () => onNotify?.("Failed to resolve conversation path", true),
+              );
+              return;
+            }
             const base = (contextMenu.workspacePath ?? snapshot.workspace ?? "").replace(/[\\/]+$/, "");
-            const path =
-              contextMenu.kind === "thread" && base
-                ? `${base}/.darkhorse/sessions/${contextMenu.id}.jsonl`
-                : base || contextMenu.id;
-            copyToClipboard(
-              contextMenu.kind === "project" ? "project path" : "conversation path",
-              path,
-            );
+            copyToClipboard("project path", base || contextMenu.id);
           }}
           onArchiveOrRestore={() => {
             const isArch = Boolean(

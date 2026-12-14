@@ -1,7 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::Serialize;
@@ -9,9 +11,11 @@ use tauri::Emitter;
 
 pub const TERMINAL_OUTPUT_EVENT: &str = "terminal://output";
 pub const TERMINAL_EXIT_EVENT: &str = "terminal://exit";
+pub const DEFAULT_IDLE_EVICT_SECS: u64 = 15 * 60;
 
 const MAX_LIVE_TERMINALS: usize = 6;
 const READ_BUF_BYTES: usize = 8_192;
+const MAX_REPLAY_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TerminalOutputEvent {
@@ -24,15 +28,30 @@ pub struct TerminalExitEvent {
     pub session_id: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TerminalSpawnResult {
+    pub created: bool,
+    pub replay: String,
+}
+
 struct LiveTerminal {
+    generation: u64,
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    output_buf: Arc<Mutex<VecDeque<u8>>>,
+    last_active: Arc<Mutex<Instant>>,
     pid: Option<u32>,
+}
+
+enum TerminalSlot {
+    Starting { generation: u64 },
+    Running(LiveTerminal),
 }
 
 #[derive(Clone, Default)]
 pub struct TerminalManager {
-    sessions: Arc<Mutex<HashMap<String, LiveTerminal>>>,
+    sessions: Arc<Mutex<HashMap<String, TerminalSlot>>>,
+    next_generation: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for TerminalManager {
@@ -40,7 +59,7 @@ impl std::fmt::Debug for TerminalManager {
         let count = self.sessions.lock().map_or(0, |g| g.len());
         f.debug_struct("TerminalManager")
             .field("active_sessions", &count)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -58,6 +77,15 @@ fn normalize_terminal_cwd(cwd: Option<&str>) -> PathBuf {
         }
     }
     resolved
+}
+
+fn has_cmd_metacharacters(value: &str) -> bool {
+    value.chars().any(|ch| {
+        matches!(
+            ch,
+            '&' | '|' | '<' | '>' | '^' | '%' | '!' | '(' | ')' | '"' | '\r' | '\n'
+        )
+    })
 }
 
 fn resolve_freebuff_executable() -> String {
@@ -93,7 +121,7 @@ fn resolve_freebuff_executable() -> String {
     "freebuff".to_owned()
 }
 
-fn build_terminal_command(cwd: &Path, command: Option<&str>) -> CommandBuilder {
+fn build_terminal_command(cwd: &Path, command: Option<&str>) -> Result<CommandBuilder, String> {
     let cwd_str = cwd.to_string_lossy().into_owned();
     let requested = command.map(str::trim).filter(|s| !s.is_empty());
     let mut cmd = match requested {
@@ -104,6 +132,12 @@ fn build_terminal_command(cwd: &Path, command: Option<&str>) -> CommandBuilder {
                     || bin.to_ascii_lowercase().ends_with(".bat")
                     || bin.eq_ignore_ascii_case("freebuff"));
             if needs_cmd_wrapper {
+                if has_cmd_metacharacters(&cwd_str) {
+                    return Err(
+                        "workspace path contains cmd.exe metacharacters unsupported by .cmd/.bat wrapper"
+                            .to_owned(),
+                    );
+                }
                 let mut c = CommandBuilder::new("cmd.exe");
                 c.args(["/C", &bin, "--cwd", &cwd_str, "--trust-agents"]);
                 c
@@ -118,7 +152,7 @@ fn build_terminal_command(cwd: &Path, command: Option<&str>) -> CommandBuilder {
     cmd.cwd(cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    cmd
+    Ok(cmd)
 }
 
 fn decode_utf8_chunk(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
@@ -159,11 +193,64 @@ fn decode_utf8_chunk(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
     out
 }
 
+fn append_bounded_utf8(buf: &mut VecDeque<u8>, text: &str, max_bytes: usize) {
+    if text.is_empty() || max_bytes == 0 {
+        return;
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= max_bytes {
+        buf.clear();
+        let mut start = bytes.len() - max_bytes;
+        while start < bytes.len() && (bytes[start] & 0xC0) == 0x80 {
+            start += 1;
+        }
+        buf.extend(&bytes[start..]);
+        return;
+    }
+    let needed = buf.len().saturating_add(bytes.len());
+    if needed > max_bytes {
+        let mut drop_count = needed - max_bytes;
+        while drop_count < buf.len() && (buf[drop_count] & 0xC0) == 0x80 {
+            drop_count += 1;
+        }
+        buf.drain(..drop_count.min(buf.len()));
+    }
+    buf.extend(bytes);
+}
+
+fn snapshot_replay_buffer(buf: &Arc<Mutex<VecDeque<u8>>>) -> String {
+    match buf.lock() {
+        Ok(guard) => {
+            let bytes: Vec<u8> = guard.iter().copied().collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+        Err(_) => String::new(),
+    }
+}
+
+fn touch_last_active(last_active: &Arc<Mutex<Instant>>) {
+    if let Ok(mut guard) = last_active.lock() {
+        *guard = Instant::now();
+    }
+}
+
 impl TerminalManager {
     pub fn new() -> Self {
         Self::default()
     }
 
+    fn release_starting_slot(&self, session_id: &str, generation: u64) {
+        if let Ok(mut guard) = self.sessions.lock()
+            && matches!(
+                guard.get(session_id),
+                Some(TerminalSlot::Starting { generation: g }) if *g == generation
+            )
+        {
+            guard.remove(session_id);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     pub fn spawn(
         &self,
         app: &tauri::AppHandle,
@@ -172,76 +259,138 @@ impl TerminalManager {
         cols: u16,
         rows: u16,
         command: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<TerminalSpawnResult, String> {
         let trimmed_id = session_id.trim();
         if trimmed_id.is_empty() {
             return Err("terminal session_id must not be empty".to_owned());
         }
         let cols = cols.clamp(40, 400);
         let rows = rows.clamp(10, 200);
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
 
         {
             let mut guard = self
                 .sessions
                 .lock()
                 .map_err(|_| "terminal state lock poisoned".to_owned())?;
-            if let Some(existing) = guard.get_mut(trimmed_id) {
-                let _ = existing.master.resize(PtySize {
-                    rows,
-                    cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                });
-                return Ok(false);
+            if let Some(slot) = guard.get_mut(trimmed_id) {
+                match slot {
+                    TerminalSlot::Running(existing) => {
+                        let _ = existing.master.resize(PtySize {
+                            rows,
+                            cols,
+                            pixel_width: 0,
+                            pixel_height: 0,
+                        });
+                        touch_last_active(&existing.last_active);
+                        let replay = snapshot_replay_buffer(&existing.output_buf);
+                        return Ok(TerminalSpawnResult {
+                            created: false,
+                            replay,
+                        });
+                    }
+                    TerminalSlot::Starting { .. } => {
+                        return Err("terminal session is already starting".to_owned());
+                    }
+                }
             }
             if guard.len() >= MAX_LIVE_TERMINALS {
                 return Err(format!(
                     "maximum of {MAX_LIVE_TERMINALS} active terminals reached; close another terminal first"
                 ));
             }
+            guard.insert(trimmed_id.to_owned(), TerminalSlot::Starting { generation });
         }
 
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|err| format!("failed to open PTY: {err}"))?;
-
         let abs_cwd = normalize_terminal_cwd(cwd);
-        let cmd = build_terminal_command(&abs_cwd, command);
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|err| format!("failed to spawn terminal process: {err}"))?;
+        let cmd = match build_terminal_command(&abs_cwd, command) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                self.release_starting_slot(trimmed_id, generation);
+                return Err(err);
+            }
+        };
+
+        let pty_system = native_pty_system();
+        let pair = match pty_system.openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        }) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.release_starting_slot(trimmed_id, generation);
+                return Err(format!("failed to open PTY: {err}"));
+            }
+        };
+
+        let mut child = match pair.slave.spawn_command(cmd) {
+            Ok(child) => child,
+            Err(err) => {
+                self.release_starting_slot(trimmed_id, generation);
+                return Err(format!("failed to spawn terminal process: {err}"));
+            }
+        };
         let pid = child.process_id();
         drop(pair.slave);
 
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|err| format!("failed to attach PTY reader: {err}"))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|err| format!("failed to attach PTY writer: {err}"))?;
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(err) => {
+                self.release_starting_slot(trimmed_id, generation);
+                if let Some(proc_pid) = pid {
+                    agent_tools::kill_process_tree(proc_pid);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to attach PTY reader: {err}"));
+            }
+        };
+        let writer = match pair.master.take_writer() {
+            Ok(writer) => writer,
+            Err(err) => {
+                self.release_starting_slot(trimmed_id, generation);
+                if let Some(proc_pid) = pid {
+                    agent_tools::kill_process_tree(proc_pid);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to attach PTY writer: {err}"));
+            }
+        };
         let master = pair.master;
+        let output_buf = Arc::new(Mutex::new(VecDeque::with_capacity(READ_BUF_BYTES)));
+        let last_active = Arc::new(Mutex::new(Instant::now()));
 
         {
             let mut guard = self
                 .sessions
                 .lock()
                 .map_err(|_| "terminal state lock poisoned".to_owned())?;
+            let still_reserved = matches!(
+                guard.get(trimmed_id),
+                Some(TerminalSlot::Starting { generation: g }) if *g == generation
+            );
+            if !still_reserved {
+                drop(guard);
+                if let Some(proc_pid) = pid {
+                    agent_tools::kill_process_tree(proc_pid);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("terminal session was closed while starting".to_owned());
+            }
             guard.insert(
                 trimmed_id.to_owned(),
-                LiveTerminal {
+                TerminalSlot::Running(LiveTerminal {
+                    generation,
                     master,
-                    writer,
+                    writer: Arc::new(Mutex::new(writer)),
+                    output_buf: Arc::clone(&output_buf),
+                    last_active: Arc::clone(&last_active),
                     pid,
-                },
+                }),
             );
         }
 
@@ -257,6 +406,10 @@ impl TerminalManager {
                     Ok(n) => {
                         let data = decode_utf8_chunk(&mut pending_utf8, &buf[..n]);
                         if !data.is_empty() {
+                            if let Ok(mut out) = output_buf.lock() {
+                                append_bounded_utf8(&mut out, &data, MAX_REPLAY_BYTES);
+                            }
+                            touch_last_active(&last_active);
                             let _ = app_handle.emit(
                                 TERMINAL_OUTPUT_EVENT,
                                 TerminalOutputEvent {
@@ -268,30 +421,59 @@ impl TerminalManager {
                     }
                 }
             }
-            if let Ok(mut guard) = sessions_ref.lock()
-                && let Some(removed) = guard.remove(&sid)
-                && let Some(proc_pid) = removed.pid
-            {
-                agent_tools::kill_process_tree(proc_pid);
+            let removed_pid = match sessions_ref.lock() {
+                Ok(mut guard) => {
+                    let owned = matches!(
+                        guard.get(&sid),
+                        Some(TerminalSlot::Running(term)) if term.generation == generation
+                    );
+                    if owned {
+                        match guard.remove(&sid) {
+                            Some(TerminalSlot::Running(term)) => Some(term.pid),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            };
+            if let Some(maybe_pid) = removed_pid {
+                if let Some(proc_pid) = maybe_pid {
+                    agent_tools::kill_process_tree(proc_pid);
+                }
+                let _ = app_handle.emit(TERMINAL_EXIT_EVENT, TerminalExitEvent { session_id: sid });
             }
-            let _ = app_handle.emit(TERMINAL_EXIT_EVENT, TerminalExitEvent { session_id: sid });
+            let _ = child.wait();
         });
 
-        Ok(true)
+        Ok(TerminalSpawnResult {
+            created: true,
+            replay: String::new(),
+        })
     }
 
     pub fn write(&self, session_id: &str, data: &str) -> Result<(), String> {
-        let mut guard = self
-            .sessions
-            .lock()
-            .map_err(|_| "terminal state lock poisoned".to_owned())?;
-        let Some(term) = guard.get_mut(session_id) else {
-            return Err("terminal session is not running".to_owned());
+        let (writer, last_active) = {
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|_| "terminal state lock poisoned".to_owned())?;
+            match guard.get(session_id) {
+                Some(TerminalSlot::Running(term)) => {
+                    (Arc::clone(&term.writer), Arc::clone(&term.last_active))
+                }
+                _ => return Err("terminal session is not running".to_owned()),
+            }
         };
-        term.writer
+        touch_last_active(&last_active);
+        let mut writer_guard = writer
+            .lock()
+            .map_err(|_| "terminal writer lock poisoned".to_owned())?;
+        writer_guard
             .write_all(data.as_bytes())
             .map_err(|err| format!("failed to write to terminal: {err}"))?;
-        term.writer
+        writer_guard
             .flush()
             .map_err(|err| format!("failed to flush terminal: {err}"))?;
         Ok(())
@@ -302,9 +484,10 @@ impl TerminalManager {
             .sessions
             .lock()
             .map_err(|_| "terminal state lock poisoned".to_owned())?;
-        let Some(term) = guard.get_mut(session_id) else {
+        let Some(TerminalSlot::Running(term)) = guard.get_mut(session_id) else {
             return Ok(());
         };
+        touch_last_active(&term.last_active);
         term.master
             .resize(PtySize {
                 rows: rows.clamp(10, 200),
@@ -323,7 +506,7 @@ impl TerminalManager {
                 .map_err(|_| "terminal state lock poisoned".to_owned())?;
             guard.remove(session_id)
         };
-        if let Some(term) = removed
+        if let Some(TerminalSlot::Running(term)) = removed
             && let Some(pid) = term.pid
         {
             agent_tools::kill_process_tree(pid);
@@ -331,13 +514,51 @@ impl TerminalManager {
         Ok(())
     }
 
+    pub fn evict_idle(&self, max_idle: Duration) -> usize {
+        let now = Instant::now();
+        let evicted: Vec<LiveTerminal> = match self.sessions.lock() {
+            Ok(mut guard) => {
+                let stale_ids: Vec<String> = guard
+                    .iter()
+                    .filter_map(|(id, slot)| match slot {
+                        TerminalSlot::Running(term) => {
+                            let idle = term
+                                .last_active
+                                .lock()
+                                .map_or(Duration::ZERO, |t| now.saturating_duration_since(*t));
+                            (idle >= max_idle).then(|| id.clone())
+                        }
+                        TerminalSlot::Starting { .. } => None,
+                    })
+                    .collect();
+                stale_ids
+                    .into_iter()
+                    .filter_map(|id| match guard.remove(&id) {
+                        Some(TerminalSlot::Running(term)) => Some(term),
+                        _ => None,
+                    })
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        };
+        let count = evicted.len();
+        for term in evicted {
+            if let Some(pid) = term.pid {
+                agent_tools::kill_process_tree(pid);
+            }
+        }
+        count
+    }
+
     pub fn kill_all(&self) {
-        let drained: Vec<LiveTerminal> = match self.sessions.lock() {
+        let drained: Vec<TerminalSlot> = match self.sessions.lock() {
             Ok(mut guard) => guard.drain().map(|(_, v)| v).collect(),
             Err(_) => Vec::new(),
         };
-        for term in drained {
-            if let Some(pid) = term.pid {
+        for slot in drained {
+            if let TerminalSlot::Running(term) = slot
+                && let Some(pid) = term.pid
+            {
                 agent_tools::kill_process_tree(pid);
             }
         }
@@ -346,7 +567,9 @@ impl TerminalManager {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_utf8_chunk;
+    use std::collections::VecDeque;
+
+    use super::{append_bounded_utf8, decode_utf8_chunk, has_cmd_metacharacters};
 
     #[test]
     fn decode_utf8_chunk_handles_split_multibyte_sequences() {
@@ -358,5 +581,23 @@ mod tests {
         let part2 = decode_utf8_chunk(&mut pending, b"\x80 ok");
         assert_eq!(part2, "─ ok");
         assert_eq!(pending, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn append_bounded_utf8_preserves_char_boundaries() -> Result<(), std::str::Utf8Error> {
+        let mut buf = VecDeque::new();
+        append_bounded_utf8(&mut buf, "ab─cd", 5);
+        let bytes: Vec<u8> = buf.iter().copied().collect();
+        let s = std::str::from_utf8(&bytes)?;
+        assert!(s.ends_with("cd"));
+        assert!(s.len() <= 5);
+        Ok(())
+    }
+
+    #[test]
+    fn detects_cmd_metacharacters() {
+        assert!(has_cmd_metacharacters(r"C:\Projects\R&D"));
+        assert!(has_cmd_metacharacters(r"C:\Projects\%TEMP%"));
+        assert!(!has_cmd_metacharacters(r"C:\Projects\DarkHorse App"));
     }
 }

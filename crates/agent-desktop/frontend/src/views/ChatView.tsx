@@ -1070,11 +1070,15 @@ export function ChatView({
     return !ownedByOther;
   }, [connectors, effectiveActiveModel, effectiveModelLower, freebuffConnector]);
   const visibleFreebuffUsage = isFreebuffActive ? freebuffUsage : null;
+  const terminalModelLower = (isStreaming ? activeModel : effectiveActiveModel)
+    .trim()
+    .toLowerCase();
   const isFreebuffTerminalMode =
-    isFreebuffActive ||
-    effectiveModelLower.startsWith("freebuff/") ||
-    effectiveModelLower === "freebuff" ||
-    effectiveModelLower.includes("fbc/");
+    Boolean(freebuffConnector?.connected) &&
+    ((isFreebuffActive && !isStreaming) ||
+      terminalModelLower.startsWith("freebuff/") ||
+      terminalModelLower === "freebuff" ||
+      terminalModelLower.includes("fbc/"));
   const [freebuffEndsAtMs, setFreebuffEndsAtMs] = useState<number | null>(null);
   const [freebuffCountdownLabel, setFreebuffCountdownLabel] = useState<string | null>(null);
 

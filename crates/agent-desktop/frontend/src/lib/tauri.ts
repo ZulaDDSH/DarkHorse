@@ -932,21 +932,37 @@ export interface TerminalExitEvent {
   session_id: string;
 }
 
+export interface TerminalSpawnResult {
+  created: boolean;
+  replay: string;
+}
+
 export async function terminalSpawn(params: {
   sessionId: string;
   cwd?: string | null;
   cols?: number;
   rows?: number;
   command?: string;
-}): Promise<boolean> {
-  if (!isTauriRuntime()) return false;
-  return invoke<boolean>("terminal_spawn", {
+}): Promise<TerminalSpawnResult> {
+  if (!isTauriRuntime()) return { created: false, replay: "" };
+  return invoke<TerminalSpawnResult>("terminal_spawn", {
     sessionId: params.sessionId,
     cwd: params.cwd ?? null,
     cols: params.cols ?? 120,
     rows: params.rows ?? 32,
     command: params.command ?? "freebuff",
   });
+}
+
+export async function getThreadSessionPath(
+  threadId: string,
+  fallbackWorkspace?: string | null,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    const base = (fallbackWorkspace ?? "").replace(/[\\/]+$/, "");
+    return base ? `${base}/.darkhorse/sessions/${threadId}.jsonl` : threadId;
+  }
+  return invoke<string>("thread_session_path", { threadId });
 }
 
 export async function terminalWrite(sessionId: string, data: string): Promise<void> {

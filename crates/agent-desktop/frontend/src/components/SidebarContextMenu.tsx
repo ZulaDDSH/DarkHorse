@@ -302,7 +302,7 @@ export function SidebarContextMenu({
         <>
           <div className="my-1 border-t border-[#2D313A]" />
           <div
-            className="relative"
+            className="relative pr-1"
             onMouseEnter={() => setCopySubmenuOpen(true)}
             onMouseLeave={() => setCopySubmenuOpen(false)}
           >
@@ -323,7 +323,7 @@ export function SidebarContextMenu({
             {copySubmenuOpen && (
               <div
                 role="menu"
-                className="absolute top-0 left-full ml-1 w-[188px] rounded-xl border border-[#2D313A] bg-[#181A1F] p-1 shadow-2xl shadow-black/70"
+                className="absolute top-0 left-full w-[188px] rounded-xl border border-[#2D313A] bg-[#181A1F] p-1 shadow-2xl shadow-black/70"
               >
                 <button
                   type="button"

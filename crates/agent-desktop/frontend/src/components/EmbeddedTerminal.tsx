@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { RotateCcw, Terminal as TerminalIcon, Trash2 } from "lucide-react";
+import { RotateCcw, Terminal as TerminalIcon, Trash2, X } from "lucide-react";
 import {
   listenTerminalExit,
   listenTerminalOutput,
@@ -37,13 +37,16 @@ export function EmbeddedTerminal({
     const cols = termRef.current?.cols ?? 120;
     const rows = termRef.current?.rows ?? 32;
     try {
-      await terminalSpawn({
+      const result = await terminalSpawn({
         sessionId,
         cwd: cwd ?? null,
         cols,
         rows,
         command,
       });
+      if (!result.created && result.replay) {
+        termRef.current?.write(result.replay);
+      }
       setStatus("running");
       termRef.current?.focus();
     } catch (err) {
@@ -57,6 +60,12 @@ export function EmbeddedTerminal({
     termRef.current?.reset();
     await spawnProcess();
   }, [sessionId, spawnProcess]);
+
+  const handleClose = useCallback(async () => {
+    await terminalKill(sessionId).catch(() => {});
+    setErrorMsg(null);
+    setStatus("exited");
+  }, [sessionId]);
 
   const handleClear = useCallback(() => {
     termRef.current?.clear();
@@ -201,6 +210,15 @@ export function EmbeddedTerminal({
           >
             <RotateCcw className="h-3 w-3" />
             <span>Restart</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleClose()}
+            title="Close Freebuff terminal session"
+            className="inline-flex items-center gap-1 rounded-lg border border-[#2D313A] bg-[#191B1F] px-2 py-1 text-[11.5px] text-[#9AA2B1] transition hover:bg-rose-500/15 hover:text-rose-200"
+          >
+            <X className="h-3 w-3" />
+            <span>Close</span>
           </button>
         </div>
       </div>

@@ -805,6 +805,69 @@ fn detect_blocking_screen_notice(lines: &[String]) -> Option<String> {
     None
 }
 
+fn detect_blocking_status_ui_notice(
+    lines: &[String],
+    submitted_prompt: &str,
+    extracted_response: &str,
+) -> Option<String> {
+    let prompt_single = sanitize_pty_prompt(submitted_prompt);
+    let response_lines: Vec<&str> = extracted_response
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let status_lines: Vec<String> = lines
+        .iter()
+        .filter(|raw| {
+            let cleaned = strip_box_edges(raw);
+            if cleaned.is_empty() {
+                return false;
+            }
+            let without_prompt_prefix = cleaned
+                .trim_start_matches(['>', '❯', '›'])
+                .trim_end_matches('⎘')
+                .trim();
+            if !prompt_single.is_empty()
+                && (without_prompt_prefix == prompt_single
+                    || cleaned == prompt_single
+                    || (without_prompt_prefix.len() >= 6
+                        && prompt_single.contains(without_prompt_prefix)))
+            {
+                return false;
+            }
+            if response_lines
+                .iter()
+                .any(|resp| *resp == cleaned || (cleaned.len() >= 6 && resp.contains(cleaned)))
+            {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    detect_blocking_screen_notice(&status_lines)
+}
+
+fn truncate_utf8_to_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn has_cmd_metacharacters(value: &str) -> bool {
+    value.chars().any(|ch| {
+        matches!(
+            ch,
+            '&' | '|' | '<' | '>' | '^' | '%' | '!' | '(' | ')' | '"' | '\r' | '\n'
+        )
+    })
+}
+
 fn prompt_anchor_index(lines: &[String], prompt_single: &str) -> Option<usize> {
     if prompt_single.is_empty() {
         return Some(0);
@@ -1033,7 +1096,7 @@ fn normalize_cwd(cwd: &Path) -> PathBuf {
     resolved
 }
 
-fn build_freebuff_command(cwd: &Path) -> CommandBuilder {
+fn build_freebuff_command(cwd: &Path) -> Result<CommandBuilder, CoreError> {
     let abs_cwd = normalize_cwd(cwd);
     let cwd_str = abs_cwd.to_string_lossy().into_owned();
     let bin = resolve_freebuff_bin();
@@ -1042,6 +1105,12 @@ fn build_freebuff_command(cwd: &Path) -> CommandBuilder {
             || bin.to_ascii_lowercase().ends_with(".bat")
             || bin.eq_ignore_ascii_case("freebuff"));
     let mut cmd = if needs_cmd_wrapper {
+        if has_cmd_metacharacters(&cwd_str) {
+            return Err(CoreError::InvalidConfig(
+                "workspace path contains cmd.exe metacharacters unsupported by .cmd/.bat wrapper"
+                    .to_owned(),
+            ));
+        }
         let mut c = CommandBuilder::new("cmd.exe");
         c.args(["/C", &bin, "--cwd", &cwd_str, "--trust-agents"]);
         c
@@ -1053,7 +1122,7 @@ fn build_freebuff_command(cwd: &Path) -> CommandBuilder {
     cmd.cwd(&abs_cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("NO_COLOR", "1");
-    cmd
+    Ok(cmd)
 }
 
 struct PtyProcessGuard {
@@ -1093,7 +1162,7 @@ pub(super) fn stream_freebuff_pty(
         })
         .map_err(|err| CoreError::InvalidConfig(format!("failed to open Freebuff PTY: {err}")))?;
 
-    let cmd = build_freebuff_command(cwd);
+    let cmd = build_freebuff_command(cwd)?;
     let mut child = pair.slave.spawn_command(cmd).map_err(|err| {
         CoreError::InvalidConfig(format!("failed to launch Freebuff CLI in PTY: {err}"))
     })?;
@@ -1328,21 +1397,29 @@ pub(super) fn stream_freebuff_pty(
                         last_extracted_snapshot.clone_from(&extracted);
                         last_meaningful_change = tokio::time::Instant::now();
                     }
+                    let remaining = MAX_FREEBUFF_TURN_BYTES.saturating_sub(emitted_bytes);
                     if (!thinking || saw_done_footer)
                         && !extracted.is_empty()
-                        && emitted_bytes < MAX_FREEBUFF_TURN_BYTES
+                        && remaining > 0
                         && let Some(delta) = compute_novel_lines(
                             &mut emitted_lines,
                             &extracted,
                             !saw_done_footer,
                         )
                     {
-                        emitted_bytes = emitted_bytes.saturating_add(delta.len());
-                        emitted_any = true;
-                        if tx.send(Ok(StreamEvent::TextDelta(delta))).await.is_err() {
-                            proc_guard.kill_now();
-                            let _ = child.kill();
-                            return;
+                        let bounded = truncate_utf8_to_bytes(&delta, remaining);
+                        if !bounded.is_empty() {
+                            emitted_bytes = emitted_bytes.saturating_add(bounded.len());
+                            emitted_any = true;
+                            if tx
+                                .send(Ok(StreamEvent::TextDelta(bounded.to_owned())))
+                                .await
+                                .is_err()
+                            {
+                                proc_guard.kill_now();
+                                let _ = child.kill();
+                                return;
+                            }
                         }
                     }
                 }
@@ -1359,16 +1436,24 @@ pub(super) fn stream_freebuff_pty(
             &single_line_prompt,
             saw_prompt_anchor || saw_done_footer,
         );
+        let remaining = MAX_FREEBUFF_TURN_BYTES.saturating_sub(emitted_bytes);
         if !final_extracted.is_empty()
+            && remaining > 0
             && let Some(delta) = compute_novel_lines(&mut emitted_lines, &final_extracted, false)
         {
-            emitted_any = true;
-            let _ = tx.send(Ok(StreamEvent::TextDelta(delta))).await;
+            let bounded = truncate_utf8_to_bytes(&delta, remaining);
+            if !bounded.is_empty() {
+                emitted_any = true;
+                let _ = tx
+                    .send(Ok(StreamEvent::TextDelta(bounded.to_owned())))
+                    .await;
+            }
         }
 
         proc_guard.kill_now();
         let _ = child.kill();
-        if let Some(notice) = detect_blocking_screen_notice(&final_visible)
+        if let Some(notice) =
+            detect_blocking_status_ui_notice(&final_visible, &single_line_prompt, &final_extracted)
             && !saw_done_footer
         {
             let _ = tx
@@ -1408,8 +1493,10 @@ pub(super) fn stream_freebuff_pty(
 #[cfg(test)]
 mod tests {
     use super::{
-        VtScreen, compute_novel_lines, detect_blocking_screen_notice, extract_response_from_screen,
+        VtScreen, compute_novel_lines, detect_blocking_screen_notice,
+        detect_blocking_status_ui_notice, extract_response_from_screen, has_cmd_metacharacters,
         is_freebuff_model, sanitize_pty_prompt, strip_ansi_and_tui_chrome, strip_ansi_sequences,
+        truncate_utf8_to_bytes,
     };
 
     #[test]
@@ -1657,5 +1744,39 @@ mod tests {
             "expected ad banners to be stripped from {collected:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn truncate_utf8_to_bytes_respects_multibyte_boundaries() {
+        assert_eq!(truncate_utf8_to_bytes("hello", 10), "hello");
+        assert_eq!(truncate_utf8_to_bytes("a─b", 2), "a");
+        assert_eq!(truncate_utf8_to_bytes("a─b", 4), "a─");
+    }
+
+    #[test]
+    fn blocking_status_ui_notice_ignores_prompt_and_answer_text() {
+        let visible = vec![
+            "> Explain network error".to_owned(),
+            "A network error happens when the remote peer closes the socket.".to_owned(),
+        ];
+        let extracted = "A network error happens when the remote peer closes the socket.";
+        assert_eq!(
+            detect_blocking_status_ui_notice(&visible, "Explain network error", extracted),
+            None
+        );
+
+        let with_notice = vec![
+            "> Explain network error".to_owned(),
+            "│ Session expired. Please log in. │".to_owned(),
+        ];
+        assert!(
+            detect_blocking_status_ui_notice(&with_notice, "Explain network error", "").is_some()
+        );
+    }
+
+    #[test]
+    fn detects_freebuff_cmd_metacharacters() {
+        assert!(has_cmd_metacharacters(r"C:\Projects\R&D"));
+        assert!(!has_cmd_metacharacters(r"C:\Projects\DarkHorse"));
     }
 }

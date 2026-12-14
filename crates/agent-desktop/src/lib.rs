@@ -30,8 +30,8 @@ pub use commands::{
     open_external_url, pick_folder, plugin_install, plugin_list_available, plugin_list_installed,
     plugin_registry_sync, plugin_set_enabled, plugin_uninstall, read_external_chat, send_rpc,
     spawn_event_forwarder, spawn_tauri_event_bridge, terminal_kill, terminal_resize,
-    terminal_spawn, terminal_write, thread_fork, thread_rewind, thread_set_model,
-    upload_logs_github_issue, workspace_list_files,
+    terminal_spawn, terminal_write, thread_fork, thread_rewind, thread_session_path,
+    thread_set_model, upload_logs_github_issue, workspace_list_files,
 };
 pub use error::DesktopError;
 pub use git::WorkspaceDiffFile;
@@ -45,6 +45,6 @@ pub use state::{
     TeamMember, ThreadItem, ThreadTelemetry, ThreadView,
 };
 pub use terminal::{
-    TERMINAL_EXIT_EVENT, TERMINAL_OUTPUT_EVENT, TerminalExitEvent, TerminalManager,
-    TerminalOutputEvent,
+    DEFAULT_IDLE_EVICT_SECS, TERMINAL_EXIT_EVENT, TERMINAL_OUTPUT_EVENT, TerminalExitEvent,
+    TerminalManager, TerminalOutputEvent, TerminalSpawnResult,
 };
