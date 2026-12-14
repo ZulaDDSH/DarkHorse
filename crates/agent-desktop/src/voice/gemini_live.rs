@@ -258,6 +258,24 @@ pub fn build_live_setup_payload(model: &str, voice_name: &str, system_instructio
                                 },
                                 "required": ["prompt"]
                             }
+                        },
+                        {
+                            "name": "create_project_folder",
+                            "description": "Create a real new project directory on disk and register it in DarkHorse Projects and Sparky Project Locations. Always call this when the user asks to create a new project folder.",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "name": {
+                                        "type": "STRING",
+                                        "description": "Human-friendly project name (e.g. MyGame)."
+                                    },
+                                    "path": {
+                                        "type": "STRING",
+                                        "description": "Full folder path to create on disk (e.g. E:\\Projects\\MyGame)."
+                                    }
+                                },
+                                "required": ["name", "path"]
+                            }
                         }
                     ]
                 }
@@ -830,6 +848,76 @@ fn handle_server_text(
                             })
                             .await;
                     });
+                } else if name == "create_project_folder" {
+                    let proj_name = args
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let raw_path = args
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    if raw_path.is_empty() {
+                        let summary = "Missing folder path for create_project_folder".to_owned();
+                        emit_tool(app, &id, &name, args, "error", &summary, false);
+                        let tx_clone = loop_tx.clone();
+                        let id_clone = id.clone();
+                        let name_clone = name.clone();
+                        tokio::spawn(async move {
+                            let _ = tx_clone
+                                .send(OutboundFrame::ToolResponse {
+                                    id: id_clone,
+                                    name: name_clone,
+                                    response: json!({ "ok": false, "error": summary }),
+                                })
+                                .await;
+                        });
+                    } else {
+                        let dir = PathBuf::from(&raw_path);
+                        match fs::create_dir_all(&dir) {
+                            Ok(()) => {
+                                let final_name = if proj_name.is_empty() {
+                                    dir.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(&raw_path)
+                                        .to_owned()
+                                } else {
+                                    proj_name
+                                };
+                                let resolved = dir.display().to_string();
+                                let summary = format!("Created folder {final_name} ({resolved})");
+                                emit_tool(
+                                    app,
+                                    &id,
+                                    &name,
+                                    json!({ "name": final_name, "path": resolved }),
+                                    "running",
+                                    &summary,
+                                    true,
+                                );
+                            }
+                            Err(err) => {
+                                let summary = format!("Failed to create folder {raw_path}: {err}");
+                                emit_tool(app, &id, &name, args, "error", &summary, false);
+                                let tx_clone = loop_tx.clone();
+                                let id_clone = id.clone();
+                                let name_clone = name.clone();
+                                tokio::spawn(async move {
+                                    let _ = tx_clone
+                                        .send(OutboundFrame::ToolResponse {
+                                            id: id_clone,
+                                            name: name_clone,
+                                            response: json!({ "ok": false, "error": summary }),
+                                        })
+                                        .await;
+                                });
+                            }
+                        }
+                    }
                 } else {
                     let running_label = match name.as_str() {
                         "start_coding_task" => {
@@ -1047,7 +1135,7 @@ mod tests {
         let decls = setup["setup"]["tools"][0]["functionDeclarations"]
             .as_array()
             .map_or(0, Vec::len);
-        assert_eq!(decls, 5);
+        assert_eq!(decls, 6);
 
         let audio = build_realtime_audio_payload("AAAA");
         assert_eq!(

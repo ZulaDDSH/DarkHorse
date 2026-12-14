@@ -658,10 +658,10 @@ export function ComposerCard({
                   ? "End Live Voice Call in this chat"
                   : "Talk live with this chat via Sparky (voice dictation + live reply)"
               }
-              className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium transition ${
+              className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[11.5px] font-semibold transition ${
                 liveVoiceActive
-                  ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-rose-500/25 hover:text-rose-200"
-                  : "border-[#2D313A] bg-[#191B1F] text-[#9AA2B1] hover:border-sky-500/45 hover:text-sky-200"
+                  ? "border-emerald-400/60 bg-emerald-500/25 text-emerald-100 hover:bg-rose-500/25 hover:text-rose-200"
+                  : "border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
               }`}
             >
               {liveVoiceActive ? (
@@ -669,7 +669,7 @@ export function ComposerCard({
               ) : (
                 <Mic className="h-3.5 w-3.5" />
               )}
-              <span>{liveVoiceActive ? "Live" : "Voice"}</span>
+              <span>{liveVoiceActive ? "Live" : "Talk"}</span>
             </button>
           )}
           {isStreaming && onStop ? (

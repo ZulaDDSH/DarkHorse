@@ -3000,6 +3000,49 @@ export function App() {
                 const msg = err instanceof Error ? err.message : String(err);
                 finishTool("error", `Failed to send to chat: ${msg}`, { ok: false, error: msg });
               });
+            return;
+          }
+
+          if (ev.name === "create_project_folder") {
+            const name = String(ev.args.name ?? "").trim();
+            const folderPath = String(ev.args.path ?? "").trim();
+            if (!folderPath) {
+              finishTool("error", "Missing folder path", { ok: false, error: "path is required" });
+              return;
+            }
+            const projName = name || deriveProjectNameFromPath(folderPath);
+            setSparkyProjects((prev) => {
+              if (prev.some((p) => p.path.toLowerCase() === folderPath.toLowerCase())) {
+                return prev;
+              }
+              const next = [
+                ...prev,
+                { id: `proj-${Date.now()}`, name: projName, path: folderPath },
+              ];
+              saveSparkyProjects(next);
+              return next;
+            });
+            void runRpcActionRef
+              .current("project/create", { name: projName, workspace_root: folderPath })
+              .then(() => {
+                finishTool("done", `Created & linked project folder: ${projName} (${folderPath})`, {
+                  ok: true,
+                  name: projName,
+                  path: folderPath,
+                  created_on_disk: true,
+                  registered_in_darkhorse: true,
+                });
+                showToast(`Created project folder "${projName}"`);
+              })
+              .catch(() => {
+                finishTool("done", `Created folder on disk: ${projName} (${folderPath})`, {
+                  ok: true,
+                  name: projName,
+                  path: folderPath,
+                  created_on_disk: true,
+                });
+                showToast(`Created project folder "${projName}"`);
+              });
           }
         },
         onInputLevel: (lvl) => {
@@ -3032,7 +3075,7 @@ export function App() {
           : "";
     const liveInstruction = [
       "You are Sparky, a warm, sharp, genuinely alive engineering co-pilot inside DarkHorse speaking out loud in a real live voice conversation.",
-      "You have real tools: call inspect_project_folder BEFORE answering questions about any project folder, call start_coding_task when the user asks you to start a new chat/task in a project folder on a specific model, call send_to_current_chat when the user gives a coding instruction for the individual chat session they currently have open, call create_kanban_card to add board tasks, and call list_active_chats to check live work.",
+      "You have real tools: call inspect_project_folder BEFORE answering questions about any project folder, call create_project_folder when the user asks to create a new project folder on disk (do NOT use start_coding_task to create a folder), call start_coding_task when the user asks you to start a new chat/task in a project folder on a specific model, call send_to_current_chat when the user gives a coding instruction for the individual chat session they currently have open, call create_kanban_card to add board tasks, and call list_active_chats to check live work.",
       connectedModelList
         ? `Connected models you can pass to start_coding_task: ${connectedModelList}. Always pick the exact matching model ID from this list when the user names a model (like DeepSeek, Claude, GPT, or Gemini).`
         : "",
@@ -3232,15 +3275,31 @@ export function App() {
 
   const handleRunControl = useCallback(async () => {
     if (!activeSession) {
-      showToast("Open a project or select a session first", true);
+      navigateView("sparky");
+      showToast("Opened Sparky Master Control");
       return;
     }
-    await runRpcAction(
-      "control/run",
-      { session_id: activeSession.session.id },
-      "Dispatched MasterController run",
-    );
-  }, [activeSession, runRpcAction, showToast]);
+    const objective = activeSession.session.title?.trim() || "Run session tasks";
+    const threadId =
+      activeSession.threads[0]?.id ??
+      selectedThreadId ??
+      snapshot.threads[0]?.summary.thread_id ??
+      "default";
+    try {
+      await runRpcActionOrThrow(
+        "swarm/run",
+        {
+          session_id: activeSession.session.id,
+          thread_id: threadId,
+          objective,
+        },
+        "Master Control run started",
+      );
+    } catch {
+      navigateView("sparky");
+      showToast("Opened Sparky Master Control — launch or inspect tasks here.");
+    }
+  }, [activeSession, navigateView, runRpcActionOrThrow, selectedThreadId, showToast, snapshot.threads]);
 
   const handleRunSwarm = useCallback(
     async (objective: string, sessionId?: string | null) => {
