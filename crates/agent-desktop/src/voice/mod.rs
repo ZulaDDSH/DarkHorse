@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::{
-    DEFAULT_NEURAL_VOICE_ID, DesktopHeartbeat, SparkyInboxStore, VoiceDescriptor, VoiceEngine,
-    VoiceProviderKind, clean_for_speech, curated_neural_voices, default_heartbeat_path,
-    default_inbox_path, split_sentences,
+    DEFAULT_NEURAL_VOICE_ID, DesktopHeartbeat, SparkyInboxStore, SpeechToTextEngine,
+    SttProviderKind, VoiceDescriptor, VoiceEngine, VoiceProviderKind, clean_for_speech,
+    curated_neural_voices, default_heartbeat_path, default_inbox_path, split_sentences,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -55,9 +55,16 @@ pub struct SparkyCleanedSpeech {
     pub sentences: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparkyTranscribedSpeech {
+    pub text: String,
+    pub provider_used: SttProviderKind,
+}
+
 #[derive(Debug, Clone)]
 pub struct SparkyVoiceManager {
     engine: Arc<VoiceEngine>,
+    stt: Arc<SpeechToTextEngine>,
     prefs_path: PathBuf,
     prefs: Arc<RwLock<SparkyVoicePreferences>>,
     inbox: SparkyInboxStore,
@@ -76,6 +83,7 @@ impl SparkyVoiceManager {
         let loaded = load_voice_prefs_at(&prefs_path);
         Self {
             engine: Arc::new(VoiceEngine::new()),
+            stt: Arc::new(SpeechToTextEngine::new()),
             prefs_path,
             prefs: Arc::new(RwLock::new(loaded)),
             inbox: SparkyInboxStore::new(default_inbox_path()),
@@ -136,6 +144,24 @@ impl SparkyVoiceManager {
             mime_type: output.format.mime_type().to_owned(),
             provider_used: output.provider_used,
             cleaned_text: output.cleaned_text,
+        })
+    }
+
+    pub async fn transcribe_wav_base64(
+        &self,
+        audio_base64: &str,
+    ) -> Result<SparkyTranscribedSpeech, String> {
+        let wav_bytes = STANDARD
+            .decode(audio_base64.trim())
+            .map_err(|err| format!("invalid base64 audio payload: {err}"))?;
+        let result = self
+            .stt
+            .transcribe_wav_bytes(&wav_bytes)
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(SparkyTranscribedSpeech {
+            text: result.text,
+            provider_used: result.provider_used,
         })
     }
 

@@ -88,9 +88,9 @@ import {
   DEFAULT_SPARKY_VOICE_PREFS,
   FALLBACK_NEURAL_VOICES,
   SparkyVoicePlayer,
-  isWebSpeechSupported,
+  isMicCaptureSupported,
   matchesHotkey,
-  startWebSpeechCapture,
+  startAudioVoiceCapture,
   type AntigravitySessionSummary,
   type SparkyInboxEntry,
   type SparkyPersonaFile,
@@ -151,6 +151,7 @@ import {
   sparkyVoiceListVoices,
   sparkyVoiceSetPrefs,
   sparkyVoiceSynthesize,
+  sparkyVoiceTranscribe,
   threadFork,
   threadRewind,
   ThreadRewindConflictError,
@@ -2153,18 +2154,18 @@ export function App() {
     if (speechSessionRef.current) {
       speechSessionRef.current.stop();
       speechSessionRef.current = null;
-      setVoiceListening(false);
-      setVoiceInterimText("");
       return;
     }
-    if (!isWebSpeechSupported()) {
-      showToast("Live speech recognition is unavailable in this webview; type or use Memory voice capture.", true);
+    if (!isMicCaptureSupported()) {
+      showToast("Microphone capture is unavailable in this environment.", true);
       return;
     }
     setVoiceListening(true);
-    setVoiceInterimText("");
-    const session = startWebSpeechCapture({
-      onInterim: (text) => setVoiceInterimText(text),
+    setVoiceInterimText("Listening... speak now (click Mic to stop)");
+    const session = startAudioVoiceCapture({
+      transcribe: sparkyVoiceTranscribe,
+      autoStopOnSilence: true,
+      onStatus: (status) => setVoiceInterimText(status),
       onFinal: (text) => {
         setVoiceInterimText("");
         setVoiceListening(false);
@@ -2178,9 +2179,7 @@ export function App() {
         setVoiceListening(false);
         setVoiceInterimText("");
         speechSessionRef.current = null;
-        if (msg !== "no-speech" && msg !== "aborted") {
-          showToast(`Voice input error: ${msg}`, true);
-        }
+        showToast(msg, true);
       },
       onEnd: () => {
         setVoiceListening(false);
@@ -2190,13 +2189,14 @@ export function App() {
     });
     if (!session) {
       setVoiceListening(false);
+      setVoiceInterimText("");
       return;
     }
     speechSessionRef.current = session;
   }, [showToast]);
 
   startListeningRef.current = () => {
-    if (!speechSessionRef.current && isWebSpeechSupported()) {
+    if (!speechSessionRef.current && isMicCaptureSupported()) {
       handleToggleSparkyListening();
     }
   };
@@ -2270,7 +2270,7 @@ export function App() {
       active = false;
       for (const fn of cleanups) fn();
       voicePlayerRef.current?.stop();
-      speechSessionRef.current?.stop();
+      speechSessionRef.current?.cancel();
     };
   }, []);
 

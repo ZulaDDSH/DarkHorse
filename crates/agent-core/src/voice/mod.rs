@@ -2,6 +2,7 @@ pub mod cleaner;
 pub mod edge_tts;
 pub mod fallback;
 pub mod inbox;
+pub mod stt;
 
 use std::fmt;
 
@@ -19,6 +20,9 @@ pub use inbox::{
     MAX_INBOX_MESSAGE_BYTES, SparkyInboxEntry, SparkyInboxStore, SparkyPriority,
     default_heartbeat_path, default_inbox_path,
 };
+pub use stt::{
+    MAX_STT_AUDIO_BYTES, SpeechToTextEngine, SttProviderKind, SttResult, validate_wav_bytes,
+};
 
 pub const DEFAULT_NEURAL_VOICE_ID: &str = "en-US-SteffanNeural";
 
@@ -29,6 +33,11 @@ pub enum VoiceError {
     EmptyInput,
     #[error("voice synthesis failed via {provider}: {message}")]
     SynthesisFailed {
+        provider: &'static str,
+        message: String,
+    },
+    #[error("voice transcription failed via {provider}: {message}")]
+    TranscriptionFailed {
         provider: &'static str,
         message: String,
     },

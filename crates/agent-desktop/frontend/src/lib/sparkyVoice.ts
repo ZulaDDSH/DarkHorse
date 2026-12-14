@@ -25,6 +25,13 @@ export interface SparkySynthesizedAudio {
   cleaned_text: string;
 }
 
+export type SttProviderKind = "whisper_cli" | "windows_native";
+
+export interface SparkyTranscribedSpeech {
+  text: string;
+  provider_used: SttProviderKind;
+}
+
 export interface SparkyInboxEntry {
   id: string;
   message: string;
@@ -388,107 +395,273 @@ export class SparkyVoicePlayer {
   }
 }
 
-interface SpeechRecognitionLike {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((ev: { error?: string }) => void) | null;
-  onend: (() => void) | null;
-  start(): void;
-  stop(): void;
-}
-
-interface SpeechRecognitionEventLike {
-  resultIndex: number;
-  results: {
-    length: number;
-    [index: number]: {
-      isFinal: boolean;
-      [alt: number]: { transcript?: string };
-    };
-  };
-}
-
-type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
-
-function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
-  if (typeof window === "undefined") return null;
-  const w = window as unknown as {
-    SpeechRecognition?: SpeechRecognitionCtor;
-    webkitSpeechRecognition?: SpeechRecognitionCtor;
-  };
-  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
-}
-
-export function isWebSpeechSupported(): boolean {
-  return getSpeechRecognitionCtor() !== null;
-}
-
 export interface SpeechSessionHandle {
   stop: () => void;
+  cancel: () => void;
 }
 
-export function startWebSpeechCapture(opts: {
-  onInterim?: (text: string) => void;
+export function isMicCaptureSupported(): boolean {
+  return (
+    typeof navigator !== "undefined" &&
+    typeof navigator.mediaDevices?.getUserMedia === "function" &&
+    typeof window !== "undefined" &&
+    typeof (window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext) === "function"
+  );
+}
+
+export function encodeMonoPcm16Wav(
+  chunks: Float32Array[],
+  inputSampleRate: number,
+  targetSampleRate = 16000,
+): Uint8Array {
+  let totalInput = 0;
+  for (const c of chunks) totalInput += c.length;
+  const merged = new Float32Array(totalInput);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.length;
+  }
+
+  let samples = merged;
+  let rate = inputSampleRate;
+  if (inputSampleRate > targetSampleRate && targetSampleRate > 0) {
+    const ratio = inputSampleRate / targetSampleRate;
+    const outLen = Math.max(1, Math.floor(merged.length / ratio));
+    const downsampled = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i += 1) {
+      const start = Math.floor(i * ratio);
+      const end = Math.min(merged.length, Math.floor((i + 1) * ratio));
+      let sum = 0;
+      let count = 0;
+      for (let j = start; j < end; j += 1) {
+        sum += merged[j];
+        count += 1;
+      }
+      downsampled[i] = count > 0 ? sum / count : 0;
+    }
+    samples = downsampled;
+    rate = targetSampleRate;
+  }
+
+  const dataBytes = samples.length * 2;
+  const buffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buffer);
+  const writeAscii = (pos: number, str: string) => {
+    for (let i = 0; i < str.length; i += 1) {
+      view.setUint8(pos + i, str.charCodeAt(i));
+    }
+  };
+
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, "data");
+  view.setUint32(40, dataBytes, true);
+
+  let pos = 44;
+  for (let i = 0; i < samples.length; i += 1) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    const int16 = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+    view.setInt16(pos, int16, true);
+    pos += 2;
+  }
+  return new Uint8Array(buffer);
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+export function startAudioVoiceCapture(opts: {
+  transcribe: (audioBase64: string) => Promise<SparkyTranscribedSpeech>;
+  autoStopOnSilence?: boolean;
+  onStatus?: (status: string) => void;
   onFinal: (text: string) => void;
   onError?: (message: string) => void;
   onEnd?: () => void;
 }): SpeechSessionHandle | null {
-  const Ctor = getSpeechRecognitionCtor();
-  if (!Ctor) return null;
-  const rec = new Ctor();
-  rec.continuous = false;
-  rec.interimResults = true;
-  rec.lang = "en-US";
+  if (!isMicCaptureSupported()) return null;
 
-  let finalTranscript = "";
-  let delivered = false;
+  const AudioCtxCtor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
-  rec.onresult = (ev) => {
-    let interim = "";
-    for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
-      const res = ev.results[i];
-      const text = res?.[0]?.transcript ?? "";
-      if (res?.isFinal) {
-        finalTranscript += text;
-      } else {
-        interim += text;
+  let stream: MediaStream | null = null;
+  let audioCtx: AudioContext | null = null;
+  let source: MediaStreamAudioSourceNode | null = null;
+  let processor: ScriptProcessorNode | null = null;
+  let silenceGain: GainNode | null = null;
+  let maxTimer: number | null = null;
+
+  const chunks: Float32Array[] = [];
+  let sampleRate = 16000;
+  let closed = false;
+  let cancelled = false;
+  let heardSpeech = false;
+  let speechFrames = 0;
+  let lastVoiceAt = 0;
+
+  const cleanupAudio = () => {
+    if (maxTimer !== null) {
+      window.clearTimeout(maxTimer);
+      maxTimer = null;
+    }
+    try {
+      processor?.disconnect();
+    } catch {
+      void 0;
+    }
+    try {
+      source?.disconnect();
+    } catch {
+      void 0;
+    }
+    try {
+      silenceGain?.disconnect();
+    } catch {
+      void 0;
+    }
+    processor = null;
+    source = null;
+    silenceGain = null;
+    if (stream) {
+      for (const track of stream.getTracks()) track.stop();
+      stream = null;
+    }
+    if (audioCtx) {
+      void audioCtx.close().catch(() => {});
+      audioCtx = null;
+    }
+  };
+
+  const finishAndTranscribe = () => {
+    if (closed) return;
+    closed = true;
+    cleanupAudio();
+
+    if (cancelled) {
+      opts.onEnd?.();
+      return;
+    }
+
+    if (chunks.length === 0) {
+      opts.onError?.("No audio captured from microphone.");
+      opts.onEnd?.();
+      return;
+    }
+
+    opts.onStatus?.("Transcribing...");
+    const wavBytes = encodeMonoPcm16Wav(chunks, sampleRate, 16000);
+    const wavBase64 = uint8ToBase64(wavBytes);
+    void opts
+      .transcribe(wavBase64)
+      .then((res) => {
+        const text = res.text.trim();
+        if (text) {
+          opts.onFinal(text);
+        } else {
+          opts.onError?.("Didn't catch any speech — try speaking a little closer to your mic.");
+        }
+      })
+      .catch((err) => {
+        opts.onError?.(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        opts.onEnd?.();
+      });
+  };
+
+  opts.onStatus?.("Listening... speak now (click Mic to stop)");
+
+  void navigator.mediaDevices
+    .getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    })
+    .then((mediaStream) => {
+      if (closed || cancelled) {
+        for (const track of mediaStream.getTracks()) track.stop();
+        return;
       }
-    }
-    opts.onInterim?.((finalTranscript + interim).trim());
-    if (finalTranscript.trim() && !delivered) {
-      delivered = true;
-      opts.onFinal(finalTranscript.trim());
-    }
-  };
+      stream = mediaStream;
+      audioCtx = new AudioCtxCtor();
+      sampleRate = audioCtx.sampleRate || 48000;
+      source = audioCtx.createMediaStreamSource(mediaStream);
+      processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      silenceGain = audioCtx.createGain();
+      silenceGain.gain.value = 0;
 
-  rec.onerror = (ev) => {
-    opts.onError?.(ev.error || "Speech recognition error");
-  };
+      processor.onaudioprocess = (ev) => {
+        if (closed || cancelled) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        const copy = new Float32Array(input.length);
+        copy.set(input);
+        chunks.push(copy);
 
-  rec.onend = () => {
-    if (finalTranscript.trim() && !delivered) {
-      delivered = true;
-      opts.onFinal(finalTranscript.trim());
-    }
-    opts.onEnd?.();
-  };
+        let sumSq = 0;
+        for (let i = 0; i < input.length; i += 1) {
+          sumSq += input[i] * input[i];
+        }
+        const rms = Math.sqrt(sumSq / Math.max(1, input.length));
+        const now = Date.now();
+        if (rms > 0.016) {
+          speechFrames += 1;
+          lastVoiceAt = now;
+          if (!heardSpeech && speechFrames >= 2) {
+            heardSpeech = true;
+            opts.onStatus?.("Hearing you... pause or click Mic to send");
+          }
+        } else if (
+          opts.autoStopOnSilence &&
+          heardSpeech &&
+          lastVoiceAt > 0 &&
+          now - lastVoiceAt >= 1800
+        ) {
+          finishAndTranscribe();
+        }
+      };
 
-  try {
-    rec.start();
-  } catch (err) {
-    opts.onError?.(err instanceof Error ? err.message : String(err));
-    return null;
-  }
+      source.connect(processor);
+      processor.connect(silenceGain);
+      silenceGain.connect(audioCtx.destination);
+      maxTimer = window.setTimeout(() => {
+        finishAndTranscribe();
+      }, 30000);
+    })
+    .catch((err) => {
+      if (closed) return;
+      closed = true;
+      cleanupAudio();
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      opts.onError?.(`Microphone access failed: ${rawMsg}`);
+      opts.onEnd?.();
+    });
 
   return {
     stop: () => {
-      try {
-        rec.stop();
-      } catch {
-        void 0;
-      }
+      finishAndTranscribe();
+    },
+    cancel: () => {
+      cancelled = true;
+      finishAndTranscribe();
     },
   };
 }

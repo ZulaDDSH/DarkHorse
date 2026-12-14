@@ -8,6 +8,7 @@ import {
   type SparkyInboxEntry,
   type SparkyPersonaFile,
   type SparkySynthesizedAudio,
+  type SparkyTranscribedSpeech,
   type SparkyVoicePreferences,
   type VoiceDescriptor,
 } from "./sparkyVoice";
@@ -1570,6 +1571,17 @@ export async function sparkyVoiceSynthesize(
     text,
     voiceId: voiceId ?? null,
     ratePercent: ratePercent ?? null,
+  });
+}
+
+export async function sparkyVoiceTranscribe(
+  audioBase64: string,
+): Promise<SparkyTranscribedSpeech> {
+  if (!isTauriRuntime()) {
+    throw new Error("Voice transcription requires the DarkHorse desktop app.");
+  }
+  return invoke<SparkyTranscribedSpeech>("sparky_voice_transcribe", {
+    audio_base64: audioBase64,
   });
 }
 

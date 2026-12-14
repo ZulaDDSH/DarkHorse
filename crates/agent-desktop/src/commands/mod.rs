@@ -46,7 +46,8 @@ use crate::state::{DesktopConfig, HealthResponse, StudioSnapshot};
 use crate::terminal::{TerminalManager, TerminalSpawnResult};
 use crate::updater::{UpdateCheckResult, UpdatePreferences, UpdateStateSnapshot, UpdaterManager};
 use crate::voice::{
-    SparkyCleanedSpeech, SparkySynthesizedAudio, SparkyVoiceManager, SparkyVoicePreferences,
+    SparkyCleanedSpeech, SparkySynthesizedAudio, SparkyTranscribedSpeech, SparkyVoiceManager,
+    SparkyVoicePreferences,
 };
 
 pub const HARNESS_EVENT_CHANNEL: &str = "harness-event";
@@ -1592,6 +1593,14 @@ pub async fn sparky_voice_synthesize(
         .voice
         .synthesize(&text, voice_id.as_deref(), rate_percent)
         .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sparky_voice_transcribe(
+    audio_base64: String,
+    state: State<'_, TauriState>,
+) -> Result<SparkyTranscribedSpeech, String> {
+    state.voice.transcribe_wav_base64(&audio_base64).await
 }
 
 #[tauri::command]

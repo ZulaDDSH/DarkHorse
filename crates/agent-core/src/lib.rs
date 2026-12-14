@@ -70,8 +70,9 @@ pub use truncation::{
 pub use voice::{
     AudioFormat, DEFAULT_HEARTBEAT_MAX_AGE_SECS, DEFAULT_NEURAL_VOICE_ID, DesktopHeartbeat,
     EdgeNeuralTtsProvider, ExternalCommandTtsProvider, LocalFallbackTtsProvider,
-    MAX_INBOX_FILE_BYTES, MAX_INBOX_MESSAGE_BYTES, SparkyInboxEntry, SparkyInboxStore,
-    SparkyPriority, TtsProvider, VoiceDescriptor, VoiceEngine, VoiceError, VoiceProviderKind,
-    VoiceSynthesisOutput, VoiceSynthesisRequest, clean_for_speech, curated_neural_voices,
-    default_heartbeat_path, default_inbox_path, play_audio_bytes_blocking, split_sentences,
+    MAX_INBOX_FILE_BYTES, MAX_INBOX_MESSAGE_BYTES, MAX_STT_AUDIO_BYTES, SparkyInboxEntry,
+    SparkyInboxStore, SparkyPriority, SpeechToTextEngine, SttProviderKind, SttResult, TtsProvider,
+    VoiceDescriptor, VoiceEngine, VoiceError, VoiceProviderKind, VoiceSynthesisOutput,
+    VoiceSynthesisRequest, clean_for_speech, curated_neural_voices, default_heartbeat_path,
+    default_inbox_path, play_audio_bytes_blocking, split_sentences, validate_wav_bytes,
 };

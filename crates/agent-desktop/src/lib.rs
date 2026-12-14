@@ -53,11 +53,11 @@ pub use commands::{
     set_notification_prefs, skill_draft_from_thread, skill_list, skill_read, skill_save,
     skill_set_enabled, sparky_persona_context, sparky_persona_list, sparky_persona_reset,
     sparky_persona_save, sparky_voice_clean_text, sparky_voice_get_prefs, sparky_voice_list_voices,
-    sparky_voice_set_prefs, sparky_voice_synthesize, spawn_event_forwarder,
-    spawn_tauri_event_bridge, terminal_kill, terminal_resize, terminal_spawn, terminal_write,
-    thread_fork, thread_rewind, thread_session_path, thread_set_model, updater_check,
-    updater_download_and_install, updater_get_state, updater_set_preferences,
-    upload_logs_github_issue, workspace_list_files,
+    sparky_voice_set_prefs, sparky_voice_synthesize, sparky_voice_transcribe,
+    spawn_event_forwarder, spawn_tauri_event_bridge, terminal_kill, terminal_resize,
+    terminal_spawn, terminal_write, thread_fork, thread_rewind, thread_session_path,
+    thread_set_model, updater_check, updater_download_and_install, updater_get_state,
+    updater_set_preferences, upload_logs_github_issue, workspace_list_files,
 };
 pub use computer_use::{
     ComputerInputAction, ComputerScreenshotResult, ComputerUseSettings, ComputerUseStatus,
@@ -86,6 +86,6 @@ pub use updater::{
     UpdateProgressEvent, UpdateStateSnapshot, UpdaterManager,
 };
 pub use voice::{
-    SPARKY_INBOX_EVENT, SparkyCleanedSpeech, SparkySynthesizedAudio, SparkyVoiceManager,
-    SparkyVoicePreferences,
+    SPARKY_INBOX_EVENT, SparkyCleanedSpeech, SparkySynthesizedAudio, SparkyTranscribedSpeech,
+    SparkyVoiceManager, SparkyVoicePreferences,
 };

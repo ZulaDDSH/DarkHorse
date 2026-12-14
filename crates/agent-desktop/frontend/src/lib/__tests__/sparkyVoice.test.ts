@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   cleanTextForSpeech,
+  encodeMonoPcm16Wav,
   matchesHotkey,
   splitSpeechSentences,
 } from "../sparkyVoice.ts";
@@ -46,4 +47,19 @@ test("matchesHotkey matches Alt+V accurately", () => {
     ),
     false,
   );
+});
+
+test("encodeMonoPcm16Wav builds valid 16kHz RIFF/WAVE bytes", () => {
+  const chunk = new Float32Array(480);
+  chunk.fill(0.25);
+  const wav = encodeMonoPcm16Wav([chunk], 48000, 16000);
+  const header = String.fromCharCode(...wav.slice(0, 4));
+  const format = String.fromCharCode(...wav.slice(8, 12));
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  assert.equal(header, "RIFF");
+  assert.equal(format, "WAVE");
+  assert.equal(view.getUint16(22, true), 1);
+  assert.equal(view.getUint32(24, true), 16000);
+  assert.equal(view.getUint16(34, true), 16);
+  assert.equal(wav.length, 44 + 160 * 2);
 });
