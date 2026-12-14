@@ -18,8 +18,10 @@ import {
   Layers,
   Loader2,
   MessageSquare,
+  Mic,
   Network,
   Paperclip,
+  PhoneOff,
   Play,
   Plus,
   RotateCcw,
@@ -2879,6 +2881,7 @@ export function ChatView({
               onSelect={applyActiveAt}
             />
           )}
+          {liveVoiceBanner && <div className="mb-2">{liveVoiceBanner}</div>}
           <AttachmentStrip
             attachments={attachments}
             onRemove={handleRemoveAttachment}
@@ -3174,6 +3177,29 @@ export function ChatView({
                     <Square className="h-3 w-3" />
                   )}
                   <span>{stoppingGoal ? "Stopping…" : isGoalActive ? "Stop Goal" : "Stop"}</span>
+                </button>
+              )}
+              {onToggleLiveVoice && (
+                <button
+                  type="button"
+                  onClick={onToggleLiveVoice}
+                  title={
+                    liveVoiceActive
+                      ? "End Live Voice Call in this chat"
+                      : "Talk live with this chat via Sparky (voice dictation + live reply)"
+                  }
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                    liveVoiceActive
+                      ? "border-emerald-400/60 bg-emerald-500/25 text-emerald-100 hover:bg-rose-500/25 hover:text-rose-200"
+                      : "border-sky-500/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
+                  }`}
+                >
+                  {liveVoiceActive ? (
+                    <PhoneOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Mic className="h-3.5 w-3.5" />
+                  )}
+                  <span>{liveVoiceActive ? "Live" : "Talk"}</span>
                 </button>
               )}
               <button
