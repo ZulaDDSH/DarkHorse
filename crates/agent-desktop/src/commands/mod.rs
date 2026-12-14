@@ -893,20 +893,38 @@ pub fn profile_status() -> Result<ProfileStatusSummary, String> {
 
 #[tauri::command(rename_all = "snake_case")]
 #[allow(clippy::needless_pass_by_value)]
-pub fn profile_use(name: String) -> Result<ProfileStatusSummary, String> {
+pub async fn profile_use(
+    name: String,
+    state: State<'_, TauriState>,
+) -> Result<ProfileStatusSummary, String> {
+    state
+        .bridge
+        .ensure_idle_for_profile_switch()
+        .await
+        .map_err(|err| err.to_string())?;
     let mgr = agent_core::ProfileManager::default_home();
+    let previous = mgr.active_profile_name();
     let _ = mgr.use_profile(&name).map_err(|err| err.to_string())?;
+    if let Err(err) = state.bridge.rebind_embedded_profile().await {
+        let _ = mgr.use_profile(&previous);
+        return Err(err.to_string());
+    }
     profile_status()
 }
 
 #[tauri::command(rename_all = "snake_case")]
 #[allow(clippy::needless_pass_by_value)]
-pub fn profile_set_execution_backend(
+pub async fn profile_set_execution_backend(
     backend: ExecutionBackendConfig,
+    state: State<'_, TauriState>,
 ) -> Result<ProfileStatusSummary, String> {
+    state
+        .bridge
+        .apply_execution_backend(&backend)
+        .map_err(|err| err.to_string())?;
     let mgr = agent_core::ProfileManager::default_home();
     let paths = mgr.resolve_profile(None).map_err(|err| err.to_string())?;
-    let mut cfg = paths.load_config().unwrap_or_default();
+    let mut cfg = paths.load_config().map_err(|err| err.to_string())?;
     cfg.execution_backend = backend;
     paths.save_config(&cfg).map_err(|err| err.to_string())?;
     profile_status()

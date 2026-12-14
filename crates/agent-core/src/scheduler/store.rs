@@ -1,6 +1,9 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use agent_protocol::{ProjectId, ScheduleTarget, ScheduledJob};
 use chrono::{DateTime, Utc};
@@ -9,6 +12,21 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::scheduler::CronSchedule;
+
+const FILE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const FILE_LOCK_POLL: Duration = Duration::from_millis(10);
+const STALE_LOCK_AGE: Duration = Duration::from_secs(30);
+
+struct StoreLockGuard<'a> {
+    _in_process: MutexGuard<'a, ()>,
+    lock_path: PathBuf,
+}
+
+impl Drop for StoreLockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SchedulesFile {
@@ -143,10 +161,49 @@ impl ScheduleStore {
         Ok(updated)
     }
 
-    fn lock_store(&self) -> Result<std::sync::MutexGuard<'_, ()>, CoreError> {
-        self.lock
+    fn lock_store(&self) -> Result<StoreLockGuard<'_>, CoreError> {
+        let in_process = self
+            .lock
             .lock()
-            .map_err(|_| CoreError::InvalidConfig("schedule store lock poisoned".to_owned()))
+            .map_err(|_| CoreError::InvalidConfig("schedule store lock poisoned".to_owned()))?;
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let lock_path = self.path.with_extension("toml.lock");
+        let deadline = Instant::now() + FILE_LOCK_TIMEOUT;
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => {
+                    return Ok(StoreLockGuard {
+                        _in_process: in_process,
+                        lock_path,
+                    });
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::metadata(&lock_path)
+                        && let Ok(modified) = meta.modified()
+                        && SystemTime::now()
+                            .duration_since(modified)
+                            .is_ok_and(|age| age > STALE_LOCK_AGE)
+                    {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(CoreError::Timeout(format!(
+                            "timed out waiting for schedule store lock `{}`",
+                            lock_path.display()
+                        )));
+                    }
+                    thread::sleep(FILE_LOCK_POLL);
+                }
+                Err(err) => return Err(CoreError::Io(err)),
+            }
+        }
     }
 
     fn read_jobs(&self) -> Result<Vec<ScheduledJob>, CoreError> {
@@ -170,7 +227,9 @@ impl ScheduleStore {
         .map_err(|err| {
             CoreError::InvalidConfig(format!("failed to serialize schedules.toml: {err}"))
         })?;
-        let tmp = self.path.with_extension("toml.tmp");
+        let tmp = self
+            .path
+            .with_extension(format!("toml.tmp.{}", Uuid::new_v4().simple()));
         fs::write(&tmp, body)?;
         fs::rename(&tmp, &self.path)?;
         Ok(())

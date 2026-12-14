@@ -5,7 +5,7 @@ use std::sync::Arc;
 use agent_core::{
     AnthropicProvider, AuthOverrides, AuthResolver, CredentialStore, HierarchyStore,
     JsonlSessionStore, LlmProvider, MockProvider, OpenAiCompatibleProvider, OpenAiProvider,
-    StreamEvent, TokenUsage,
+    ProfileManager, StreamEvent, TokenUsage, default_darkhorse_dir,
 };
 use agent_protocol::{McpServerConfig, ProviderKind};
 use anyhow::{Context, Result, bail};
@@ -16,22 +16,34 @@ use crate::cli::{ProviderArg, ProviderFlags};
 #[derive(Debug, Clone)]
 pub struct CliPaths {
     config_dir: PathBuf,
+    profile_root: PathBuf,
 }
 
 impl CliPaths {
     pub fn resolve(override_dir: Option<PathBuf>) -> Result<Self> {
-        let config_dir = if let Some(dir) = override_dir {
-            dir
+        let (config_dir, profile_root) = if let Some(dir) = override_dir {
+            (dir.clone(), dir)
         } else {
             let dirs = ProjectDirs::from("dev", "darkhorse", "DarkHorse")
                 .context("unable to resolve OS config directory")?;
-            dirs.config_dir().to_path_buf()
+            (dirs.config_dir().to_path_buf(), default_darkhorse_dir())
         };
-        Ok(Self { config_dir })
+        Ok(Self {
+            config_dir,
+            profile_root,
+        })
     }
 
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    pub fn profile_root(&self) -> &Path {
+        &self.profile_root
+    }
+
+    pub fn profile_manager(&self) -> ProfileManager {
+        ProfileManager::new(self.profile_root.clone())
     }
 
     pub fn credentials_path(&self) -> PathBuf {
@@ -90,6 +102,23 @@ pub fn parse_provider_kind(raw: &str) -> ProviderKind {
         "openai" | "codex" => ProviderKind::OpenAi,
         "openai-compatible" | "openai_compatible" | "local" => ProviderKind::OpenAiCompatible,
         other => ProviderKind::Custom(other.to_owned()),
+    }
+}
+
+pub fn parse_provider_arg(raw: &str) -> Option<ProviderArg> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "anthropic" | "claude" => Some(ProviderArg::Anthropic),
+        "openai" | "codex" => Some(ProviderArg::OpenAi),
+        "openai-compatible" | "openai_compatible" | "local" => Some(ProviderArg::OpenAiCompatible),
+        "mock" => Some(ProviderArg::Mock),
+        _ => None,
+    }
+}
+
+pub const fn env_var_for_provider_arg(arg: ProviderArg) -> &'static str {
+    match arg {
+        ProviderArg::Anthropic | ProviderArg::Mock => "ANTHROPIC_API_KEY",
+        ProviderArg::OpenAi | ProviderArg::OpenAiCompatible => "OPENAI_API_KEY",
     }
 }
 

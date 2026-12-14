@@ -25,8 +25,8 @@ pub struct Cli {
     #[arg(long)]
     pub model: Option<String>,
 
-    #[arg(long, value_enum, default_value_t = ProviderArg::Anthropic)]
-    pub provider: ProviderArg,
+    #[arg(long, value_enum)]
+    pub provider: Option<ProviderArg>,
 
     #[arg(long, value_enum, default_value_t = OutputFormatArg::Text)]
     pub output_format: OutputFormatArg,

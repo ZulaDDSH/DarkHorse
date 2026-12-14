@@ -1,6 +1,5 @@
 use std::io::Write;
 
-use agent_core::ProfileManager;
 use anyhow::Result;
 
 use crate::cli::ProfileCommands;
@@ -11,7 +10,7 @@ pub fn execute_profile<W: Write>(
     paths: &CliPaths,
     out: &mut W,
 ) -> Result<()> {
-    let manager = ProfileManager::new(paths.config_dir().to_path_buf());
+    let manager = paths.profile_manager();
     match command {
         ProfileCommands::List => {
             let active = manager.active_profile_name();

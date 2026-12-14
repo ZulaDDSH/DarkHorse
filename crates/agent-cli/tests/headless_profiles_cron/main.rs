@@ -47,7 +47,7 @@ async fn headless_cli_supports_text_json_and_stream_json_outputs()
             prompt: "hello headless".to_owned(),
             project: ws.clone(),
             profile: None,
-            provider: ProviderArg::Mock,
+            provider: Some(ProviderArg::Mock),
             model: Some("mock-v1".to_owned()),
             output_format: format,
             max_turns: Some(4),

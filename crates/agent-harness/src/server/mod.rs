@@ -822,21 +822,48 @@ impl StdioServer {
             warn!(error = %err, "startup session recovery failed");
         }
 
+        let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<JsonRpcResponse>(64);
+        let mut resp_tx = Some(resp_tx);
+        let mut eof = false;
+
         loop {
+            if eof {
+                let Some(resp) = resp_rx.recv().await else {
+                    break;
+                };
+                agent_core::codec::write_message_async(
+                    &self.codec,
+                    &mut writer,
+                    &RpcMessage::Response(resp),
+                )
+                .await?;
+                continue;
+            }
             tokio::select! {
                 incoming = agent_core::codec::read_message_async::<_, RpcMessage>(&self.codec, &mut reader) => {
                     match incoming {
                         Ok(Some(RpcMessage::Request(req))) => {
-                            let resp = dispatch_request_async(&runtime, req).await;
-                            agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
+                            if let Some(tx) = resp_tx.clone() {
+                                let rt = Arc::clone(&runtime);
+                                tokio::spawn(async move {
+                                    let resp = dispatch_request_async(&rt, req).await;
+                                    let _ = tx.send(resp).await;
+                                });
+                            }
                         }
                         Ok(Some(_)) => {}
-                        Ok(None) => break,
+                        Ok(None) => {
+                            eof = true;
+                            resp_tx.take();
+                        }
                         Err(err) => {
                             let resp = JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string()));
                             agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
                         }
                     }
+                }
+                Some(resp) = resp_rx.recv() => {
+                    agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
                 }
                 event = events.recv() => {
                     match event {
@@ -1025,27 +1052,42 @@ async fn ws_upgrade_handler(
 async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
     let (mut sink, mut stream) = socket.split();
     let mut events = runtime.subscribe();
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<JsonRpcResponse>(64);
 
     loop {
         tokio::select! {
             ws_msg = stream.next() => {
                 match ws_msg {
                     Some(Ok(Message::Text(text))) => {
-                        let resp = match serde_json::from_str::<RpcMessage>(text.as_str()) {
+                        match serde_json::from_str::<RpcMessage>(text.as_str()) {
                             Ok(RpcMessage::Request(req)) => {
-                                dispatch_request_async(&runtime, req).await
+                                let rt = Arc::clone(&runtime);
+                                let tx = resp_tx.clone();
+                                tokio::spawn(async move {
+                                    let resp = dispatch_request_async(&rt, req).await;
+                                    let _ = tx.send(resp).await;
+                                });
                             }
-                            Ok(_) => continue,
-                            Err(err) => JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string())),
-                        };
-                        if let Ok(serialized) = serde_json::to_string(&RpcMessage::Response(resp))
-                            && sink.send(Message::Text(serialized.into())).await.is_err()
-                        {
-                            break;
+                            Ok(_) => {}
+                            Err(err) => {
+                                let resp = JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string()));
+                                if let Ok(serialized) = serde_json::to_string(&RpcMessage::Response(resp))
+                                    && sink.send(Message::Text(serialized.into())).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                     Some(Ok(_)) => {}
+                }
+            }
+            Some(resp) = resp_rx.recv() => {
+                if let Ok(serialized) = serde_json::to_string(&RpcMessage::Response(resp))
+                    && sink.send(Message::Text(serialized.into())).await.is_err()
+                {
+                    break;
                 }
             }
             ev = events.recv() => {

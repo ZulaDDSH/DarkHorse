@@ -38,7 +38,8 @@ pub use plugins::{
     validate_relative_plugin_path, validate_supported_kind,
 };
 pub use profile::{
-    DEFAULT_PROFILE_NAME, ProfileConfig, ProfileManager, ProfilePaths, validate_profile_name,
+    DEFAULT_PROFILE_NAME, ProfileBudgetStore, ProfileConfig, ProfileManager, ProfilePaths,
+    validate_profile_name,
 };
 pub use provider::{
     AnthropicProvider, ChatMessage, CompletionRequest, LlmProvider, MessageRole, MockProvider,

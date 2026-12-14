@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
-use agent_core::{ProfileConfig, ProfileManager};
+use agent_core::ProfileConfig;
 use anyhow::Result;
 
 use crate::cli::SetupArgs;
@@ -13,15 +13,15 @@ pub async fn execute_setup<W: Write>(
     paths: &CliPaths,
     out: &mut W,
 ) -> Result<()> {
-    let manager = ProfileManager::new(paths.config_dir().to_path_buf());
+    let manager = paths.profile_manager();
     let profile_name = args
         .profile
         .clone()
         .unwrap_or_else(|| manager.active_profile_name());
     let profile = manager.create_profile(&profile_name)?;
 
-    let mut cfg: ProfileConfig = profile.load_config().unwrap_or_default();
-    let mut secrets: BTreeMap<String, String> = profile.load_env_secrets().unwrap_or_default();
+    let mut cfg: ProfileConfig = profile.load_config()?;
+    let mut secrets: BTreeMap<String, String> = profile.load_env_secrets()?;
 
     if args.non_interactive {
         if let Some(provider) = &args.provider {
@@ -87,24 +87,21 @@ pub async fn execute_setup<W: Write>(
             cfg.custom_base_url = Some(base);
         }
 
-        let default_model = prompt_line(
-            &mut reader,
-            out,
-            "Default model",
-            cfg.default_model
-                .as_deref()
-                .unwrap_or("claude-sonnet-4-20250514"),
-        )?;
+        let (fallback_default, fallback_fast) = default_models_for_provider(&provider);
+        let suggested_default = cfg
+            .default_model
+            .as_deref()
+            .filter(|m| model_matches_provider(m, &provider))
+            .unwrap_or(fallback_default);
+        let default_model = prompt_line(&mut reader, out, "Default model", suggested_default)?;
         cfg.default_model = Some(default_model);
 
-        let fast_model = prompt_line(
-            &mut reader,
-            out,
-            "Fast model",
-            cfg.fast_model
-                .as_deref()
-                .unwrap_or("claude-3-5-haiku-latest"),
-        )?;
+        let suggested_fast = cfg
+            .fast_model
+            .as_deref()
+            .filter(|m| model_matches_provider(m, &provider))
+            .unwrap_or(fallback_fast);
+        let fast_model = prompt_line(&mut reader, out, "Fast model", suggested_fast)?;
         cfg.fast_model = Some(fast_model);
     }
 
@@ -146,6 +143,33 @@ fn env_var_for_provider(provider: &str) -> &'static str {
         "openai" | "openai-compatible" => "OPENAI_API_KEY",
         "gemini" => "GEMINI_API_KEY",
         _ => "ANTHROPIC_API_KEY",
+    }
+}
+
+fn default_models_for_provider(provider: &str) -> (&'static str, &'static str) {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "openai" => ("gpt-4.1", "gpt-4.1-mini"),
+        "gemini" => ("gemini-2.5-pro", "gemini-2.5-flash"),
+        "openai-compatible" => ("local-model", "local-model"),
+        _ => ("claude-sonnet-4-20250514", "claude-3-5-haiku-latest"),
+    }
+}
+
+fn model_matches_provider(model: &str, provider: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return false;
+    }
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "anthropic" => m.starts_with("claude"),
+        "openai" => {
+            m.starts_with("gpt-")
+                || m.starts_with("o1")
+                || m.starts_with("o3")
+                || m.starts_with("o4")
+        }
+        "gemini" => m.starts_with("gemini"),
+        _ => true,
     }
 }
 

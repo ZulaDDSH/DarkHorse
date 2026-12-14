@@ -3,7 +3,9 @@ use tokio::process::Command;
 
 use crate::error::ToolsError;
 use crate::shell::backend::local::run_bounded_command;
-use crate::shell::backend::{ExecutionBackend, ShellExecRequest, ShellRawOutput};
+use crate::shell::backend::{
+    ExecutionBackend, ShellExecRequest, ShellRawOutput, relative_posix_subpath,
+};
 
 #[derive(Debug, Clone)]
 pub struct SshBackend {
@@ -12,6 +14,21 @@ pub struct SshBackend {
     port: Option<u16>,
     identity_file: Option<String>,
     remote_workspace: String,
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 impl SshBackend {
@@ -45,7 +62,7 @@ impl SshBackend {
         })
     }
 
-    pub fn build_args(&self, req: &ShellExecRequest) -> Vec<String> {
+    pub fn try_build_args(&self, req: &ShellExecRequest) -> Result<Vec<String>, ToolsError> {
         let mut args = vec![
             "-o".to_owned(),
             "BatchMode=yes".to_owned(),
@@ -65,9 +82,44 @@ impl SshBackend {
             None => self.host.clone(),
         };
         args.push(target);
-        let escaped_ws = self.remote_workspace.replace('\'', "'\"'\"'");
-        args.push(format!("cd '{escaped_ws}' && {}", req.command));
-        args
+
+        let remote_dir = match relative_posix_subpath(&req.workspace_dir, &req.cwd) {
+            Some(rel) => {
+                let base = self.remote_workspace.trim_end_matches('/');
+                if base.is_empty() {
+                    format!("/{rel}")
+                } else {
+                    format!("{base}/{rel}")
+                }
+            }
+            None => self.remote_workspace.clone(),
+        };
+        let quoted_dir = shell_single_quote(&remote_dir);
+
+        let remote_cmd = if req.env.is_empty() {
+            format!("cd {quoted_dir} && {}", req.command)
+        } else {
+            let mut exports = Vec::with_capacity(req.env.len());
+            for (k, v) in &req.env {
+                if !is_valid_env_name(k) {
+                    return Err(ToolsError::InvalidInput(format!(
+                        "invalid environment variable name `{k}`"
+                    )));
+                }
+                exports.push(format!("{k}={}", shell_single_quote(v)));
+            }
+            format!(
+                "cd {quoted_dir} && export {} && {}",
+                exports.join(" "),
+                req.command
+            )
+        };
+        args.push(remote_cmd);
+        Ok(args)
+    }
+
+    pub fn build_args(&self, req: &ShellExecRequest) -> Vec<String> {
+        self.try_build_args(req).unwrap_or_default()
     }
 }
 
@@ -79,7 +131,7 @@ impl ExecutionBackend for SshBackend {
 
     async fn execute(&self, req: &ShellExecRequest) -> Result<ShellRawOutput, ToolsError> {
         let mut cmd = Command::new("ssh");
-        cmd.args(self.build_args(req));
+        cmd.args(self.try_build_args(req)?);
         let output = run_bounded_command(cmd, req)
             .await
             .map_err(|err| match err {

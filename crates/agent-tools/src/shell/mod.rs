@@ -15,8 +15,8 @@ use crate::error::ToolsError;
 use crate::fs::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, resolve_workspace_path};
 
 pub use backend::{
-    ContainerBackend, ExecutionBackend, LocalBackend, ShellExecRequest, ShellRawOutput, SshBackend,
-    backend_from_config,
+    ContainerBackend, DynamicBackend, ExecutionBackend, LocalBackend, ShellExecRequest,
+    ShellRawOutput, SshBackend, backend_from_config,
 };
 
 pub const DEFAULT_SHELL_TIMEOUT_MS: u64 = 30_000;

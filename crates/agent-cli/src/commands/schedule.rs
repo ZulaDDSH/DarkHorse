@@ -1,12 +1,12 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use agent_core::{ProfileManager, ScheduleStore};
+use agent_core::ScheduleStore;
 use agent_protocol::{ProjectId, ScheduleRunNowParams, ScheduleTarget};
 use anyhow::Result;
 
 use crate::cli::{ScheduleCommands, ScheduleTargetArg};
-use crate::commands::runtime::build_runtime;
+use crate::commands::runtime::{RuntimeProfileOptions, build_runtime_for_profile};
 use crate::config::CliPaths;
 
 pub async fn execute_schedule<W: Write>(
@@ -15,7 +15,7 @@ pub async fn execute_schedule<W: Write>(
     paths: &CliPaths,
     out: &mut W,
 ) -> Result<()> {
-    let profile_mgr = ProfileManager::new(paths.config_dir().to_path_buf());
+    let profile_mgr = paths.profile_manager();
     let profile = profile_mgr.resolve_profile(profile_override)?;
     let store = Arc::new(ScheduleStore::new(profile.schedules_toml()));
 
@@ -82,7 +82,16 @@ pub async fn execute_schedule<W: Write>(
             Ok(())
         }
         ScheduleCommands::Run { id, flags } => {
-            let runtime = build_runtime(flags, paths, 1).await?;
+            let runtime = build_runtime_for_profile(
+                flags,
+                paths,
+                1,
+                RuntimeProfileOptions {
+                    profile: profile_override,
+                    max_tool_steps: None,
+                },
+            )
+            .await?;
             let result = runtime
                 .schedule_run_now(&ScheduleRunNowParams { id: id.clone() })
                 .await?;

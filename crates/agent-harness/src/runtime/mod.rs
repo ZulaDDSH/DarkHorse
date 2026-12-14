@@ -20,8 +20,9 @@ use std::sync::{Arc, Mutex};
 
 use agent_core::{
     AuthResolver, ChatMessage, CheckpointStore, CompletionRequest, ContextCompactor,
-    JsonlSessionStore, LlmProvider, MemoryStore, PluginStore, ScheduleStore, SessionRecord,
-    SkillLoader, StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, truncate_head_tail,
+    JsonlSessionStore, LlmProvider, MemoryStore, PluginStore, ProfileBudgetStore, ScheduleStore,
+    SessionRecord, SkillLoader, StreamEvent, ToolCallRequest, ToolContext, ToolRegistry,
+    truncate_head_tail,
 };
 use agent_protocol::{
     AccessMode, ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent, ItemId,
@@ -93,6 +94,7 @@ pub struct HarnessRuntime {
     thread_workspaces: Mutex<HashMap<ThreadId, PathBuf>>,
     hierarchy: Option<Arc<HierarchyService>>,
     schedules: Arc<ScheduleStore>,
+    budget: Option<Arc<ProfileBudgetStore>>,
     plugins: PluginStore,
     event_tx: broadcast::Sender<HarnessEvent>,
     config: HarnessConfig,
@@ -151,6 +153,7 @@ impl HarnessRuntime {
             thread_workspaces: Mutex::new(HashMap::new()),
             hierarchy: None,
             schedules,
+            budget: None,
             plugins: PluginStore::default_home(),
             event_tx,
             config,
@@ -165,6 +168,17 @@ impl HarnessRuntime {
     pub fn with_schedule_store(mut self, schedules: Arc<ScheduleStore>) -> Self {
         self.schedules = schedules;
         self
+    }
+
+    pub fn with_budget_store(mut self, budget: Arc<ProfileBudgetStore>) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    pub fn has_active_turns(&self) -> bool {
+        self.active_turns
+            .lock()
+            .is_ok_and(|guard| !guard.is_empty())
     }
 
     pub fn schedules(&self) -> &Arc<ScheduleStore> {
@@ -1054,6 +1068,9 @@ impl HarnessRuntime {
                     turn_id: turn_id.clone(),
                 });
             }
+            if let Some(budget) = &self.budget {
+                budget.check_budget()?;
+            }
 
             let effective_compact_tokens =
                 agent_core::clamp_compact_tokens(&model, compact_at_tokens);
@@ -1148,6 +1165,12 @@ impl HarnessRuntime {
                         tool_calls.push(call);
                     }
                     StreamEvent::Usage(usage) => {
+                        if let Some(budget) = &self.budget {
+                            let total_tokens =
+                                usage.input_tokens.saturating_add(usage.output_tokens);
+                            let _ = budget
+                                .record_usage(total_tokens, usage.cost_micro_usd.unwrap_or(0));
+                        }
                         let _ = self.event_tx.send(HarnessEvent::UsageUpdated {
                             thread_id: thread_id.clone(),
                             turn_id: turn_id.clone(),

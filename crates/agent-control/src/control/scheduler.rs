@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::ScheduleStore;
-use agent_protocol::ScheduledJob;
+use agent_protocol::{ScheduleTarget, ScheduledJob};
 use chrono::{DateTime, Utc};
 use tokio::sync::watch;
 use tracing::warn;
@@ -36,28 +36,40 @@ impl ScheduleRunner {
         let mut ran = Vec::new();
         for job in due {
             let workspace = self.controller.workspace_root().to_path_buf();
-            let sparky_title = format!("[sparky] Schedule: {}", job.name);
-            let session = match self
-                .controller
-                .create_session(&job.project_id, &sparky_title)
-            {
+            let title = match job.target {
+                ScheduleTarget::AutoKanban => format!("[auto-kanban] {}", job.name),
+                _ => format!("[sparky] Schedule: {}", job.name),
+            };
+            let mut session = match self.controller.create_session(&job.project_id, &title) {
                 Ok(s) => s,
-                Err(ControlError::ProjectNotFound(_)) => {
+                Err(ControlError::ProjectNotFound(_)) if job.project_id.as_str() == "default" => {
                     let project = self
                         .controller
                         .ensure_project(job.project_id.as_str(), &workspace)?;
-                    self.controller.create_session(&project.id, &sparky_title)?
+                    self.controller.create_session(&project.id, &title)?
                 }
                 Err(err) => return Err(err),
             };
-            let sparky_prompt = format!(
-                "[SPARKY_AUTOMATION] Scheduled job `{}` (cron: `{}`). Execute and report concisely:\n\n{}",
-                job.name, job.cron, job.prompt
-            );
-            let _outcome = self
-                .controller
-                .run(session, Some(&sparky_prompt), None)
-                .await?;
+            match job.target {
+                ScheduleTarget::AutoKanban => {
+                    let _ = self.controller.plan_session(&mut session, &job.prompt)?;
+                }
+                ScheduleTarget::Thread => {
+                    let sparky_prompt = format!(
+                        "[SPARKY_AUTOMATION] Scheduled job `{}` (cron: `{}`). Execute and report concisely:\n\n{}",
+                        job.name, job.cron, job.prompt
+                    );
+                    let _outcome = self
+                        .controller
+                        .run(session, Some(&sparky_prompt), None)
+                        .await?;
+                }
+                _ => {
+                    return Err(ControlError::Core(agent_core::CoreError::InvalidConfig(
+                        "unsupported schedule target".to_owned(),
+                    )));
+                }
+            }
             let updated = self.store.mark_ran(&job.id, now)?;
             ran.push(updated);
         }

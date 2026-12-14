@@ -3,15 +3,14 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use agent_core::ProfileManager;
 use agent_harness::HarnessError;
 use agent_protocol::{AccessMode, ApprovalDecision, HarnessEvent, ThreadCreateParams, TurnId};
 use anyhow::Result;
 use serde::Serialize;
 
 use crate::cli::{ApprovalModeArg, OutputFormatArg, ProviderArg, ProviderFlags};
-use crate::commands::runtime::build_runtime;
-use crate::config::CliPaths;
+use crate::commands::runtime::{RuntimeProfileOptions, build_runtime_for_profile};
+use crate::config::{CliPaths, env_var_for_provider_arg, parse_provider_arg};
 
 pub const EXIT_SUCCESS: i32 = 0;
 pub const EXIT_RUNTIME_ERROR: i32 = 1;
@@ -42,7 +41,7 @@ pub struct HeadlessOptions {
     pub prompt: String,
     pub project: PathBuf,
     pub profile: Option<String>,
-    pub provider: ProviderArg,
+    pub provider: Option<ProviderArg>,
     pub model: Option<String>,
     pub output_format: OutputFormatArg,
     pub max_turns: Option<usize>,
@@ -55,21 +54,44 @@ pub async fn execute_headless<W: Write + Send + 'static>(
     paths: &CliPaths,
     out: Arc<Mutex<W>>,
 ) -> Result<i32> {
-    let profile_mgr = ProfileManager::new(paths.config_dir().to_path_buf());
+    let profile_mgr = paths.profile_manager();
     let profile_paths = profile_mgr.resolve_profile(opts.profile.as_deref())?;
-    let profile_cfg = profile_paths.load_config().unwrap_or_default();
+    let profile_cfg = profile_paths.load_config()?;
+    let profile_secrets = profile_paths.load_env_secrets()?;
+
+    let resolved_provider = opts
+        .provider
+        .or_else(|| {
+            profile_cfg
+                .default_provider
+                .as_deref()
+                .and_then(parse_provider_arg)
+        })
+        .unwrap_or(ProviderArg::Anthropic);
+    let profile_api_key = profile_secrets
+        .get(env_var_for_provider_arg(resolved_provider))
+        .cloned();
 
     let flags = ProviderFlags {
         workspace: opts.project.clone(),
-        provider: opts.provider,
+        provider: resolved_provider,
         model: opts.model.clone().or(profile_cfg.default_model),
         auth_mode: None,
-        api_key: None,
+        api_key: profile_api_key,
         base_url: profile_cfg.custom_base_url,
         allow_network: false,
     };
 
-    let runtime = build_runtime(&flags, paths, 1).await?;
+    let runtime = build_runtime_for_profile(
+        &flags,
+        paths,
+        1,
+        RuntimeProfileOptions {
+            profile: opts.profile.as_deref(),
+            max_tool_steps: opts.max_turns,
+        },
+    )
+    .await?;
     if opts.approval_mode == ApprovalModeArg::AutoReadOnly {
         runtime.set_access_mode(AccessMode::ReadOnly);
     }

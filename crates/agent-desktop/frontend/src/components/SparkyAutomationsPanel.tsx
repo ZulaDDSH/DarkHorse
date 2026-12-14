@@ -66,12 +66,11 @@ export function SparkyAutomationsPanel({
     setRunningId(job.id);
     setError(null);
     try {
-      if (hasRealModels) {
+      const result = await scheduleRunNow(job.id);
+      if (hasRealModels && result.output.trim()) {
         await onSendSparkyPrompt(
-          `[Scheduled Automation: ${job.name} (${job.cron})]\n${job.prompt}`,
+          `[Scheduled Automation Result: ${job.name} (${job.cron})]\nSummarize this completed scheduled run for the user without re-running it:\n\n${result.output}`,
         );
-      } else {
-        await scheduleRunNow(job.id);
       }
       await loadJobs();
     } catch (err) {
