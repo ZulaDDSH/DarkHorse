@@ -48,6 +48,11 @@ import {
 } from "./lib/sparkyMonitor";
 import { clampCompactTokens } from "./lib/modelLimits";
 import {
+  buildLiveModelsByProvider,
+  mergeProviderModelsCache,
+  resolveAvailableModels,
+} from "./lib/modelCatalog";
+import {
   loadModelPrefs,
   saveModelPrefs,
   showAllModels,
@@ -573,36 +578,10 @@ export function App() {
     }
   });
 
-  const liveModelsByProvider = useMemo(() => {
-    const map: Record<string, string[]> = {};
-    for (const connector of snapshot.connectors) {
-      if (!connector.connected) continue;
-      const key =
-        connector.provider.kind === "custom"
-          ? `custom:${connector.provider.name.trim().toLowerCase()}`
-          : connector.provider.kind;
-      const isOpencode = key === "custom:opencode";
-      const liveModels = (connector.available_models ?? [])
-        .map((m) => m?.trim())
-        .filter((m): m is string => Boolean(m && !/^m-[0-9a-f]{6,}$/i.test(m)))
-        .map((m) =>
-          isOpencode &&
-          !m.toLowerCase().startsWith("opencode/") &&
-          !m.toLowerCase().startsWith("opencode-go/")
-            ? `opencode/${m}`
-            : m,
-        );
-      const list = [...liveModels];
-      if (list.length === 0) {
-        const current = connector.model?.trim();
-        if (current && !/^m-[0-9a-f]{6,}$/i.test(current)) {
-          list.push(current);
-        }
-      }
-      map[key] = Array.from(new Set(list));
-    }
-    return map;
-  }, [snapshot.connectors]);
+  const liveModelsByProvider = useMemo(
+    () => buildLiveModelsByProvider(snapshot.connectors),
+    [snapshot.connectors],
+  );
 
   const connectorsLoading = useMemo(() => {
     if (!snapshot.harness_connected) return true;
@@ -615,19 +594,7 @@ export function App() {
   useEffect(() => {
     if (connectorsLoading) return;
     setProviderModelsCache((prev) => {
-      let changed = false;
-      const next: Record<string, string[]> = { ...prev };
-      for (const [key, live] of Object.entries(liveModelsByProvider)) {
-        const existing = prev[key] ?? [];
-        const merged = live;
-        if (
-          merged.length !== existing.length ||
-          merged.some((m, i) => m !== existing[i])
-        ) {
-          next[key] = merged;
-          changed = true;
-        }
-      }
+      const { next, changed } = mergeProviderModelsCache(prev, liveModelsByProvider);
       if (!changed) return prev;
       try {
         localStorage.setItem("darkhorse.providerModelsCache.v1", JSON.stringify(next));
@@ -638,27 +605,15 @@ export function App() {
     });
   }, [connectorsLoading, liveModelsByProvider]);
 
-  const availableModels = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const connector of snapshot.connectors) {
-      if (!connector.connected) continue;
-      const key =
-        connector.provider.kind === "custom"
-          ? `custom:${connector.provider.name.trim().toLowerCase()}`
-          : connector.provider.kind;
-      const live = liveModelsByProvider[key] ?? [];
-      const cached = providerModelsCache[key] ?? [];
-      const merged = connectorsLoading ? (live.length > 0 ? live : cached) : live;
-      for (const trimmed of merged) {
-        if (!seen.has(trimmed)) {
-          seen.add(trimmed);
-          out.push(trimmed);
-        }
-      }
-    }
-    return out;
-  }, [connectorsLoading, liveModelsByProvider, providerModelsCache, snapshot.connectors]);
+  const availableModels = useMemo(
+    () =>
+      resolveAvailableModels(
+        snapshot.connectors,
+        liveModelsByProvider,
+        providerModelsCache,
+      ),
+    [liveModelsByProvider, providerModelsCache, snapshot.connectors],
+  );
 
   const [cachedModels, setCachedModels] = useState<string[]>(() => {
     try {
