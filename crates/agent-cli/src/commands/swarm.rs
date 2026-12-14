@@ -133,8 +133,20 @@ pub fn execute_threads<W: Write>(
             let ws = workspace
                 .canonicalize()
                 .unwrap_or_else(|_| workspace.clone());
-            let store = paths.session_store(&ws);
-            let mut threads = store.list_threads()?;
+            let mut threads = paths.session_store(&ws).list_threads()?;
+            if let Ok(profile) = paths.profile_manager().resolve_profile(None) {
+                let profile_store = agent_core::JsonlSessionStore::new(profile.sessions_dir());
+                if let Ok(profile_threads) = profile_store.list_threads() {
+                    for th in profile_threads {
+                        if !threads
+                            .iter()
+                            .any(|existing| existing.thread_id == th.thread_id)
+                        {
+                            threads.push(th);
+                        }
+                    }
+                }
+            }
             if let Some(cap) = limit {
                 threads.truncate(*cap);
             }
