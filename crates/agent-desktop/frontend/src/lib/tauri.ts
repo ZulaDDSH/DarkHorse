@@ -1597,6 +1597,7 @@ export async function sparkyVoiceStatus(): Promise<SparkyVoiceStatus> {
       tts_label: "Not Installed (Click Install Local Voice Pack)",
       stt_provider: "whisper_local",
       stt_label: "Not Installed (Click Install Local Voice Pack)",
+      installed_piper_voices: [],
     };
   }
   return invoke<SparkyVoiceStatus>("sparky_voice_status");
@@ -1607,6 +1608,13 @@ export async function sparkyVoiceInstallPack(): Promise<SparkyVoiceStatus> {
     throw new Error("Local Voice Pack installation requires the DarkHorse desktop app.");
   }
   return invoke<SparkyVoiceStatus>("sparky_voice_install_pack");
+}
+
+export async function sparkyVoiceInstallPiper(voiceId: string): Promise<SparkyVoiceStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("Piper voice installation requires the DarkHorse desktop app.");
+  }
+  return invoke<SparkyVoiceStatus>("sparky_voice_install_piper", { voice_id: voiceId });
 }
 
 export async function listenSparkyVoicePackProgress(

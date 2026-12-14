@@ -44,6 +44,7 @@ import type { AppearancePrefs } from "../lib/themes";
 import type { AppSettingsState } from "../lib/types";
 
 export interface SettingsSections {
+  sparky?: ReactNode;
   connectors?: ReactNode;
   hooks?: ReactNode;
   memory?: ReactNode;
@@ -57,6 +58,7 @@ export interface SettingsSections {
 
 export type SettingsCategory =
   | "general"
+  | "sparky"
   | "adhd"
   | "models"
   | "instructions"
@@ -114,6 +116,7 @@ interface SettingsViewProps {
 
 const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <SlidersHorizontal className="h-4 w-4" /> },
+  { id: "sparky", label: "Sparky & Voice", icon: <Brain className="h-4 w-4" /> },
   { id: "adhd", label: "ADHD Mode", icon: <Sparkles className="h-4 w-4" /> },
   { id: "models", label: "Models", icon: <Cpu className="h-4 w-4" /> },
   { id: "instructions", label: "Instructions (.md)", icon: <FileCode2 className="h-4 w-4" /> },
@@ -774,6 +777,10 @@ export function SettingsView({
             ))}
             <AutomationsAndProfilesPanel />
             <QuotasAndNotificationsPanel />
+          </div>
+        ) : category === "sparky" ? (
+          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
+            {sections?.sparky ?? <EmptyCategory label="Sparky & Voice" />}
           </div>
         ) : category === "models" ? (
           <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">

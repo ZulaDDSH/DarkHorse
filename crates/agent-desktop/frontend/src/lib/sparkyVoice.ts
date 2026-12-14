@@ -9,6 +9,9 @@ export interface VoiceDescriptor {
   provider: VoiceProviderKind;
 }
 
+export type SparkyResponseMode = "talk" | "chat";
+export type SparkyAudioProfile = "clean" | "warm_radio" | "deep_broadcast" | "vault_clean";
+
 export interface SparkyVoicePreferences {
   muted: boolean;
   speak_proactive_alerts: boolean;
@@ -16,6 +19,14 @@ export interface SparkyVoicePreferences {
   rate_percent: number;
   conversation_mode: boolean;
   push_to_talk_hotkey: string;
+  response_mode: SparkyResponseMode;
+  audio_profile: SparkyAudioProfile;
+  pitch_semitones: number;
+  bass_db: number;
+  presence_db: number;
+  volume_percent: number;
+  auto_learn: boolean;
+  auto_tune_audio: boolean;
 }
 
 export interface SparkySynthesizedAudio {
@@ -40,6 +51,7 @@ export interface SparkyVoiceStatus {
   tts_label: string;
   stt_provider: SttProviderKind;
   stt_label: string;
+  installed_piper_voices: string[];
 }
 
 export interface LocalVoicePackProgress {
@@ -97,6 +109,14 @@ export const DEFAULT_SPARKY_VOICE_PREFS: SparkyVoicePreferences = {
   rate_percent: 0,
   conversation_mode: false,
   push_to_talk_hotkey: "Alt+V",
+  response_mode: "talk",
+  audio_profile: "clean",
+  pitch_semitones: 0,
+  bass_db: 0,
+  presence_db: 0,
+  volume_percent: 100,
+  auto_learn: true,
+  auto_tune_audio: true,
 };
 
 export const FALLBACK_NEURAL_VOICES: VoiceDescriptor[] = [
@@ -125,6 +145,22 @@ export const FALLBACK_NEURAL_VOICES: VoiceDescriptor[] = [
     provider: "kokoro_local",
   },
   {
+    id: "kokoro:am_echo",
+    name: "Echo (Crisp, Neutral American)",
+    locale: "en-US",
+    gender: "Male",
+    style: "Neutral",
+    provider: "kokoro_local",
+  },
+  {
+    id: "kokoro:am_eric",
+    name: "Eric (Relaxed American)",
+    locale: "en-US",
+    gender: "Male",
+    style: "Conversational",
+    provider: "kokoro_local",
+  },
+  {
     id: "kokoro:af_heart",
     name: "Heart (Warm, Natural American)",
     locale: "en-US",
@@ -149,6 +185,14 @@ export const FALLBACK_NEURAL_VOICES: VoiceDescriptor[] = [
     provider: "kokoro_local",
   },
   {
+    id: "kokoro:af_nicole",
+    name: "Nicole (Soft, Understated American)",
+    locale: "en-US",
+    gender: "Female",
+    style: "Soft",
+    provider: "kokoro_local",
+  },
+  {
     id: "kokoro:bm_lewis",
     name: "Lewis (Low British)",
     locale: "en-GB",
@@ -162,6 +206,38 @@ export const FALLBACK_NEURAL_VOICES: VoiceDescriptor[] = [
     locale: "en-GB",
     gender: "Male",
     style: "British",
+    provider: "kokoro_local",
+  },
+  {
+    id: "piper:en_US-ryan-high",
+    name: "Ryan High (Piper — Deep Studio American)",
+    locale: "en-US",
+    gender: "Male",
+    style: "Piper HD",
+    provider: "kokoro_local",
+  },
+  {
+    id: "piper:en_US-joe-medium",
+    name: "Joe (Piper — Calm, Grounded American)",
+    locale: "en-US",
+    gender: "Male",
+    style: "Piper",
+    provider: "kokoro_local",
+  },
+  {
+    id: "piper:en_US-lessac-high",
+    name: "Lessac High (Piper — Crisp Studio American)",
+    locale: "en-US",
+    gender: "Female",
+    style: "Piper HD",
+    provider: "kokoro_local",
+  },
+  {
+    id: "piper:en_GB-northern_english_male-medium",
+    name: "Northern Male (Piper — Deep Understated UK)",
+    locale: "en-GB",
+    gender: "Male",
+    style: "Piper",
     provider: "kokoro_local",
   },
 ];
@@ -297,7 +373,7 @@ export class SparkyVoicePlayer {
 
   async speak(
     rawText: string,
-    prefs: Pick<SparkyVoicePreferences, "voice_id" | "rate_percent">,
+    prefs: Partial<SparkyVoicePreferences> & Pick<SparkyVoicePreferences, "voice_id" | "rate_percent">,
   ): Promise<void> {
     const cleaned = cleanTextForSpeech(rawText);
     const sentences = splitSpeechSentences(cleaned);
@@ -325,7 +401,7 @@ export class SparkyVoicePlayer {
         if (!currentPromise) break;
         const audioPayload = await currentPromise;
         if (this.generation !== myGen) return;
-        await this.playAudioData(audioPayload, myGen);
+        await this.playAudioData(audioPayload, myGen, prefs);
       }
 
       if (this.generation === myGen) {
@@ -341,7 +417,11 @@ export class SparkyVoicePlayer {
     }
   }
 
-  private async playAudioData(payload: SparkySynthesizedAudio, myGen: number): Promise<void> {
+  private async playAudioData(
+    payload: SparkySynthesizedAudio,
+    myGen: number,
+    prefs: Partial<SparkyVoicePreferences>,
+  ): Promise<void> {
     if (this.generation !== myGen) return;
     const AudioCtxCtor =
       typeof window !== "undefined"
@@ -373,16 +453,70 @@ export class SparkyVoicePlayer {
           }
           const source = ctx.createBufferSource();
           source.buffer = decoded;
+          if (typeof source.detune !== "undefined" && prefs.pitch_semitones) {
+            source.detune.value = Math.max(-4, Math.min(4, prefs.pitch_semitones)) * 100;
+          }
+
+          let profileBass = 0;
+          let profilePresence = 0;
+          let lowpassFreq = 16000;
+          let highpassFreq = 60;
+          if (prefs.audio_profile === "warm_radio") {
+            profileBass = 3;
+            profilePresence = 1.5;
+            lowpassFreq = 7500;
+            highpassFreq = 85;
+          } else if (prefs.audio_profile === "deep_broadcast") {
+            profileBass = 4.5;
+            profilePresence = 2;
+            lowpassFreq = 6500;
+            highpassFreq = 75;
+          } else if (prefs.audio_profile === "vault_clean") {
+            profileBass = 2.5;
+            profilePresence = 2.5;
+            lowpassFreq = 4600;
+            highpassFreq = 120;
+          }
+
+          const hp = ctx.createBiquadFilter();
+          hp.type = "highpass";
+          hp.frequency.value = highpassFreq;
+
+          const lowShelf = ctx.createBiquadFilter();
+          lowShelf.type = "lowshelf";
+          lowShelf.frequency.value = 210;
+          lowShelf.gain.value = Math.max(-8, Math.min(8, profileBass + (prefs.bass_db || 0)));
+
+          const presence = ctx.createBiquadFilter();
+          presence.type = "peaking";
+          presence.frequency.value = 2400;
+          presence.Q.value = 1.1;
+          presence.gain.value = Math.max(
+            -8,
+            Math.min(8, profilePresence + (prefs.presence_db || 0)),
+          );
+
+          const lp = ctx.createBiquadFilter();
+          lp.type = "lowpass";
+          lp.frequency.value = lowpassFreq;
 
           const comp = ctx.createDynamicsCompressor();
-          comp.threshold.value = -14;
-          comp.knee.value = 18;
-          comp.ratio.value = 2.0;
-          comp.attack.value = 0.01;
-          comp.release.value = 0.2;
+          comp.threshold.value = -16;
+          comp.knee.value = 16;
+          comp.ratio.value = 2.4;
+          comp.attack.value = 0.008;
+          comp.release.value = 0.18;
 
-          source.connect(comp);
-          comp.connect(ctx.destination);
+          const gain = ctx.createGain();
+          gain.gain.value = Math.max(0, Math.min(1, (prefs.volume_percent ?? 100) / 100));
+
+          source.connect(hp);
+          hp.connect(lowShelf);
+          lowShelf.connect(presence);
+          presence.connect(lp);
+          lp.connect(comp);
+          comp.connect(gain);
+          gain.connect(ctx.destination);
 
           this.activeSource = source;
           source.onended = () => {

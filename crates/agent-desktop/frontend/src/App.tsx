@@ -40,6 +40,8 @@ import {
   type SparkySpeechBubble,
 } from "./components/SparkyCompanion";
 import { SparkyDrawer } from "./components/SparkyDrawer";
+import { SparkySettingsPanel } from "./components/SparkySettingsPanel";
+import { analyzeSparkySelfLearning, appendLearnedBullet } from "./lib/sparkyLearning";
 import {
   SPARKY_THREAD_PREFIX,
   buildAllChatsContextSnapshot,
@@ -159,6 +161,7 @@ import {
   sparkyPersonaSave,
   sparkyVoiceGetPrefs,
   sparkyVoiceInstallPack,
+  sparkyVoiceInstallPiper,
   sparkyVoiceListVoices,
   sparkyVoiceSetPrefs,
   sparkyVoiceStatus,
@@ -1786,6 +1789,7 @@ export function App() {
       }
       const contextPrefix = buildMainChatContextSnapshot(activeThread);
       const wrappedInput = applyAdhdPromptPrefix(`${contextPrefix}\n\n${prompt}`, adhdPrefs);
+      sparkyAwaitingSpeechRef.current = true;
       await runRpcAction("turn/start", {
         thread_id: btwTid,
         input: wrappedInput,
@@ -2087,6 +2091,39 @@ export function App() {
 
   const handleSendSparkyPrompt = useCallback(
     async (prompt: string) => {
+      const learning = analyzeSparkySelfLearning(prompt, voicePrefsRef.current, availableVoicesRef.current);
+      if (learning.voicePatch) {
+        const merged = { ...voicePrefsRef.current, ...learning.voicePatch };
+        setVoicePrefs(merged);
+        if (merged.muted || merged.response_mode === "chat") {
+          voicePlayerRef.current?.stop();
+        }
+        void sparkyVoiceSetPrefs(merged)
+          .then((saved) => setVoicePrefs(saved))
+          .catch(() => {});
+        if (learning.voiceChangeSummary) {
+          showToast(`Sparky adjusted: ${learning.voiceChangeSummary}`);
+        }
+      }
+      if (learning.learnedEntry) {
+        const target = sparkyPersonaFilesRef.current.find(
+          (f) => f.id === learning.learnedEntry?.targetFileId,
+        );
+        if (target) {
+          const updatedMd = appendLearnedBullet(target.content, learning.learnedEntry.bullet);
+          if (updatedMd) {
+            void sparkyPersonaSave(target.id, updatedMd)
+              .then((saved) => {
+                setSparkyPersonaFiles((prev) =>
+                  prev.map((f) => (f.id === saved.id ? saved : f)),
+                );
+                showToast(`Sparky learned -> ${saved.filename}`);
+              })
+              .catch(() => {});
+          }
+        }
+      }
+
       const brainCmd = detectSparkyBrainCommand(prompt, sparkySelectableModels);
       if (brainCmd) {
         if (brainCmd.kind === "switch_model") {
@@ -2129,6 +2166,7 @@ export function App() {
         ? `[SPARKY_SIMPLE_CHAT]\n${personaBlock.trim()}\n[/SPARKY_SIMPLE_CHAT]\n\n${baseContext}`
         : baseContext;
       const wrappedInput = applyAdhdPromptPrefix(`${contextPrefix}\n\n${prompt}`, adhdPrefs);
+      sparkyAwaitingSpeechRef.current = true;
       await runRpcAction("turn/start", {
         thread_id: tid,
         input: wrappedInput,
@@ -2168,6 +2206,11 @@ export function App() {
 
   const voicePrefsRef = useRef<SparkyVoicePreferences>(voicePrefs);
   voicePrefsRef.current = voicePrefs;
+  const availableVoicesRef = useRef<VoiceDescriptor[]>(availableVoices);
+  availableVoicesRef.current = availableVoices;
+  const sparkyPersonaFilesRef = useRef<SparkyPersonaFile[]>(sparkyPersonaFiles);
+  sparkyPersonaFilesRef.current = sparkyPersonaFiles;
+  const sparkyAwaitingSpeechRef = useRef<boolean>(false);
   const speechSessionRef = useRef<SpeechSessionHandle | null>(null);
   const lastSpokenSparkyItemIdRef = useRef<string | null>(null);
   const handleSendSparkyPromptRef = useRef(handleSendSparkyPrompt);
@@ -2226,6 +2269,48 @@ export function App() {
         setVoicePackInstalling(false);
       });
   }, [showToast, voicePackInstalling]);
+
+  const handleInstallPiperVoice = useCallback(
+    (voiceId: string) => {
+      if (voicePackInstalling) return;
+      setVoicePackInstalling(true);
+      setVoicePackProgress({
+        stage: "piper_voice",
+        message: "Downloading local Piper neural voice...",
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        percent: 4,
+      });
+      void sparkyVoiceInstallPiper(voiceId)
+        .then((status) => {
+          setVoiceStatus(status);
+          const next = { ...voicePrefsRef.current, voice_id: voiceId };
+          setVoicePrefs(next);
+          void sparkyVoiceSetPrefs(next).catch(() => {});
+          showToast("Local Piper voice downloaded and activated!");
+        })
+        .catch((err) => {
+          showToast(err instanceof Error ? err.message : String(err), true);
+        })
+        .finally(() => {
+          setVoicePackInstalling(false);
+        });
+    },
+    [showToast, voicePackInstalling],
+  );
+
+  const handlePreviewVoice = useCallback((voiceId: string) => {
+    const prefs = { ...voicePrefsRef.current, voice_id: voiceId };
+    void voicePlayerRef.current?.speak(
+      "Systems steady, Nomad. Sparky is online and ready to work.",
+      prefs,
+    );
+  }, []);
+
+  const handleSpeakSingleMessage = useCallback((text: string) => {
+    const prefs = { ...voicePrefsRef.current, muted: false };
+    void voicePlayerRef.current?.speak(text, prefs);
+  }, []);
 
   const handleTestSparkyVoice = useCallback(() => {
     const prefs = voicePrefsRef.current;
@@ -2437,13 +2522,11 @@ export function App() {
       .find((item) => item.kind === "assistant_text" && item.text.trim().length > 0);
     if (!lastAssistant || lastAssistant.kind !== "assistant_text") return;
     if (lastSpokenSparkyItemIdRef.current === lastAssistant.item_id) return;
-    if (lastSpokenSparkyItemIdRef.current === null) {
-      lastSpokenSparkyItemIdRef.current = lastAssistant.item_id;
-      return;
-    }
     lastSpokenSparkyItemIdRef.current = lastAssistant.item_id;
+    const shouldSpeak = sparkyAwaitingSpeechRef.current;
+    sparkyAwaitingSpeechRef.current = false;
     const prefs = voicePrefsRef.current;
-    if (!prefs.muted) {
+    if (shouldSpeak && prefs.response_mode === "talk" && !prefs.muted) {
       void voicePlayerRef.current?.speak(lastAssistant.text, prefs);
     }
   }, [sparkyThread]);
@@ -3568,6 +3651,29 @@ export function App() {
               }}
               onNotify={showToast}
               sections={{
+                sparky: (
+                  <SparkySettingsPanel
+                    voicePrefs={voicePrefs}
+                    availableVoices={availableVoices}
+                    voiceStatus={voiceStatus}
+                    voiceSpeaking={voiceSpeaking}
+                    voiceListening={voiceListening}
+                    voicePackInstalling={voicePackInstalling}
+                    voicePackProgress={voicePackProgress}
+                    sparkyModel={resolvedSparkyModel}
+                    availableModels={sparkySelectableModels}
+                    personaFiles={sparkyPersonaFiles}
+                    onChangeSparkyModel={(model) => handleChangeSparkyModel(model, false)}
+                    onUpdateVoicePrefs={handleUpdateVoicePrefs}
+                    onTestVoice={handleTestSparkyVoice}
+                    onPreviewVoice={handlePreviewVoice}
+                    onToggleListening={handleToggleSparkyListening}
+                    onInstallVoicePack={handleInstallVoicePack}
+                    onInstallPiperVoice={handleInstallPiperVoice}
+                    onSavePersonaFile={handleSaveSparkyPersonaFile}
+                    onResetPersonaFile={handleResetSparkyPersonaFile}
+                  />
+                ),
                 connectors: (
                   <ConnectorsView
                     connectors={snapshot.connectors}
@@ -3777,6 +3883,13 @@ export function App() {
           setSparkyDrawerOpen(false);
           navigateView("sparky");
         }}
+        onOpenSparkySettings={() => {
+          setSparkyDrawerOpen(false);
+          setSettingsCategory("sparky");
+          setSettingsCategorySeq((n) => n + 1);
+          navigateView("settings");
+        }}
+        onSpeakMessage={handleSpeakSingleMessage}
         voicePrefs={voicePrefs}
         availableVoices={availableVoices}
         voiceSpeaking={voiceSpeaking}

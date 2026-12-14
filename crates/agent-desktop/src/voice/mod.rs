@@ -7,7 +7,8 @@ use agent_core::{
     DEFAULT_NEURAL_VOICE_ID, DesktopHeartbeat, LocalVoicePackProgress, SparkyInboxStore,
     SpeechToTextEngine, SttProviderKind, VoiceDescriptor, VoiceEngine, VoiceProviderKind,
     clean_for_speech, curated_neural_voices, default_heartbeat_path, default_inbox_path,
-    default_voice_pack_dir, inspect_local_voice_pack, install_local_voice_pack, split_sentences,
+    default_voice_pack_dir, inspect_local_voice_pack, install_local_voice_pack,
+    install_piper_voice, split_sentences,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -20,7 +21,24 @@ use tracing::debug;
 pub const SPARKY_INBOX_EVENT: &str = "sparky-inbox-message";
 pub const SPARKY_VOICE_PACK_PROGRESS_EVENT: &str = "sparky-voice-pack-progress";
 
+fn default_response_mode() -> String {
+    "talk".to_owned()
+}
+
+fn default_audio_profile() -> String {
+    "clean".to_owned()
+}
+
+const fn default_volume_percent() -> u8 {
+    100
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SparkyVoicePreferences {
     pub muted: bool,
     pub speak_proactive_alerts: bool,
@@ -28,6 +46,22 @@ pub struct SparkyVoicePreferences {
     pub rate_percent: i16,
     pub conversation_mode: bool,
     pub push_to_talk_hotkey: String,
+    #[serde(default = "default_response_mode")]
+    pub response_mode: String,
+    #[serde(default = "default_audio_profile")]
+    pub audio_profile: String,
+    #[serde(default)]
+    pub pitch_semitones: i8,
+    #[serde(default)]
+    pub bass_db: i8,
+    #[serde(default)]
+    pub presence_db: i8,
+    #[serde(default = "default_volume_percent")]
+    pub volume_percent: u8,
+    #[serde(default = "default_true")]
+    pub auto_learn: bool,
+    #[serde(default = "default_true")]
+    pub auto_tune_audio: bool,
 }
 
 impl Default for SparkyVoicePreferences {
@@ -39,6 +73,14 @@ impl Default for SparkyVoicePreferences {
             rate_percent: 0,
             conversation_mode: false,
             push_to_talk_hotkey: "Alt+V".to_owned(),
+            response_mode: default_response_mode(),
+            audio_profile: default_audio_profile(),
+            pitch_semitones: 0,
+            bass_db: 0,
+            presence_db: 0,
+            volume_percent: default_volume_percent(),
+            auto_learn: true,
+            auto_tune_audio: true,
         }
     }
 }
@@ -72,6 +114,8 @@ pub struct SparkyVoiceStatus {
     pub tts_label: String,
     pub stt_provider: SttProviderKind,
     pub stt_label: String,
+    #[serde(default)]
+    pub installed_piper_voices: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +157,19 @@ impl SparkyVoiceManager {
         mut next: SparkyVoicePreferences,
     ) -> Result<SparkyVoicePreferences, String> {
         next.rate_percent = next.rate_percent.clamp(-50, 100);
+        next.pitch_semitones = next.pitch_semitones.clamp(-4, 4);
+        next.bass_db = next.bass_db.clamp(-6, 6);
+        next.presence_db = next.presence_db.clamp(-6, 6);
+        next.volume_percent = next.volume_percent.min(100);
+        if next.response_mode != "talk" && next.response_mode != "chat" {
+            "talk".clone_into(&mut next.response_mode);
+        }
+        if !matches!(
+            next.audio_profile.as_str(),
+            "clean" | "warm_radio" | "deep_broadcast" | "vault_clean"
+        ) {
+            "clean".clone_into(&mut next.audio_profile);
+        }
         if next.voice_id.trim().is_empty() {
             DEFAULT_NEURAL_VOICE_ID.clone_into(&mut next.voice_id);
         }
@@ -140,6 +197,7 @@ impl SparkyVoiceManager {
             tts_label: pack.tts_engine,
             stt_provider,
             stt_label,
+            installed_piper_voices: pack.installed_piper_voices,
         }
     }
 
@@ -147,6 +205,21 @@ impl SparkyVoiceManager {
         let root = default_voice_pack_dir();
         let emitter = app.clone();
         install_local_voice_pack(&root, move |progress: LocalVoicePackProgress| {
+            let _ = emitter.emit(SPARKY_VOICE_PACK_PROGRESS_EVENT, &progress);
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+        Ok(self.status())
+    }
+
+    pub async fn install_piper_voice(
+        &self,
+        app: AppHandle,
+        voice_id: &str,
+    ) -> Result<SparkyVoiceStatus, String> {
+        let root = default_voice_pack_dir();
+        let emitter = app.clone();
+        install_piper_voice(&root, voice_id, move |progress: LocalVoicePackProgress| {
             let _ = emitter.emit(SPARKY_VOICE_PACK_PROGRESS_EVENT, &progress);
         })
         .await
@@ -264,7 +337,7 @@ pub fn load_voice_prefs_at(path: &Path) -> SparkyVoicePreferences {
         return SparkyVoicePreferences::default();
     };
     let mut prefs: SparkyVoicePreferences = serde_json::from_str(&raw).unwrap_or_default();
-    if !prefs.voice_id.starts_with("kokoro:") {
+    if !prefs.voice_id.starts_with("kokoro:") && !prefs.voice_id.starts_with("piper:") {
         DEFAULT_NEURAL_VOICE_ID.clone_into(&mut prefs.voice_id);
     }
     prefs
@@ -303,6 +376,14 @@ mod tests {
             rate_percent: 15,
             conversation_mode: true,
             push_to_talk_hotkey: "Alt+V".to_owned(),
+            response_mode: "chat".to_owned(),
+            audio_profile: "warm_radio".to_owned(),
+            pitch_semitones: -2,
+            bass_db: 3,
+            presence_db: 1,
+            volume_percent: 85,
+            auto_learn: true,
+            auto_tune_audio: true,
         };
         save_voice_prefs_at(&path, &custom)?;
         assert_eq!(load_voice_prefs_at(&path), custom);

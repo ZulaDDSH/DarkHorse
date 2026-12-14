@@ -26,6 +26,11 @@ pub const WHISPER_WIN_X64_URL: &str =
 pub const WHISPER_BASE_EN_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin";
 
+pub const PIPER_RYAN_HIGH_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-ryan-high.tar.bz2";
+pub const PIPER_JOE_MEDIUM_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-joe-medium.tar.bz2";
+pub const PIPER_LESSAC_HIGH_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_US-lessac-high.tar.bz2";
+pub const PIPER_NORTHERN_MALE_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-en_GB-northern_english_male-medium.tar.bz2";
+
 const KOKORO_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LOCAL_WAV_BYTES: usize = 16 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -38,6 +43,8 @@ pub struct LocalVoicePackStatus {
     pub install_dir: String,
     pub tts_engine: String,
     pub stt_engine: String,
+    #[serde(default)]
+    pub installed_piper_voices: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +71,14 @@ pub struct WhisperPaths {
     pub model_bin: PathBuf,
 }
 
+#[derive(Debug, Clone)]
+pub struct PiperPaths {
+    pub binary: PathBuf,
+    pub model_onnx: PathBuf,
+    pub tokens_txt: PathBuf,
+    pub data_dir: PathBuf,
+}
+
 pub fn default_voice_pack_dir() -> PathBuf {
     if let Some(dirs) = ProjectDirs::from("dev", "darkhorse", "DarkHorse") {
         return dirs.data_local_dir().join("voice-pack");
@@ -71,6 +86,7 @@ pub fn default_voice_pack_dir() -> PathBuf {
     PathBuf::from(".darkhorse").join("voice-pack")
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn curated_local_kokoro_voices() -> Vec<VoiceDescriptor> {
     vec![
         VoiceDescriptor {
@@ -98,6 +114,22 @@ pub fn curated_local_kokoro_voices() -> Vec<VoiceDescriptor> {
             provider: VoiceProviderKind::KokoroLocal,
         },
         VoiceDescriptor {
+            id: "kokoro:am_echo".to_owned(),
+            name: "Echo (Crisp, Neutral American)".to_owned(),
+            locale: "en-US".to_owned(),
+            gender: "Male".to_owned(),
+            style: "Neutral".to_owned(),
+            provider: VoiceProviderKind::KokoroLocal,
+        },
+        VoiceDescriptor {
+            id: "kokoro:am_eric".to_owned(),
+            name: "Eric (Relaxed American)".to_owned(),
+            locale: "en-US".to_owned(),
+            gender: "Male".to_owned(),
+            style: "Conversational".to_owned(),
+            provider: VoiceProviderKind::KokoroLocal,
+        },
+        VoiceDescriptor {
             id: "kokoro:af_heart".to_owned(),
             name: "Heart (Warm, Natural American)".to_owned(),
             locale: "en-US".to_owned(),
@@ -122,6 +154,14 @@ pub fn curated_local_kokoro_voices() -> Vec<VoiceDescriptor> {
             provider: VoiceProviderKind::KokoroLocal,
         },
         VoiceDescriptor {
+            id: "kokoro:af_nicole".to_owned(),
+            name: "Nicole (Soft, Understated American)".to_owned(),
+            locale: "en-US".to_owned(),
+            gender: "Female".to_owned(),
+            style: "Soft".to_owned(),
+            provider: VoiceProviderKind::KokoroLocal,
+        },
+        VoiceDescriptor {
             id: "kokoro:bm_lewis".to_owned(),
             name: "Lewis (Low British)".to_owned(),
             locale: "en-GB".to_owned(),
@@ -137,6 +177,38 @@ pub fn curated_local_kokoro_voices() -> Vec<VoiceDescriptor> {
             style: "British".to_owned(),
             provider: VoiceProviderKind::KokoroLocal,
         },
+        VoiceDescriptor {
+            id: "piper:en_US-ryan-high".to_owned(),
+            name: "Ryan High (Piper — Deep Studio American)".to_owned(),
+            locale: "en-US".to_owned(),
+            gender: "Male".to_owned(),
+            style: "Piper HD".to_owned(),
+            provider: VoiceProviderKind::KokoroLocal,
+        },
+        VoiceDescriptor {
+            id: "piper:en_US-joe-medium".to_owned(),
+            name: "Joe (Piper — Calm, Grounded American)".to_owned(),
+            locale: "en-US".to_owned(),
+            gender: "Male".to_owned(),
+            style: "Piper".to_owned(),
+            provider: VoiceProviderKind::KokoroLocal,
+        },
+        VoiceDescriptor {
+            id: "piper:en_US-lessac-high".to_owned(),
+            name: "Lessac High (Piper — Crisp Studio American)".to_owned(),
+            locale: "en-US".to_owned(),
+            gender: "Female".to_owned(),
+            style: "Piper HD".to_owned(),
+            provider: VoiceProviderKind::KokoroLocal,
+        },
+        VoiceDescriptor {
+            id: "piper:en_GB-northern_english_male-medium".to_owned(),
+            name: "Northern Male (Piper — Deep Understated UK)".to_owned(),
+            locale: "en-GB".to_owned(),
+            gender: "Male".to_owned(),
+            style: "Piper".to_owned(),
+            provider: VoiceProviderKind::KokoroLocal,
+        },
     ]
 }
 
@@ -144,14 +216,76 @@ pub fn kokoro_speaker_id(voice_id: &str) -> u32 {
     match voice_id.trim() {
         "kokoro:af_heart" => 0,
         "kokoro:af_bella" => 1,
+        "kokoro:af_nicole" => 2,
         "kokoro:af_sarah" => 3,
         "kokoro:am_adam" => 4,
         "kokoro:am_fenrir" => 5,
-        "kokoro:bf_emma" => 8,
+        "kokoro:am_echo" => 7,
+        "kokoro:am_eric" => 8,
         "kokoro:bm_george" => 9,
         "kokoro:bm_lewis" => 10,
         _ => 6,
     }
+}
+
+fn piper_download_spec(voice_id: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match voice_id.trim() {
+        "piper:en_US-ryan-high" => {
+            Some(("en_US-ryan-high", "Ryan High (115 MB)", PIPER_RYAN_HIGH_URL))
+        }
+        "piper:en_US-joe-medium" => Some(("en_US-joe-medium", "Joe (67 MB)", PIPER_JOE_MEDIUM_URL)),
+        "piper:en_US-lessac-high" => Some((
+            "en_US-lessac-high",
+            "Lessac High (115 MB)",
+            PIPER_LESSAC_HIGH_URL,
+        )),
+        "piper:en_GB-northern_english_male-medium" => Some((
+            "en_GB-northern_english_male-medium",
+            "Northern Male (67 MB)",
+            PIPER_NORTHERN_MALE_URL,
+        )),
+        _ => None,
+    }
+}
+
+pub fn resolve_piper_paths(root: &Path, voice_id: &str) -> Option<PiperPaths> {
+    let (slug, _, _) = piper_download_spec(voice_id)?;
+    let kokoro_dir = root.join("kokoro");
+    let exe_name = if cfg!(windows) {
+        "sherpa-onnx-offline-tts.exe"
+    } else {
+        "sherpa-onnx-offline-tts"
+    };
+    let binary = find_file_recursive(&kokoro_dir, exe_name, 4)?;
+    let piper_dir = root.join("piper").join(slug);
+    let onnx_name = format!("{slug}.onnx");
+    let model_onnx = find_file_recursive(&piper_dir, &onnx_name, 4)?;
+    let model_dir = model_onnx.parent()?;
+    let tokens_txt = model_dir.join("tokens.txt");
+    let data_dir = model_dir.join("espeak-ng-data");
+    if tokens_txt.is_file() && data_dir.is_dir() {
+        Some(PiperPaths {
+            binary,
+            model_onnx,
+            tokens_txt,
+            data_dir,
+        })
+    } else {
+        None
+    }
+}
+
+pub fn installed_piper_voice_ids(root: &Path) -> Vec<String> {
+    [
+        "piper:en_US-ryan-high",
+        "piper:en_US-joe-medium",
+        "piper:en_US-lessac-high",
+        "piper:en_GB-northern_english_male-medium",
+    ]
+    .into_iter()
+    .filter(|id| resolve_piper_paths(root, id).is_some())
+    .map(str::to_owned)
+    .collect()
 }
 
 pub fn resolve_kokoro_paths(root: &Path) -> Option<KokoroPaths> {
@@ -199,13 +333,14 @@ pub fn resolve_whisper_paths(root: &Path) -> Option<WhisperPaths> {
 pub fn inspect_local_voice_pack(root: &Path) -> LocalVoicePackStatus {
     let tts_installed = resolve_kokoro_paths(root).is_some();
     let stt_installed = resolve_whisper_paths(root).is_some();
+    let installed_piper_voices = installed_piper_voice_ids(root);
     LocalVoicePackStatus {
         installed: tts_installed && stt_installed,
         tts_installed,
         stt_installed,
         install_dir: root.display().to_string(),
         tts_engine: if tts_installed {
-            "Kokoro-82M Neural (100% Local)".to_owned()
+            "Kokoro-82M + Piper Neural (100% Local)".to_owned()
         } else {
             "Not Installed (Click Install Local Voice Pack)".to_owned()
         },
@@ -214,6 +349,7 @@ pub fn inspect_local_voice_pack(root: &Path) -> LocalVoicePackStatus {
         } else {
             "Not Installed (Click Install Local Voice Pack)".to_owned()
         },
+        installed_piper_voices,
     }
 }
 
@@ -291,30 +427,53 @@ impl TtsProvider for KokoroLocalTtsProvider {
         if text.is_empty() {
             return Err(VoiceError::EmptyInput);
         }
-        let Some(paths) = resolve_kokoro_paths(&self.pack_root) else {
-            return Err(VoiceError::SynthesisFailed {
-                provider: self.name(),
-                message: "Local Voice Pack is not installed yet — click 'Install Local Voice Pack' in Sparky Voice Settings.".to_owned(),
-            });
-        };
 
-        let out_wav = std::env::temp_dir().join(format!("darkhorse-kokoro-{}.wav", Uuid::new_v4()));
+        let out_wav =
+            std::env::temp_dir().join(format!("darkhorse-local-tts-{}.wav", Uuid::new_v4()));
         let _guard = TempWavGuard(out_wav.clone());
-        let sid = kokoro_speaker_id(&request.voice_id);
         let length_scale =
             (1.0_f32 - (f32::from(request.rate_percent) / 150.0_f32)).clamp(0.65, 1.45);
 
-        let mut cmd = Command::new(&paths.binary);
-        cmd.arg(format!("--kokoro-model={}", paths.model_onnx.display()))
-            .arg(format!("--kokoro-voices={}", paths.voices_bin.display()))
-            .arg(format!("--kokoro-tokens={}", paths.tokens_txt.display()))
-            .arg(format!("--kokoro-data-dir={}", paths.data_dir.display()))
-            .arg(format!("--sid={sid}"))
-            .arg(format!("--kokoro-length-scale={length_scale:.2}"))
-            .arg("--num-threads=4")
-            .arg(format!("--output-filename={}", out_wav.display()))
-            .arg(text)
-            .stdout(Stdio::null())
+        let mut cmd = if request.voice_id.trim().starts_with("piper:") {
+            let Some(piper) = resolve_piper_paths(&self.pack_root, &request.voice_id) else {
+                return Err(VoiceError::SynthesisFailed {
+                    provider: self.name(),
+                    message: format!(
+                        "Local Piper voice `{}` is not downloaded yet — click Download in Settings -> Sparky.",
+                        request.voice_id
+                    ),
+                });
+            };
+            let mut c = Command::new(&piper.binary);
+            c.arg(format!("--vits-model={}", piper.model_onnx.display()))
+                .arg(format!("--vits-tokens={}", piper.tokens_txt.display()))
+                .arg(format!("--vits-data-dir={}", piper.data_dir.display()))
+                .arg(format!("--vits-length-scale={length_scale:.2}"))
+                .arg("--num-threads=4")
+                .arg(format!("--output-filename={}", out_wav.display()))
+                .arg(text);
+            c
+        } else {
+            let Some(paths) = resolve_kokoro_paths(&self.pack_root) else {
+                return Err(VoiceError::SynthesisFailed {
+                    provider: self.name(),
+                    message: "Local Voice Pack is not installed yet — click 'Install Local Voice Pack' in Settings -> Sparky.".to_owned(),
+                });
+            };
+            let sid = kokoro_speaker_id(&request.voice_id);
+            let mut c = Command::new(&paths.binary);
+            c.arg(format!("--kokoro-model={}", paths.model_onnx.display()))
+                .arg(format!("--kokoro-voices={}", paths.voices_bin.display()))
+                .arg(format!("--kokoro-tokens={}", paths.tokens_txt.display()))
+                .arg(format!("--kokoro-data-dir={}", paths.data_dir.display()))
+                .arg(format!("--sid={sid}"))
+                .arg(format!("--kokoro-length-scale={length_scale:.2}"))
+                .arg("--num-threads=4")
+                .arg(format!("--output-filename={}", out_wav.display()))
+                .arg(text);
+            c
+        };
+        cmd.stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(windows)]
@@ -357,6 +516,71 @@ impl TtsProvider for KokoroLocalTtsProvider {
             cleaned_text: text.to_owned(),
         })
     }
+}
+
+pub async fn install_piper_voice<F>(
+    root: &Path,
+    voice_id: &str,
+    mut on_progress: F,
+) -> Result<LocalVoicePackStatus, VoiceError>
+where
+    F: FnMut(LocalVoicePackProgress) + Send,
+{
+    let Some((slug, label, url)) = piper_download_spec(voice_id) else {
+        return Err(VoiceError::InvalidEntry(format!(
+            "unsupported local Piper voice `{voice_id}`"
+        )));
+    };
+    if resolve_kokoro_paths(root).is_none() {
+        return Err(VoiceError::SynthesisFailed {
+            provider: "local-pack",
+            message: "Install the base Local Voice Pack first before adding Piper voices."
+                .to_owned(),
+        });
+    }
+    let piper_dir = root.join("piper").join(slug);
+    let downloads_dir = root.join(".downloads");
+    fs::create_dir_all(&piper_dir)?;
+    fs::create_dir_all(&downloads_dir)?;
+
+    let client = reqwest::Client::builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .https_only(true)
+        .build()
+        .map_err(|err| VoiceError::Network(err.to_string()))?;
+
+    let archive = downloads_dir.join(format!("{slug}.tar.bz2"));
+    download_file_with_progress(
+        &client,
+        url,
+        &archive,
+        "piper_voice",
+        &format!("Downloading local Piper voice {label}..."),
+        5,
+        90,
+        &mut on_progress,
+    )
+    .await?;
+    on_progress(LocalVoicePackProgress {
+        stage: "extracting".to_owned(),
+        message: format!("Extracting {label} locally..."),
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        percent: 94,
+    });
+    extract_archive(&archive, &piper_dir).await?;
+    let _ = fs::remove_file(&archive);
+    let _ = fs::remove_dir_all(&downloads_dir);
+
+    let status = inspect_local_voice_pack(root);
+    on_progress(LocalVoicePackProgress {
+        stage: "ready".to_owned(),
+        message: format!("{label} ready offline."),
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        percent: 100,
+    });
+    Ok(status)
 }
 
 #[allow(clippy::too_many_lines)]

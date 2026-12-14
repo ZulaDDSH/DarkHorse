@@ -81,6 +81,8 @@ interface SparkyDrawerProps {
   };
   onOpenWorktreeLogger?: () => void;
   onOpenControlCenter?: () => void;
+  onOpenSparkySettings?: () => void;
+  onSpeakMessage?: (text: string) => void;
   voicePrefs?: SparkyVoicePreferences;
   availableVoices?: VoiceDescriptor[];
   voiceSpeaking?: boolean;
@@ -148,6 +150,8 @@ export function SparkyDrawer({
   worktreeSummary,
   onOpenWorktreeLogger,
   onOpenControlCenter,
+  onOpenSparkySettings,
+  onSpeakMessage,
   voicePrefs,
   availableVoices = [],
   voiceSpeaking = false,
@@ -457,10 +461,48 @@ export function SparkyDrawer({
       {voiceSettingsOpen && voicePrefs && onUpdateVoicePrefs && (
         <div className="space-y-2.5 border-b border-[#2D313A] bg-[#14161C] px-3 py-2.5 text-[12px]">
           <div className="flex items-center justify-between">
-            <span className="font-semibold text-[#ECEEF2]">Sparky Neural Voice</span>
-            <span className="font-mono text-[10px] text-[#9AA2B1]">
-              Push-to-talk: {voicePrefs.push_to_talk_hotkey || "Alt+V"}
-            </span>
+            <span className="font-semibold text-[#ECEEF2]">Sparky Voice & Mode</span>
+            {onOpenSparkySettings ? (
+              <button
+                type="button"
+                onClick={onOpenSparkySettings}
+                className="rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[10.5px] font-medium text-sky-200 transition hover:bg-sky-500/20"
+              >
+                Full Settings →
+              </button>
+            ) : (
+              <span className="font-mono text-[10px] text-[#9AA2B1]">
+                Push-to-talk: {voicePrefs.push_to_talk_hotkey || "Alt+V"}
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateVoicePrefs({ ...voicePrefs, response_mode: "talk", muted: false })
+              }
+              className={`inline-flex items-center justify-center gap-1 rounded-lg border py-1.5 text-[11px] font-medium transition ${
+                voicePrefs.response_mode === "talk"
+                  ? "border-sky-500/50 bg-sky-500/20 text-sky-100"
+                  : "border-[#2D313A] bg-[#1C1F26] text-[#9AA2B1] hover:text-[#ECEEF2]"
+              }`}
+            >
+              <Volume2 className="h-3 w-3" />
+              <span>Talk Mode</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onUpdateVoicePrefs({ ...voicePrefs, response_mode: "chat" })}
+              className={`inline-flex items-center justify-center gap-1 rounded-lg border py-1.5 text-[11px] font-medium transition ${
+                voicePrefs.response_mode === "chat"
+                  ? "border-emerald-500/50 bg-emerald-500/20 text-emerald-100"
+                  : "border-[#2D313A] bg-[#1C1F26] text-[#9AA2B1] hover:text-[#ECEEF2]"
+              }`}
+            >
+              <MessageSquare className="h-3 w-3" />
+              <span>Chat Mode</span>
+            </button>
           </div>
           <div className="space-y-1">
             <label className="block text-[11px] text-[#9AA2B1]">Voice</label>
@@ -989,19 +1031,32 @@ export function SparkyDrawer({
                       className="rounded-xl border border-[#2D313A] bg-[#1C1F26] p-3 text-[13px] text-[#ECEEF2]"
                     >
                       <MarkdownBlock text={item.text} />
-                      {activeThreadId && !sparkyStreaming && item.text.trim() && (
-                        <div className="mt-2 flex justify-end border-t border-[#2D313A]/60 pt-2">
-                          <button
-                            type="button"
-                            disabled={relayingId === item.item_id}
-                            onClick={() => void handleRelay(item.item_id, item.text)}
-                            className="inline-flex items-center gap-1 rounded-md border border-[#2D313A] bg-[#202329] px-2 py-1 text-[11px] text-[#9AA2B1] transition hover:text-[#ECEEF2] disabled:opacity-50"
-                          >
-                            <ArrowRight className="h-3 w-3" />
-                            <span>
-                              {relayingId === item.item_id ? "Sending…" : "Send to active chat"}
-                            </span>
-                          </button>
+                      {!sparkyStreaming && item.text.trim() && (onSpeakMessage || activeThreadId) && (
+                        <div className="mt-2 flex items-center justify-end gap-1.5 border-t border-[#2D313A]/60 pt-2">
+                          {onSpeakMessage && (
+                            <button
+                              type="button"
+                              onClick={() => onSpeakMessage(item.text)}
+                              title="Read this reply aloud"
+                              className="inline-flex items-center gap-1 rounded-md border border-[#2D313A] bg-[#202329] px-2 py-1 text-[11px] text-[#9AA2B1] transition hover:text-sky-300"
+                            >
+                              <Volume2 className="h-3 w-3" />
+                              <span>Speak</span>
+                            </button>
+                          )}
+                          {activeThreadId && (
+                            <button
+                              type="button"
+                              disabled={relayingId === item.item_id}
+                              onClick={() => void handleRelay(item.item_id, item.text)}
+                              className="inline-flex items-center gap-1 rounded-md border border-[#2D313A] bg-[#202329] px-2 py-1 text-[11px] text-[#9AA2B1] transition hover:text-[#ECEEF2] disabled:opacity-50"
+                            >
+                              <ArrowRight className="h-3 w-3" />
+                              <span>
+                                {relayingId === item.item_id ? "Sending…" : "Send to active chat"}
+                              </span>
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>

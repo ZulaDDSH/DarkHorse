@@ -23,9 +23,10 @@ pub use inbox::{
 };
 pub use local_pack::{
     DEFAULT_LOCAL_VOICE_ID, KokoroLocalTtsProvider, KokoroPaths, LocalVoicePackProgress,
-    LocalVoicePackStatus, WhisperPaths, curated_local_kokoro_voices, default_voice_pack_dir,
-    inspect_local_voice_pack, install_local_voice_pack, kokoro_speaker_id, resolve_kokoro_paths,
-    resolve_whisper_paths,
+    LocalVoicePackStatus, PiperPaths, WhisperPaths, curated_local_kokoro_voices,
+    default_voice_pack_dir, inspect_local_voice_pack, install_local_voice_pack,
+    install_piper_voice, installed_piper_voice_ids, kokoro_speaker_id, resolve_kokoro_paths,
+    resolve_piper_paths, resolve_whisper_paths,
 };
 pub use stt::{
     MAX_STT_AUDIO_BYTES, SpeechToTextEngine, SttProviderKind, SttResult, validate_wav_bytes,

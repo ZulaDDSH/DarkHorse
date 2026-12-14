@@ -1619,6 +1619,15 @@ pub async fn sparky_voice_install_pack(
     state.voice.install_local_pack(app).await
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub async fn sparky_voice_install_piper(
+    voice_id: String,
+    app: tauri::AppHandle,
+    state: State<'_, TauriState>,
+) -> Result<SparkyVoiceStatus, String> {
+    state.voice.install_piper_voice(app, &voice_id).await
+}
+
 #[tauri::command]
 pub async fn antigravity_list_sessions(
     state: State<'_, TauriState>,
