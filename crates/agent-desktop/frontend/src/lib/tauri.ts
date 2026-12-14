@@ -922,3 +922,82 @@ export async function hooksDelete(id: string): Promise<import("./types").HookCon
   }
   return invoke<import("./types").HookConfig[]>("hooks_delete", { id });
 }
+
+export interface TerminalOutputEvent {
+  session_id: string;
+  data: string;
+}
+
+export interface TerminalExitEvent {
+  session_id: string;
+}
+
+export interface TerminalSpawnResult {
+  created: boolean;
+  replay: string;
+}
+
+export async function terminalSpawn(params: {
+  sessionId: string;
+  cwd?: string | null;
+  cols?: number;
+  rows?: number;
+  command?: string;
+}): Promise<TerminalSpawnResult> {
+  if (!isTauriRuntime()) return { created: false, replay: "" };
+  return invoke<TerminalSpawnResult>("terminal_spawn", {
+    sessionId: params.sessionId,
+    cwd: params.cwd ?? null,
+    cols: params.cols ?? 120,
+    rows: params.rows ?? 32,
+    command: params.command ?? "freebuff",
+  });
+}
+
+export async function getThreadSessionPath(
+  threadId: string,
+  fallbackWorkspace?: string | null,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    const base = (fallbackWorkspace ?? "").replace(/[\\/]+$/, "");
+    return base ? `${base}/.darkhorse/sessions/${threadId}.jsonl` : threadId;
+  }
+  return invoke<string>("thread_session_path", { threadId });
+}
+
+export async function terminalWrite(sessionId: string, data: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("terminal_write", { sessionId, data });
+}
+
+export async function terminalResize(
+  sessionId: string,
+  cols: number,
+  rows: number,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("terminal_resize", { sessionId, cols, rows });
+}
+
+export async function terminalKill(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("terminal_kill", { sessionId });
+}
+
+export async function listenTerminalOutput(
+  onData: (ev: TerminalOutputEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<TerminalOutputEvent>("terminal://output", (event) => {
+    onData(event.payload);
+  });
+}
+
+export async function listenTerminalExit(
+  onExit: (ev: TerminalExitEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<TerminalExitEvent>("terminal://exit", (event) => {
+    onExit(event.payload);
+  });
+}

@@ -2420,6 +2420,8 @@ export function App() {
             fork_show_tree_in_sidebar: !prev.fork_show_tree_in_sidebar,
           }))
         }
+        onForkThread={handleForkThread}
+        onNotify={showToast}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
