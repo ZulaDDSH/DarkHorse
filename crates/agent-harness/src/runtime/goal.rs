@@ -439,6 +439,7 @@ impl HarnessRuntime {
             temperature: Some(0.1),
             reasoning_effort: None,
             session_id: None,
+            access_mode: Some(agent_protocol::AccessMode::ReadOnly),
         };
 
         let mut stream = tokio::select! {
@@ -536,6 +537,7 @@ impl HarnessRuntime {
             temperature: Some(0.3),
             reasoning_effort: None,
             session_id: None,
+            access_mode: Some(agent_protocol::AccessMode::ReadOnly),
         };
 
         let mut stream = self.provider.stream_completion(req).await?;

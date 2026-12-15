@@ -1451,8 +1451,10 @@ export function App() {
     },
     [
       accessMode,
+      adhdPrefs,
       availableModels,
       compactAtTokensByThread,
+      modelReasoningPrefs,
       runRpcAction,
       selectedModel,
       showToast,
@@ -2117,6 +2119,12 @@ export function App() {
     );
     return (fastDefault || sparkySelectableModels[0] || "").trim();
   }, [sparkyModelPref, sparkySelectableModels]);
+  const resolvedSparkyModelRef = useRef(resolvedSparkyModel);
+  resolvedSparkyModelRef.current = resolvedSparkyModel;
+  const selectedModelRef = useRef(selectedModel);
+  selectedModelRef.current = selectedModel;
+  const modelReasoningPrefsRef = useRef(modelReasoningPrefs);
+  modelReasoningPrefsRef.current = modelReasoningPrefs;
 
   const [sparkyBrainSetup, setSparkyBrainSetup] = useState<{
     open: boolean;
@@ -2329,6 +2337,7 @@ export function App() {
     [
       activeSession?.session.id,
       activeWorkspacePath,
+      adhdPrefs,
       handleChangeSparkyModel,
       handleSpeakSparkyGuidance,
       resolvedSparkyModel,
@@ -3137,10 +3146,11 @@ export function App() {
                 ? folderInput
                 : activeWorkspaceRef.current ?? undefined);
 
+            const currentSparkyModel = resolvedSparkyModelRef.current;
             const match = resolveRequestedModel(
               modelInput,
               effectiveModelsRef.current,
-              resolvedSparkyModel,
+              currentSparkyModel,
             );
             if (modelInput && !match.model) {
               const sample = effectiveModelsRef.current.slice(0, 8).join(", ");
@@ -3155,7 +3165,11 @@ export function App() {
               );
               return;
             }
-            const resolvedModel = match.model ?? resolvedSparkyModel;
+            const resolvedModel = match.model ?? currentSparkyModel;
+            const resolvedReasoning = resolveReasoningLevelForModel(
+              resolvedModel,
+              modelReasoningPrefsRef.current,
+            );
 
             void (async () => {
               try {
@@ -3185,6 +3199,7 @@ export function App() {
                   thread_id: tid,
                   input: instructions || title,
                   ...(resolvedModel ? { model: resolvedModel } : {}),
+                  ...(resolvedReasoning ? { reasoning_effort: resolvedReasoning } : {}),
                 });
                 await sendRpc("hierarchy/snapshot", {}).catch(() => {});
                 await refreshSnapshotRef.current().catch(() => {});
