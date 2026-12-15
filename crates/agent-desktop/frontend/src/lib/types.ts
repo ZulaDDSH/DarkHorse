@@ -44,6 +44,12 @@ export interface AppSettingsState {
   chat_show_jump_pills: boolean;
   mute: boolean;
   harness_ws_url: string;
+  swarm_max_concurrency: number;
+  swarm_max_steps_per_agent: number;
+  swarm_max_total_tokens: number;
+  swarm_timeout_seconds: number;
+  swarm_auto_submodels: boolean;
+  swarm_default_team_mode: boolean;
 }
 
 export type MemoryScope = "global" | "project";
@@ -232,6 +238,7 @@ export interface TeamMember {
   id: string;
   name: string;
   role: string;
+  thread_id?: string | null;
   model: string;
   state: string;
   current_action: string;
@@ -332,6 +339,7 @@ export interface ThreadView {
   pending_model?: string | null;
   recovery?: ThreadRecoveryState | null;
   active_goal?: ActiveGoalState | null;
+  team_mode?: boolean;
   telemetry?: ThreadTelemetry | null;
   items: ThreadItem[];
 }

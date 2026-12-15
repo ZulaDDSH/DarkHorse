@@ -9,6 +9,7 @@ rust-version.workspace = true
 agent-core.workspace = true
 agent-harness.workspace = true
 agent-protocol.workspace = true
+async-trait.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 serde.workspace = true
@@ -18,7 +19,6 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

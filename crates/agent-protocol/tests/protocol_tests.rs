@@ -411,6 +411,11 @@ fn rpc_method_payloads_round_trip() -> TestResult {
         compact_at_tokens: Some(120_000),
         access_mode: Some(agent_protocol::AccessMode::FullAccess),
         reasoning_effort: Some("ultracode".to_owned()),
+        team_mode: Some(true),
+        available_models: Some(vec![
+            "claude-opus-4-6".to_owned(),
+            "claude-haiku-4-5".to_owned(),
+        ]),
     })?;
     round_trip(&agent_protocol::PolicySetAccessModeParams {
         mode: agent_protocol::AccessMode::ReadOnly,
@@ -462,6 +467,7 @@ fn rpc_method_payloads_round_trip() -> TestResult {
         thread_id: thread_id.clone(),
         objective: "Audit crate".to_owned(),
         max_agents: Some(3),
+        model: Some("claude-sonnet-4-6".to_owned()),
     })?;
     round_trip(&SwarmRunResult {
         thread_id,
@@ -600,6 +606,7 @@ fn thread_fork_and_model_switch_contracts_and_backcompat() -> TestResult {
         pending_model: forked.pending_model,
         parent_thread_id: Some(parent_id),
         fork_from_frame_id: Some("frame-42".to_owned()),
+        team_mode: Some(true),
         updated_at: now,
     };
     round_trip(&updated_event)?;

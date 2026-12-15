@@ -57,6 +57,7 @@ impl StudioStore {
                         pending_model: None,
                         recovery_state: None,
                         active_goal: None,
+                        team_mode: false,
                         telemetry: ThreadTelemetry::default(),
                         items: Vec::new(),
                     });
@@ -259,6 +260,7 @@ impl StudioStore {
                 pending_model,
                 parent_thread_id,
                 fork_from_frame_id,
+                team_mode,
                 updated_at,
             } => {
                 let thread = self.ensure_thread(thread_id, *updated_at);
@@ -275,6 +277,9 @@ impl StudioStore {
                 }
                 if fork_from_frame_id.is_some() {
                     thread.fork_from_frame_id.clone_from(fork_from_frame_id);
+                }
+                if let Some(enabled) = team_mode {
+                    thread.team_mode = *enabled;
                 }
             }
             HarnessEvent::TurnInterrupted {
@@ -569,7 +574,13 @@ impl StudioStore {
             TaskStatus::Done => "done",
             TaskStatus::Failed => "failed",
         };
-        self.upsert_member(agent_name, role, member_state, action);
+        self.upsert_member_for_thread(
+            agent_name,
+            role,
+            member_state,
+            action,
+            Some(thread_id.as_str()),
+        );
         if let Some(message) = message {
             self.push_board_message(agent_name, role, message);
         }
@@ -600,6 +611,7 @@ mod tests {
             pending_model: Some("gpt-5".to_owned()),
             parent_thread_id: Some(parent_id.clone()),
             fork_from_frame_id: Some("frame-42".to_owned()),
+            team_mode: Some(true),
             updated_at: Utc::now(),
         });
 
@@ -608,7 +620,11 @@ mod tests {
         assert_eq!(view.active_model.as_deref(), Some("claude-sonnet-4"));
         assert_eq!(view.pending_model.as_deref(), Some("gpt-5"));
         assert_eq!(view.parent_thread_id.as_ref(), Some(&parent_id));
-        assert_eq!(view.fork_from_frame_id.as_deref(), Some("frame-42"));
+        assert_eq!(
+            view.fork_from_frame_id.as_ref(),
+            Some(&"frame-42".to_owned())
+        );
+        assert!(view.team_mode);
     }
 
     #[test]

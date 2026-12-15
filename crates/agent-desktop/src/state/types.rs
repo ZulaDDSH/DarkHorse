@@ -113,6 +113,8 @@ pub struct TeamMember {
     pub id: String,
     pub name: String,
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
     pub model: String,
     pub state: String,
     pub current_action: String,
@@ -229,6 +231,8 @@ pub struct ThreadView {
     pub recovery_state: Option<ThreadRecoveryState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_goal: Option<ActiveGoalState>,
+    #[serde(default)]
+    pub team_mode: bool,
     #[serde(default)]
     pub telemetry: ThreadTelemetry,
     pub items: Vec<ThreadItem>,

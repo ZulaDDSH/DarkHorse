@@ -9,10 +9,13 @@ use agent_core::{
     StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, estimate_model_cost_micro_usd,
     infer_provider_budget_key, truncate_head_tail,
 };
-use agent_harness::{ApprovalBroker, HarnessError, PolicyDecision, PolicyEngine};
+use agent_harness::{
+    ApprovalBroker, HarnessError, PolicyDecision, PolicyEngine, SPAWN_SUBAGENT_TOOL_NAME,
+    SPAWN_TEAM_TOOL_NAME,
+};
 use agent_protocol::{
-    ApprovalDecision, ApprovalId, HarnessEvent, ItemId, ProviderQuotaSnapshot, ThreadId,
-    ToolOutputEnvelope, TurnId,
+    AccessMode, ApprovalDecision, ApprovalId, HarnessEvent, ItemId, ProviderQuotaSnapshot,
+    ThreadId, ToolOutputEnvelope, TurnId,
 };
 use chrono::Utc;
 use futures_util::StreamExt as _;
@@ -26,6 +29,9 @@ use crate::types::{AgentRole, SubAgentResult, SubAgentTask, SwarmBudget, SwarmPl
 
 pub use policy::derive_child_policy;
 
+type AccessModeProvider = Arc<dyn Fn() -> AccessMode + Send + Sync>;
+type BudgetProvider = Arc<dyn Fn() -> SwarmBudget + Send + Sync>;
+
 #[derive(Clone)]
 pub struct SwarmCoordinator {
     provider: Arc<dyn LlmProvider>,
@@ -34,6 +40,8 @@ pub struct SwarmCoordinator {
     approvals: Arc<ApprovalBroker>,
     event_tx: broadcast::Sender<HarnessEvent>,
     budgets: Option<Arc<ProviderBudgetStore>>,
+    access_mode_provider: Option<AccessModeProvider>,
+    budget_provider: Option<BudgetProvider>,
     default_model: String,
     max_output_bytes: usize,
     max_output_lines: usize,
@@ -64,6 +72,8 @@ impl SwarmCoordinator {
             approvals,
             event_tx,
             budgets: None,
+            access_mode_provider: None,
+            budget_provider: None,
             default_model: default_model.into(),
             max_output_bytes: 32 * 1024,
             max_output_lines: 400,
@@ -73,6 +83,132 @@ impl SwarmCoordinator {
     pub fn with_budget_store(mut self, budgets: Arc<ProviderBudgetStore>) -> Self {
         self.budgets = Some(budgets);
         self
+    }
+
+    pub fn with_access_mode_provider(
+        mut self,
+        provider: Arc<dyn Fn() -> AccessMode + Send + Sync>,
+    ) -> Self {
+        self.access_mode_provider = Some(provider);
+        self
+    }
+
+    pub fn with_budget_provider(
+        mut self,
+        provider: Arc<dyn Fn() -> SwarmBudget + Send + Sync>,
+    ) -> Self {
+        self.budget_provider = Some(provider);
+        self
+    }
+
+    pub fn default_budget(&self) -> SwarmBudget {
+        self.budget_provider
+            .as_ref()
+            .map_or_else(SwarmBudget::default, |f| f())
+    }
+
+    pub fn with_workspace_root(
+        &self,
+        workspace_root: std::path::PathBuf,
+    ) -> Result<Self, SwarmError> {
+        let mut policy_cfg = self.parent_policy.policy().clone();
+        policy_cfg.workspace_root = workspace_root;
+        let engine = PolicyEngine::new(policy_cfg)?;
+        let mut cloned = self.clone();
+        cloned.parent_policy = Arc::new(engine);
+        Ok(cloned)
+    }
+
+    pub fn live_access_mode(&self) -> Option<AccessMode> {
+        self.access_mode_provider.as_ref().map(|f| f())
+    }
+
+    pub async fn run_subagent(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        task: SubAgentTask,
+        context_prefix: String,
+        budget: SwarmBudget,
+    ) -> Result<SubAgentResult, SwarmError> {
+        budget.validate()?;
+        let timeout_ms = budget.timeout_ms;
+        let total_tokens = Arc::new(AtomicU64::new(0));
+        tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            self.run_single_agent(
+                thread_id,
+                turn_id,
+                task,
+                context_prefix,
+                budget,
+                total_tokens,
+            ),
+        )
+        .await
+        .map_err(|_| SwarmError::Timeout { timeout_ms })?
+    }
+
+    pub async fn run_subagents_parallel(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        tasks: Vec<SubAgentTask>,
+        context_prefix: String,
+        budget: SwarmBudget,
+    ) -> Result<Vec<SubAgentResult>, SwarmError> {
+        budget.validate()?;
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let timeout_ms = budget.timeout_ms;
+        let total_tokens = Arc::new(AtomicU64::new(0));
+        tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+            let semaphore = Arc::new(Semaphore::new(budget.max_concurrency));
+            let mut join_set: JoinSet<Result<(usize, SubAgentResult), SwarmError>> = JoinSet::new();
+
+            for (idx, task) in tasks.into_iter().enumerate() {
+                let coordinator = self.clone();
+                let sem = Arc::clone(&semaphore);
+                let tid = thread_id.clone();
+                let turn = turn_id.clone();
+                let ctx = context_prefix.clone();
+                let tokens = Arc::clone(&total_tokens);
+
+                join_set.spawn(async move {
+                    let _permit =
+                        sem.acquire_owned()
+                            .await
+                            .map_err(|_| SwarmError::ConcurrencyLimit {
+                                max_concurrency: budget.max_concurrency,
+                            })?;
+                    let res = coordinator
+                        .run_single_agent(&tid, &turn, task, ctx, budget, tokens)
+                        .await?;
+                    Ok((idx, res))
+                });
+            }
+
+            let mut indexed = Vec::new();
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok(Ok(pair)) => indexed.push(pair),
+                    Ok(Err(err)) => {
+                        join_set.abort_all();
+                        return Err(err);
+                    }
+                    Err(join_err) => {
+                        join_set.abort_all();
+                        return Err(SwarmError::TaskJoin(join_err.to_string()));
+                    }
+                }
+            }
+
+            indexed.sort_by_key(|(idx, _)| *idx);
+            Ok(indexed.into_iter().map(|(_, res)| res).collect())
+        })
+        .await
+        .map_err(|_| SwarmError::Timeout { timeout_ms })?
     }
 
     pub async fn run_plan(
@@ -257,7 +393,10 @@ impl SwarmCoordinator {
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map_or_else(|| self.default_model.clone(), str::to_owned);
-        let tool_specs = self.tools.list_specs();
+        let mut tool_specs = self.tools.list_specs();
+        tool_specs.retain(|spec| {
+            spec.name != SPAWN_SUBAGENT_TOOL_NAME && spec.name != SPAWN_TEAM_TOOL_NAME
+        });
         let tool_spec_tokens = serde_json::to_string(&tool_specs)
             .map(|raw| ContextCompactor::estimate_tokens(&raw))
             .unwrap_or_default();
@@ -449,7 +588,7 @@ impl SwarmCoordinator {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn execute_sub_agent_tool(
         &self,
         thread_id: &ThreadId,
@@ -460,6 +599,13 @@ impl SwarmCoordinator {
         tool_name: &str,
         arguments: Value,
     ) -> Result<ToolOutputEnvelope, SwarmError> {
+        if matches!(tool_name, SPAWN_SUBAGENT_TOOL_NAME | SPAWN_TEAM_TOOL_NAME) {
+            return Err(SwarmError::PolicyViolation {
+                role: task.role.as_str().to_owned(),
+                reason: "subagents cannot recursively spawn nested subagents".to_owned(),
+            });
+        }
+
         let tool = self
             .tools
             .get(tool_name)
@@ -467,6 +613,8 @@ impl SwarmCoordinator {
 
         let decision =
             evaluate_tool_decision(child_policy, tool.approval_kind(), tool_name, &arguments);
+        let auto_approve = task.role != AgentRole::Explorer
+            && self.live_access_mode() == Some(AccessMode::FullAccess);
 
         match decision {
             PolicyDecision::Allow => {}
@@ -481,22 +629,24 @@ impl SwarmCoordinator {
                 summary,
                 details,
             } => {
-                let approval_decision = self
-                    .approvals
-                    .request_approval(
-                        thread_id,
-                        turn_id,
-                        kind,
-                        format!("[{}] {summary}", task.role.as_str()),
-                        details,
-                        &self.event_tx,
-                    )
-                    .await?;
-                if let ApprovalDecision::Deny { reason } = approval_decision {
-                    return Err(SwarmError::Harness(HarnessError::ApprovalDenied {
-                        approval_id: ApprovalId::new_v4(),
-                        reason,
-                    }));
+                if !auto_approve {
+                    let approval_decision = self
+                        .approvals
+                        .request_approval(
+                            thread_id,
+                            turn_id,
+                            kind,
+                            format!("[{}] {summary}", task.role.as_str()),
+                            details,
+                            &self.event_tx,
+                        )
+                        .await?;
+                    if let ApprovalDecision::Deny { reason } = approval_decision {
+                        return Err(SwarmError::Harness(HarnessError::ApprovalDenied {
+                            approval_id: ApprovalId::new_v4(),
+                            reason,
+                        }));
+                    }
                 }
             }
             _ => {
@@ -506,6 +656,14 @@ impl SwarmCoordinator {
                 });
             }
         }
+
+        self.emit_progress(
+            thread_id,
+            turn_id,
+            task,
+            "running",
+            Some(format!("Running {tool_name}")),
+        );
 
         let item_id = ItemId::new(call_id);
         let _ = self.event_tx.send(HarnessEvent::ToolCallStarted {

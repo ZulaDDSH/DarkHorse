@@ -29,11 +29,11 @@ use agent_protocol::{
     ScheduleSetEnabledResult, SessionCreateParams, SessionCreateResult, SessionListParams,
     SessionListResult, SkillDraftFromThreadParams, SkillDraftFromThreadResult, SkillListParams,
     SkillListResult, SkillReadParams, SkillSaveParams, SkillSaveResult, SkillSetEnabledParams,
-    SkillSetEnabledResult, StdioCodec, ThreadCompactParams, ThreadCreateParams, ThreadCreateResult,
-    ThreadForkParams, ThreadImportMessagesParams, ThreadInfoParams, ThreadInfoResult,
-    ThreadListParams, ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
-    ThreadSetModelParams, TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams,
-    TurnStartResult,
+    SkillSetEnabledResult, StdioCodec, SwarmSetConfigParams, ThreadCompactParams,
+    ThreadCreateParams, ThreadCreateResult, ThreadForkParams, ThreadImportMessagesParams,
+    ThreadInfoParams, ThreadInfoResult, ThreadListParams, ThreadListResult, ThreadResumeParams,
+    ThreadResumeResult, ThreadRewindParams, ThreadSetModelParams, ThreadSetTeamModeParams,
+    TurnCancelParams, TurnCancelResult, TurnId, TurnStartParams, TurnStartResult,
 };
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -269,8 +269,28 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::THREAD_SET_TEAM_MODE => match parse_params::<ThreadSetTeamModeParams>(params_val) {
+            Ok(params) => {
+                let result = runtime.set_thread_team_mode(&params.thread_id, params.enabled);
+                ok_response(id, &result)
+            }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
+        names::SWARM_SET_CONFIG => match parse_params::<SwarmSetConfigParams>(params_val) {
+            Ok(params) => {
+                let result = runtime.set_swarm_config(&params);
+                ok_response(id, &result)
+            }
+            Err(err) => JsonRpcResponse::err(Some(id), err),
+        },
         names::TURN_START => match parse_params::<TurnStartParams>(params_val) {
             Ok(params) => {
+                if let Some(enabled) = params.team_mode {
+                    runtime.set_thread_team_mode(&params.thread_id, enabled);
+                }
+                if let Some(models) = params.available_models {
+                    runtime.set_thread_available_models(&params.thread_id, models);
+                }
                 let turn_id = TurnId::new_v4();
                 let rt = Arc::clone(runtime);
                 let tid = params.thread_id.clone();

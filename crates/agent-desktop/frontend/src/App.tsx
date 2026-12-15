@@ -1449,6 +1449,10 @@ export function App() {
             : {}),
           ...(resolvedModel ? { model: resolvedModel } : {}),
           ...(resolvedReasoning ? { reasoning_effort: resolvedReasoning } : {}),
+          ...(appSettings.swarm_default_team_mode && targetThread?.summary.turn_count === 0 && targetThread.team_mode === undefined
+            ? { team_mode: true }
+            : {}),
+          ...(availableModels.length > 0 ? { available_models: availableModels.slice(0, 32) } : {}),
           ...(customCompact != null
             ? { compact_at_tokens: clampCompactTokens(resolvedModel, customCompact) }
             : {}),
@@ -1740,6 +1744,35 @@ export function App() {
       selectedModel,
     ],
   );
+
+  const handleSetTeamMode = useCallback(
+    async (threadId: string, enabled: boolean) => {
+      await runRpcAction(
+        "thread/set_team_mode",
+        { thread_id: threadId, enabled },
+        enabled ? "Team Mode enabled" : "Team Mode disabled",
+      );
+    },
+    [runRpcAction],
+  );
+
+  useEffect(() => {
+    if (!snapshot.harness_connected) return;
+    void sendRpc("swarm/set_config", {
+      max_concurrency: appSettings.swarm_max_concurrency,
+      max_steps_per_agent: appSettings.swarm_max_steps_per_agent,
+      max_total_tokens: appSettings.swarm_max_total_tokens,
+      timeout_ms: appSettings.swarm_timeout_seconds * 1000,
+      auto_submodels: appSettings.swarm_auto_submodels,
+    }).catch(() => {});
+  }, [
+    snapshot.harness_connected,
+    appSettings.swarm_max_concurrency,
+    appSettings.swarm_max_steps_per_agent,
+    appSettings.swarm_max_total_tokens,
+    appSettings.swarm_timeout_seconds,
+    appSettings.swarm_auto_submodels,
+  ]);
 
   const handleStopGoal = useCallback(
     async (threadId: string) => {
@@ -2379,6 +2412,8 @@ export function App() {
   );
   const sparkyProjectsRef = useRef<SparkyProjectLocation[]>(sparkyProjects);
   sparkyProjectsRef.current = sparkyProjects;
+  const activeThreadIdRef = useRef<string | null>(selectedThreadId);
+  activeThreadIdRef.current = selectedThreadId;
 
   const handleAddSparkyProjectLocation = useCallback(() => {
     void pickFolder()
@@ -3080,10 +3115,19 @@ export function App() {
           if (ev.name === "list_active_chats") {
             const r = sparkyRadarRef.current;
             const entries = r.entries.slice(0, 10).map((e) => ({
+              thread_id: e.threadId,
               title: e.title,
               state: e.state,
               detail: e.detail,
               workspace: e.workspaceDir,
+              team_mode: e.teamMode,
+              active_workers: e.activeWorkers.slice(0, 4).map((w) => ({
+                role: w.role,
+                status: w.status,
+                action: w.action,
+              })),
+              completed_workers: e.completedWorkerCount,
+              failed_workers: e.failedWorkerCount,
             }));
             const finished = recentFinishedRef.current.slice(0, 4).map((b) => ({
               title: b.title,
@@ -3092,16 +3136,52 @@ export function App() {
             }));
             finishTool(
               "done",
-              `Checked ${r.totalChats} chats (${r.runningCount} running, ${r.approvalCount} approvals)`,
+              `Checked ${r.totalChats} chats (${r.runningCount} running, ${r.activeWorkerCount} subagents, ${r.approvalCount} approvals)`,
               {
                 ok: true,
                 running_count: r.runningCount,
+                team_thread_count: r.teamThreadCount,
+                active_worker_count: r.activeWorkerCount,
                 approval_count: r.approvalCount,
                 error_count: r.errorCount,
                 chats: entries,
                 recently_finished: finished,
               },
             );
+            return;
+          }
+
+          if (ev.name === "set_team_mode") {
+            const enabled = Boolean(ev.args.enabled ?? true);
+            const requestedTid = String(ev.args.thread_id ?? "").trim();
+            const targetTid = requestedTid || activeThreadIdRef.current || "";
+            if (!targetTid) {
+              finishTool("error", "No active chat thread to toggle Team Mode on", {
+                ok: false,
+                error: "No active chat thread found. Open or create a chat first.",
+              });
+              return;
+            }
+            void runRpcActionRef
+              .current(
+                "thread/set_team_mode",
+                { thread_id: targetTid, enabled },
+                enabled ? "Sparky enabled Team Mode" : "Sparky disabled Team Mode",
+              )
+              .then(() => {
+                finishTool(
+                  "done",
+                  enabled ? "Enabled Team Mode on active chat" : "Disabled Team Mode on active chat",
+                  { ok: true, thread_id: targetTid, team_mode: enabled },
+                );
+              })
+              .catch((err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                finishTool("error", `Failed to toggle Team Mode: ${msg}`, {
+                  ok: false,
+                  error: msg,
+                });
+              });
             return;
           }
 
@@ -3186,6 +3266,7 @@ export function App() {
             const instructions = String(ev.args.instructions ?? "").trim();
             const folderInput = String(ev.args.project_folder ?? "").trim();
             const modelInput = String(ev.args.model ?? "").trim();
+            const teamModeRequested = Boolean(ev.args.team_mode);
 
             const normNeedle = folderInput.toLowerCase().replace(/[\s_-]+/g, "");
             const matchedProj = sparkyProjectsRef.current.find((p) => {
@@ -3252,6 +3333,10 @@ export function App() {
                   input: instructions || title,
                   ...(resolvedModel ? { model: resolvedModel } : {}),
                   ...(resolvedReasoning ? { reasoning_effort: resolvedReasoning } : {}),
+                  ...(teamModeRequested ? { team_mode: true } : {}),
+                  ...(effectiveModelsRef.current.length > 0
+                    ? { available_models: effectiveModelsRef.current.slice(0, 32) }
+                    : {}),
                 });
                 await sendRpc("hierarchy/snapshot", {}).catch(() => {});
                 await refreshSnapshotRef.current().catch(() => {});
@@ -3418,7 +3503,7 @@ export function App() {
         : "";
     const liveInstruction = [
       "You are Sparky, a warm, sharp, genuinely alive engineering co-pilot inside DarkHorse speaking out loud in a real live voice conversation.",
-      "You have real tools: call inspect_project_folder BEFORE answering questions about any project folder, call create_project_folder when the user asks to create, open, or add a top-level Project folder in DarkHorse's sidebar under Projects above Conversations (NEVER use start_coding_task as a substitute for creating a Project), call start_coding_task when the user asks you to start a new conversation/coding task inside a project on a specific model, call send_to_current_chat when the user dictates a prompt or gives an instruction for the individual chat session they currently have open, call create_kanban_card to add board tasks, and call list_active_chats to check live work.",
+      "You have real tools: call inspect_project_folder BEFORE answering questions about any project folder, call create_project_folder when the user asks to create, open, or add a top-level Project folder in DarkHorse's sidebar under Projects above Conversations (NEVER use start_coding_task as a substitute for creating a Project), call start_coding_task (with team_mode=true if they want a team/subagents) when the user asks you to start a new conversation/coding task inside a project on a specific model, call set_team_mode to turn Team Mode on or off in chat, call send_to_current_chat when the user dictates a prompt or gives an instruction for the individual chat session they currently have open, call create_kanban_card to add board tasks, and call list_active_chats to check live work including Team Mode and active subagents.",
       openChatContext,
       connectedModelList
         ? `Connected models you can pass to start_coding_task: ${connectedModelList}. Always pick the exact matching model ID from this list when the user names a model (like DeepSeek, Claude, GPT, or Gemini).`
@@ -3661,7 +3746,16 @@ export function App() {
       const targetSessionId = sessionId ?? activeSession?.session.id ?? null;
       const sessionThreads = targetSessionId ? activeSession?.session.id === targetSessionId ? activeSession.threads : uniqueProjects.flatMap((p) => p.sessions).find((s) => s.session.id === targetSessionId)?.threads ?? [] : [];
       const threadId = sessionThreads[0]?.id ?? (targetSessionId && targetSessionId === activeSession?.session.id ? selectedThreadId : null) ?? selectedThreadId ?? snapshot.threads[0]?.summary.thread_id ?? "default";
-      await runRpcActionOrThrow("swarm/run", { session_id: targetSessionId ?? undefined, thread_id: threadId, objective }, "Swarm run started");
+      await runRpcActionOrThrow(
+        "swarm/run",
+        {
+          session_id: targetSessionId ?? undefined,
+          thread_id: threadId,
+          objective,
+          ...(selectedModel ? { model: selectedModel } : {}),
+        },
+        "Swarm run started",
+      );
     },
     [activeSession, runRpcActionOrThrow, selectedThreadId, snapshot.threads, uniqueProjects],
   );
@@ -4524,6 +4618,10 @@ export function App() {
               onOpenBtw={handleOpenBtw}
               onStartGoal={handleStartGoal}
               onStopGoal={handleStopGoal}
+              onSetTeamMode={handleSetTeamMode}
+              threadWorkers={snapshot.tasks.filter(
+                (t) => t.id.startsWith("swarm-") && t.thread_id === selectedThreadId,
+              )}
               onEnhancePrompt={handleEnhancePrompt}
               hooks={hooks}
               onToggleHook={handleToggleHook}

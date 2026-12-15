@@ -123,8 +123,16 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   },
   {
     command: "/swarm",
-    usage: "/swarm <goal>",
-    description: "Dispatch a multi-agent swarm run on the session board",
+    usage: "/swarm [goal]",
+    description: "Enable Team Mode and dispatch a multi-agent team with subagents in this chat",
+    scope: "all",
+    takesArgs: true,
+    handler: "local",
+  },
+  {
+    command: "/team",
+    usage: "/team [on|off]",
+    description: "Toggle Team Mode (lead agent + subagents) for this chat",
     scope: "all",
     takesArgs: true,
     handler: "local",

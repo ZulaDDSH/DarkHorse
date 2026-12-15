@@ -231,6 +231,13 @@ export function SparkyControlCenterView({
                   Active Tab
                 </span>
               )}
+              {(entry.teamMode || entry.activeWorkers.length > 0) && (
+                <span className="shrink-0 rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-medium text-violet-300">
+                  {entry.activeWorkers.length > 0
+                    ? `Team · ${entry.activeWorkers.length}`
+                    : "Team"}
+                </span>
+              )}
             </div>
             <p className="mt-0.5 line-clamp-2 text-[12px] text-slate-300">{entry.detail}</p>
           </button>

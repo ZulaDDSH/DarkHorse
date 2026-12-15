@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, Cpu, Search, SlidersHorizontal, Star, X } from "lucide-react";
+import {
+  PROVIDER_ORDER,
+  filterModelsForTab,
+  providerForModel,
+  shortModelName,
+} from "../lib/modelPickerFilter";
+
+export { PROVIDER_ORDER, filterModelsForTab, providerForModel, shortModelName };
 
 export interface ModelPickerProps {
   model: string;
@@ -13,94 +21,6 @@ export interface ModelPickerProps {
   onToggleFavorite?: (model: string) => void;
   onToggleHidden?: (model: string) => void;
   onShowAllModels?: () => void;
-}
-
-export const PROVIDER_ORDER = [
-  "Claude",
-  "Freebuff",
-  "OpenAI",
-  "OpenCode",
-  "DeepSeek",
-  "Gemini",
-  "Meta",
-  "xAI",
-  "OpenRouter",
-  "Endpoint",
-] as const;
-
-export function providerForModel(model: string): string {
-  const m = model.trim().toLowerCase();
-  if (m.startsWith("opencode/") || m.startsWith("opencode-go/") || m.includes("opencode")) {
-    return "OpenCode";
-  }
-  if (
-    m.startsWith("freebuff") ||
-    m.includes("freebuff") ||
-    m.includes("flint") ||
-    m.includes("codebuff") ||
-    m.includes("fbc/") ||
-    m.includes("deepseek-v4") ||
-    m.includes("deepseek v4")
-  ) {
-    return "Freebuff";
-  }
-  if (m.startsWith("openrouter/")) {
-    return "OpenRouter";
-  }
-  if (m.startsWith("deepseek")) {
-    return "DeepSeek";
-  }
-  if (m.startsWith("gemini")) {
-    return "Gemini";
-  }
-  if (m.startsWith("llama") || m.startsWith("meta")) {
-    return "Meta";
-  }
-  if (m.startsWith("grok") || m.startsWith("xai")) {
-    return "xAI";
-  }
-  if (m.startsWith("claude") || m.includes("anthropic")) {
-    return "Claude";
-  }
-  if (
-    m.startsWith("gpt") ||
-    m.startsWith("o1") ||
-    m.startsWith("o3") ||
-    m.startsWith("o4") ||
-    m.includes("codex") ||
-    m.includes("openai") ||
-    m.includes("open-ai")
-  ) {
-    return "OpenAI";
-  }
-  return "Endpoint";
-}
-
-export function shortModelName(model: string): string {
-  const trimmed = model.trim();
-  if (!trimmed) return "Select model";
-  if (/^m-[0-9a-f]{6,}$/i.test(trimmed)) return trimmed;
-  const lastSegment = trimmed.includes("/") ? trimmed.split("/").pop() ?? trimmed : trimmed;
-  const withoutDate = lastSegment
-    .replace(/[-_](?:19|20)\d{2}[-_]\d{2}[-_]\d{2}$/, "")
-    .replace(/[-_]\d{8}$/, "")
-    .replace(/[-_]latest$/i, "");
-  const words = withoutDate
-    .replace(/[-_]+/g, " ")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((word) => {
-      const lower = word.toLowerCase();
-      if (lower === "gpt") return "GPT";
-      if (lower === "claude") return "Claude";
-      if (lower === "openai") return "OpenAI";
-      if (lower === "deepseek") return "DeepSeek";
-      if (/^\d+$/.test(word)) return word;
-      return lower.charAt(0).toUpperCase() + lower.slice(1);
-    });
-  const joined = words.join(" ").replace(/ (\d) (\d)$/, " $1.$2");
-  return joined || trimmed;
 }
 
 export function ModelPicker({
@@ -195,30 +115,17 @@ export function ModelPicker({
 
   const isSearching = query.trim().length > 0;
 
-  const displayedModels = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    if (needle) {
-      return visibleModels.filter((m) => {
-        const provider = providerForModel(m);
-        return (
-          m.toLowerCase().includes(needle) ||
-          provider.toLowerCase().includes(needle) ||
-          shortModelName(m).toLowerCase().includes(needle)
-        );
-      });
-    }
-    if (activeTab === "Favorites") {
-      const merged = new Set<string>(favoriteVisibleModels);
-      for (const m of pinnedFavSnapshot) {
-        if (visibleModels.includes(m)) merged.add(m);
-      }
-      return visibleModels.filter((m) => merged.has(m));
-    }
-    if (activeTab === "All") {
-      return visibleModels;
-    }
-    return visibleModels.filter((m) => providerForModel(m) === activeTab);
-  }, [activeTab, favoriteVisibleModels, pinnedFavSnapshot, query, visibleModels]);
+  const displayedModels = useMemo(
+    () =>
+      filterModelsForTab(
+        visibleModels,
+        activeTab,
+        query,
+        favoriteVisibleModels,
+        pinnedFavSnapshot,
+      ),
+    [activeTab, favoriteVisibleModels, pinnedFavSnapshot, query, visibleModels],
+  );
 
   const triggerLabel =
     allCleanedModels.length > 0
@@ -331,7 +238,7 @@ export function ModelPicker({
   const statusText = manageMode
     ? "Toggle models on or off"
     : isSearching
-      ? `${displayedModels.length} match${displayedModels.length === 1 ? "" : "es"}`
+      ? `${displayedModels.length} match${displayedModels.length === 1 ? "" : "es"}${activeTab !== "All" ? ` in ${activeTab}` : ""}`
       : activeTab === "Favorites"
         ? `${favoriteVisibleModels.length} favorite${favoriteVisibleModels.length === 1 ? "" : "s"}`
         : activeTab === "All"
@@ -421,7 +328,7 @@ export function ModelPicker({
                     type="button"
                     onClick={() => selectTab("Favorites")}
                     className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-[12.5px] font-medium transition ${
-                      !isSearching && activeTab === "Favorites"
+                      activeTab === "Favorites"
                         ? "bg-amber-500/15 text-amber-200 ring-1 ring-amber-400/30"
                         : "text-[#C5CBD6] hover:bg-[#1C1F27] hover:text-[#F1F3F7]"
                     }`}
@@ -439,7 +346,7 @@ export function ModelPicker({
                 {showFavoritesTab && <div className="my-1.5 border-t border-[#232730]" />}
 
                 {presentProviders.map((provider) => {
-                  const isSelected = !isSearching && activeTab === provider;
+                  const isSelected = activeTab === provider;
                   return (
                     <button
                       key={provider}
@@ -465,7 +372,7 @@ export function ModelPicker({
                   type="button"
                   onClick={() => selectTab("All")}
                   className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-[12px] font-medium transition ${
-                    !isSearching && activeTab === "All"
+                    activeTab === "All"
                       ? "bg-indigo-500/20 text-indigo-100 ring-1 ring-indigo-400/35"
                       : "text-[#8B93A3] hover:bg-[#1C1F27] hover:text-[#ECEEF2]"
                   }`}
@@ -485,19 +392,32 @@ export function ModelPicker({
               {displayedModels.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center">
                   <p className="text-[13px] font-medium text-[#C5CBD6]">
-                    {isSearching ? `No models match "${query}"` : "No models in this tab"}
+                    {isSearching
+                      ? `No models match "${query}"${activeTab !== "All" ? ` in ${activeTab}` : ""}`
+                      : "No models in this tab"}
                   </p>
                   {isSearching && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setQuery("");
-                        searchRef.current?.focus();
-                      }}
-                      className="rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 py-1 text-[12px] text-[#ECEEF2] hover:bg-[#262A32]"
-                    >
-                      Clear search
-                    </button>
+                    <div className="flex items-center gap-2">
+                      {activeTab !== "All" && (
+                        <button
+                          type="button"
+                          onClick={() => selectTab("All")}
+                          className="rounded-lg border border-indigo-400/30 bg-indigo-500/15 px-3 py-1 text-[12px] text-indigo-200 hover:bg-indigo-500/25"
+                        >
+                          Search all models
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuery("");
+                          searchRef.current?.focus();
+                        }}
+                        className="rounded-lg border border-[#2D313A] bg-[#191B1F] px-3 py-1 text-[12px] text-[#ECEEF2] hover:bg-[#262A32]"
+                      >
+                        Clear search
+                      </button>
+                    </div>
                   )}
                 </div>
               ) : (
