@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,11 +20,16 @@ use crate::bridge::DesktopApp;
 use crate::sparky_memory::load_ask_history_at;
 use crate::sparky_persona::default_sparky_persona_dir;
 
-use super::crypto::{decode_key, open_json, seal_json};
+use super::crypto::{decode_key, generate_random_token, open_json_with_watermark, seal_json};
 use super::store::{
     MobileRelayConfig, MobileRelayStore, PairedDeviceView, PairingTicket, PendingPairToken,
     build_pairing_url, create_pending_pair_token,
 };
+
+const MAX_QUEUED_SPARKY_REPLIES: usize = 32;
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MobileRelayStatus {
@@ -56,6 +61,7 @@ struct RelayInner {
     pending_pairs: Vec<PendingPairToken>,
     send_seq: u64,
     client_recv_seq: HashMap<String, u64>,
+    pending_sparky_replies: VecDeque<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,10 +80,18 @@ impl Default for MobileRelayManager {
 impl MobileRelayManager {
     pub fn new() -> Self {
         let store = MobileRelayStore::default_store();
-        let mut config = store.load();
-        if store.save(&config).is_err() {
-            config = MobileRelayConfig::default();
-        }
+        let (config, last_error) = match store.try_load() {
+            Ok(Some(existing)) => (existing, None),
+            Ok(None) => {
+                let fresh = MobileRelayConfig::default();
+                let save_err = store.save(&fresh).err();
+                (fresh, save_err)
+            }
+            Err(err) => {
+                warn!(error = %err, "preserving unreadable mobile relay config on disk");
+                (MobileRelayConfig::default(), Some(err))
+            }
+        };
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         Self {
             inner: Arc::new(RwLock::new(RelayInner {
@@ -85,10 +99,11 @@ impl MobileRelayManager {
                 config,
                 connected: false,
                 connected_clients: 0,
-                last_error: None,
+                last_error,
                 pending_pairs: Vec::new(),
                 send_seq: 1,
                 client_recv_seq: HashMap::new(),
+                pending_sparky_replies: VecDeque::new(),
             })),
             cmd_tx,
             cmd_rx: Arc::new(tokio::sync::Mutex::new(Some(cmd_rx))),
@@ -115,24 +130,43 @@ impl MobileRelayManager {
         let clean_url = normalize_relay_url(&relay_url)?;
         {
             let mut guard = self.inner.write().await;
-            guard.config.relay_url = clean_url;
-            guard.config.enabled = enabled;
+            let old_origin = relay_origin(&guard.config.relay_url);
+            let new_origin = relay_origin(&clean_url);
+            let origin_changed = old_origin.is_some() && old_origin != new_origin;
+            let (updated_cfg, ()) = guard.store.update(|cfg| {
+                cfg.relay_url.clone_from(&clean_url);
+                cfg.enabled = enabled;
+                if origin_changed {
+                    cfg.extra_headers.clear();
+                    cfg.host_secret = generate_random_token(32);
+                }
+                Ok(())
+            })?;
+            guard.config = updated_cfg;
+            if !enabled {
+                guard.pending_pairs.clear();
+            }
             guard.last_error = None;
-            guard.store.save(&guard.config)?;
         }
         let _ = self.cmd_tx.send(HostCommand::Reconnect);
         Ok(self.status().await)
     }
 
-    pub async fn create_pairing(&self) -> Result<PairingTicket, String> {
+    pub async fn create_pairing(&self, auto_renew: bool) -> Result<PairingTicket, String> {
         let mut guard = self.inner.write().await;
         let relay_url = normalize_relay_url(&guard.config.relay_url)?;
         if relay_url.is_empty() {
             return Err("Set your remote relay URL first.".to_owned());
         }
         if !guard.config.enabled {
-            guard.config.enabled = true;
-            guard.store.save(&guard.config)?;
+            if auto_renew {
+                return Err("Mobile Companion is turned off.".to_owned());
+            }
+            let (updated_cfg, ()) = guard.store.update(|cfg| {
+                cfg.enabled = true;
+                Ok(())
+            })?;
+            guard.config = updated_cfg;
             let _ = self.cmd_tx.send(HostCommand::Reconnect);
         }
         let now = Utc::now();
@@ -161,8 +195,8 @@ impl MobileRelayManager {
     pub async fn revoke_device(&self, device_id: &str) -> Result<MobileRelayStatus, String> {
         let revoked_hash = {
             let mut guard = self.inner.write().await;
-            let hash = guard.config.revoke_device(device_id);
-            guard.store.save(&guard.config)?;
+            let (updated_cfg, hash) = guard.store.update(|cfg| Ok(cfg.revoke_device(device_id)))?;
+            guard.config = updated_cfg;
             hash
         };
         if let Some(hash) = revoked_hash {
@@ -175,11 +209,14 @@ impl MobileRelayManager {
     pub async fn rotate_keys(&self) -> Result<MobileRelayStatus, String> {
         let new_host_hash = {
             let mut guard = self.inner.write().await;
-            guard.config.rotate_keys();
+            let (updated_cfg, host_hash) = guard.store.update(|cfg| {
+                cfg.rotate_keys();
+                Ok(cfg.host_auth_hash())
+            })?;
+            guard.config = updated_cfg;
             guard.pending_pairs.clear();
             guard.client_recv_seq.clear();
-            guard.store.save(&guard.config)?;
-            guard.config.host_auth_hash()
+            host_hash
         };
         let _ = self.cmd_tx.send(HostCommand::RotateHost(new_host_hash));
         let _ = self.cmd_tx.send(HostCommand::Reconnect);
@@ -235,7 +272,13 @@ impl MobileRelayManager {
                             if *shutdown_rx.borrow() { break; }
                         }
                         cmd = cmd_rx.recv() => {
-                            if cmd.is_none() { break; }
+                            match cmd {
+                                None => break,
+                                Some(HostCommand::SendSparkyReply { text }) => {
+                                    manager.queue_sparky_reply(text).await;
+                                }
+                                Some(_) => {}
+                            }
                         }
                     }
                     backoff_secs = 2;
@@ -256,15 +299,41 @@ impl MobileRelayManager {
                         drop(g);
                         tokio::select! {
                             _ = shutdown_rx.changed() => { if *shutdown_rx.borrow() { break; } }
-                            _ = cmd_rx.recv() => {}
+                            cmd = cmd_rx.recv() => {
+                                match cmd {
+                                    None => break,
+                                    Some(HostCommand::SendSparkyReply { text }) => {
+                                        manager.queue_sparky_reply(text).await;
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
                             () = tokio::time::sleep(Duration::from_secs(10)) => {}
                         }
                         continue;
                     }
                 };
 
-                match connect_async(ws_req).await {
-                    Ok((ws_stream, _)) => {
+                let connect_outcome = tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() { break; }
+                        continue;
+                    }
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            None => break,
+                            Some(HostCommand::SendSparkyReply { text }) => {
+                                manager.queue_sparky_reply(text).await;
+                            }
+                            Some(_) => {}
+                        }
+                        continue;
+                    }
+                    res = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(ws_req)) => res,
+                };
+
+                match connect_outcome {
+                    Ok(Ok((ws_stream, _))) => {
                         backoff_secs = 2;
                         info!("connected outbound to mobile relay");
                         {
@@ -274,11 +343,26 @@ impl MobileRelayManager {
                         }
                         let (mut write, mut read) = ws_stream.split();
                         let auth_sync_msg = manager.build_auth_sync_frame().await;
-                        if write
-                            .send(Message::Text(auth_sync_msg.into()))
-                            .await
-                            .is_err()
-                        {
+                        if !send_text_bounded(&mut write, auth_sync_msg).await {
+                            continue;
+                        }
+                        let queued_replies = manager.drain_queued_sparky_replies().await;
+                        let mut flush_ok = true;
+                        for (idx, reply_text) in queued_replies.iter().enumerate() {
+                            if let Ok(frame) = manager
+                                .seal_for_target(
+                                    "*",
+                                    json!({ "kind": "sparky_reply", "text": reply_text }),
+                                )
+                                .await
+                                && !send_text_bounded(&mut write, frame).await
+                            {
+                                manager.requeue_sparky_replies(&queued_replies[idx..]).await;
+                                flush_ok = false;
+                                break;
+                            }
+                        }
+                        if !flush_ok {
                             continue;
                         }
 
@@ -290,24 +374,23 @@ impl MobileRelayManager {
                             tokio::select! {
                                 _ = shutdown_rx.changed() => {
                                     if *shutdown_rx.borrow() {
-                                        let _ = write.close().await;
+                                        close_bounded(&mut write).await;
                                         return;
                                     }
                                 }
                                 _ = ping_interval.tick() => {
-                                    if write.send(Message::Text(r#"{"t":"ping"}"#.into())).await.is_err() {
+                                    if !send_text_bounded(&mut write, r#"{"t":"ping"}"#.to_owned()).await {
                                         break;
                                     }
                                 }
                                 ev = harness_events.recv() => {
                                     if ev.is_ok() {
                                         let has_clients = manager.inner.read().await.connected_clients > 0;
-                                        if has_clients {
-                                            if let Ok(frame) = manager.build_encrypted_snapshot(&bridge, "*").await {
-                                                if write.send(Message::Text(frame.into())).await.is_err() {
-                                                    break;
-                                                }
-                                            }
+                                        if has_clients
+                                            && let Ok(frame) = manager.build_encrypted_snapshot(&bridge, "*").await
+                                            && !send_text_bounded(&mut write, frame).await
+                                        {
+                                            break;
                                         }
                                     }
                                 }
@@ -315,37 +398,38 @@ impl MobileRelayManager {
                                     let Some(cmd) = cmd else { return; };
                                     match cmd {
                                         HostCommand::Reconnect => {
-                                            let _ = write.close().await;
+                                            close_bounded(&mut write).await;
                                             break;
                                         }
                                         HostCommand::SyncAuth => {
                                             let msg = manager.build_auth_sync_frame().await;
-                                            if write.send(Message::Text(msg.into())).await.is_err() {
+                                            if !send_text_bounded(&mut write, msg).await {
                                                 break;
                                             }
                                         }
                                         HostCommand::RevokeHash(hash) => {
                                             let msg = json!({ "t": "revoke", "device_hash": hash }).to_string();
-                                            if write.send(Message::Text(msg.into())).await.is_err() {
+                                            if !send_text_bounded(&mut write, msg).await {
                                                 break;
                                             }
                                         }
                                         HostCommand::RotateHost(new_hash) => {
                                             let msg = json!({ "t": "rotate_host", "new_host_hash": new_hash }).to_string();
-                                            let _ = write.send(Message::Text(msg.into())).await;
+                                            let _ = send_text_bounded(&mut write, msg).await;
                                         }
                                         HostCommand::BroadcastSnapshot => {
-                                            if let Ok(frame) = manager.build_encrypted_snapshot(&bridge, "*").await {
-                                                if write.send(Message::Text(frame.into())).await.is_err() {
-                                                    break;
-                                                }
+                                            if let Ok(frame) = manager.build_encrypted_snapshot(&bridge, "*").await
+                                                && !send_text_bounded(&mut write, frame).await
+                                            {
+                                                break;
                                             }
                                         }
                                         HostCommand::SendSparkyReply { text } => {
-                                            if let Ok(frame) = manager.seal_for_target("*", json!({ "kind": "sparky_reply", "text": text })).await {
-                                                if write.send(Message::Text(frame.into())).await.is_err() {
-                                                    break;
-                                                }
+                                            if let Ok(frame) = manager.seal_for_target("*", json!({ "kind": "sparky_reply", "text": text })).await
+                                                && !send_text_bounded(&mut write, frame).await
+                                            {
+                                                manager.queue_sparky_reply(text).await;
+                                                break;
                                             }
                                         }
                                     }
@@ -358,10 +442,15 @@ impl MobileRelayManager {
                                         let responses = manager
                                             .handle_relay_text(&txt, &bridge, &app_handle)
                                             .await;
+                                        let mut send_failed = false;
                                         for out in responses {
-                                            if write.send(Message::Text(out.into())).await.is_err() {
+                                            if !send_text_bounded(&mut write, out).await {
+                                                send_failed = true;
                                                 break;
                                             }
+                                        }
+                                        if send_failed {
+                                            break;
                                         }
                                     } else if matches!(frame, Message::Close(_)) {
                                         break;
@@ -376,7 +465,7 @@ impl MobileRelayManager {
                             g.connected_clients = 0;
                         }
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         warn!(error = %err, "mobile relay outbound connect failed");
                         {
                             let mut g = manager.inner.write().await;
@@ -389,7 +478,38 @@ impl MobileRelayManager {
                                 if *shutdown_rx.borrow() { break; }
                             }
                             cmd = cmd_rx.recv() => {
-                                if cmd.is_none() { break; }
+                                match cmd {
+                                    None => break,
+                                    Some(HostCommand::SendSparkyReply { text }) => {
+                                        manager.queue_sparky_reply(text).await;
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                            () = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = (backoff_secs * 2).min(30);
+                    }
+                    Err(_) => {
+                        warn!("mobile relay outbound connect timed out");
+                        {
+                            let mut g = manager.inner.write().await;
+                            g.connected = false;
+                            g.connected_clients = 0;
+                            g.last_error = Some("Timed out connecting to mobile relay.".to_owned());
+                        }
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() { break; }
+                            }
+                            cmd = cmd_rx.recv() => {
+                                match cmd {
+                                    None => break,
+                                    Some(HostCommand::SendSparkyReply { text }) => {
+                                        manager.queue_sparky_reply(text).await;
+                                    }
+                                    Some(_) => {}
+                                }
                             }
                             () = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                         }
@@ -465,18 +585,11 @@ impl MobileRelayManager {
         let t = msg.get("t").and_then(Value::as_str).unwrap_or("");
         if t == "peer" {
             let event = msg.get("event").and_then(Value::as_str).unwrap_or("");
-            let cid = msg.get("client_id").and_then(Value::as_str).unwrap_or("");
             let mut g = self.inner.write().await;
             if event == "joined" {
                 g.connected_clients = g.connected_clients.saturating_add(1);
-                if !cid.is_empty() {
-                    g.client_recv_seq.insert(cid.to_owned(), 0);
-                }
             } else if event == "left" {
                 g.connected_clients = g.connected_clients.saturating_sub(1);
-                if !cid.is_empty() {
-                    g.client_recv_seq.remove(cid);
-                }
             }
             return Vec::new();
         }
@@ -498,8 +611,24 @@ impl MobileRelayManager {
             let Ok(key) = decode_key(&g.config.e2ee_key) else {
                 return Vec::new();
             };
-            let seq_entry = g.client_recv_seq.entry(from.clone()).or_insert(0);
-            match open_json(&key, cipher_b64, seq_entry) {
+            match open_json_with_watermark(&key, cipher_b64, |payload| {
+                let auth_key = payload
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(
+                        || {
+                            if payload.get("kind").and_then(Value::as_str) == Some("pair_hello") {
+                                "__pair__".to_owned()
+                            } else {
+                                "__authenticated_peer__".to_owned()
+                            }
+                        },
+                        str::to_owned,
+                    );
+                g.client_recv_seq.entry(auth_key).or_insert(0)
+            }) {
                 Ok(v) => v,
                 Err(err) => {
                     warn!(error = %err, "rejected invalid mobile E2EE frame");
@@ -526,10 +655,14 @@ impl MobileRelayManager {
                     let now = Utc::now();
                     g.pending_pairs.retain(|p| p.expires_at > now);
                     if let Some(pos) = g.pending_pairs.iter().position(|p| p.token == pair_token) {
-                        g.pending_pairs.remove(pos);
-                        let (rec, secret) = g.config.register_device(device_name);
-                        let _ = g.store.save(&g.config);
-                        Ok((rec.id, secret))
+                        match g.store.update(|cfg| Ok(cfg.register_device(device_name))) {
+                            Ok((updated_cfg, (rec, secret))) => {
+                                g.config = updated_cfg;
+                                g.pending_pairs.remove(pos);
+                                Ok((rec.id, secret))
+                            }
+                            Err(err) => Err(format!("Could not save paired device: {err}")),
+                        }
                     } else {
                         Err("Pairing code expired or already used.".to_owned())
                     }
@@ -593,11 +726,7 @@ impl MobileRelayManager {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 let rpc_req = JsonRpcRequest::new(
-                    RequestId::new(if req_id.is_empty() {
-                        bridge.next_request_id()
-                    } else {
-                        req_id.clone()
-                    }),
+                    RequestId::new(bridge.next_request_id()),
                     method,
                     Some(params),
                 );
@@ -636,6 +765,60 @@ impl MobileRelayManager {
 
         out
     }
+
+    async fn queue_sparky_reply(&self, text: String) {
+        let mut g = self.inner.write().await;
+        if g.pending_sparky_replies.len() >= MAX_QUEUED_SPARKY_REPLIES {
+            g.pending_sparky_replies.pop_front();
+        }
+        g.pending_sparky_replies.push_back(text);
+    }
+
+    async fn drain_queued_sparky_replies(&self) -> Vec<String> {
+        let mut g = self.inner.write().await;
+        g.pending_sparky_replies.drain(..).collect()
+    }
+
+    async fn requeue_sparky_replies(&self, remaining: &[String]) {
+        let mut g = self.inner.write().await;
+        for text in remaining.iter().rev() {
+            if g.pending_sparky_replies.len() >= MAX_QUEUED_SPARKY_REPLIES {
+                g.pending_sparky_replies.pop_back();
+            }
+            g.pending_sparky_replies.push_front(text.clone());
+        }
+    }
+}
+
+async fn send_text_bounded<S>(write: &mut S, text: String) -> bool
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, write.send(Message::Text(text.into()))).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn close_bounded<S>(write: &mut S)
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, write.close()).await;
+}
+
+fn relay_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    Some((
+        parsed.scheme().to_ascii_lowercase(),
+        host,
+        parsed.port_or_known_default(),
+    ))
 }
 
 fn normalize_relay_url(raw: &str) -> Result<String, String> {
@@ -644,8 +827,8 @@ fn normalize_relay_url(raw: &str) -> Result<String, String> {
         return Ok(String::new());
     }
     let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid relay URL: {e}"))?;
-    if parsed.scheme() != "https" && parsed.scheme() != "http" {
-        return Err("Relay URL must start with https://".to_owned());
+    if parsed.scheme() != "https" {
+        return Err("Relay URL must use https:// (TLS is required).".to_owned());
     }
     Ok(trimmed.to_owned())
 }
@@ -672,12 +855,13 @@ fn build_host_ws_request(
 
 fn build_host_ws_url(relay_url: &str, relay_id: &str, host_hash: &str) -> Result<String, String> {
     let mut url = Url::parse(relay_url).map_err(|e| format!("Invalid relay URL: {e}"))?;
-    let ws_scheme = match url.scheme() {
-        "https" => "wss",
-        "http" => "ws",
-        other => return Err(format!("Unsupported relay URL scheme: {other}")),
-    };
-    url.set_scheme(ws_scheme)
+    if url.scheme() != "https" {
+        return Err(format!(
+            "Unsupported relay URL scheme `{}` (https:// is required)",
+            url.scheme()
+        ));
+    }
+    url.set_scheme("wss")
         .map_err(|()| "Failed to convert relay URL to WebSocket scheme".to_owned())?;
     url.set_path("/ws");
     url.query_pairs_mut()

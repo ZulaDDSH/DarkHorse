@@ -247,7 +247,7 @@ pub fn build_live_setup_payload(model: &str, voice_name: &str, system_instructio
                         },
                         {
                             "name": "send_to_current_chat",
-                            "description": "Write and submit the user's dictated prompt, coding request, follow-up, or instruction directly into the currently open DarkHorse chat session so that chat's coding agent immediately starts running it. Always call this when the user is voice-dictating a prompt or asks you to write/send their prompt or start their chat.",
+                            "description": "Write and submit the user's dictated prompt or follow-up directly into the currently open DarkHorse chat session. Reserve this strictly for requests targeting the open chat; if the user asks to start a new chat or task in another project, call start_coding_task instead.",
                             "parameters": {
                                 "type": "OBJECT",
                                 "properties": {

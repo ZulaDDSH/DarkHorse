@@ -83,7 +83,7 @@ export function MobileRelaySettingsPanel({ onNotify }: MobileRelaySettingsPanelP
       setSecondsLeft(rem);
       if (rem === 0 && !rotateStarted.current) {
         rotateStarted.current = true;
-        void mobileRelayCreatePairing()
+        void mobileRelayCreatePairing(true)
           .then((nextTicket) => {
             if (!cancelled) setTicket(nextTicket);
           })
@@ -107,6 +107,9 @@ export function MobileRelaySettingsPanel({ onNotify }: MobileRelaySettingsPanelP
       const next = await mobileRelayConfigure(relayUrlInput.trim(), enabled);
       setStatus(next);
       setRelayUrlInput(next.relay_url);
+      if (!enabled) {
+        setTicket(null);
+      }
       onNotify?.(
         enabled ? "Mobile Companion enabled and connecting" : "Mobile Companion saved",
       );

@@ -119,6 +119,7 @@ import {
 } from "./lib/sparkyMemory";
 import {
   listenMobileSparkyAsk,
+  mobileRelaySendSparkyReply,
 } from "./lib/mobileRelay";
 import {
   DEFAULT_SPARKY_VOICE_PREFS,
@@ -2413,17 +2414,26 @@ export function App() {
   const sparkyAwaitingSpeechRef = useRef<boolean>(false);
   const speechSessionRef = useRef<SpeechSessionHandle | null>(null);
   const lastSpokenSparkyItemIdRef = useRef<string | null>(null);
+  const mobileSparkyPendingReplyRef = useRef<boolean>(false);
+  const lastRelayedSparkyItemIdRef = useRef<string | null>(null);
   const handleSendSparkyPromptRef = useRef(handleSendSparkyPrompt);
   handleSendSparkyPromptRef.current = handleSendSparkyPrompt;
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
+    let disposed = false;
     void listenMobileSparkyAsk((prompt) => {
+      mobileSparkyPendingReplyRef.current = true;
       void handleSendSparkyPromptRef.current(prompt);
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);
@@ -2854,17 +2864,6 @@ export function App() {
   const runRpcActionRef = useRef(runRpcAction);
   runRpcActionRef.current = runRpcAction;
 
-  useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    void listenMobileSparkyAsk((prompt) => {
-      void handleSendSparkyPromptRef.current(prompt);
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
-  }, []);
   const handleSendPromptRef = useRef(handleSendPrompt);
   handleSendPromptRef.current = handleSendPrompt;
   const activeThreadRef = useRef(activeThread);
@@ -3390,7 +3389,7 @@ export function App() {
             activeThreadRef.current
               ? `"${activeThreadRef.current.summary.title || "Untitled Chat"}" in project "${activeProjectRef.current?.project.name || "Workspace"}"`
               : `empty chat composer in project "${activeProjectRef.current?.project.name || "Workspace"}"`
-          }. IMPORTANT — IN-CHAT VOICE DICTATION: Whenever the user dictates a prompt, describes what they want built/fixed/investigated, or asks you to write out or send their prompt or start the chat, you MUST immediately call send_to_current_chat with the clean, complete prompt so the chat starts running right away. Never just reply verbally without calling send_to_current_chat when the user wants you to send or start their prompt.`
+          }. IMPORTANT — IN-CHAT VOICE DICTATION: Whenever the user dictates a prompt or follow-up meant for the currently open chat session, call send_to_current_chat with the clean, complete prompt so that chat starts running right away. If they ask to start a new chat in a different project, use start_coding_task instead.`
         : "";
     const liveInstruction = [
       "You are Sparky, a warm, sharp, genuinely alive engineering co-pilot inside DarkHorse speaking out loud in a real live voice conversation.",
@@ -3473,6 +3472,15 @@ export function App() {
         voicePlayerRef.current?.enqueueStreamingText(lastAssistant.text, prefs, false);
       }
       return;
+    }
+
+    if (
+      mobileSparkyPendingReplyRef.current &&
+      lastRelayedSparkyItemIdRef.current !== lastAssistant.item_id
+    ) {
+      lastRelayedSparkyItemIdRef.current = lastAssistant.item_id;
+      mobileSparkyPendingReplyRef.current = false;
+      void mobileRelaySendSparkyReply(lastAssistant.text).catch(() => {});
     }
 
     if (lastSpokenSparkyItemIdRef.current === lastAssistant.item_id) return;

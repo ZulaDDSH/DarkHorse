@@ -50,8 +50,10 @@ export async function mobileRelayConfigure(
   });
 }
 
-export async function mobileRelayCreatePairing(): Promise<PairingTicket> {
-  return invoke<PairingTicket>("mobile_relay_create_pairing");
+export async function mobileRelayCreatePairing(autoRenew = false): Promise<PairingTicket> {
+  return invoke<PairingTicket>("mobile_relay_create_pairing", {
+    auto_renew: autoRenew,
+  });
 }
 
 export async function mobileRelayRevokeDevice(deviceId: string): Promise<MobileRelayStatus> {

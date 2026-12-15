@@ -1,6 +1,8 @@
 use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -164,6 +166,102 @@ pub struct MobileRelayStore {
     path: PathBuf,
 }
 
+struct LockGuard {
+    path: PathBuf,
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_lock_file(lock_path: &Path) -> Result<LockGuard, String> {
+    if let Some(parent) = lock_path.parent() {
+        create_private_dir(parent)?;
+    }
+    let deadline = Instant::now() + StdDuration::from_secs(5);
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(LockGuard {
+                    path: lock_path.to_path_buf(),
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::metadata(lock_path)
+                    && let Ok(modified) = meta.modified()
+                    && modified
+                        .elapsed()
+                        .is_ok_and(|age| age > StdDuration::from_secs(30))
+                {
+                    let _ = fs::remove_file(lock_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err(
+                        "Timed out waiting for another DarkHorse instance to finish saving mobile relay config."
+                            .to_owned(),
+                    );
+                }
+                std::thread::sleep(StdDuration::from_millis(25));
+            }
+            Err(err) => {
+                return Err(format!("acquire mobile relay config lock failed: {err}"));
+            }
+        }
+    }
+}
+
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create config dir failed: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_private_atomic(path: &Path, body: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "mobile relay config path has no parent directory".to_owned())?;
+    create_private_dir(parent)?;
+    let tmp_name = format!(
+        ".mobile-relay.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("create temp config failed: {e}"))?;
+    if let Err(e) = file.write_all(body).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write temp config failed: {e}"));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("save mobile relay config failed: {e}"));
+    }
+    Ok(())
+}
+
 impl MobileRelayStore {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
@@ -175,24 +273,40 @@ impl MobileRelayStore {
         Self::new(base.join("mobile-relay.json"))
     }
 
+    pub fn try_load(&self) -> Result<Option<MobileRelayConfig>, String> {
+        match fs::read_to_string(&self.path) {
+            Ok(raw) => serde_json::from_str::<MobileRelayConfig>(&raw)
+                .map(Some)
+                .map_err(|e| format!("parse mobile relay config failed: {e}")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!("read mobile relay config failed: {err}")),
+        }
+    }
+
     pub fn load(&self) -> MobileRelayConfig {
-        let Ok(raw) = fs::read_to_string(&self.path) else {
-            return MobileRelayConfig::default();
-        };
-        serde_json::from_str::<MobileRelayConfig>(&raw).unwrap_or_default()
+        self.try_load().ok().flatten().unwrap_or_default()
     }
 
     pub fn save(&self, cfg: &MobileRelayConfig) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create config dir failed: {e}"))?;
-        }
+        let lock_path = self.path.with_extension("json.lock");
+        let _guard = acquire_lock_file(&lock_path)?;
         let body = serde_json::to_string_pretty(cfg)
             .map_err(|e| format!("serialize mobile relay config failed: {e}"))?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, body).map_err(|e| format!("write temp config failed: {e}"))?;
-        fs::rename(&tmp, &self.path)
-            .map_err(|e| format!("save mobile relay config failed: {e}"))?;
-        Ok(())
+        write_private_atomic(&self.path, body.as_bytes())
+    }
+
+    pub fn update<F, R>(&self, mutate: F) -> Result<(MobileRelayConfig, R), String>
+    where
+        F: FnOnce(&mut MobileRelayConfig) -> Result<R, String>,
+    {
+        let lock_path = self.path.with_extension("json.lock");
+        let _guard = acquire_lock_file(&lock_path)?;
+        let mut cfg = self.try_load()?.unwrap_or_default();
+        let outcome = mutate(&mut cfg)?;
+        let body = serde_json::to_string_pretty(&cfg)
+            .map_err(|e| format!("serialize mobile relay config failed: {e}"))?;
+        write_private_atomic(&self.path, body.as_bytes())?;
+        Ok((cfg, outcome))
     }
 }
 

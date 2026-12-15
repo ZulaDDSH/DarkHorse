@@ -185,6 +185,14 @@ export function getReasoningSpecForModel(modelId: string | null | undefined): Mo
     return null;
   }
 
+  if (normalized.includes("luna")) {
+    return {
+      systemLabel: "OpenAI Reasoning Effort",
+      levels: [OPT_NONE, OPT_LOW, OPT_MEDIUM, OPT_HIGH],
+      defaultLevel: "none",
+    };
+  }
+
   if (
     normalized.startsWith("gpt-5") ||
     normalized.startsWith("gpt-6") ||
@@ -192,7 +200,6 @@ export function getReasoningSpecForModel(modelId: string | null | undefined): Mo
     normalized.includes("astra") ||
     normalized.includes("terra") ||
     normalized.includes("sol") ||
-    normalized.includes("luna") ||
     normalized.startsWith("chatgpt-5")
   ) {
     return {

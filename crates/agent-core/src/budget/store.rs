@@ -411,6 +411,12 @@ pub fn estimate_model_cost_micro_usd(
         (3_000_000, 15_000_000)
     } else if lowered.contains("haiku") {
         (800_000, 4_000_000)
+    } else if lowered.starts_with("gpt-6") {
+        if lowered.contains("mini") || lowered.contains("luna") {
+            (1_500_000, 6_000_000)
+        } else {
+            (3_000_000, 12_000_000)
+        }
     } else if lowered.starts_with("gpt-5") || lowered.contains("codex") {
         (2_500_000, 10_000_000)
     } else if lowered.starts_with("gpt-4o-mini") || lowered.starts_with("o4-mini") {

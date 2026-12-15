@@ -144,12 +144,7 @@ const ANTHROPIC_DEFAULT_MODELS: &[&str] = &[
 
 const FREEBUFF_DEFAULT_MODELS: &[&str] = &["freebuff/default"];
 
-const OPENAI_DEFAULT_MODELS: &[&str] = &[
-    "gpt-6.3-astra",
-    "gpt-6.2-sol",
-    "gpt-6.1-terra",
-    "gpt-6-luna",
-];
+const OPENAI_DEFAULT_MODELS: &[&str] = &["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"];
 
 fn default_models_for_provider(provider: &ProviderKind) -> Vec<String> {
     match provider {

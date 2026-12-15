@@ -1844,11 +1844,15 @@ pub async fn mobile_relay_configure(
     state.mobile_relay.configure(relay_url, enabled).await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn mobile_relay_create_pairing(
     state: State<'_, TauriState>,
+    auto_renew: Option<bool>,
 ) -> Result<PairingTicket, String> {
-    state.mobile_relay.create_pairing().await
+    state
+        .mobile_relay
+        .create_pairing(auto_renew.unwrap_or(false))
+        .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1873,6 +1877,7 @@ pub async fn mobile_relay_send_sparky_reply(
     text: String,
 ) -> Result<(), String> {
     state.mobile_relay.send_sparky_reply(text);
+    state.mobile_relay.notify_snapshot_changed();
     Ok(())
 }
 

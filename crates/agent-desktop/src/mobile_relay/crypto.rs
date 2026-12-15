@@ -25,6 +25,8 @@ pub enum RelayCryptoError {
     DecryptFailed,
     #[error("invalid JSON payload: {0}")]
     InvalidJson(String),
+    #[error("encrypted frame missing required integer sequence number")]
+    MissingSequence,
     #[error("replayed or out-of-order frame sequence {got} <= {last}")]
     ReplayDetected { got: u64, last: u64 },
 }
@@ -92,6 +94,17 @@ pub fn open_json(
     b64_frame: &str,
     last_recv_seq: &mut u64,
 ) -> Result<Value, RelayCryptoError> {
+    open_json_with_watermark(key, b64_frame, |_| last_recv_seq)
+}
+
+pub fn open_json_with_watermark<'a, F>(
+    key: &[u8; KEY_LEN],
+    b64_frame: &str,
+    select_watermark: F,
+) -> Result<Value, RelayCryptoError>
+where
+    F: FnOnce(&Value) -> &'a mut u64,
+{
     let raw = STANDARD
         .decode(b64_frame.trim())
         .map_err(|e| RelayCryptoError::InvalidFrameEncoding(e.to_string()))?;
@@ -111,15 +124,18 @@ pub fn open_json(
         .map_err(|_| RelayCryptoError::DecryptFailed)?;
     let value: Value = serde_json::from_slice(&plaintext)
         .map_err(|e| RelayCryptoError::InvalidJson(e.to_string()))?;
-    if let Some(seq) = value.get("seq").and_then(Value::as_u64) {
-        if seq <= *last_recv_seq {
-            return Err(RelayCryptoError::ReplayDetected {
-                got: seq,
-                last: *last_recv_seq,
-            });
-        }
-        *last_recv_seq = seq;
+    let seq = value
+        .get("seq")
+        .and_then(Value::as_u64)
+        .ok_or(RelayCryptoError::MissingSequence)?;
+    let last_recv_seq = select_watermark(&value);
+    if seq <= *last_recv_seq {
+        return Err(RelayCryptoError::ReplayDetected {
+            got: seq,
+            last: *last_recv_seq,
+        });
     }
+    *last_recv_seq = seq;
     Ok(value)
 }
 
@@ -157,6 +173,34 @@ mod tests {
         let mut last_seq = 0;
         let err = open_json(&key_b, &frame, &mut last_seq);
         assert!(matches!(err, Err(RelayCryptoError::DecryptFailed)));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_frame_without_valid_integer_seq() -> Result<(), RelayCryptoError> {
+        let key = decode_key(&generate_e2ee_key())?;
+        let cipher =
+            Aes256Gcm::new_from_slice(&key).map_err(|_| RelayCryptoError::EncryptFailed)?;
+        let nonce_bytes: [u8; NONCE_LEN] = rand::random();
+        let plaintext = serde_json::to_vec(&json!({ "kind": "rpc_req", "method": "ping" }))
+            .map_err(|e| RelayCryptoError::InvalidJson(e.to_string()))?;
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: &plaintext,
+                    aad: FRAME_AAD,
+                },
+            )
+            .map_err(|_| RelayCryptoError::EncryptFailed)?;
+        let mut frame = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+        frame.extend_from_slice(&nonce_bytes);
+        frame.extend_from_slice(&ciphertext);
+        let b64 = STANDARD.encode(frame);
+
+        let mut last_seq = 0;
+        let err = open_json(&key, &b64, &mut last_seq);
+        assert!(matches!(err, Err(RelayCryptoError::MissingSequence)));
         Ok(())
     }
 }
