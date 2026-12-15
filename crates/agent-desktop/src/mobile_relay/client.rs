@@ -11,6 +11,8 @@ use tauri::Emitter as _;
 use tokio::sync::{RwLock, mpsc, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tracing::{info, warn};
 use url::Url;
 
@@ -134,7 +136,7 @@ impl MobileRelayManager {
             let _ = self.cmd_tx.send(HostCommand::Reconnect);
         }
         let now = Utc::now();
-        guard.pending_pairs.retain(|p| p.expires_at > now);
+        guard.pending_pairs.clear();
         let pending = create_pending_pair_token();
         let pairing_url = build_pairing_url(
             &relay_url,
@@ -211,13 +213,14 @@ impl MobileRelayManager {
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                let (enabled, relay_url, relay_id, host_hash) = {
+                let (enabled, relay_url, relay_id, host_hash, extra_headers) = {
                     let g = manager.inner.read().await;
                     (
                         g.config.enabled,
                         g.config.relay_url.clone(),
                         g.config.relay_id.clone(),
                         g.config.host_auth_hash(),
+                        g.config.extra_headers.clone(),
                     )
                 };
 
@@ -239,8 +242,13 @@ impl MobileRelayManager {
                     continue;
                 }
 
-                let ws_url = match build_host_ws_url(&relay_url, &relay_id, &host_hash) {
-                    Ok(u) => u,
+                let ws_req = match build_host_ws_request(
+                    &relay_url,
+                    &relay_id,
+                    &host_hash,
+                    &extra_headers,
+                ) {
+                    Ok(req) => req,
                     Err(err) => {
                         let mut g = manager.inner.write().await;
                         g.connected = false;
@@ -255,7 +263,7 @@ impl MobileRelayManager {
                     }
                 };
 
-                match connect_async(&ws_url).await {
+                match connect_async(ws_req).await {
                     Ok((ws_stream, _)) => {
                         backoff_secs = 2;
                         info!("connected outbound to mobile relay");
@@ -640,6 +648,26 @@ fn normalize_relay_url(raw: &str) -> Result<String, String> {
         return Err("Relay URL must start with https://".to_owned());
     }
     Ok(trimmed.to_owned())
+}
+
+fn build_host_ws_request(
+    relay_url: &str,
+    relay_id: &str,
+    host_hash: &str,
+    extra_headers: &HashMap<String, String>,
+) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, String> {
+    let ws_url = build_host_ws_url(relay_url, relay_id, host_hash)?;
+    let mut req = ws_url
+        .into_client_request()
+        .map_err(|e| format!("Failed to build relay WebSocket request: {e}"))?;
+    for (k, v) in extra_headers {
+        let name = HeaderName::from_bytes(k.trim().as_bytes())
+            .map_err(|e| format!("Invalid header name {k}: {e}"))?;
+        let val = HeaderValue::from_str(v.trim())
+            .map_err(|e| format!("Invalid header value for {k}: {e}"))?;
+        req.headers_mut().insert(name, val);
+    }
+    Ok(req)
 }
 
 fn build_host_ws_url(relay_url: &str, relay_id: &str, host_hash: &str) -> Result<String, String> {

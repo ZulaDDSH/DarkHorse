@@ -2,7 +2,6 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use rand::RngCore as _;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -31,8 +30,7 @@ pub enum RelayCryptoError {
 }
 
 pub fn generate_random_token(byte_len: usize) -> String {
-    let mut buf = vec![0u8; byte_len];
-    rand::rng().fill_bytes(&mut buf);
+    let buf: Vec<u8> = (0..byte_len).map(|_| rand::random::<u8>()).collect();
     URL_SAFE_NO_PAD.encode(buf)
 }
 
@@ -54,12 +52,10 @@ pub fn decode_key(b64u_key: &str) -> Result<[u8; KEY_LEN], RelayCryptoError> {
     let bytes = URL_SAFE_NO_PAD
         .decode(b64u_key.trim())
         .map_err(|e| RelayCryptoError::InvalidKeyEncoding(e.to_string()))?;
-    if bytes.len() != KEY_LEN {
-        return Err(RelayCryptoError::InvalidKeyLength(bytes.len()));
-    }
-    let mut key = [0u8; KEY_LEN];
-    key.copy_from_slice(&bytes);
-    Ok(key)
+    let len = bytes.len();
+    bytes
+        .try_into()
+        .map_err(|_| RelayCryptoError::InvalidKeyLength(len))
 }
 
 pub fn seal_json(
@@ -74,8 +70,7 @@ pub fn seal_json(
     let plaintext =
         serde_json::to_vec(&payload).map_err(|e| RelayCryptoError::InvalidJson(e.to_string()))?;
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| RelayCryptoError::EncryptFailed)?;
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    rand::rng().fill_bytes(&mut nonce_bytes);
+    let nonce_bytes: [u8; NONCE_LEN] = rand::random();
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ciphertext = cipher
         .encrypt(

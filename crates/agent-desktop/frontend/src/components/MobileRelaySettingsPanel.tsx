@@ -72,13 +72,25 @@ export function MobileRelaySettingsPanel({ onNotify }: MobileRelaySettingsPanelP
         if (!cancelled) setQrDataUrl("");
       });
 
+    let rotating = false;
+    let isRotating = rotating;
+    let rotateStarted = { current: isRotating };
     const updateCountdown = () => {
       const rem = Math.max(
         0,
         Math.floor((new Date(ticket.expires_at).getTime() - Date.now()) / 1000),
       );
       setSecondsLeft(rem);
-      if (rem === 0) setTicket(null);
+      if (rem === 0 && !rotateStarted.current) {
+        rotateStarted.current = true;
+        void mobileRelayCreatePairing()
+          .then((nextTicket) => {
+            if (!cancelled) setTicket(nextTicket);
+          })
+          .catch(() => {
+            if (!cancelled) setTicket(null);
+          });
+      }
     };
     updateCountdown();
     const timer = window.setInterval(updateCountdown, 1000);
@@ -114,7 +126,7 @@ export function MobileRelaySettingsPanel({ onNotify }: MobileRelaySettingsPanelP
       }
       const created = await mobileRelayCreatePairing();
       setTicket(created);
-      onNotify?.("Generated 5-minute single-use pairing QR code");
+      onNotify?.("Generated auto-rotating single-use pairing QR code (rotates every 60s)");
       void refresh(false);
     } catch (err) {
       onNotify?.(err instanceof Error ? err.message : String(err), true);
@@ -268,10 +280,18 @@ export function MobileRelaySettingsPanel({ onNotify }: MobileRelaySettingsPanelP
             <div className="space-y-3 rounded-xl border border-sky-500/30 bg-[#0F1219] p-4">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-semibold text-sky-200">Scan with your phone camera</span>
-                <span className="text-[#9AA4B8]">
-                  Expires in {Math.floor(secondsLeft / 60)}:
-                  {String(secondsLeft % 60).padStart(2, "0")}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-[#9AA4B8]">
+                    Rotates in {secondsLeft}s
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setTicket(null)}
+                    className="rounded-md border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[11px] text-[#9AA4B8] hover:text-white"
+                  >
+                    Hide
+                  </button>
+                </div>
               </div>
               {qrDataUrl && (
                 <div className="flex justify-center rounded-xl bg-white p-3">
@@ -293,9 +313,10 @@ export function MobileRelaySettingsPanel({ onNotify }: MobileRelaySettingsPanelP
                 </button>
               </div>
               <p className="text-[11px] leading-relaxed text-[#8C96AA]">
-                Single-use link. Encryption keys stay inside the URL fragment (#) and are never sent
-                to the relay server. Tap <b>Share → Add to Home Screen</b> on your phone to install it as
-                an app.
+                Single-use QR code that automatically rotates every 60 seconds (previous codes are
+                invalidated immediately). Encryption keys stay inside the URL fragment (#) and are
+                never sent to the relay server. Tap <b>Share → Add to Home Screen</b> on your phone
+                to install it as an app.
               </p>
             </div>
           )}

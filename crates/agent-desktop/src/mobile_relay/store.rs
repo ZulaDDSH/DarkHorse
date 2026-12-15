@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -7,7 +8,7 @@ use uuid::Uuid;
 
 use super::crypto::{generate_e2ee_key, generate_random_token, sha256_hex};
 
-const PAIRING_TTL_SECONDS: i64 = 300;
+const PAIRING_TTL_SECONDS: i64 = 60;
 const MAX_PAIRED_DEVICES: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +44,8 @@ pub struct MobileRelayConfig {
     pub e2ee_key: String,
     #[serde(default)]
     pub paired_devices: Vec<PairedDeviceRecord>,
+    #[serde(default)]
+    pub extra_headers: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +65,7 @@ impl Default for MobileRelayConfig {
             host_secret: generate_random_token(32),
             e2ee_key: generate_e2ee_key(),
             paired_devices: Vec::new(),
+            extra_headers: HashMap::new(),
         }
     }
 }
