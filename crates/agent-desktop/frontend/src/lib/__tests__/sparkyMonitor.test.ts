@@ -193,9 +193,9 @@ test("computeSparkyRadar tracks Team Mode threads and active subagent workers", 
   assert.equal(radar.activeWorkerCount, 1);
   assert.equal(radar.runningCount, 1);
   assert.equal(radar.mood, "monitoring");
-  assert.match(radar.statusLine, /1 subagent active/);
+  assert.ok(/1 subagent active/.test(radar.statusLine));
   assert.equal(radar.entries[0]?.teamMode, true);
   assert.equal(radar.entries[0]?.activeWorkers.length, 1);
   assert.equal(radar.entries[0]?.completedWorkerCount, 1);
-  assert.match(radar.entries[0]?.detail ?? "", /Team · 1 worker/);
+  assert.ok(/Team · 1 worker/.test(radar.entries[0]?.detail ?? ""));
 });
