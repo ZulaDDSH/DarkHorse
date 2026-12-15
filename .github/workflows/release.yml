@@ -74,11 +74,11 @@ jobs:
             - **`DarkHorse_*_x64_en-US.msi`** — Standard Windows MSI package.
 
             ### Highlights
-            - Two-pane ADHD-friendly Model Picker with star favorites, model toggles, and OpenCode Go subscription routing
-            - Agent-driven Kanban Board, Auto lane with isolated git worktrees, daily provider quota budgets, and native OS notifications
-            - `PreToolUse` / `PostToolUse` lifecycle hooks and self-improving `SKILL.md` system
-            - Headless CLI (`stream-json`), Setup Wizard, Isolated Profiles, Local Cron automations, and pluggable `ExecutionBackend`
-            - Embedded interactive Freebuff CLI terminal (`xterm.js` + `portable-pty`) and full sidebar right-click context menu with persistent chat/project pinning
+            - **Chat Team Mode & Subagents**: Toggle Team Mode in chat, run `/team` or `/swarm` inside your active thread, spawn parallel subagents with smart sub-model selection, and configure max concurrent subagents live in **Settings → Team & Swarm**
+            - **Sparky Voice & Visibility**: Live Team Mode visibility and voice control (`set_team_mode`, `team_mode`), hardened Claude CLI/API pipeline, and improved Sparky Live Call reliability
+            - **E2EE Mobile Relay**: End-to-end encrypted mobile companion pairing with QR setup and offline Sparky reply queueing
+            - **Chat & Model Picker Polish**: Real-time **Tok/s** readout next to Cache, provider-scoped Model Picker search filtering, mid-session Full Access & slash command fixes, higher tool-step limits, and default Follow Chat
+            - **Upgraded Stack**: React 19, Vite 8, Tailwind CSS v4, TypeScript 7, latest Rust crates, and grouped Dependabot + `SECURITY.md` vulnerability reporting
           releaseDraft: false
           prerelease: false
           args: --bundles nsis,msi
