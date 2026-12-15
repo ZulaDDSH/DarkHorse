@@ -620,7 +620,15 @@ function ToolExecutionCard({
   );
 }
 
-function ThreadToolsPanel({ toolCalls }: { toolCalls: ToolCallItem[] }) {
+function ThreadToolsPanel({
+  toolCalls,
+  onForkFromItem,
+  onRewindToItem,
+}: {
+  toolCalls: ToolCallItem[];
+  onForkFromItem?: (item: ToolCallItem) => void;
+  onRewindToItem?: (item: ToolCallItem) => void;
+}) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<ToolFilterStatus>("all");
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
@@ -841,6 +849,48 @@ function ThreadToolsPanel({ toolCalls }: { toolCalls: ToolCallItem[] }) {
                         </span>
                       )}
                       {durationLabel && <span className="text-[#9AA2B1]">{durationLabel}</span>}
+                      {onForkFromItem && (
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onForkFromItem(item);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              onForkFromItem(item);
+                            }
+                          }}
+                          title="Fork thread from this tool step"
+                          className="rounded border border-[#2D313A] bg-[#141518] px-1.5 py-0.5 text-[10.5px] text-[#9AA2B1] transition hover:border-indigo-400/50 hover:text-indigo-200"
+                        >
+                          Fork
+                        </span>
+                      )}
+                      {onRewindToItem && resolveFrameId(item) !== null && (
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRewindToItem(item);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              onRewindToItem(item);
+                            }
+                          }}
+                          title="Rewind thread and files to this tool step"
+                          className="rounded border border-[#2D313A] bg-[#141518] px-1.5 py-0.5 text-[10.5px] text-[#9AA2B1] transition hover:border-amber-400/50 hover:text-amber-200"
+                        >
+                          Rewind
+                        </span>
+                      )}
                       {isOpen ? (
                         <ChevronDown className="h-3.5 w-3.5 text-[#9AA2B1]" />
                       ) : (
@@ -2443,7 +2493,18 @@ export function ChatView({
           </div>
         </div>
       ) : chatSubtab === "tools" ? (
-        <ThreadToolsPanel toolCalls={threadToolCalls} />
+        <ThreadToolsPanel
+          toolCalls={threadToolCalls}
+          onForkFromItem={(item) => {
+            if (!activeThread) return;
+            void onForkThread(activeThread.summary.thread_id, item.item_id);
+          }}
+          onRewindToItem={(item) => {
+            const frameId = resolveFrameId(item);
+            if (!activeThread || frameId === null) return;
+            void onRewindThread(activeThread.summary.thread_id, frameId);
+          }}
+        />
       ) : isFreebuffTerminalMode ? (
         <EmbeddedTerminal
           key={activeThread.summary.thread_id}
