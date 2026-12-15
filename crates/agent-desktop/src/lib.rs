@@ -12,7 +12,6 @@ pub mod hooks;
 pub mod importer;
 pub mod instructions;
 pub mod logs;
-pub mod mobile_relay;
 pub mod notifications;
 pub mod sparky_memory;
 pub mod sparky_persona;
@@ -47,9 +46,7 @@ pub use commands::{
     hooks_delete, hooks_discover, hooks_import, hooks_list, hooks_save, hooks_toggle,
     inspect_repo_agents_dir, inspect_repo_agents_dir_at, memory_ask, memory_commitments_list,
     memory_commitments_update, memory_delete, memory_graph, memory_list, memory_organize,
-    memory_pin, memory_save, memory_search, memory_voice_ingest, mobile_relay_configure,
-    mobile_relay_create_pairing, mobile_relay_revoke_device, mobile_relay_rotate_keys,
-    mobile_relay_send_sparky_reply, mobile_relay_status, open_external_url, pick_folder,
+    memory_pin, memory_save, memory_search, memory_voice_ingest, open_external_url, pick_folder,
     plugin_install, plugin_list_available, plugin_list_installed, plugin_registry_sync,
     plugin_set_enabled, plugin_uninstall, profile_set_execution_backend, profile_status,
     profile_use, read_external_chat, schedule_add, schedule_list, schedule_remove,
@@ -77,7 +74,6 @@ pub use harness::LocalHarness;
 pub use hooks::HookConfig;
 pub use instructions::AgentInstructionFile;
 pub use logs::{AppLogEntry, AppLogLayer, AppLogStore};
-pub use mobile_relay::{MobileRelayManager, MobileRelayStatus, PairedDeviceView, PairingTicket};
 pub use notifications::NotificationPreferences;
 pub use sparky_memory::{
     SparkyAskMessage, SparkyLearningEntry, SparkyLearningPrefs, SparkyProjectBrief,

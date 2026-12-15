@@ -18,7 +18,6 @@ import {
   ScrollText,
   Search,
   SlidersHorizontal,
-  Smartphone,
   Sparkles,
   Star,
   Webhook,
@@ -31,7 +30,6 @@ import { AutomationsAndProfilesPanel } from "../components/AutomationsAndProfile
 import { BrowserSettingsPanel, type BrowserPrefs } from "../components/BrowserSettingsPanel";
 import { ComputerUseSettingsPanel } from "../components/ComputerUseSettingsPanel";
 import { LogsSettingsPanel } from "../components/LogsSettingsPanel";
-import { MobileRelaySettingsPanel } from "../components/MobileRelaySettingsPanel";
 import { QuotasAndNotificationsPanel } from "../components/QuotasAndNotificationsPanel";
 import { WorktreeLoggerPanel } from "../components/WorktreeLoggerPanel";
 import { PROVIDER_ORDER, providerForModel, shortModelName } from "../components/ModelPicker";
@@ -61,7 +59,6 @@ export interface SettingsSections {
 export type SettingsCategory =
   | "general"
   | "sparky"
-  | "mobile"
   | "adhd"
   | "models"
   | "instructions"
@@ -120,7 +117,6 @@ interface SettingsViewProps {
 const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <SlidersHorizontal className="h-4 w-4" /> },
   { id: "sparky", label: "Sparky & Voice", icon: <Brain className="h-4 w-4" /> },
-  { id: "mobile", label: "Mobile", icon: <Smartphone className="h-4 w-4" /> },
   { id: "adhd", label: "ADHD Mode", icon: <Sparkles className="h-4 w-4" /> },
   { id: "models", label: "Models", icon: <Cpu className="h-4 w-4" /> },
   { id: "instructions", label: "Instructions (.md)", icon: <FileCode2 className="h-4 w-4" /> },
@@ -785,10 +781,6 @@ export function SettingsView({
         ) : category === "sparky" ? (
           <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
             {sections?.sparky ?? <EmptyCategory label="Sparky & Voice" />}
-          </div>
-        ) : category === "mobile" ? (
-          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
-            <MobileRelaySettingsPanel onNotify={onNotify} />
           </div>
         ) : category === "models" ? (
           <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">

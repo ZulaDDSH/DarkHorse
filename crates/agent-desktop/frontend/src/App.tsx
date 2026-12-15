@@ -68,7 +68,6 @@ import {
   resolveAvailableModels,
 } from "./lib/modelCatalog";
 import {
-  isModelHidden,
   loadModelPrefs,
   saveModelPrefs,
   showAllModels,
@@ -117,9 +116,6 @@ import {
   sparkyLearningReflectNow,
   sparkyProjectsScan,
 } from "./lib/sparkyMemory";
-import {
-  listenMobileSparkyAsk,
-} from "./lib/mobileRelay";
 import {
   DEFAULT_SPARKY_VOICE_PREFS,
   FALLBACK_NEURAL_VOICES,
@@ -732,7 +728,7 @@ export function App() {
 
   const handleShowAllModels = useCallback(() => {
     setModelPrefs((prev) => {
-      const next = showAllModels(prev, effectiveModelsRef.current);
+      const next = showAllModels(prev);
       saveModelPrefs(next);
       return next;
     });
@@ -2415,18 +2411,6 @@ export function App() {
   const lastSpokenSparkyItemIdRef = useRef<string | null>(null);
   const handleSendSparkyPromptRef = useRef(handleSendSparkyPrompt);
   handleSendSparkyPromptRef.current = handleSendSparkyPrompt;
-
-  useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    void listenMobileSparkyAsk((prompt) => {
-      void handleSendSparkyPromptRef.current(prompt);
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
-  }, []);
   const startListeningRef = useRef<() => void>(() => {});
 
   const voicePlayerRef = useRef<SparkyVoicePlayer | null>(null);
@@ -2842,39 +2826,12 @@ export function App() {
   sparkyRadarRef.current = sparkyRadar;
   const recentFinishedRef = useRef(recentFinishedBriefings);
   recentFinishedRef.current = recentFinishedBriefings;
-  const effectiveHiddenModels = useMemo(
-    () => effectiveAvailableModels.filter((m) => isModelHidden(modelPrefs, m)),
-    [effectiveAvailableModels, modelPrefs],
-  );
-
   const effectiveModelsRef = useRef(effectiveAvailableModels);
   effectiveModelsRef.current = effectiveAvailableModels;
   const activeWorkspaceRef = useRef(activeWorkspacePath);
   activeWorkspaceRef.current = activeWorkspacePath;
   const runRpcActionRef = useRef(runRpcAction);
   runRpcActionRef.current = runRpcAction;
-
-  useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    void listenMobileSparkyAsk((prompt) => {
-      void handleSendSparkyPromptRef.current(prompt);
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
-  }, []);
-  const handleSendPromptRef = useRef(handleSendPrompt);
-  handleSendPromptRef.current = handleSendPrompt;
-  const activeThreadRef = useRef(activeThread);
-  activeThreadRef.current = activeThread;
-  const activeProjectRef = useRef(activeProject);
-  activeProjectRef.current = activeProject;
-  const activeSessionRef = useRef(activeSession);
-  activeSessionRef.current = activeSession;
-  const activeViewRef = useRef(activeView);
-  activeViewRef.current = activeView;
   const uniqueProjectsRef = useRef(uniqueProjects);
   uniqueProjectsRef.current = uniqueProjects;
   const refreshSnapshotRef = useRef(refreshSnapshot);
@@ -3262,46 +3219,17 @@ export function App() {
               });
               return;
             }
-            void (async () => {
-              try {
-                let targetThreadId = activeThreadRef.current?.summary.thread_id ?? "";
-                if (!targetThreadId) {
-                  const activeProj = activeProjectRef.current;
-                  const activeSess = activeSessionRef.current;
-                  const dir =
-                    activeProj?.project.workspace_root ||
-                    activeWorkspaceRef.current ||
-                    undefined;
-                  const title = promptText.slice(0, 48) || "Voice Chat";
-                  const created = await runRpcActionRef.current("thread/create", {
-                    title,
-                    ...(dir ? { workspace_dir: dir } : {}),
-                    ...(activeSess?.session.id ? { session_id: activeSess.session.id } : {}),
-                  });
-                  targetThreadId =
-                    (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread
-                      ?.thread_id ?? "";
-                  if (!targetThreadId) {
-                    throw new Error("No active chat thread and failed to create a new thread");
-                  }
-                  setSelectedThreadId(targetThreadId);
-                  await sendRpc("hierarchy/snapshot", {}).catch(() => {});
-                  await refreshSnapshotRef.current().catch(() => {});
-                }
-                navigateView("chat");
-                await handleSendPromptRef.current(targetThreadId, promptText);
+            void handleSendBtwToMain(promptText)
+              .then(() => {
                 finishTool("done", `Sent to active chat: ${promptText.slice(0, 60)}`, {
                   ok: true,
-                  thread_id: targetThreadId,
                   sent: true,
                 });
-                showToast("Sparky sent prompt to active chat");
-              } catch (err) {
+              })
+              .catch((err) => {
                 const msg = err instanceof Error ? err.message : String(err);
                 finishTool("error", `Failed to send to chat: ${msg}`, { ok: false, error: msg });
-                showToast(`Could not send to chat: ${msg}`, true);
-              }
-            })();
+              });
             return;
           }
 
@@ -3384,18 +3312,9 @@ export function App() {
         : prefs.rate_percent <= -10
           ? "Speak at a relaxed, unhurried pace."
           : "";
-    const openChatContext =
-      activeViewRef.current === "chat"
-        ? `CURRENT OPEN CHAT SESSION: ${
-            activeThreadRef.current
-              ? `"${activeThreadRef.current.summary.title || "Untitled Chat"}" in project "${activeProjectRef.current?.project.name || "Workspace"}"`
-              : `empty chat composer in project "${activeProjectRef.current?.project.name || "Workspace"}"`
-          }. IMPORTANT — IN-CHAT VOICE DICTATION: Whenever the user dictates a prompt, describes what they want built/fixed/investigated, or asks you to write out or send their prompt or start the chat, you MUST immediately call send_to_current_chat with the clean, complete prompt so the chat starts running right away. Never just reply verbally without calling send_to_current_chat when the user wants you to send or start their prompt.`
-        : "";
     const liveInstruction = [
       "You are Sparky, a warm, sharp, genuinely alive engineering co-pilot inside DarkHorse speaking out loud in a real live voice conversation.",
-      "You have real tools: call inspect_project_folder BEFORE answering questions about any project folder, call create_project_folder when the user asks to create, open, or add a top-level Project folder in DarkHorse's sidebar under Projects above Conversations (NEVER use start_coding_task as a substitute for creating a Project), call start_coding_task when the user asks you to start a new conversation/coding task inside a project on a specific model, call send_to_current_chat when the user dictates a prompt or gives an instruction for the individual chat session they currently have open, call create_kanban_card to add board tasks, and call list_active_chats to check live work.",
-      openChatContext,
+      "You have real tools: call inspect_project_folder BEFORE answering questions about any project folder, call create_project_folder when the user asks to create, open, or add a top-level Project folder in DarkHorse's sidebar under Projects above Conversations (NEVER use start_coding_task as a substitute for creating a Project), call start_coding_task when the user asks you to start a new conversation/coding task inside a project on a specific model, call send_to_current_chat when the user gives a coding instruction for the individual chat session they currently have open, call create_kanban_card to add board tasks, and call list_active_chats to check live work.",
       connectedModelList
         ? `Connected models you can pass to start_coding_task: ${connectedModelList}. Always pick the exact matching model ID from this list when the user names a model (like DeepSeek, Claude, GPT, or Gemini).`
         : "",
@@ -4395,7 +4314,7 @@ export function App() {
               defaultModel={selectedModel || appSettings.default_model}
               availableModels={effectiveAvailableModels}
               favoriteModels={modelPrefs.favorites}
-              hiddenModels={effectiveHiddenModels}
+              hiddenModels={modelPrefs.hidden}
               onToggleFavoriteModel={handleToggleFavoriteModel}
               onToggleHiddenModel={handleToggleHiddenModel}
               onShowAllModels={handleShowAllModels}
@@ -4529,28 +4448,13 @@ export function App() {
                       onEndCall={() => void handleToggleLiveCall()}
                     />
                     {liveTranscripts.length > 0 && (
-                      <div className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-[#111319] px-3 py-1.5 text-[12px] leading-snug text-[#D6DCE8]">
-                        <div className="max-h-20 min-w-0 flex-1 overflow-y-auto">
-                          <span className="mr-1.5 font-semibold text-sky-300">
-                            {liveTranscripts[liveTranscripts.length - 1].role === "user"
-                              ? "You:"
-                              : "Sparky:"}
-                          </span>
-                          <span>{liveTranscripts[liveTranscripts.length - 1].text}</span>
-                        </div>
-                        {liveTranscripts[liveTranscripts.length - 1].role === "user" &&
-                          liveTranscripts[liveTranscripts.length - 1].text.trim() && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const text = liveTranscripts[liveTranscripts.length - 1].text.trim();
-                                if (text) void handleSendBtwToMain(text);
-                              }}
-                              className="shrink-0 rounded-md border border-sky-400/35 bg-sky-500/20 px-2 py-0.5 text-[11px] font-medium text-sky-100 hover:bg-sky-500/30"
-                            >
-                              Send to chat
-                            </button>
-                          )}
+                      <div className="max-h-20 overflow-y-auto rounded-xl border border-white/[0.07] bg-[#111319] px-3 py-1.5 text-[12px] leading-snug text-[#D6DCE8]">
+                        <span className="mr-1.5 font-semibold text-sky-300">
+                          {liveTranscripts[liveTranscripts.length - 1].role === "user"
+                            ? "You:"
+                            : "Sparky:"}
+                        </span>
+                        <span>{liveTranscripts[liveTranscripts.length - 1].text}</span>
                       </div>
                     )}
                   </div>
@@ -4670,7 +4574,7 @@ export function App() {
               settings={appSettings}
               availableModels={effectiveAvailableModels}
               favoriteModels={modelPrefs.favorites}
-              hiddenModels={effectiveHiddenModels}
+              hiddenModels={modelPrefs.hidden}
               onToggleFavoriteModel={handleToggleFavoriteModel}
               onToggleHiddenModel={handleToggleHiddenModel}
               onShowAllModels={handleShowAllModels}
