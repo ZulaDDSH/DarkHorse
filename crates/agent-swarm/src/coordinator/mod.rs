@@ -30,6 +30,7 @@ use crate::types::{AgentRole, SubAgentResult, SubAgentTask, SwarmBudget, SwarmPl
 pub use policy::derive_child_policy;
 
 type AccessModeProvider = Arc<dyn Fn() -> AccessMode + Send + Sync>;
+type BudgetProvider = Arc<dyn Fn() -> SwarmBudget + Send + Sync>;
 
 #[derive(Clone)]
 pub struct SwarmCoordinator {
@@ -40,6 +41,7 @@ pub struct SwarmCoordinator {
     event_tx: broadcast::Sender<HarnessEvent>,
     budgets: Option<Arc<ProviderBudgetStore>>,
     access_mode_provider: Option<AccessModeProvider>,
+    budget_provider: Option<BudgetProvider>,
     default_model: String,
     max_output_bytes: usize,
     max_output_lines: usize,
@@ -71,6 +73,7 @@ impl SwarmCoordinator {
             event_tx,
             budgets: None,
             access_mode_provider: None,
+            budget_provider: None,
             default_model: default_model.into(),
             max_output_bytes: 32 * 1024,
             max_output_lines: 400,
@@ -88,6 +91,20 @@ impl SwarmCoordinator {
     ) -> Self {
         self.access_mode_provider = Some(provider);
         self
+    }
+
+    pub fn with_budget_provider(
+        mut self,
+        provider: Arc<dyn Fn() -> SwarmBudget + Send + Sync>,
+    ) -> Self {
+        self.budget_provider = Some(provider);
+        self
+    }
+
+    pub fn default_budget(&self) -> SwarmBudget {
+        self.budget_provider
+            .as_ref()
+            .map_or_else(SwarmBudget::default, |f| f())
     }
 
     pub fn with_workspace_root(

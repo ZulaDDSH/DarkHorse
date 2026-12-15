@@ -12,6 +12,7 @@ import {
   Globe,
   KeyRound,
   Monitor,
+  Network,
   Palette,
   RefreshCw,
   RotateCcw,
@@ -59,6 +60,7 @@ export interface SettingsSections {
 export type SettingsCategory =
   | "general"
   | "sparky"
+  | "team"
   | "adhd"
   | "models"
   | "instructions"
@@ -117,6 +119,7 @@ interface SettingsViewProps {
 const CATEGORIES: { id: SettingsCategory; label: string; icon: ReactNode }[] = [
   { id: "general", label: "General", icon: <SlidersHorizontal className="h-4 w-4" /> },
   { id: "sparky", label: "Sparky & Voice", icon: <Brain className="h-4 w-4" /> },
+  { id: "team", label: "Team & Swarm", icon: <Network className="h-4 w-4" /> },
   { id: "adhd", label: "ADHD Mode", icon: <Sparkles className="h-4 w-4" /> },
   { id: "models", label: "Models", icon: <Cpu className="h-4 w-4" /> },
   { id: "instructions", label: "Instructions (.md)", icon: <FileCode2 className="h-4 w-4" /> },
@@ -781,6 +784,211 @@ export function SettingsView({
         ) : category === "sparky" ? (
           <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
             {sections?.sparky ?? <EmptyCategory label="Sparky & Voice" />}
+          </div>
+        ) : category === "team" ? (
+          <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">
+            <div className="w-full space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-violet-500/25 bg-[#161922] p-5">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-base font-semibold text-white">
+                    <Network className="h-5 w-5 text-violet-400" />
+                    <span>Team &amp; Swarm Orchestration</span>
+                  </div>
+                  <p className="text-xs text-[#9AA4B8]">
+                    Control how many subagents can run in parallel, per-worker step and token budgets,
+                    and automatic sub-model routing when Team Mode or /swarm is active.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUpdateSetting("swarm_max_concurrency", 4);
+                    onUpdateSetting("swarm_max_steps_per_agent", 32);
+                    onUpdateSetting("swarm_max_total_tokens", 400_000);
+                    onUpdateSetting("swarm_timeout_seconds", 600);
+                    onUpdateSetting("swarm_auto_submodels", true);
+                    onUpdateSetting("swarm_default_team_mode", false);
+                    onNotify?.("Reset Team & Swarm settings to defaults");
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-[#C5CBD6] transition hover:bg-white/[0.1] hover:text-white"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Reset Team Defaults
+                </button>
+              </div>
+
+              <div className="grid w-full grid-cols-1 gap-4 md:grid-cols-2">
+                <div className="space-y-3 rounded-2xl border border-white/[0.08] bg-[#161922] p-5">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="text-sm font-semibold text-white">Max Concurrent Subagents</div>
+                      <p className="mt-0.5 text-xs text-[#9AA4B8]">
+                        Maximum number of subagents allowed to run at the same time.
+                      </p>
+                    </div>
+                    <span className="rounded-lg border border-violet-400/35 bg-violet-500/20 px-2.5 py-1 font-mono text-sm font-bold text-violet-200">
+                      {settings.swarm_max_concurrency}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={8}
+                    step={1}
+                    value={settings.swarm_max_concurrency}
+                    onChange={(e) =>
+                      onUpdateSetting(
+                        "swarm_max_concurrency",
+                        Math.max(1, Math.min(8, Number(e.target.value) || 1)),
+                      )
+                    }
+                    className="w-full accent-violet-500"
+                  />
+                  <div className="flex justify-between font-mono text-[10.5px] text-[#7D8596]">
+                    <span>1 (serial)</span>
+                    <span>4 (default)</span>
+                    <span>8 (max parallel)</span>
+                  </div>
+                </div>
+
+                <div className="space-y-3 rounded-2xl border border-white/[0.08] bg-[#161922] p-5">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="text-sm font-semibold text-white">Max Steps per Subagent</div>
+                      <p className="mt-0.5 text-xs text-[#9AA4B8]">
+                        Tool/reasoning steps each subagent can take before wrapping up.
+                      </p>
+                    </div>
+                    <span className="rounded-lg border border-sky-400/35 bg-sky-500/15 px-2.5 py-1 font-mono text-sm font-bold text-sky-200">
+                      {settings.swarm_max_steps_per_agent}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={4}
+                    max={128}
+                    step={4}
+                    value={settings.swarm_max_steps_per_agent}
+                    onChange={(e) =>
+                      onUpdateSetting(
+                        "swarm_max_steps_per_agent",
+                        Math.max(4, Math.min(128, Number(e.target.value) || 32)),
+                      )
+                    }
+                    className="w-full accent-sky-500"
+                  />
+                  <div className="flex justify-between font-mono text-[10.5px] text-[#7D8596]">
+                    <span>4 steps</span>
+                    <span>32 (default)</span>
+                    <span>128 steps</span>
+                  </div>
+                </div>
+
+                <div className="space-y-3 rounded-2xl border border-white/[0.08] bg-[#161922] p-5">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="text-sm font-semibold text-white">Max Total Tokens per Team Run</div>
+                      <p className="mt-0.5 text-xs text-[#9AA4B8]">
+                        Shared token budget across all subagents in a single team dispatch.
+                      </p>
+                    </div>
+                    <span className="rounded-lg border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-1 font-mono text-sm font-bold text-emerald-200">
+                      {Math.round(settings.swarm_max_total_tokens / 1000)}k
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={50_000}
+                    max={2_000_000}
+                    step={50_000}
+                    value={settings.swarm_max_total_tokens}
+                    onChange={(e) =>
+                      onUpdateSetting(
+                        "swarm_max_total_tokens",
+                        Math.max(50_000, Math.min(2_000_000, Number(e.target.value) || 400_000)),
+                      )
+                    }
+                    className="w-full accent-emerald-500"
+                  />
+                  <div className="flex justify-between font-mono text-[10.5px] text-[#7D8596]">
+                    <span>50k</span>
+                    <span>400k (default)</span>
+                    <span>2,000k</span>
+                  </div>
+                </div>
+
+                <div className="space-y-3 rounded-2xl border border-white/[0.08] bg-[#161922] p-5">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="text-sm font-semibold text-white">Subagent Timeout</div>
+                      <p className="mt-0.5 text-xs text-[#9AA4B8]">
+                        Maximum wall-clock runtime allowed per team dispatch.
+                      </p>
+                    </div>
+                    <span className="rounded-lg border border-amber-400/35 bg-amber-500/15 px-2.5 py-1 font-mono text-sm font-bold text-amber-200">
+                      {Math.round(settings.swarm_timeout_seconds / 60)}m
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={60}
+                    max={1800}
+                    step={60}
+                    value={settings.swarm_timeout_seconds}
+                    onChange={(e) =>
+                      onUpdateSetting(
+                        "swarm_timeout_seconds",
+                        Math.max(60, Math.min(1800, Number(e.target.value) || 600)),
+                      )
+                    }
+                    className="w-full accent-amber-500"
+                  />
+                  <div className="flex justify-between font-mono text-[10.5px] text-[#7D8596]">
+                    <span>1m</span>
+                    <span>10m (default)</span>
+                    <span>30m</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid w-full grid-cols-1 gap-4 md:grid-cols-2">
+                <label className="flex cursor-pointer items-start justify-between gap-4 rounded-2xl border border-white/[0.08] bg-[#161922] p-5">
+                  <div>
+                    <div className="text-sm font-semibold text-white">
+                      Automatic Sub-Model Selection
+                    </div>
+                    <p className="mt-1 text-xs text-[#9AA4B8]">
+                      Let the Team Lead pick faster/cheaper connected sub-models for routine
+                      exploration or verification (e.g. Opus → Sonnet/Haiku) unless you specify a
+                      model.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.swarm_auto_submodels}
+                    onChange={(e) => onUpdateSetting("swarm_auto_submodels", e.target.checked)}
+                    className="mt-1 h-4 w-4 shrink-0 accent-violet-500"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-start justify-between gap-4 rounded-2xl border border-white/[0.08] bg-[#161922] p-5">
+                  <div>
+                    <div className="text-sm font-semibold text-white">
+                      Enable Team Mode by Default on New Chats
+                    </div>
+                    <p className="mt-1 text-xs text-[#9AA4B8]">
+                      Automatically turn Team Mode ON whenever you start a new conversation.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.swarm_default_team_mode}
+                    onChange={(e) => onUpdateSetting("swarm_default_team_mode", e.target.checked)}
+                    className="mt-1 h-4 w-4 shrink-0 accent-violet-500"
+                  />
+                </label>
+              </div>
+            </div>
           </div>
         ) : category === "models" ? (
           <div className="min-h-0 w-full flex-1 overflow-y-auto p-6">

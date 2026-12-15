@@ -37,6 +37,7 @@ pub mod names {
     pub const MCP_REMOVE: &str = "mcp/remove";
     pub const MCP_TOGGLE: &str = "mcp/toggle";
     pub const SWARM_RUN: &str = "swarm/run";
+    pub const SWARM_SET_CONFIG: &str = "swarm/set_config";
     pub const HARNESS_EVENT: &str = "harness/event";
     pub const PROJECT_CREATE: &str = "project/create";
     pub const PROJECT_LIST: &str = "project/list";
@@ -344,6 +345,29 @@ pub struct SwarmRunResult {
     pub thread_id: ThreadId,
     pub turn_id: TurnId,
     pub sub_agents: Vec<SubAgentId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmSetConfigParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps_per_agent: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_submodels: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmSetConfigResult {
+    pub max_concurrency: usize,
+    pub max_steps_per_agent: usize,
+    pub max_total_tokens: u64,
+    pub timeout_ms: u64,
+    pub auto_submodels: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

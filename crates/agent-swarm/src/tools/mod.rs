@@ -243,14 +243,9 @@ impl Tool for SpawnSubagentTool {
             );
 
         let started = Instant::now();
+        let budget = coord.default_budget();
         let res = coord
-            .run_subagent(
-                &ctx.thread_id,
-                &ctx.turn_id,
-                task,
-                context_prefix,
-                SwarmBudget::default(),
-            )
+            .run_subagent(&ctx.thread_id, &ctx.turn_id, task, context_prefix, budget)
             .await
             .map_err(|err| tool_err(SPAWN_SUBAGENT_TOOL_NAME, err.to_string()))?;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -385,12 +380,13 @@ impl Tool for SpawnTeamTool {
             .get(SPAWN_TEAM_TOOL_NAME)?
             .with_workspace_root(ctx.workspace_dir.clone())
             .map_err(|err| tool_err(SPAWN_TEAM_TOOL_NAME, err.to_string()))?;
+        let default_budget = coord.default_budget();
+        let max_allowed = default_budget.max_concurrency.clamp(1, MAX_TEAM_WORKERS);
         let budget = SwarmBudget {
             max_concurrency: parsed
                 .max_concurrency
-                .unwrap_or(4)
-                .clamp(1, MAX_TEAM_WORKERS),
-            ..SwarmBudget::default()
+                .map_or(max_allowed, |v| v.clamp(1, max_allowed)),
+            ..default_budget
         };
         let goal_prefix = parsed
             .goal

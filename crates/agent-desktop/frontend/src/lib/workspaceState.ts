@@ -58,6 +58,12 @@ export const DEFAULT_APP_SETTINGS: AppSettingsState = {
   chat_show_jump_pills: true,
   mute: false,
   harness_ws_url: "ws://127.0.0.1:7878/ws",
+  swarm_max_concurrency: 4,
+  swarm_max_steps_per_agent: 32,
+  swarm_max_total_tokens: 400_000,
+  swarm_timeout_seconds: 600,
+  swarm_auto_submodels: true,
+  swarm_default_team_mode: false,
 };
 
 const VALID_VIEWS: ReadonlySet<StudioViewId> = new Set([

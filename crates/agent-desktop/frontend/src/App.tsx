@@ -1442,6 +1442,9 @@ export function App() {
           access_mode: slashResolved?.accessModeOverride ?? accessMode,
           ...(resolvedModel ? { model: resolvedModel } : {}),
           ...(resolvedReasoning ? { reasoning_effort: resolvedReasoning } : {}),
+          ...(appSettings.swarm_default_team_mode && targetThread?.summary.turn_count === 0 && targetThread.team_mode === undefined
+            ? { team_mode: true }
+            : {}),
           ...(availableModels.length > 0 ? { available_models: availableModels.slice(0, 32) } : {}),
           ...(customCompact != null
             ? { compact_at_tokens: clampCompactTokens(resolvedModel, customCompact) }
@@ -1740,6 +1743,24 @@ export function App() {
     },
     [runRpcAction],
   );
+
+  useEffect(() => {
+    if (!snapshot.harness_connected) return;
+    void sendRpc("swarm/set_config", {
+      max_concurrency: appSettings.swarm_max_concurrency,
+      max_steps_per_agent: appSettings.swarm_max_steps_per_agent,
+      max_total_tokens: appSettings.swarm_max_total_tokens,
+      timeout_ms: appSettings.swarm_timeout_seconds * 1000,
+      auto_submodels: appSettings.swarm_auto_submodels,
+    }).catch(() => {});
+  }, [
+    snapshot.harness_connected,
+    appSettings.swarm_max_concurrency,
+    appSettings.swarm_max_steps_per_agent,
+    appSettings.swarm_max_total_tokens,
+    appSettings.swarm_timeout_seconds,
+    appSettings.swarm_auto_submodels,
+  ]);
 
   const handleStopGoal = useCallback(
     async (threadId: string) => {

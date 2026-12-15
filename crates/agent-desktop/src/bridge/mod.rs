@@ -342,6 +342,18 @@ impl DesktopApp {
         .with_access_mode_provider({
             let rt_access = Arc::clone(&runtime);
             Arc::new(move || rt_access.access_mode())
+        })
+        .with_budget_provider({
+            let rt_budget = Arc::clone(&runtime);
+            Arc::new(move || {
+                let cfg = rt_budget.swarm_config();
+                SwarmBudget {
+                    max_concurrency: cfg.max_concurrency,
+                    max_steps_per_agent: cfg.max_steps_per_agent,
+                    max_total_tokens: cfg.max_total_tokens,
+                    timeout_ms: cfg.timeout_ms,
+                }
+            })
         });
         let _ = swarm_slot.set(team_coordinator);
         if let Err(err) = runtime.recover_incomplete_turns() {
@@ -621,14 +633,17 @@ impl DesktopApp {
             },
         );
         verifier_task.model = Some(resolved_model);
+        let swarm_cfg = runtime.swarm_config();
         let plan = SwarmPlan {
             objective: goal.clone(),
             explorers: explorer_tasks,
             implementer: Some(implementer_task),
             verifier: Some(verifier_task),
             budget: SwarmBudget {
-                max_concurrency: explorers.min(4),
-                ..SwarmBudget::default()
+                max_concurrency: explorers.min(swarm_cfg.max_concurrency).max(1),
+                max_steps_per_agent: swarm_cfg.max_steps_per_agent,
+                max_total_tokens: swarm_cfg.max_total_tokens,
+                timeout_ms: swarm_cfg.timeout_ms,
             },
         };
 

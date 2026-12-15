@@ -32,6 +32,7 @@ import {
   Wand2,
   Wrench,
   X,
+  Zap,
 } from "lucide-react";
 import { AccessControlPicker } from "../components/AccessControlPicker";
 import {
@@ -1926,6 +1927,76 @@ export function ChatView({
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [compactPopoverOpen]);
+  const tokThreadId = activeThread?.summary.thread_id ?? null;
+  const tokTurnId = activeThread?.active_turn_id ?? null;
+  const totalAssistantChars = useMemo(() => {
+    if (!activeThread) return 0;
+    let total = 0;
+    for (const item of activeThread.items) {
+      if (item.kind === "assistant_text") {
+        total += item.text.length;
+      }
+    }
+    return total;
+  }, [activeThread]);
+
+  const tokSpeedRef = useRef<{
+    threadId: string | null;
+    turnId: string | null;
+    startMs: number;
+    baseOutputTokens: number;
+    baseChars: number;
+  }>({
+    threadId: null,
+    turnId: null,
+    startMs: 0,
+    baseOutputTokens: 0,
+    baseChars: 0,
+  });
+  const [tokPerSec, setTokPerSec] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (tokSpeedRef.current.threadId !== tokThreadId) {
+      tokSpeedRef.current = {
+        threadId: tokThreadId,
+        turnId: tokTurnId,
+        startMs: tokTurnId ? performance.now() : 0,
+        baseOutputTokens: telemetry?.output_tokens ?? 0,
+        baseChars: totalAssistantChars,
+      };
+      setTokPerSec(null);
+      return;
+    }
+    if (tokTurnId && tokSpeedRef.current.turnId !== tokTurnId) {
+      tokSpeedRef.current = {
+        threadId: tokThreadId,
+        turnId: tokTurnId,
+        startMs: performance.now(),
+        baseOutputTokens: telemetry?.output_tokens ?? 0,
+        baseChars: totalAssistantChars,
+      };
+      setTokPerSec(null);
+    }
+  }, [tokThreadId, tokTurnId, telemetry?.output_tokens, totalAssistantChars]);
+
+  useEffect(() => {
+    const computeRate = () => {
+      const ref = tokSpeedRef.current;
+      if (!ref.startMs || ref.threadId !== tokThreadId) return;
+      const elapsedSec = Math.max(0.25, (performance.now() - ref.startMs) / 1000);
+      const exactDelta = Math.max(0, (telemetry?.output_tokens ?? 0) - ref.baseOutputTokens);
+      const charEstDelta = Math.max(0, Math.round((totalAssistantChars - ref.baseChars) / 4));
+      const deltaTokens = exactDelta > 0 ? exactDelta : charEstDelta;
+      if (deltaTokens > 0) {
+        setTokPerSec(deltaTokens / elapsedSec);
+      }
+    };
+    computeRate();
+    if (!isStreaming) return;
+    const timer = window.setInterval(computeRate, 250);
+    return () => window.clearInterval(timer);
+  }, [tokThreadId, isStreaming, telemetry?.output_tokens, totalAssistantChars]);
+
   const activeThreadMeta = activeThread && entityMetaStore ? entityMetaStore.threads[activeThread.summary.thread_id] : undefined;
   const activeThreadIconDef = getEntityIconDef(activeThreadMeta?.icon);
   const ActiveThreadIcon = activeThreadIconDef?.Icon;
@@ -2856,6 +2927,23 @@ export function ChatView({
               <span>Cache</span>
               <span className="text-[#ECEEF2]">
                 {cacheHitPct !== null ? `${cacheHitPct}% cached` : "—"}
+              </span>
+            </div>
+
+            <div
+              className="inline-flex items-center gap-1"
+              title={isStreaming ? "Live generation speed (tokens per second)" : "Last turn generation speed"}
+            >
+              <Zap
+                className={`h-3 w-3 ${isStreaming ? "animate-pulse text-amber-400" : "text-amber-400/80"}`}
+              />
+              <span>Tok/s</span>
+              <span className="text-[#ECEEF2]">
+                {tokPerSec !== null
+                  ? tokPerSec >= 100
+                    ? `${Math.round(tokPerSec)}`
+                    : tokPerSec.toFixed(1)
+                  : "—"}
               </span>
             </div>
           </div>
