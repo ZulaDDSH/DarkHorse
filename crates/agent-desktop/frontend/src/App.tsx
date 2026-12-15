@@ -68,6 +68,7 @@ import {
   resolveAvailableModels,
 } from "./lib/modelCatalog";
 import {
+  isModelHidden,
   loadModelPrefs,
   saveModelPrefs,
   showAllModels,
@@ -116,6 +117,9 @@ import {
   sparkyLearningReflectNow,
   sparkyProjectsScan,
 } from "./lib/sparkyMemory";
+import {
+  listenMobileSparkyAsk,
+} from "./lib/mobileRelay";
 import {
   DEFAULT_SPARKY_VOICE_PREFS,
   FALLBACK_NEURAL_VOICES,
@@ -728,7 +732,7 @@ export function App() {
 
   const handleShowAllModels = useCallback(() => {
     setModelPrefs((prev) => {
-      const next = showAllModels(prev);
+      const next = showAllModels(prev, effectiveModelsRef.current);
       saveModelPrefs(next);
       return next;
     });
@@ -2411,6 +2415,18 @@ export function App() {
   const lastSpokenSparkyItemIdRef = useRef<string | null>(null);
   const handleSendSparkyPromptRef = useRef(handleSendSparkyPrompt);
   handleSendSparkyPromptRef.current = handleSendSparkyPrompt;
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listenMobileSparkyAsk((prompt) => {
+      void handleSendSparkyPromptRef.current(prompt);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
   const startListeningRef = useRef<() => void>(() => {});
 
   const voicePlayerRef = useRef<SparkyVoicePlayer | null>(null);
@@ -2826,12 +2842,29 @@ export function App() {
   sparkyRadarRef.current = sparkyRadar;
   const recentFinishedRef = useRef(recentFinishedBriefings);
   recentFinishedRef.current = recentFinishedBriefings;
+  const effectiveHiddenModels = useMemo(
+    () => effectiveAvailableModels.filter((m) => isModelHidden(modelPrefs, m)),
+    [effectiveAvailableModels, modelPrefs],
+  );
+
   const effectiveModelsRef = useRef(effectiveAvailableModels);
   effectiveModelsRef.current = effectiveAvailableModels;
   const activeWorkspaceRef = useRef(activeWorkspacePath);
   activeWorkspaceRef.current = activeWorkspacePath;
   const runRpcActionRef = useRef(runRpcAction);
   runRpcActionRef.current = runRpcAction;
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listenMobileSparkyAsk((prompt) => {
+      void handleSendSparkyPromptRef.current(prompt);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
   const handleSendPromptRef = useRef(handleSendPrompt);
   handleSendPromptRef.current = handleSendPrompt;
   const activeThreadRef = useRef(activeThread);
@@ -4362,7 +4395,7 @@ export function App() {
               defaultModel={selectedModel || appSettings.default_model}
               availableModels={effectiveAvailableModels}
               favoriteModels={modelPrefs.favorites}
-              hiddenModels={modelPrefs.hidden}
+              hiddenModels={effectiveHiddenModels}
               onToggleFavoriteModel={handleToggleFavoriteModel}
               onToggleHiddenModel={handleToggleHiddenModel}
               onShowAllModels={handleShowAllModels}
@@ -4637,7 +4670,7 @@ export function App() {
               settings={appSettings}
               availableModels={effectiveAvailableModels}
               favoriteModels={modelPrefs.favorites}
-              hiddenModels={modelPrefs.hidden}
+              hiddenModels={effectiveHiddenModels}
               onToggleFavoriteModel={handleToggleFavoriteModel}
               onToggleHiddenModel={handleToggleHiddenModel}
               onShowAllModels={handleShowAllModels}
