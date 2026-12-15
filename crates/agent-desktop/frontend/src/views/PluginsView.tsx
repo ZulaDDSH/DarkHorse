@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   Boxes,
@@ -134,7 +134,7 @@ const KIND_FILTERS: { id: KindFilter; label: string }[] = [
 function kindBadge(kind: PluginKind): {
   label: string;
   className: string;
-  icon: JSX.Element;
+  icon: ReactNode;
 } {
   switch (kind) {
     case "skill_pack":

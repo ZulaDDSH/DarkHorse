@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowUpCircle,
@@ -2415,6 +2415,8 @@ export function App() {
   const speechSessionRef = useRef<SpeechSessionHandle | null>(null);
   const lastSpokenSparkyItemIdRef = useRef<string | null>(null);
   const mobileSparkyPendingReplyRef = useRef<boolean>(false);
+  const mobileSparkyBaselineItemIdRef = useRef<string | null>(null);
+  const latestSparkyAssistantItemIdRef = useRef<string | null>(null);
   const lastRelayedSparkyItemIdRef = useRef<string | null>(null);
   const handleSendSparkyPromptRef = useRef(handleSendSparkyPrompt);
   handleSendSparkyPromptRef.current = handleSendSparkyPrompt;
@@ -2423,8 +2425,11 @@ export function App() {
     let unlisten: (() => void) | null = null;
     let disposed = false;
     void listenMobileSparkyAsk((prompt) => {
+      mobileSparkyBaselineItemIdRef.current = latestSparkyAssistantItemIdRef.current;
       mobileSparkyPendingReplyRef.current = true;
-      void handleSendSparkyPromptRef.current(prompt);
+      void handleSendSparkyPromptRef.current(prompt).catch(() => {
+        mobileSparkyPendingReplyRef.current = false;
+      });
     }).then((fn) => {
       if (disposed) {
         fn();
@@ -3474,8 +3479,10 @@ export function App() {
       return;
     }
 
+    latestSparkyAssistantItemIdRef.current = lastAssistant.item_id;
     if (
       mobileSparkyPendingReplyRef.current &&
+      lastAssistant.item_id !== mobileSparkyBaselineItemIdRef.current &&
       lastRelayedSparkyItemIdRef.current !== lastAssistant.item_id
     ) {
       lastRelayedSparkyItemIdRef.current = lastAssistant.item_id;
@@ -4036,7 +4043,7 @@ export function App() {
   const navTabs: {
     id: StudioViewId;
     label: string;
-    icon: JSX.Element;
+    icon: ReactNode;
     badge?: number;
     alert?: boolean;
   }[] = [
