@@ -126,8 +126,11 @@ export function SparkyControlCenterView({
   }, [dispatchFolder, projectLocations]);
 
   useEffect(() => {
-    if (!dispatchModel && (sparkyModel || availableModels[0])) {
-      setDispatchModel(sparkyModel || availableModels[0] || "");
+    const nextDefault = sparkyModel || availableModels[0] || "";
+    const modelUnavailable =
+      availableModels.length > 0 && Boolean(dispatchModel) && !availableModels.includes(dispatchModel);
+    if ((!dispatchModel || modelUnavailable) && nextDefault && nextDefault !== dispatchModel) {
+      setDispatchModel(nextDefault);
     }
   }, [availableModels, dispatchModel, sparkyModel]);
   const [dispatching, setDispatching] = useState(false);

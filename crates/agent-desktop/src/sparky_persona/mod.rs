@@ -130,24 +130,6 @@ pub fn list_persona_files_at(dir: &Path) -> Result<Vec<SparkyPersonaFile>, Strin
     Ok(out)
 }
 
-pub(crate) fn commit_temp_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-    match fs::rename(tmp, dest) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            #[cfg(windows)]
-            {
-                if dest.exists() {
-                    let _ = fs::remove_file(dest);
-                    if fs::rename(tmp, dest).is_ok() {
-                        return Ok(());
-                    }
-                }
-            }
-            Err(first_err)
-        }
-    }
-}
-
 pub fn save_persona_file_at(
     dir: &Path,
     id: &str,
@@ -165,8 +147,7 @@ pub fn save_persona_file_at(
     let path = dir.join(spec.filename);
     let tmp = path.with_extension("md.tmp");
     fs::write(&tmp, content).map_err(|err| format!("failed to write {}: {err}", spec.filename))?;
-    commit_temp_file(&tmp, &path)
-        .map_err(|err| format!("failed to commit {}: {err}", spec.filename))?;
+    fs::rename(&tmp, &path).map_err(|err| format!("failed to commit {}: {err}", spec.filename))?;
     Ok(SparkyPersonaFile {
         id: spec.id.to_owned(),
         filename: spec.filename.to_owned(),

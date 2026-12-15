@@ -590,8 +590,19 @@ impl DynamicEmbeddedProvider {
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("Claude CLI returned an error")
-                        .to_owned();
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            let errors: Vec<&str> = value
+                                .get("errors")
+                                .and_then(Value::as_array)?
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            (!errors.is_empty()).then(|| errors.join("; "))
+                        })
+                        .unwrap_or_else(|| "Claude CLI returned an error".to_owned());
                     out.push(Err(CoreError::ProviderApi {
                         provider: "claude".to_owned(),
                         status,
@@ -650,10 +661,10 @@ impl DynamicEmbeddedProvider {
         out
     }
 
-    fn write_temp_system_prompt(system: &str) -> Option<TempFileGuard> {
+    fn write_temp_system_prompt(system: &str) -> Result<Option<TempFileGuard>, CoreError> {
         let trimmed = system.trim();
         if trimmed.is_empty() {
-            return None;
+            return Ok(None);
         }
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -662,8 +673,13 @@ impl DynamicEmbeddedProvider {
             "darkhorse-claude-sys-{}-{nanos}.txt",
             std::process::id()
         ));
-        std::fs::write(&path, trimmed).ok()?;
-        Some(TempFileGuard(Some(path)))
+        let guard = TempFileGuard(Some(path.clone()));
+        std::fs::write(&path, trimmed).map_err(|err| {
+            CoreError::InvalidConfig(format!(
+                "failed to write temporary Claude system prompt file: {err}"
+            ))
+        })?;
+        Ok(Some(guard))
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -1049,10 +1065,10 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 }
                 let cwd = self.resolve_request_cwd(&request);
                 let prompt = Self::extract_cli_prompt(&request);
-                let temp_sys_guard = request
-                    .system
-                    .as_deref()
-                    .and_then(Self::write_temp_system_prompt);
+                let temp_sys_guard = match request.system.as_deref() {
+                    Some(sys) => Self::write_temp_system_prompt(sys)?,
+                    None => None,
+                };
                 let mut claude_args = vec![
                     "-p".to_owned(),
                     "--output-format".to_owned(),
@@ -1066,6 +1082,8 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 if request.tools.is_empty() {
                     claude_args.push("--tools".to_owned());
                     claude_args.push(String::new());
+                    claude_args.push("--disallowedTools".to_owned());
+                    claude_args.push("mcp__*".to_owned());
                 } else {
                     claude_args.push("--permission-mode".to_owned());
                     claude_args.push("bypassPermissions".to_owned());
@@ -1565,6 +1583,22 @@ mod tests {
                 status: 429,
                 message,
             }) if provider == "claude" && message.contains("weekly limit")
+        ));
+
+        let errors_array_err = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["permission denied","tool failed"]}"#;
+        let evs = DynamicEmbeddedProvider::parse_claude_line(
+            errors_array_err,
+            &mut saw_deltas,
+            &mut usage,
+        );
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            &evs[0],
+            Err(CoreError::ProviderApi {
+                provider,
+                status: 500,
+                message,
+            }) if provider == "claude" && message == "permission denied; tool failed"
         ));
     }
 }

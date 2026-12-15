@@ -1352,16 +1352,9 @@ async fn run_live_loop(
         }
 
         if user_closed || !should_try_fallback {
-            let is_current = {
-                let mut guard = state_slot.write().await;
-                if guard.as_ref().is_some_and(|(id, _)| *id == session_id) {
-                    *guard = None;
-                    true
-                } else {
-                    false
-                }
-            };
-            if is_current {
+            let mut guard = state_slot.write().await;
+            if guard.as_ref().is_some_and(|(id, _)| *id == session_id) {
+                *guard = None;
                 emit_state(
                     &app,
                     "closed",
@@ -1374,16 +1367,9 @@ async fn run_live_loop(
         }
     }
 
-    let is_current = {
-        let mut guard = state_slot.write().await;
-        if guard.as_ref().is_some_and(|(id, _)| *id == session_id) {
-            *guard = None;
-            true
-        } else {
-            false
-        }
-    };
-    if is_current {
+    let mut guard = state_slot.write().await;
+    if guard.as_ref().is_some_and(|(id, _)| *id == session_id) {
+        *guard = None;
         emit_state(
             &app,
             "closed",
