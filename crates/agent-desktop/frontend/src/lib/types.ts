@@ -232,6 +232,7 @@ export interface TeamMember {
   id: string;
   name: string;
   role: string;
+  thread_id?: string | null;
   model: string;
   state: string;
   current_action: string;
@@ -332,6 +333,7 @@ export interface ThreadView {
   pending_model?: string | null;
   recovery?: ThreadRecoveryState | null;
   active_goal?: ActiveGoalState | null;
+  team_mode?: boolean;
   telemetry?: ThreadTelemetry | null;
   items: ThreadItem[];
 }

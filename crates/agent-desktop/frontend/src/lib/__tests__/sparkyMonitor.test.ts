@@ -146,3 +146,56 @@ test("computeSparkyRadar expires stale tool errors and honors dismissed errors",
   assert.equal(dismissedRadar.errorCount, 0);
   assert.equal(dismissedRadar.mood, "idle");
 });
+
+test("computeSparkyRadar tracks Team Mode threads and active subagent workers", () => {
+  const now = Date.parse("2026-12-14T15:00:00Z");
+  const snap = {
+    threads: [
+      {
+        summary: {
+          thread_id: "t-team",
+          title: "GardenEngine Parity",
+          updated_at: new Date(now - 5_000).toISOString(),
+          turn_count: 2,
+        },
+        active_turn_id: null,
+        team_mode: true,
+        items: [],
+      },
+    ],
+    pending_approvals: [],
+    tasks: [
+      {
+        id: "swarm-t-team-exp-1",
+        thread_id: "t-team",
+        title: "explorer: exp-1",
+        current_action: "Running grep_search",
+        agent: "exp-1",
+        role: "explorer",
+        status: "running",
+        updated_at: new Date(now).toISOString(),
+      },
+      {
+        id: "swarm-t-team-imp-1",
+        thread_id: "t-team",
+        title: "implementer: imp-1",
+        current_action: "Updated combat hook",
+        agent: "imp-1",
+        role: "implementer",
+        status: "done",
+        updated_at: new Date(now).toISOString(),
+      },
+    ],
+  } as unknown as Parameters<typeof computeSparkyRadar>[0];
+
+  const radar = computeSparkyRadar(snap, new Set(), undefined, {}, now);
+  assert.equal(radar.teamThreadCount, 1);
+  assert.equal(radar.activeWorkerCount, 1);
+  assert.equal(radar.runningCount, 1);
+  assert.equal(radar.mood, "monitoring");
+  assert.match(radar.statusLine, /1 subagent active/);
+  assert.equal(radar.entries[0]?.teamMode, true);
+  assert.equal(radar.entries[0]?.activeWorkers.length, 1);
+  assert.equal(radar.entries[0]?.completedWorkerCount, 1);
+  assert.match(radar.entries[0]?.detail ?? "", /Team · 1 worker/);
+});

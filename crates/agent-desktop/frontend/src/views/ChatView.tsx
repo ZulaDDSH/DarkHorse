@@ -91,6 +91,7 @@ import type {
   ProviderKind,
   SessionView,
   SkillDraft,
+  SwarmTaskItem,
   ThreadItem,
   ThreadView,
 } from "../lib/types";
@@ -155,6 +156,8 @@ interface ChatViewProps {
   onOpenBtw?: (initialPrompt?: string) => Promise<void> | void;
   onStartGoal?: (goal: string) => Promise<void>;
   onStopGoal?: (threadId: string) => Promise<void>;
+  onSetTeamMode?: (threadId: string, enabled: boolean) => Promise<void>;
+  threadWorkers?: SwarmTaskItem[];
   onEnhancePrompt?: (draft: string, model?: string) => Promise<string | null>;
   hooks?: HookConfig[];
   onToggleHook?: (id: string, enabled: boolean) => Promise<void>;
@@ -924,6 +927,8 @@ export function ChatView({
   onOpenBtw,
   onStartGoal,
   onStopGoal,
+  onSetTeamMode,
+  threadWorkers,
   onEnhancePrompt,
   hooks = [],
   onToggleHook,
@@ -1447,13 +1452,55 @@ export function ChatView({
       return true;
     }
 
-    if (command === "/swarm") {
-      if (!args) {
-        setSwarmOpen(true);
+    if (command === "/team") {
+      if (!activeThread) {
+        setSlashNotice({
+          title: "Team Mode Unavailable",
+          body: "Open or create a chat thread before toggling Team Mode.",
+        });
         return true;
       }
+      const lowerArg = args.trim().toLowerCase();
+      const nextEnabled =
+        lowerArg === "off" || lowerArg === "false" || lowerArg === "disable"
+          ? false
+          : lowerArg === "on" || lowerArg === "true" || lowerArg === "enable"
+            ? true
+            : !activeThread.team_mode;
+      if (onSetTeamMode) {
+        await onSetTeamMode(activeThread.summary.thread_id, nextEnabled);
+      }
+      if (nextEnabled) {
+        setSwarmOpen(true);
+      }
+      setSlashNotice({
+        title: nextEnabled ? "Team Mode Enabled" : "Team Mode Disabled",
+        body: nextEnabled
+          ? "This chat is now a Team Lead and can spawn subagents in parallel."
+          : "Returned this chat to single-agent mode.",
+      });
+      return true;
+    }
+
+    if (command === "/swarm") {
       setSwarmOpen(true);
-      if (onRunSwarm) {
+      if (activeThread && onSetTeamMode && !activeThread.team_mode) {
+        await onSetTeamMode(activeThread.summary.thread_id, true);
+      }
+      if (!args) {
+        setSlashNotice({
+          title: "Team Mode Enabled",
+          body: "Team Mode is active. Send a prompt or use /swarm <goal> to delegate work to subagents.",
+        });
+        return true;
+      }
+      if (activeThread) {
+        await onSendPrompt(
+          activeThread.summary.thread_id,
+          `[TEAM MODE — USE SUBAGENTS]\n${args}\n\nDecompose this work and use spawn_team / spawn_subagent to delegate parallel exploration, implementation, and verification across subagents, then synthesize the final result here.`,
+          activeModel || undefined,
+        );
+      } else if (onRunSwarm) {
         await onRunSwarm(args);
       }
       return true;
@@ -2410,6 +2457,63 @@ export function ChatView({
         </div>
       )}
 
+      {activeThread && (activeThread.team_mode || (threadWorkers && threadWorkers.length > 0)) && (
+        <div className="flex w-full flex-wrap items-center justify-between gap-2 border-b border-violet-500/25 bg-violet-500/[0.08] px-6 py-2 text-xs text-violet-100">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-violet-400/35 bg-violet-500/20 px-2 py-0.5 font-mono text-[10.5px] font-semibold uppercase tracking-wider text-violet-200">
+              <Network className="h-3 w-3" />
+              Team Mode
+            </span>
+            {threadWorkers && threadWorkers.length > 0 ? (
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                {threadWorkers.slice(0, 5).map((w) => (
+                  <span
+                    key={w.id}
+                    title={`${w.role}: ${w.current_action}`}
+                    className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] ${
+                      w.status === "running"
+                        ? "border-sky-400/35 bg-sky-500/15 text-sky-200"
+                        : w.status === "done"
+                          ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
+                          : w.status === "failed"
+                            ? "border-rose-400/35 bg-rose-500/15 text-rose-200"
+                            : "border-amber-400/30 bg-amber-500/10 text-amber-200"
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        w.status === "running"
+                          ? "animate-pulse bg-sky-400"
+                          : w.status === "done"
+                            ? "bg-emerald-400"
+                            : w.status === "failed"
+                              ? "bg-rose-400"
+                              : "bg-amber-400"
+                      }`}
+                    />
+                    <span className="font-mono text-[10px] uppercase opacity-80">{w.role}</span>
+                    <span className="truncate">{w.current_action}</span>
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <span className="text-[11.5px] text-violet-200/80">
+                Lead agent can spawn subagents and choose connected sub-models automatically.
+              </span>
+            )}
+          </div>
+          {swarmPanel && (
+            <button
+              type="button"
+              onClick={() => setSwarmOpen((v) => !v)}
+              className="shrink-0 rounded-lg border border-violet-400/35 bg-violet-500/20 px-2.5 py-1 text-[11px] font-medium text-violet-100 transition hover:bg-violet-500/30"
+            >
+              {swarmOpen ? "Hide Team Board" : "View Team Board"}
+            </button>
+          )}
+        </div>
+      )}
+
       {recovery &&
         (recovery.rehydrated_approvals > 0 ||
           recovery.auto_resumed_turns > 0 ||
@@ -3064,6 +3168,32 @@ export function ChatView({
                 >
                   <CheckeredFlagIcon className="h-3.5 w-3.5 shrink-0" />
                   <span>Goal</span>
+                </button>
+              )}
+              {activeThread && onSetTeamMode && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void onSetTeamMode(activeThread.summary.thread_id, !activeThread.team_mode)
+                  }
+                  aria-pressed={Boolean(activeThread.team_mode)}
+                  title={
+                    activeThread.team_mode
+                      ? "Team Mode ON — lead agent can spawn subagents (/team off)"
+                      : "Enable Team Mode (/team) — let this chat spawn subagents and pick sub-models"
+                  }
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] font-medium transition ${
+                    activeThread.team_mode
+                      ? "border-violet-400/50 bg-violet-500/20 text-violet-200"
+                      : "border-[#2D313A] bg-[#202329] text-[#9AA2B1] hover:bg-[#262A32] hover:text-[#ECEEF2]"
+                  }`}
+                >
+                  <Network className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    {threadWorkers && threadWorkers.some((w) => w.status === "running")
+                      ? `Team · ${threadWorkers.filter((w) => w.status === "running").length}`
+                      : "Team"}
+                  </span>
                 </button>
               )}
               {onEnhancePrompt && (

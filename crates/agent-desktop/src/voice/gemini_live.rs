@@ -210,14 +210,36 @@ pub fn build_live_setup_payload(model: &str, voice_name: &str, system_instructio
                                     "model": {
                                         "type": "STRING",
                                         "description": "Optional AI model name requested by the user (e.g. claude-sonnet-4-6, gpt-5, gemini-3.5-flash)."
+                                    },
+                                    "team_mode": {
+                                        "type": "BOOLEAN",
+                                        "description": "Set to true to enable Team Mode on the new chat so the lead agent can spawn subagents in parallel."
                                     }
                                 },
                                 "required": ["title", "instructions", "project_folder"]
                             }
                         },
                         {
+                            "name": "set_team_mode",
+                            "description": "Enable or disable Team Mode (multi-agent subagent delegation) on the currently open chat or a specified thread.",
+                            "parameters": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "enabled": {
+                                        "type": "BOOLEAN",
+                                        "description": "True to turn Team Mode ON, false to turn it OFF."
+                                    },
+                                    "thread_id": {
+                                        "type": "STRING",
+                                        "description": "Optional thread ID; omit to toggle the currently open chat."
+                                    }
+                                },
+                                "required": ["enabled"]
+                            }
+                        },
+                        {
                             "name": "list_active_chats",
-                            "description": "Get live status of all DarkHorse chats (running, waiting for approval, errors, and recently finished summaries).",
+                            "description": "Get live status of all DarkHorse chats including Team Mode status, active/completed/failed subagent workers, pending approvals, errors, and recently finished summaries.",
                             "parameters": {
                                 "type": "OBJECT",
                                 "properties": {}
@@ -1175,7 +1197,16 @@ fn handle_server_text(
                             let title = args.get("title").and_then(Value::as_str).unwrap_or("card");
                             format!("Creating Kanban card: {title}…")
                         }
-                        "list_active_chats" => "Checking live chats…".to_owned(),
+                        "list_active_chats" => "Checking live chats & teams…".to_owned(),
+                        "set_team_mode" => {
+                            let enabled =
+                                args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                            if enabled {
+                                "Enabling Team Mode…".to_owned()
+                            } else {
+                                "Disabling Team Mode…".to_owned()
+                            }
+                        }
                         "send_to_current_chat" => "Sending to current chat…".to_owned(),
                         _ => format!("Running {name}…"),
                     };
@@ -1382,7 +1413,7 @@ mod tests {
         let decls = setup["setup"]["tools"][0]["functionDeclarations"]
             .as_array()
             .map_or(0, Vec::len);
-        assert_eq!(decls, 10);
+        assert_eq!(decls, 11);
 
         let audio = build_realtime_audio_payload("AAAA");
         assert_eq!(

@@ -24,7 +24,10 @@ use agent_protocol::{
     ThreadForkResult, ThreadId, ThreadListParams, ThreadListResult, ThreadRewindResult,
     ThreadSetModelResult, TurnId,
 };
-use agent_swarm::{AgentRole, AgentScope, SubAgentTask, SwarmBudget, SwarmCoordinator, SwarmPlan};
+use agent_swarm::{
+    AgentRole, AgentScope, SubAgentTask, SwarmBudget, SwarmCoordinator, SwarmPlan,
+    register_deferred_swarm_tools,
+};
 use agent_tools::{
     DynamicBackend, ExecutionBackend, LocalBackend, register_board_tools,
     register_builtin_tools_with_backend,
@@ -63,6 +66,7 @@ struct SwarmRunRequest {
     thread_id: Option<String>,
     session_id: Option<String>,
     workspace: Option<String>,
+    model: Option<String>,
     max_explorers: Option<usize>,
     max_agents: Option<usize>,
 }
@@ -261,6 +265,9 @@ impl DesktopApp {
         register_builtin_tools_with_backend(&mut registry, Some(backend_dyn));
         let board_store = Arc::new(BoardStore::from_hierarchy(&hierarchy_store));
         register_board_tools(&mut registry, Arc::clone(&board_store));
+        let worker_registry = Arc::new(registry.clone());
+        let swarm_slot = Arc::new(std::sync::OnceLock::new());
+        register_deferred_swarm_tools(&mut registry, Arc::clone(&swarm_slot));
         let shared_registry = Arc::new(registry);
         let policy = Arc::new(
             PolicyEngine::new(SandboxPolicy::workspace_default(workspace_dir.clone())).map_err(
@@ -323,6 +330,20 @@ impl DesktopApp {
                 agent_core::AuthOverrides::default(),
             ))),
         );
+        let team_coordinator = SwarmCoordinator::new(
+            Arc::clone(&provider_arc),
+            Arc::clone(&worker_registry),
+            Arc::clone(&policy),
+            Arc::clone(&approvals),
+            runtime.event_sender().clone(),
+            auto_model.clone(),
+        )
+        .with_budget_store(Arc::clone(runtime.budgets()))
+        .with_access_mode_provider({
+            let rt_access = Arc::clone(&runtime);
+            Arc::new(move || rt_access.access_mode())
+        });
+        let _ = swarm_slot.set(team_coordinator);
         if let Err(err) = runtime.recover_incomplete_turns() {
             warn!(error = %err, "embedded harness recovery failed");
         }
@@ -336,13 +357,17 @@ impl DesktopApp {
         }
         let auto_coordinator = SwarmCoordinator::new(
             provider_arc,
-            shared_registry,
+            worker_registry,
             policy,
             approvals,
             runtime.event_sender().clone(),
             auto_model.clone(),
         )
-        .with_budget_store(Arc::clone(runtime.budgets()));
+        .with_budget_store(Arc::clone(runtime.budgets()))
+        .with_access_mode_provider({
+            let rt_access = Arc::clone(&runtime);
+            Arc::new(move || rt_access.access_mode())
+        });
         let auto_controller = Arc::new(MasterController::new(
             hierarchy_store,
             auto_coordinator,
@@ -530,9 +555,16 @@ impl DesktopApp {
             .workspace
             .as_deref()
             .filter(|value| !value.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| self.config.workspace.clone())
-            .unwrap_or_else(|| runtime.config().workspace_dir.clone());
+            .map_or_else(
+                || runtime.resolve_thread_workspace(&thread_id),
+                PathBuf::from,
+            );
+        let resolved_model = parsed
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map_or_else(|| runtime.resolve_thread_model(&thread_id), str::to_owned);
 
         let explorers = parsed
             .max_explorers
@@ -541,46 +573,59 @@ impl DesktopApp {
             .clamp(1, 8);
         let mut explorer_tasks = Vec::new();
         for _ in 0..explorers {
-            explorer_tasks.push(SubAgentTask::new(
+            let mut task = SubAgentTask::new(
                 AgentRole::Explorer,
                 format!("Explore codebase for goal: {goal}"),
                 AgentScope::ReadOnlySlice {
                     allowed_paths: vec![workspace_dir.clone()],
                 },
-            ));
+            );
+            task.model = Some(resolved_model.clone());
+            explorer_tasks.push(task);
         }
 
-        let coordinator = SwarmCoordinator::new(
+        let base_coordinator = SwarmCoordinator::new(
             Arc::clone(runtime.provider()),
             Arc::clone(runtime.tools()),
             Arc::clone(runtime.policy()),
             Arc::clone(runtime.approvals()),
             runtime.event_sender().clone(),
-            runtime.config().default_model.clone(),
+            resolved_model.clone(),
         )
-        .with_budget_store(Arc::clone(runtime.budgets()));
+        .with_budget_store(Arc::clone(runtime.budgets()))
+        .with_access_mode_provider({
+            let rt_access = Arc::clone(runtime);
+            Arc::new(move || rt_access.access_mode())
+        });
+        let coordinator = base_coordinator
+            .with_workspace_root(workspace_dir.clone())
+            .unwrap_or(base_coordinator);
 
         let session_id = parsed
             .session_id
             .clone()
             .unwrap_or_else(|| thread_id.as_str().to_owned());
+        let mut implementer_task = SubAgentTask::new(
+            AgentRole::Implementer,
+            format!("Implement goal: {goal}"),
+            AgentScope::WorkspaceScoped {
+                root: workspace_dir.clone(),
+            },
+        );
+        implementer_task.model = Some(resolved_model.clone());
+        let mut verifier_task = SubAgentTask::new(
+            AgentRole::Verifier,
+            format!("Verify goal: {goal}"),
+            AgentScope::WorkspaceScoped {
+                root: workspace_dir,
+            },
+        );
+        verifier_task.model = Some(resolved_model);
         let plan = SwarmPlan {
             objective: goal.clone(),
             explorers: explorer_tasks,
-            implementer: Some(SubAgentTask::new(
-                AgentRole::Implementer,
-                format!("Implement goal: {goal}"),
-                AgentScope::WorkspaceScoped {
-                    root: workspace_dir.clone(),
-                },
-            )),
-            verifier: Some(SubAgentTask::new(
-                AgentRole::Verifier,
-                format!("Verify goal: {goal}"),
-                AgentScope::WorkspaceScoped {
-                    root: workspace_dir,
-                },
-            )),
+            implementer: Some(implementer_task),
+            verifier: Some(verifier_task),
             budget: SwarmBudget {
                 max_concurrency: explorers.min(4),
                 ..SwarmBudget::default()

@@ -91,8 +91,9 @@ pub use rpc::methods::{
     ThreadCreateResult, ThreadForkParams, ThreadForkResult, ThreadImportMessagesParams,
     ThreadImportMessagesResult, ThreadInfoParams, ThreadInfoResult, ThreadListParams,
     ThreadListResult, ThreadResumeParams, ThreadResumeResult, ThreadRewindParams,
-    ThreadRewindResult, ThreadSetModelParams, ThreadSetModelResult, ThreadSummary,
-    TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+    ThreadRewindResult, ThreadSetModelParams, ThreadSetModelResult, ThreadSetTeamModeParams,
+    ThreadSetTeamModeResult, ThreadSummary, TurnCancelParams, TurnCancelResult, TurnStartParams,
+    TurnStartResult,
 };
 pub use rpc::{
     JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,

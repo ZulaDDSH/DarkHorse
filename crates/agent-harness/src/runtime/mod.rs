@@ -77,6 +77,9 @@ impl HarnessConfig {
     }
 }
 
+pub const SPAWN_SUBAGENT_TOOL_NAME: &str = "spawn_subagent";
+pub const SPAWN_TEAM_TOOL_NAME: &str = "spawn_team";
+
 pub struct HarnessRuntime {
     provider: Arc<dyn LlmProvider>,
     tools: Arc<ToolRegistry>,
@@ -93,6 +96,8 @@ pub struct HarnessRuntime {
     active_turns: Mutex<HashMap<TurnId, (ThreadId, watch::Sender<bool>)>>,
     active_goals: Mutex<HashMap<ThreadId, (String, watch::Sender<bool>)>>,
     thread_models: Mutex<HashMap<ThreadId, ThreadModelState>>,
+    thread_team_modes: Mutex<HashMap<ThreadId, bool>>,
+    thread_available_models: Mutex<HashMap<ThreadId, Vec<String>>>,
     completed_items: Mutex<HashMap<ThreadId, HashSet<String>>>,
     thread_workspaces: Mutex<HashMap<ThreadId, PathBuf>>,
     approved_project_hooks: Mutex<HashMap<PathBuf, String>>,
@@ -159,6 +164,8 @@ impl HarnessRuntime {
             active_turns: Mutex::new(HashMap::new()),
             active_goals: Mutex::new(HashMap::new()),
             thread_models: Mutex::new(HashMap::new()),
+            thread_team_modes: Mutex::new(HashMap::new()),
+            thread_available_models: Mutex::new(HashMap::new()),
             completed_items: Mutex::new(HashMap::new()),
             thread_workspaces: Mutex::new(HashMap::new()),
             approved_project_hooks: Mutex::new(HashMap::new()),
@@ -194,6 +201,63 @@ impl HarnessRuntime {
         self.active_turns
             .lock()
             .is_ok_and(|guard| !guard.is_empty())
+    }
+
+    pub fn is_thread_team_mode(&self, thread_id: &ThreadId) -> bool {
+        self.thread_team_modes
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(thread_id).copied())
+            .unwrap_or(false)
+    }
+
+    pub fn set_thread_team_mode(
+        &self,
+        thread_id: &ThreadId,
+        enabled: bool,
+    ) -> agent_protocol::ThreadSetTeamModeResult {
+        if let Ok(mut guard) = self.thread_team_modes.lock() {
+            guard.insert(thread_id.clone(), enabled);
+        }
+        let _ = self.event_tx.send(HarnessEvent::ThreadUpdated {
+            thread_id: thread_id.clone(),
+            title: None,
+            active_model: None,
+            pending_model: None,
+            parent_thread_id: None,
+            fork_from_frame_id: None,
+            team_mode: Some(enabled),
+            updated_at: Utc::now(),
+        });
+        agent_protocol::ThreadSetTeamModeResult {
+            thread_id: thread_id.clone(),
+            team_mode: enabled,
+        }
+    }
+
+    pub fn set_thread_available_models(&self, thread_id: &ThreadId, models: Vec<String>) {
+        if let Ok(mut guard) = self.thread_available_models.lock() {
+            let cleaned: Vec<String> = models
+                .into_iter()
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty())
+                .take(32)
+                .collect();
+            guard.insert(thread_id.clone(), cleaned);
+        }
+    }
+
+    pub fn resolve_thread_model(&self, thread_id: &ThreadId) -> String {
+        self.thread_models
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .get(thread_id)
+                    .and_then(|st| st.active_model.clone())
+                    .filter(|m| !m.trim().is_empty())
+            })
+            .unwrap_or_else(|| self.config.default_model.clone())
     }
 
     pub fn schedules(&self) -> &Arc<ScheduleStore> {
@@ -927,7 +991,12 @@ impl HarnessRuntime {
             .sessions
             .append(thread_id, &SessionRecord::Event(started_event));
 
-        let ctx = ToolContext::new(thread_workspace.clone(), thread_id.clone(), turn_id.clone());
+        let mut ctx =
+            ToolContext::new(thread_workspace.clone(), thread_id.clone(), turn_id.clone());
+        ctx.model = Some(self.resolve_thread_model(thread_id));
+        if matches!(tool_name, SPAWN_SUBAGENT_TOOL_NAME | SPAWN_TEAM_TOOL_NAME) {
+            ctx.timeout = std::time::Duration::from_secs(600);
+        }
 
         let (envelope, is_error) = match tool.execute(arguments.clone(), &ctx).await {
             Ok(raw) => {
@@ -1322,10 +1391,45 @@ impl HarnessRuntime {
         if let Some(catalog) = self.render_compact_skill_catalog_prefix(&thread_workspace) {
             sections.push(catalog);
         }
+        let team_mode_active = self.is_thread_team_mode(thread_id);
         let mut tool_specs = self.tools.list_specs();
+        if !team_mode_active {
+            tool_specs.retain(|spec| {
+                spec.name != SPAWN_SUBAGENT_TOOL_NAME && spec.name != SPAWN_TEAM_TOOL_NAME
+            });
+        }
         if !tool_specs.is_empty() {
             sections.push(format!("Working directory: {}", thread_workspace.display()));
             sections.push(batch::BATCH_TOOL_SYSTEM_GUIDANCE.to_owned());
+            if team_mode_active
+                && tool_specs.iter().any(|spec| {
+                    spec.name == SPAWN_SUBAGENT_TOOL_NAME || spec.name == SPAWN_TEAM_TOOL_NAME
+                })
+            {
+                let available_list = self
+                    .thread_available_models
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.get(thread_id).cloned())
+                    .unwrap_or_default();
+                let model_hint = if available_list.is_empty() {
+                    format!(
+                        "Current lead model: `{model}`. Omit `model` on subagents to inherit it, or specify another connected model ID."
+                    )
+                } else {
+                    format!(
+                        "Current lead model: `{model}`. Connected sub-models you may assign to subagents: {}.",
+                        available_list.join(", ")
+                    )
+                };
+                sections.push(format!(
+                    "TEAM MODE ACTIVE (Lead Agent):\n\
+                     - You are the Team Lead with real subagent tools (`{SPAWN_SUBAGENT_TOOL_NAME}` and `{SPAWN_TEAM_TOOL_NAME}`).\n\
+                     - For non-trivial exploration, multi-file changes, or verification, delegate work to focused subagents (`explorer`, `implementer`, `verifier`) — use `{SPAWN_TEAM_TOOL_NAME}` to fan out independent tasks in parallel.\n\
+                     - Sub-model selection: unless the user explicitly specifies a model for workers, pick a smart connected sub-model for each worker (e.g., Opus delegating read-only exploration/verification to Sonnet or Haiku, or DeepSeek delegating specialized steps to other connected models). {model_hint}\n\
+                     - Subagents cannot spawn nested subagents. Synthesize all worker outputs and report clearly back in chat."
+                ));
+            }
             if !tool_specs
                 .iter()
                 .any(|spec| spec.name == batch::BATCH_TOOL_NAME)

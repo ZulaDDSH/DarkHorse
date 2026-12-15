@@ -36,9 +36,9 @@ impl Default for SwarmBudget {
     fn default() -> Self {
         Self {
             max_concurrency: 4,
-            max_steps_per_agent: 8,
-            max_total_tokens: 120_000,
-            timeout_ms: 120_000,
+            max_steps_per_agent: 32,
+            max_total_tokens: 400_000,
+            timeout_ms: 600_000,
         }
     }
 }

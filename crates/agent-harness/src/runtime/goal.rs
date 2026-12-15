@@ -116,6 +116,10 @@ impl HarnessRuntime {
             ));
         }
 
+        if let Some(enabled) = params.team_mode {
+            self.set_thread_team_mode(&params.thread_id, enabled);
+        }
+
         let max_iterations = params
             .max_iterations
             .unwrap_or(DEFAULT_GOAL_MAX_ITERATIONS)
@@ -632,6 +636,7 @@ mod tests {
             compact_at_tokens: None,
             access_mode: None,
             max_iterations: Some(5),
+            team_mode: None,
         })?;
 
         let mut saw_started = false;

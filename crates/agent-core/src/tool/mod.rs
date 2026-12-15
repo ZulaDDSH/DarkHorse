@@ -16,6 +16,7 @@ pub struct ToolContext {
     pub thread_id: ThreadId,
     pub turn_id: TurnId,
     pub timeout: Duration,
+    pub model: Option<String>,
 }
 
 impl ToolContext {
@@ -25,6 +26,7 @@ impl ToolContext {
             thread_id,
             turn_id,
             timeout: Duration::from_secs(60),
+            model: None,
         }
     }
 }

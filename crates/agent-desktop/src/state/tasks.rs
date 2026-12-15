@@ -133,18 +133,33 @@ impl StudioStore {
         state: &str,
         current_action: &str,
     ) {
+        self.upsert_member_for_thread(name, role, state, current_action, None);
+    }
+
+    pub(crate) fn upsert_member_for_thread(
+        &mut self,
+        name: &str,
+        role: &str,
+        state: &str,
+        current_action: &str,
+        thread_id: Option<&str>,
+    ) {
         self.members
             .entry(name.to_owned())
             .and_modify(|member| {
                 role.clone_into(&mut member.role);
                 state.clone_into(&mut member.state);
                 current_action.clone_into(&mut member.current_action);
+                if let Some(tid) = thread_id {
+                    member.thread_id = Some(tid.to_owned());
+                }
                 member.steps_used = member.steps_used.saturating_add(1);
             })
             .or_insert_with(|| TeamMember {
                 id: name.to_owned(),
                 name: name.to_owned(),
                 role: role.to_owned(),
+                thread_id: thread_id.map(str::to_owned),
                 model: "harness-default".to_owned(),
                 state: state.to_owned(),
                 current_action: current_action.to_owned(),

@@ -51,6 +51,7 @@ pub mod names {
     pub const THREAD_COMPACT: &str = "thread/compact";
     pub const THREAD_IMPORT_MESSAGES: &str = "thread/import_messages";
     pub const THREAD_SET_MODEL: &str = "thread/set_model";
+    pub const THREAD_SET_TEAM_MODE: &str = "thread/set_team_mode";
     pub const HIERARCHY_SNAPSHOT: &str = "hierarchy/snapshot";
     pub const MEMORY_LIST: &str = "memory/list";
     pub const MEMORY_SEARCH: &str = "memory/search";
@@ -156,6 +157,10 @@ pub struct TurnStartParams {
     pub access_mode: Option<AccessMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_models: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,6 +335,8 @@ pub struct SwarmRunParams {
     pub objective: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_agents: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -830,6 +837,20 @@ pub struct GoalStartParams {
     pub access_mode: Option<AccessMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_iterations: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_mode: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSetTeamModeParams {
+    pub thread_id: ThreadId,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSetTeamModeResult {
+    pub thread_id: ThreadId,
+    pub team_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

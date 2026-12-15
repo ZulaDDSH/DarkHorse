@@ -72,6 +72,7 @@ impl StudioStore {
                     pending_model: None,
                     recovery_state: None,
                     active_goal: None,
+                    team_mode: false,
                     telemetry: ThreadTelemetry::default(),
                     items: Vec::new(),
                 });
@@ -100,6 +101,7 @@ impl StudioStore {
                 pending_model: info.pending_model.clone(),
                 recovery_state: None,
                 active_goal: None,
+                team_mode: false,
                 telemetry: ThreadTelemetry::default(),
                 items: Vec::new(),
             });
@@ -291,6 +293,7 @@ impl StudioStore {
                 pending_model: None,
                 recovery_state: None,
                 active_goal: None,
+                team_mode: false,
                 telemetry: ThreadTelemetry::default(),
                 items: Vec::new(),
             })

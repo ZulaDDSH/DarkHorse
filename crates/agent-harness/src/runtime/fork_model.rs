@@ -216,6 +216,7 @@ impl HarnessRuntime {
             pending_model: thread_info.pending_model.clone(),
             parent_thread_id: thread_info.parent_thread_id.clone(),
             fork_from_frame_id: thread_info.fork_from_frame_id.clone(),
+            team_mode: None,
             updated_at: now,
         });
 
@@ -278,6 +279,7 @@ impl HarnessRuntime {
             pending_model: pending_model.clone(),
             parent_thread_id: None,
             fork_from_frame_id: None,
+            team_mode: None,
             updated_at: Utc::now(),
         });
 
@@ -347,6 +349,7 @@ impl HarnessRuntime {
                 pending_model: None,
                 parent_thread_id: None,
                 fork_from_frame_id: None,
+                team_mode: None,
                 updated_at: Utc::now(),
             });
         }

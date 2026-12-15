@@ -173,6 +173,8 @@ pub enum HarnessEvent {
         parent_thread_id: Option<ThreadId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fork_from_frame_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        team_mode: Option<bool>,
         updated_at: DateTime<Utc>,
     },
 

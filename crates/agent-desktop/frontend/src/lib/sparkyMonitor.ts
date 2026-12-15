@@ -1,4 +1,11 @@
-import type { PendingApproval, StudioSnapshot, ThreadItem, ThreadView } from "./types";
+import type {
+  PendingApproval,
+  StudioSnapshot,
+  SwarmTaskItem,
+  TaskStatus,
+  ThreadItem,
+  ThreadView,
+} from "./types";
 import type { SparkyMood } from "../components/SparkyAvatar";
 
 export const SPARKY_THREAD_PREFIX = "[sparky]";
@@ -8,7 +15,7 @@ export const SPARKY_SIMPLE_OPEN = "[SPARKY_SIMPLE_CHAT]";
 export const SPARKY_SIMPLE_CLOSE = "[/SPARKY_SIMPLE_CHAT]";
 
 const ALL_CHATS_CONTEXT_RE =
-  /\b(chats?|threads?|conversations?|sessions?|tabs?|status|progress|radar|monitor(?:ing)?|brief(?:ing)?|summar(?:y|ize|ise)|overview|recap|report|update|approvals?|pending|errors?|fail(?:ed|ing|ures?)?|stuck|blocked|running|finished|attention|waiting|builds?|tests?|swarm|workers?|agents?|tasks?)\b|what(?:'s| is| are)\b[^?\n]{0,40}\b(happening|going on|doing|running|blocked|stuck|waiting|finished|failing|need(?:s|ing)?)\b/i;
+  /\b(chats?|threads?|conversations?|sessions?|tabs?|status|progress|radar|monitor(?:ing)?|brief(?:ing)?|summar(?:y|ize|ise)|overview|recap|report|update|approvals?|pending|errors?|fail(?:ed|ing|ures?)?|stuck|blocked|running|finished|attention|waiting|builds?|tests?|swarm|team|subagents?|workers?|agents?|tasks?)\b|what(?:'s| is| are)\b[^?\n]{0,40}\b(happening|going on|doing|running|blocked|stuck|waiting|finished|failing|need(?:s|ing)?)\b/i;
 
 export function shouldAttachAllChatsContext(prompt: string): boolean {
   const trimmed = prompt.trim();
@@ -25,6 +32,14 @@ export function buildSimpleSparkyContext(responseMode: "talk" | "chat" = "talk")
 
 export type MonitoredThreadState = "approval" | "error" | "running" | "idle";
 
+export interface MonitoredWorkerEntry {
+  id: string;
+  agent: string;
+  role: string;
+  status: TaskStatus;
+  action: string;
+}
+
 export interface MonitoredThreadEntry {
   threadId: string;
   title: string;
@@ -36,6 +51,10 @@ export interface MonitoredThreadEntry {
   lastErrorText: string | null;
   pendingApproval: PendingApproval | null;
   workspaceDir: string | null;
+  teamMode: boolean;
+  activeWorkers: MonitoredWorkerEntry[];
+  completedWorkerCount: number;
+  failedWorkerCount: number;
 }
 
 export interface SparkyRadarSummary {
@@ -46,6 +65,8 @@ export interface SparkyRadarSummary {
   approvalCount: number;
   errorCount: number;
   runningCount: number;
+  activeWorkerCount: number;
+  teamThreadCount: number;
   totalChats: number;
   entries: MonitoredThreadEntry[];
 }
@@ -122,6 +143,14 @@ export function computeSparkyRadar(
     }
   }
 
+  const tasksByThread = new Map<string, SwarmTaskItem[]>();
+  for (const task of snapshot.tasks ?? []) {
+    if (!task.id.startsWith("swarm-")) continue;
+    const list = tasksByThread.get(task.thread_id) ?? [];
+    list.push(task);
+    tasksByThread.set(task.thread_id, list);
+  }
+
   const entries: MonitoredThreadEntry[] = [];
   for (const thread of snapshot.threads) {
     if (isInternalHelperThread(thread.summary.title)) continue;
@@ -129,7 +158,20 @@ export function computeSparkyRadar(
     if (archivedThreadIds?.has(tid)) continue;
     const title = deriveCleanTitle(thread);
     const pendingApproval = approvalsByThread.get(tid) ?? null;
-    const isRunning = Boolean(thread.active_turn_id);
+    const threadTasks = tasksByThread.get(tid) ?? [];
+    const activeWorkers: MonitoredWorkerEntry[] = threadTasks
+      .filter((t) => t.status === "running" || t.status === "waiting")
+      .map((t) => ({
+        id: t.id,
+        agent: t.agent,
+        role: t.role,
+        status: t.status,
+        action: t.current_action,
+      }));
+    const completedWorkerCount = threadTasks.filter((t) => t.status === "done").length;
+    const failedWorkerCount = threadTasks.filter((t) => t.status === "failed").length;
+    const teamMode = Boolean(thread.team_mode);
+    const isRunning = Boolean(thread.active_turn_id) || activeWorkers.length > 0;
     const activeToolName = isRunning ? findRunningTool(thread.items) : null;
     const rawErrorText = !isRunning ? findRecentToolError(thread.items) : null;
     const updatedMs = new Date(thread.summary.updated_at).getTime();
@@ -142,8 +184,10 @@ export function computeSparkyRadar(
 
     let state: MonitoredThreadState = "idle";
     let detail = thread.summary.turn_count
-      ? `Idle · ${thread.summary.turn_count} turn${thread.summary.turn_count === 1 ? "" : "s"}`
-      : "Ready";
+      ? `${teamMode ? "Team · " : ""}Idle · ${thread.summary.turn_count} turn${thread.summary.turn_count === 1 ? "" : "s"}`
+      : teamMode
+        ? "Team · Ready"
+        : "Ready";
 
     if (pendingApproval) {
       state = "approval";
@@ -153,11 +197,18 @@ export function computeSparkyRadar(
       detail = lastErrorText;
     } else if (isRunning) {
       state = "running";
-      detail = activeToolName
-        ? `Running ${activeToolName}…`
-        : thread.active_goal
-          ? `Goal step ${thread.active_goal.iteration}/${thread.active_goal.max_iterations}`
-          : "Streaming response…";
+      if (activeWorkers.length > 0) {
+        const leadWorker = activeWorkers[0];
+        detail = `Team · ${activeWorkers.length} worker${activeWorkers.length === 1 ? "" : "s"} (${leadWorker.role}: ${leadWorker.action.slice(0, 60)})`;
+      } else {
+        detail = activeToolName
+          ? `${teamMode ? "Team · " : ""}Running ${activeToolName}…`
+          : thread.active_goal
+            ? `${teamMode ? "Team · " : ""}Goal step ${thread.active_goal.iteration}/${thread.active_goal.max_iterations}`
+            : teamMode
+              ? "Team · Streaming response…"
+              : "Streaming response…";
+      }
     }
 
     entries.push({
@@ -171,6 +222,10 @@ export function computeSparkyRadar(
       lastErrorText,
       pendingApproval,
       workspaceDir: thread.summary.workspace_dir ?? null,
+      teamMode,
+      activeWorkers,
+      completedWorkerCount,
+      failedWorkerCount,
     });
   }
 
@@ -189,6 +244,8 @@ export function computeSparkyRadar(
   const approvalCount = visibleApprovalCount;
   const errorCount = entries.filter((e) => e.state === "error").length;
   const runningCount = entries.filter((e) => e.state === "running").length;
+  const activeWorkerCount = entries.reduce((sum, e) => sum + e.activeWorkers.length, 0);
+  const teamThreadCount = entries.filter((e) => e.teamMode).length;
 
   let mood: SparkyMood = "idle";
   let statusLine = entries.length === 0 ? "Watching for chats" : `All quiet · ${entries.length} chat${entries.length === 1 ? "" : "s"}`;
@@ -207,7 +264,10 @@ export function computeSparkyRadar(
     badgeColor = "#EF4444";
   } else if (runningCount > 0) {
     mood = "monitoring";
-    statusLine = `${runningCount} chat${runningCount === 1 ? "" : "s"} running`;
+    statusLine =
+      activeWorkerCount > 0
+        ? `${runningCount} chat${runningCount === 1 ? "" : "s"} · ${activeWorkerCount} subagent${activeWorkerCount === 1 ? "" : "s"} active`
+        : `${runningCount} chat${runningCount === 1 ? "" : "s"} running`;
     badgeText = String(runningCount);
     badgeColor = "#0EA5E9";
   } else if (recentlyFinishedIds.size > 0) {
@@ -225,6 +285,8 @@ export function computeSparkyRadar(
     approvalCount,
     errorCount,
     runningCount,
+    activeWorkerCount,
+    teamThreadCount,
     totalChats: entries.length,
     entries,
   };
@@ -238,7 +300,7 @@ export function buildAllChatsContextSnapshot(
   const lines: string[] = [
     SPARKY_CONTEXT_OPEN,
     "You are Sparky, the user's dedicated companion bot inside DarkHorse who monitors ALL chats and keeps the user informed clearly in plain English.",
-    `Summary: ${radar.totalChats} chats total | ${radar.runningCount} running | ${radar.approvalCount} pending approvals | ${radar.errorCount} with recent errors.`,
+    `Summary: ${radar.totalChats} chats total | ${radar.runningCount} running | ${radar.teamThreadCount} in Team Mode | ${radar.activeWorkerCount} active subagents | ${radar.approvalCount} pending approvals | ${radar.errorCount} with recent errors.`,
   ];
 
   if (snapshot.pending_approvals.length > 0) {
@@ -251,6 +313,7 @@ export function buildAllChatsContextSnapshot(
   lines.push("Monitored chats (most urgent first):");
   for (const entry of radar.entries.slice(0, 12)) {
     const activeTag = entry.threadId === activeThreadId ? " [CURRENTLY OPEN]" : "";
+    const teamTag = entry.teamMode ? " [TEAM MODE]" : "";
     const thread = snapshot.threads.find((t) => t.summary.thread_id === entry.threadId);
     const lastAssistant = thread
       ? [...thread.items]
@@ -258,8 +321,17 @@ export function buildAllChatsContextSnapshot(
           .find((item): item is Extract<ThreadItem, { kind: "assistant_text" }> => item.kind === "assistant_text")
       : undefined;
     const snippet = lastAssistant ? lastAssistant.text.replace(/\s+/g, " ").slice(0, 220) : "";
+    const workerSummary =
+      entry.activeWorkers.length > 0
+        ? ` | Active subagents: ${entry.activeWorkers
+            .slice(0, 4)
+            .map((w) => `${w.role}(${w.status}: ${w.action.slice(0, 60)})`)
+            .join("; ")}`
+        : entry.completedWorkerCount > 0 || entry.failedWorkerCount > 0
+          ? ` | Subagents: ${entry.completedWorkerCount} done, ${entry.failedWorkerCount} failed`
+          : "";
     lines.push(
-      `- [${entry.state.toUpperCase()}] "${entry.title}"${activeTag}: ${entry.detail}${snippet ? ` | Last reply: ${snippet}` : ""}`,
+      `- [${entry.state.toUpperCase()}] "${entry.title}"${activeTag}${teamTag}: ${entry.detail}${workerSummary}${snippet ? ` | Last reply: ${snippet}` : ""}`,
     );
   }
 
