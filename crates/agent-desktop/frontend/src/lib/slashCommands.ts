@@ -401,14 +401,33 @@ export function filterSlashCommands(
   });
 }
 
+const INLINE_KNOWN_COMMANDS = new Set(
+  SLASH_COMMANDS.map((c) => c.command.toLowerCase()),
+);
+
 export function parseSlashInput(raw: string): { command: string; args: string } | null {
   const trimmed = raw.trim();
-  if (!trimmed.startsWith("/")) return null;
-  const match = /^(\/[a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
-  if (!match) return null;
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/")) {
+    const match = /^(\/[a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+    if (!match) return null;
+    return {
+      command: match[1].toLowerCase(),
+      args: (match[2] ?? "").trim(),
+    };
+  }
+  const inlineMatch = /(?:^|\s)(\/[a-zA-Z0-9_-]+)(?=\s|$)/.exec(trimmed);
+  if (!inlineMatch) return null;
+  const cmd = inlineMatch[1].toLowerCase();
+  if (!INLINE_KNOWN_COMMANDS.has(cmd)) return null;
+  const before = trimmed.slice(0, inlineMatch.index).trim();
+  const after = trimmed
+    .slice(inlineMatch.index + inlineMatch[0].length)
+    .trim();
+  const combinedArgs = [before, after].filter(Boolean).join(" ").trim();
   return {
-    command: match[1].toLowerCase(),
-    args: (match[2] ?? "").trim(),
+    command: cmd,
+    args: combinedArgs,
   };
 }
 

@@ -1439,7 +1439,9 @@ export function App() {
         {
           thread_id: threadId,
           input: applyAdhdPromptPrefix(slashResolved ? slashResolved.prompt : prompt, adhdPrefs),
-          access_mode: slashResolved?.accessModeOverride ?? accessMode,
+          ...(slashResolved?.accessModeOverride
+            ? { access_mode: slashResolved.accessModeOverride }
+            : {}),
           ...(resolvedModel ? { model: resolvedModel } : {}),
           ...(resolvedReasoning ? { reasoning_effort: resolvedReasoning } : {}),
           ...(customCompact != null
@@ -1577,7 +1579,11 @@ export function App() {
           thread_id: threadId,
           input: finalInput,
           model: effectiveModel,
-          access_mode: slashResolved?.accessModeOverride ?? (mode === "plan" ? "read_only" : accessMode),
+          ...(slashResolved?.accessModeOverride
+            ? { access_mode: slashResolved.accessModeOverride }
+            : mode === "plan"
+              ? { access_mode: "read_only" }
+              : {}),
           ...(customCompact != null
             ? { compact_at_tokens: clampCompactTokens(effectiveModel, customCompact) }
             : {}),
@@ -1705,7 +1711,6 @@ export function App() {
         {
           thread_id: threadId,
           goal: trimmed,
-          access_mode: accessMode,
           ...(activeWorkspacePath ? { workspace_dir: activeWorkspacePath } : {}),
           ...(effectiveModel ? { model: effectiveModel } : {}),
           ...(customCompact != null
