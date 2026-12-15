@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowUpCircle,
@@ -4041,7 +4041,7 @@ export function App() {
   const navTabs: {
     id: StudioViewId;
     label: string;
-    icon: JSX.Element;
+    icon: ReactNode;
     badge?: number;
     alert?: boolean;
   }[] = [
