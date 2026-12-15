@@ -401,15 +401,47 @@ export function filterSlashCommands(
   });
 }
 
+const INLINE_KNOWN_COMMANDS = new Set(
+  SLASH_COMMANDS.map((c) => c.command.toLowerCase()),
+);
+
+const STRUCTURED_OPERAND_COMMANDS = new Set<string>([
+  "/agent",
+  "/model",
+  "/team",
+  "/compact",
+  "/memory",
+  "/skills",
+  "/plugins",
+  "/hooks",
+  "/mcp",
+]);
+
 export function parseSlashInput(raw: string): { command: string; args: string } | null {
   const trimmed = raw.trim();
-  if (!trimmed.startsWith("/")) return null;
-  const match = /^(\/[a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
-  if (!match) return null;
-  return {
-    command: match[1].toLowerCase(),
-    args: (match[2] ?? "").trim(),
-  };
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/")) {
+    const match = /^(\/[a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+    if (!match) return null;
+    return {
+      command: match[1].toLowerCase(),
+      args: (match[2] ?? "").trim(),
+    };
+  }
+  const tokenRe = /(?:^|\s)(\/[a-zA-Z0-9_-]+)(?=\s|$)/g;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(trimmed)) !== null) {
+    const cmd = match[1].toLowerCase();
+    if (!INLINE_KNOWN_COMMANDS.has(cmd)) continue;
+    const before = trimmed.slice(0, match.index).trim();
+    const after = trimmed.slice(match.index + match[0].length).trim();
+    const keepAfterOnly =
+      STRUCTURED_OPERAND_COMMANDS.has(cmd) ||
+      (cmd === "/goal" && /^(?:stop|cancel|off)\b/i.test(after));
+    const args = keepAfterOnly ? after : [before, after].filter(Boolean).join(" ").trim();
+    return { command: cmd, args };
+  }
+  return null;
 }
 
 export type SpecialistAgentName =

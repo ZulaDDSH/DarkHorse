@@ -91,6 +91,24 @@ impl ApprovalBroker {
 
     /// Re-hydrates an unresolved approval from the execution journal into the broker
     /// so the user can approve or deny it after a restart.
+    /// Approves and unblocks all currently pending approval waiters (used when the user
+    /// switches the session to `AccessMode::FullAccess` mid-turn).
+    pub fn approve_all_pending(&self) -> usize {
+        let drained: Vec<oneshot::Sender<ApprovalDecision>> = {
+            let Ok(mut guard) = self.pending.lock() else {
+                return 0;
+            };
+            guard.drain().map(|(_, tx)| tx).collect()
+        };
+        let mut count = 0;
+        for tx in drained {
+            if tx.send(ApprovalDecision::ApproveOnce).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub fn rehydrate_pending(
         &self,
         request: &ApprovalRequest,

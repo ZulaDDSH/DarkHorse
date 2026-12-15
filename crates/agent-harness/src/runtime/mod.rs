@@ -272,6 +272,9 @@ impl HarnessRuntime {
         if let Ok(mut guard) = self.access_mode.lock() {
             *guard = mode;
         }
+        if mode == AccessMode::FullAccess {
+            let _ = self.approvals.approve_all_pending();
+        }
         mode
     }
 
@@ -1527,8 +1530,11 @@ impl HarnessRuntime {
                     });
                 }
                 let item_id = ItemId::new(call.id.clone());
-                let effective_access_mode =
-                    access_mode_override.unwrap_or_else(|| self.access_mode());
+                let live_access_mode = self.access_mode();
+                let effective_access_mode = match access_mode_override {
+                    Some(AccessMode::ReadOnly) => AccessMode::ReadOnly,
+                    _ => live_access_mode,
+                };
                 let executed = self
                     .execute_tool_with_access_mode(
                         thread_id,

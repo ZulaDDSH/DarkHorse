@@ -1578,7 +1578,7 @@ export function ChatView({
     if (!text && attachments.length === 0) return;
     setBusy(true);
     try {
-      if (text.startsWith("/") && attachments.length === 0) {
+      if (attachments.length === 0 && parseSlashInput(text)) {
         const handledLocally = await executeSlashCommand(text);
         if (handledLocally) {
           onDraftChange(draftKey, "");

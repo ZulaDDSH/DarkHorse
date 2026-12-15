@@ -275,10 +275,9 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                 let rt = Arc::clone(runtime);
                 let tid = params.thread_id.clone();
                 let turn_clone = turn_id.clone();
-                let access_mode = Some(restrict_access_mode(
-                    runtime.access_mode(),
-                    params.access_mode,
-                ));
+                let access_mode = params
+                    .access_mode
+                    .map(|requested| restrict_access_mode(runtime.access_mode(), Some(requested)));
                 tokio::spawn(async move {
                     if let Err(err) = rt
                         .run_turn_with_reasoning(
@@ -314,8 +313,9 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
         },
         names::GOAL_START => match parse_params::<GoalStartParams>(params_val) {
             Ok(mut params) => {
-                let access_mode = restrict_access_mode(runtime.access_mode(), params.access_mode);
-                params.access_mode = Some(access_mode);
+                params.access_mode = params
+                    .access_mode
+                    .map(|requested| restrict_access_mode(runtime.access_mode(), Some(requested)));
                 match runtime.start_goal(params) {
                     Ok(result) => ok_response(id, &result),
                     Err(err) => JsonRpcResponse::err(
