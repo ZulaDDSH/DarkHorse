@@ -118,6 +118,21 @@ export function SparkyControlCenterView({
   const [dispatchText, setDispatchText] = useState("");
   const [dispatchFolder, setDispatchFolder] = useState(projectLocations[0]?.path ?? "");
   const [dispatchModel, setDispatchModel] = useState(sparkyModel || availableModels[0] || "");
+
+  useEffect(() => {
+    if (!dispatchFolder && projectLocations[0]?.path) {
+      setDispatchFolder(projectLocations[0].path);
+    }
+  }, [dispatchFolder, projectLocations]);
+
+  useEffect(() => {
+    const nextDefault = sparkyModel || availableModels[0] || "";
+    const modelUnavailable =
+      availableModels.length > 0 && Boolean(dispatchModel) && !availableModels.includes(dispatchModel);
+    if ((!dispatchModel || modelUnavailable) && nextDefault && nextDefault !== dispatchModel) {
+      setDispatchModel(nextDefault);
+    }
+  }, [availableModels, dispatchModel, sparkyModel]);
   const [dispatching, setDispatching] = useState(false);
   const [search, setSearch] = useState("");
   const [draft, setDraft] = useState("");
@@ -132,7 +147,7 @@ export function SparkyControlCenterView({
   const isCheckingChats = Boolean(
     lastUserItem &&
       lastUserItem.kind === "user_message" &&
-      lastUserItem.text.trimStart().startsWith(SPARKY_CONTEXT_OPEN),
+      lastUserItem.text.includes(SPARKY_CONTEXT_OPEN),
   );
 
   useEffect(() => {

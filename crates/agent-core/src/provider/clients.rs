@@ -73,14 +73,32 @@ impl AnthropicProvider {
                     }
                 }
                 MessageRole::Tool => {
-                    messages.push(json!({
-                        "role": "user",
-                        "content": [{
-                            "type": "tool_result",
-                            "tool_use_id": msg.tool_call_id.as_deref().unwrap_or_default(),
-                            "content": msg.content,
-                        }],
-                    }));
+                    let block = json!({
+                        "type": "tool_result",
+                        "tool_use_id": msg.tool_call_id.as_deref().unwrap_or_default(),
+                        "content": msg.content,
+                    });
+                    let merged = messages.last_mut().and_then(|last| {
+                        let is_user = last.get("role").and_then(Value::as_str) == Some("user");
+                        if !is_user {
+                            return None;
+                        }
+                        let arr = last.get_mut("content").and_then(Value::as_array_mut)?;
+                        let is_tool_results = arr
+                            .first()
+                            .and_then(|item| item.get("type"))
+                            .and_then(Value::as_str)
+                            == Some("tool_result");
+                        if is_tool_results { Some(arr) } else { None }
+                    });
+                    if let Some(arr) = merged {
+                        arr.push(block);
+                    } else {
+                        messages.push(json!({
+                            "role": "user",
+                            "content": [block],
+                        }));
+                    }
                 }
             }
         }
@@ -541,6 +559,7 @@ mod tests {
             temperature: Some(0.4),
             reasoning_effort: effort.map(str::to_owned),
             session_id: None,
+            access_mode: None,
         }
     }
 
@@ -572,5 +591,47 @@ mod tests {
         let gpt4o_body =
             OpenAiProvider::build_request_body(&sample_request("gpt-4o", Some("high")));
         assert!(gpt4o_body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn anthropic_merges_consecutive_tool_results_into_single_user_message() {
+        let mut req = sample_request("claude-sonnet-4-6", None);
+        req.messages = vec![
+            ChatMessage::user("check two files"),
+            ChatMessage {
+                role: MessageRole::Assistant,
+                content: String::new(),
+                name: None,
+                tool_calls: vec![
+                    crate::provider::ToolCallRequest {
+                        id: "call_1".to_owned(),
+                        name: "read_file".to_owned(),
+                        arguments: json!({"path": "a.rs"}),
+                    },
+                    crate::provider::ToolCallRequest {
+                        id: "call_2".to_owned(),
+                        name: "read_file".to_owned(),
+                        arguments: json!({"path": "b.rs"}),
+                    },
+                ],
+                tool_call_id: None,
+            },
+            ChatMessage::tool_result("call_1", "read_file", "contents of a"),
+            ChatMessage::tool_result("call_2", "read_file", "contents of b"),
+        ];
+        let body = AnthropicProvider::build_request_body(&req);
+        let msgs = body["messages"].as_array();
+        assert_eq!(msgs.map(Vec::len), Some(3));
+        assert_eq!(body["messages"][2]["role"], json!("user"));
+        let blocks = body["messages"][2]["content"].as_array();
+        assert_eq!(blocks.map(Vec::len), Some(2));
+        assert_eq!(
+            body["messages"][2]["content"][0]["tool_use_id"],
+            json!("call_1")
+        );
+        assert_eq!(
+            body["messages"][2]["content"][1]["tool_use_id"],
+            json!("call_2")
+        );
     }
 }

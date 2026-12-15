@@ -416,6 +416,7 @@ impl SwarmCoordinator {
                 temperature: None,
                 reasoning_effort: None,
                 session_id: None,
+                access_mode: None,
             };
 
             let mut budget_reservation = if let Some(budgets) = &self.budgets {

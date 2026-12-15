@@ -59,7 +59,13 @@ const FIRST_CLASS_API_KEY_PROVIDERS: &[(&str, &str, &[&str])] = &[
     (
         "deepseek",
         "https://api.deepseek.com/v1",
-        &["deepseek-chat", "deepseek-reasoner"],
+        &[
+            "deepseek-flash",
+            "deepseek-v4.1-flash-1214",
+            "deepseek-v4-pro",
+            "deepseek-reasoner",
+            "deepseek-chat",
+        ],
     ),
     (
         "meta",
@@ -67,27 +73,27 @@ const FIRST_CLASS_API_KEY_PROVIDERS: &[(&str, &str, &[&str])] = &[
         &[
             "Llama-4-Maverick-17B-128E-Instruct-FP8",
             "Llama-4-Scout-17B-16E-Instruct-FP8",
-            "Llama-3.3-70B-Instruct",
         ],
     ),
     (
         "gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai",
         &[
+            "gemini-4-argon",
+            "gemini-3.8-flash",
             "gemini-3.5-flash-lite",
-            "gemini-3.5-flash",
-            "gemini-3.5-pro",
         ],
     ),
-    ("xai", "https://api.x.ai/v1", &["grok-3", "grok-3-mini"]),
+    ("xai", "https://api.x.ai/v1", &["grok-4.7", "grok-4-fast"]),
     (
         "openrouter",
         "https://openrouter.ai/api/v1",
         &[
             "openrouter/auto",
             "openrouter/free",
-            "anthropic/claude-sonnet-4",
-            "deepseek/deepseek-r1",
+            "anthropic/claude-opus-5-5",
+            "anthropic/claude-sonnet-5-5",
+            "deepseek/deepseek-v4.1-flash-1214",
         ],
     ),
     (
@@ -101,14 +107,22 @@ const OPENCODE_DEFAULT_API_BASE_URL: &str = "https://opencode.ai/zen/v1";
 const OPENCODE_GO_API_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
 
 const OPENCODE_DEFAULT_MODELS: &[&str] = &[
-    "opencode/big-pickle",
-    "opencode/claude-sonnet-4-5",
-    "opencode/claude-opus-4-5",
-    "opencode/gpt-5.1-codex",
-    "opencode/gemini-2.5-pro",
-    "opencode/grok-code",
-    "opencode/kimi-k2",
-    "opencode/qwen3-coder",
+    "opencode/deepseek-v4.1-flash-1214",
+    "opencode/deepseek-v4.1-flash",
+    "opencode/deepseek-v4-pro",
+    "opencode/claude-opus-5-5",
+    "opencode/claude-sonnet-5-5",
+    "opencode/claude-haiku-5-5",
+    "opencode/gpt-6.3-astra",
+    "opencode/gpt-6.2-sol",
+    "opencode/gpt-6.1-terra",
+    "opencode/gpt-6-luna",
+    "opencode/gemini-4-argon",
+    "opencode/gemini-3.8-flash",
+    "opencode/glm-5.4",
+    "opencode/kimi-k3.1-pro",
+    "opencode/qwen4-max",
+    "opencode/grok-4.7",
 ];
 
 fn normalize_opencode_model_id(id: &str) -> String {
@@ -122,26 +136,15 @@ fn normalize_opencode_model_id(id: &str) -> String {
 }
 
 const ANTHROPIC_DEFAULT_MODELS: &[&str] = &[
-    "claude-opus-4-6",
-    "claude-sonnet-4-6",
-    "claude-haiku-4-5",
-    "claude-opus-4-5",
-    "claude-sonnet-4-5",
-    "claude-sonnet-4-20250514",
+    "claude-fable-5-2",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
 ];
 
 const FREEBUFF_DEFAULT_MODELS: &[&str] = &["freebuff/default"];
 
-const OPENAI_DEFAULT_MODELS: &[&str] = &[
-    "gpt-5.3-codex",
-    "gpt-5.2-codex",
-    "gpt-5.1-codex",
-    "gpt-5",
-    "gpt-4.1",
-    "gpt-4o",
-    "o4-mini",
-    "o3",
-];
+const OPENAI_DEFAULT_MODELS: &[&str] = &["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"];
 
 fn default_models_for_provider(provider: &ProviderKind) -> Vec<String> {
     match provider {
@@ -3030,7 +3033,7 @@ mod tests {
                 "https://generativelanguage.googleapis.com/v1beta/openai",
                 "gemini-3.5-flash-lite",
             ),
-            ("xai", "https://api.x.ai/v1", "grok-3"),
+            ("xai", "https://api.x.ai/v1", "grok-4.7"),
             (
                 "openrouter",
                 "https://openrouter.ai/api/v1",

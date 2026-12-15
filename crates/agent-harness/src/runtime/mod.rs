@@ -57,7 +57,7 @@ impl HarnessConfig {
     pub fn new(workspace_dir: PathBuf, default_model: impl Into<String>) -> Self {
         Self {
             default_model: default_model.into(),
-            max_tool_steps: 16,
+            max_tool_steps: 128,
             max_output_bytes: 32 * 1024,
             max_output_lines: 400,
             workspace_dir,
@@ -381,6 +381,9 @@ impl HarnessRuntime {
     pub fn set_access_mode(&self, mode: AccessMode) -> AccessMode {
         if let Ok(mut guard) = self.access_mode.lock() {
             *guard = mode;
+        }
+        if mode == AccessMode::FullAccess {
+            let _ = self.approvals.approve_all_pending();
         }
         mode
     }
@@ -1537,6 +1540,7 @@ impl HarnessRuntime {
 
             let mut budget_reservation = Some(self.begin_provider_quota_call(&model)?);
 
+            let effective_access_mode = access_mode_override.unwrap_or_else(|| self.access_mode());
             let req = CompletionRequest {
                 model: model.clone(),
                 system: system_prompt.clone(),
@@ -1546,6 +1550,7 @@ impl HarnessRuntime {
                 temperature: None,
                 reasoning_effort: reasoning_effort.clone(),
                 session_id: Some(thread_id.to_string()),
+                access_mode: Some(effective_access_mode),
             };
 
             let mut stream = tokio::select! {
@@ -1686,8 +1691,11 @@ impl HarnessRuntime {
                     });
                 }
                 let item_id = ItemId::new(call.id.clone());
-                let effective_access_mode =
-                    access_mode_override.unwrap_or_else(|| self.access_mode());
+                let live_access_mode = self.access_mode();
+                let effective_access_mode = match access_mode_override {
+                    Some(AccessMode::ReadOnly) => AccessMode::ReadOnly,
+                    _ => live_access_mode,
+                };
                 let executed = self
                     .execute_tool_with_access_mode(
                         thread_id,

@@ -104,9 +104,12 @@ enum OutboundFrame {
     Close,
 }
 
+type LiveSessionSlot = Arc<RwLock<Option<(u64, mpsc::Sender<OutboundFrame>)>>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct GeminiLiveSessionManager {
-    tx: Arc<RwLock<Option<mpsc::Sender<OutboundFrame>>>>,
+    state: LiveSessionSlot,
+    next_session_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
 pub fn resolve_gemini_api_key() -> Option<String> {
@@ -269,13 +272,13 @@ pub fn build_live_setup_payload(model: &str, voice_name: &str, system_instructio
                         },
                         {
                             "name": "send_to_current_chat",
-                            "description": "Send a user's coding request, follow-up, or instruction directly into the currently open individual DarkHorse chat session so that chat's coding agent executes it.",
+                            "description": "Write and submit the user's dictated prompt or follow-up directly into the currently open DarkHorse chat session. Reserve this strictly for requests targeting the open chat; if the user asks to start a new chat or task in another project, call start_coding_task instead.",
                             "parameters": {
                                 "type": "OBJECT",
                                 "properties": {
                                     "prompt": {
                                         "type": "STRING",
-                                        "description": "The exact instruction or message to submit into the active chat session."
+                                        "description": "The exact, clean prompt or instruction to submit into the active chat session."
                                     }
                                 },
                                 "required": ["prompt"]
@@ -740,12 +743,16 @@ impl GeminiLiveSessionManager {
         let resolved_voice = sanitize_live_voice_name(voice_name.as_deref());
         let (tx, rx) = mpsc::channel::<OutboundFrame>(MAX_OUTBOUND_QUEUE);
         let loop_tx = tx.clone();
+        let session_id = self
+            .next_session_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
         {
-            let mut guard = self.tx.write().await;
-            *guard = Some(tx);
+            let mut guard = self.state.write().await;
+            *guard = Some((session_id, tx));
         }
 
-        let tx_slot = self.tx.clone();
+        let state_slot = self.state.clone();
         let voice_clone = resolved_voice.clone();
         let initial_state = SparkyLiveStatePayload {
             state: "connecting".to_owned(),
@@ -763,7 +770,8 @@ impl GeminiLiveSessionManager {
                 known_projects,
                 loop_tx,
                 rx,
-                tx_slot,
+                state_slot,
+                session_id,
             )
             .await;
         });
@@ -775,7 +783,7 @@ impl GeminiLiveSessionManager {
         if pcm16_base64.len() > MAX_PCM_CHUNK_BASE64_BYTES {
             return Err("audio chunk exceeds size limit".to_owned());
         }
-        let sender = self.tx.read().await.clone();
+        let sender = self.state.read().await.as_ref().map(|(_, tx)| tx.clone());
         let Some(tx) = sender else {
             return Err("no active live voice session".to_owned());
         };
@@ -788,7 +796,7 @@ impl GeminiLiveSessionManager {
         if trimmed.is_empty() {
             return Ok(());
         }
-        let sender = self.tx.read().await.clone();
+        let sender = self.state.read().await.as_ref().map(|(_, tx)| tx.clone());
         let Some(tx) = sender else {
             return Err("no active live voice session".to_owned());
         };
@@ -803,7 +811,7 @@ impl GeminiLiveSessionManager {
         name: String,
         response: Value,
     ) -> Result<(), String> {
-        let sender = self.tx.read().await.clone();
+        let sender = self.state.read().await.as_ref().map(|(_, tx)| tx.clone());
         let Some(tx) = sender else {
             return Err("no active live voice session".to_owned());
         };
@@ -813,8 +821,8 @@ impl GeminiLiveSessionManager {
     }
 
     pub async fn stop(&self) {
-        let prev = self.tx.write().await.take();
-        if let Some(tx) = prev {
+        let prev = self.state.write().await.take();
+        if let Some((_, tx)) = prev {
             let _ = tx.try_send(OutboundFrame::Close);
         }
     }
@@ -1232,7 +1240,8 @@ async fn run_live_loop(
     known_projects: Vec<SparkyLiveProjectRef>,
     loop_tx: mpsc::Sender<OutboundFrame>,
     mut rx: mpsc::Receiver<OutboundFrame>,
-    tx_slot: Arc<RwLock<Option<mpsc::Sender<OutboundFrame>>>>,
+    state_slot: LiveSessionSlot,
+    session_id: u64,
 ) {
     let models = [PRIMARY_GEMINI_LIVE_MODEL, FALLBACK_GEMINI_LIVE_MODEL];
     let mut last_error: Option<String> = None;
@@ -1374,28 +1383,32 @@ async fn run_live_loop(
         }
 
         if user_closed || !should_try_fallback {
-            let mut guard = tx_slot.write().await;
-            *guard = None;
-            emit_state(
-                &app,
-                "closed",
-                model,
-                &voice_name,
-                if user_closed { None } else { last_error },
-            );
+            let mut guard = state_slot.write().await;
+            if guard.as_ref().is_some_and(|(id, _)| *id == session_id) {
+                *guard = None;
+                emit_state(
+                    &app,
+                    "closed",
+                    model,
+                    &voice_name,
+                    if user_closed { None } else { last_error },
+                );
+            }
             return;
         }
     }
 
-    let mut guard = tx_slot.write().await;
-    *guard = None;
-    emit_state(
-        &app,
-        "closed",
-        FALLBACK_GEMINI_LIVE_MODEL,
-        &voice_name,
-        last_error,
-    );
+    let mut guard = state_slot.write().await;
+    if guard.as_ref().is_some_and(|(id, _)| *id == session_id) {
+        *guard = None;
+        emit_state(
+            &app,
+            "closed",
+            FALLBACK_GEMINI_LIVE_MODEL,
+            &voice_name,
+            last_error,
+        );
+    }
 }
 
 #[cfg(test)]
