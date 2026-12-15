@@ -405,22 +405,31 @@ pub fn estimate_model_cost_micro_usd(
     output_tokens: u64,
 ) -> Option<u64> {
     let lowered = model.trim().to_ascii_lowercase();
-    let (in_per_m, out_per_m): (u64, u64) = if lowered.contains("opus") {
+    let normalized = lowered.rsplit('/').next().unwrap_or(&lowered);
+    let (in_per_m, out_per_m): (u64, u64) = if normalized.contains("opus") {
         (15_000_000, 75_000_000)
-    } else if lowered.contains("sonnet") || lowered.contains("fable") {
+    } else if normalized.contains("sonnet") || normalized.contains("fable") {
         (3_000_000, 15_000_000)
-    } else if lowered.contains("haiku") {
+    } else if normalized.contains("haiku") {
         (800_000, 4_000_000)
-    } else if lowered.starts_with("gpt-5") || lowered.contains("codex") {
+    } else if normalized.starts_with("gpt-6") {
+        if normalized.contains("mini") || normalized.contains("luna") {
+            (1_500_000, 6_000_000)
+        } else {
+            (3_000_000, 12_000_000)
+        }
+    } else if normalized.starts_with("gpt-5") || normalized.contains("codex") {
         (2_500_000, 10_000_000)
-    } else if lowered.starts_with("gpt-4o-mini") || lowered.starts_with("o4-mini") {
+    } else if normalized.starts_with("gpt-4o-mini") || normalized.starts_with("o4-mini") {
         (150_000, 600_000)
-    } else if lowered.starts_with("gpt-4") || lowered.starts_with("o3") || lowered.starts_with("o1")
+    } else if normalized.starts_with("gpt-4")
+        || normalized.starts_with("o3")
+        || normalized.starts_with("o1")
     {
         (2_500_000, 10_000_000)
-    } else if lowered.contains("deepseek") {
+    } else if normalized.contains("deepseek") {
         (270_000, 1_100_000)
-    } else if lowered.contains("gemini") {
+    } else if normalized.contains("gemini") {
         (1_250_000, 5_000_000)
     } else {
         return None;

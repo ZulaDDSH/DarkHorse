@@ -38,6 +38,7 @@ use crate::instructions::{
     save_instruction_file_at,
 };
 use crate::logs::{AppLogEntry, AppLogStore};
+use crate::mobile_relay::{MobileRelayManager, MobileRelayStatus, PairingTicket};
 use crate::sparky_persona::{
     SparkyPersonaFile, build_persona_prompt_context_at, default_sparky_persona_dir,
     list_persona_files_at, reset_persona_file_at, save_persona_file_at,
@@ -63,6 +64,7 @@ pub struct TauriState {
     pub updater: UpdaterManager,
     pub voice: SparkyVoiceManager,
     pub antigravity: AntigravityWatcher,
+    pub mobile_relay: MobileRelayManager,
 }
 
 #[tauri::command]
@@ -1824,6 +1826,59 @@ pub async fn sparky_projects_list_briefs()
     Ok(crate::sparky_memory::list_project_briefs_at(
         &default_sparky_persona_dir(),
     ))
+}
+
+#[tauri::command]
+pub async fn mobile_relay_status(
+    state: State<'_, TauriState>,
+) -> Result<MobileRelayStatus, String> {
+    Ok(state.mobile_relay.status().await)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn mobile_relay_configure(
+    state: State<'_, TauriState>,
+    relay_url: String,
+    enabled: bool,
+) -> Result<MobileRelayStatus, String> {
+    state.mobile_relay.configure(relay_url, enabled).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn mobile_relay_create_pairing(
+    state: State<'_, TauriState>,
+    auto_renew: Option<bool>,
+) -> Result<PairingTicket, String> {
+    state
+        .mobile_relay
+        .create_pairing(auto_renew.unwrap_or(false))
+        .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn mobile_relay_revoke_device(
+    state: State<'_, TauriState>,
+    device_id: String,
+) -> Result<MobileRelayStatus, String> {
+    state.mobile_relay.revoke_device(&device_id).await
+}
+
+#[tauri::command]
+pub async fn mobile_relay_rotate_keys(
+    state: State<'_, TauriState>,
+) -> Result<MobileRelayStatus, String> {
+    state.mobile_relay.rotate_keys().await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::unused_async)]
+pub async fn mobile_relay_send_sparky_reply(
+    state: State<'_, TauriState>,
+    text: String,
+) -> Result<(), String> {
+    state.mobile_relay.send_sparky_reply(text);
+    state.mobile_relay.notify_snapshot_changed();
+    Ok(())
 }
 
 #[cfg(test)]

@@ -119,7 +119,15 @@ export function getReasoningSpecForModel(modelId: string | null | undefined): Mo
         defaultLevel: "medium",
       };
     }
-    if (bare.startsWith("gpt-5") || bare.includes("codex")) {
+    if (
+      bare.startsWith("gpt-5") ||
+      bare.startsWith("gpt-6") ||
+      bare.includes("codex") ||
+      bare.includes("astra") ||
+      bare.includes("terra") ||
+      bare.includes("sol") ||
+      bare.includes("luna")
+    ) {
       return {
         systemLabel: "OpenCode Variant",
         levels: [OPT_MINIMAL, OPT_LOW, OPT_MEDIUM, OPT_HIGH, OPT_XHIGH],
@@ -177,7 +185,23 @@ export function getReasoningSpecForModel(modelId: string | null | undefined): Mo
     return null;
   }
 
-  if (normalized.startsWith("gpt-5") || normalized.includes("codex") || normalized.startsWith("chatgpt-5")) {
+  if (normalized.includes("luna")) {
+    return {
+      systemLabel: "OpenAI Reasoning Effort",
+      levels: [OPT_NONE, OPT_LOW, OPT_MEDIUM, OPT_HIGH],
+      defaultLevel: "none",
+    };
+  }
+
+  if (
+    normalized.startsWith("gpt-5") ||
+    normalized.startsWith("gpt-6") ||
+    normalized.includes("codex") ||
+    normalized.includes("astra") ||
+    normalized.includes("terra") ||
+    normalized.includes("sol") ||
+    normalized.startsWith("chatgpt-5")
+  ) {
     return {
       systemLabel: "OpenAI Reasoning Effort",
       levels: [OPT_MINIMAL, OPT_LOW, OPT_MEDIUM, OPT_HIGH, OPT_XHIGH],
@@ -197,7 +221,11 @@ export function getReasoningSpecForModel(modelId: string | null | undefined): Mo
     };
   }
 
-  if (normalized.startsWith("gemini-2.5") || normalized.startsWith("gemini-3")) {
+  if (
+    normalized.startsWith("gemini-2.5") ||
+    normalized.startsWith("gemini-3") ||
+    normalized.startsWith("gemini-4")
+  ) {
     if (normalized.includes("flash")) {
       return {
         systemLabel: "Gemini Thinking",
@@ -215,7 +243,8 @@ export function getReasoningSpecForModel(modelId: string | null | undefined): Mo
   if (
     normalized.startsWith("deepseek-r1") ||
     normalized.startsWith("deepseek-reasoner") ||
-    normalized.startsWith("deepseek-v4")
+    normalized.startsWith("deepseek-v4") ||
+    normalized.startsWith("deepseek-flash")
   ) {
     return {
       systemLabel: "DeepSeek Reasoning",

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use agent_desktop::{
     AntigravityWatcher, AppLogLayer, AppLogStore, BrowserTabManager, DesktopApp, DesktopConfig,
-    LocalHarness, SparkyVoiceManager, TauriState, TerminalManager, UpdaterManager, commands,
-    spawn_tauri_event_bridge,
+    LocalHarness, MobileRelayManager, SparkyVoiceManager, TauriState, TerminalManager,
+    UpdaterManager, commands, spawn_tauri_event_bridge,
 };
 use clap::Parser;
 use tauri::Manager;
@@ -99,6 +99,8 @@ fn main() -> anyhow::Result<()> {
     let cleanup_voice = voice_manager.clone();
     let antigravity_watcher = AntigravityWatcher::new();
     let setup_antigravity = antigravity_watcher.clone();
+    let mobile_relay = MobileRelayManager::new();
+    let setup_mobile_relay = mobile_relay.clone();
     let reaper_terminal = terminal_manager.clone();
     let cleanup_terminal = terminal_manager.clone();
     let exit_shutdown_tx = shutdown_tx.clone();
@@ -114,6 +116,7 @@ fn main() -> anyhow::Result<()> {
             updater: updater_manager,
             voice: voice_manager,
             antigravity: antigravity_watcher,
+            mobile_relay,
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
@@ -244,6 +247,12 @@ fn main() -> anyhow::Result<()> {
             commands::sparky_learning_reflect_now,
             commands::sparky_projects_scan,
             commands::sparky_projects_list_briefs,
+            commands::mobile_relay_status,
+            commands::mobile_relay_configure,
+            commands::mobile_relay_create_pairing,
+            commands::mobile_relay_revoke_device,
+            commands::mobile_relay_rotate_keys,
+            commands::mobile_relay_send_sparky_reply,
             commands::window_ready_show
         ])
         .setup(move |app| {
@@ -312,14 +321,18 @@ fn main() -> anyhow::Result<()> {
                 }
             });
             let bridge_for_ws = setup_bridge.clone();
+            let bridge_for_mobile = setup_bridge.clone();
             let inbox_shutdown = shutdown_rx.clone();
             let agy_shutdown = shutdown_rx.clone();
+            let mobile_shutdown = shutdown_rx.clone();
             let inbox_app = app_handle.clone();
             let agy_app = app_handle.clone();
+            let mobile_app = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 bridge_for_ws.spawn_upstream_bridge(shutdown_rx);
                 drop(setup_voice.spawn_inbox_watcher(inbox_app, inbox_shutdown));
                 drop(setup_antigravity.spawn_poller(agy_app, agy_shutdown));
+                setup_mobile_relay.spawn(bridge_for_mobile, mobile_app, mobile_shutdown);
                 drop(spawn_tauri_event_bridge(setup_bridge, app_handle));
             });
             Ok(())

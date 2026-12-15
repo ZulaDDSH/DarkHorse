@@ -250,13 +250,13 @@ pub fn build_live_setup_payload(model: &str, voice_name: &str, system_instructio
                         },
                         {
                             "name": "send_to_current_chat",
-                            "description": "Send a user's coding request, follow-up, or instruction directly into the currently open individual DarkHorse chat session so that chat's coding agent executes it.",
+                            "description": "Write and submit the user's dictated prompt or follow-up directly into the currently open DarkHorse chat session. Reserve this strictly for requests targeting the open chat; if the user asks to start a new chat or task in another project, call start_coding_task instead.",
                             "parameters": {
                                 "type": "OBJECT",
                                 "properties": {
                                     "prompt": {
                                         "type": "STRING",
-                                        "description": "The exact instruction or message to submit into the active chat session."
+                                        "description": "The exact, clean prompt or instruction to submit into the active chat session."
                                     }
                                 },
                                 "required": ["prompt"]
