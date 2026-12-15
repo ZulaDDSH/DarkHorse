@@ -3234,45 +3234,17 @@ export function App() {
               });
               return;
             }
-            void (async () => {
-              try {
-                let targetThreadId = activeThreadRef.current?.summary.thread_id ?? "";
-                if (!targetThreadId) {
-                  const activeProj = activeProjectRef.current;
-                  const activeSess = activeSessionRef.current;
-                  const dir =
-                    activeProj?.project.workspace_root ||
-                    activeWorkspaceRef.current ||
-                    undefined;
-                  const title = promptText.slice(0, 48) || "Voice Chat";
-                  const preferredChatModel = selectedModelRef.current.trim();
-                  const created = await runRpcActionRef.current("thread/create", {
-                    title,
-                    ...(dir ? { workspace_dir: dir } : {}),
-                    ...(preferredChatModel ? { model: preferredChatModel } : {}),
-                    ...(activeSess?.session.id ? { session_id: activeSess.session.id } : {}),
-                  });
-                  targetThreadId =
-                    (created?.result as { thread?: { thread_id?: string } } | undefined)?.thread
-                      ?.thread_id ?? "";
-                  if (!targetThreadId) {
-                    throw new Error("No active chat thread and failed to create a new thread");
-                  }
-                  setSelectedThreadId(targetThreadId);
-                  await sendRpc("hierarchy/snapshot", {}).catch(() => {});
-                  await refreshSnapshotRef.current().catch(() => {});
-                }
-                navigateView("chat");
-                await handleSendPromptRef.current(targetThreadId, promptText);
+            void handleSendBtwToMain(promptText)
+              .then(() => {
                 finishTool("done", `Sent to active chat: ${promptText.slice(0, 60)}`, {
                   ok: true,
                   sent: true,
                 });
-              } catch (err) {
+              })
+              .catch((err) => {
                 const msg = err instanceof Error ? err.message : String(err);
                 finishTool("error", `Failed to send to chat: ${msg}`, { ok: false, error: msg });
-              }
-            })();
+              });
             return;
           }
 
