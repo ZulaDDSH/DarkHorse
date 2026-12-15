@@ -992,16 +992,11 @@ export function ChatView({
   const items = activeThread?.items ?? [];
   const activeTurnId = activeThread?.active_turn_id ?? null;
   const threadToolCalls = useMemo(() => {
-    if (!activeTurnId) return [];
     const combined: ToolCallItem[] = [];
     for (const item of items) {
-      if (item.kind === "tool_call" && item.turn_id === activeTurnId) {
+      if (item.kind === "tool_call") {
         combined.push(item);
-      } else if (
-        item.kind === "assistant_text" &&
-        item.turn_id === activeTurnId &&
-        item.text
-      ) {
+      } else if (item.kind === "assistant_text" && item.text) {
         const { tools } = parseRichTranscript(item.text, item.item_id);
         if (tools.length > 0) {
           combined.push(
@@ -1011,7 +1006,11 @@ export function ChatView({
       }
     }
     return combined;
-  }, [activeTurnId, items]);
+  }, [items]);
+  const chatVisibleItems = useMemo(
+    () => items.filter((item) => item.kind !== "tool_call"),
+    [items],
+  );
   const runningToolCount = useMemo(
     () => threadToolCalls.filter((tc) => getToolStatus(tc) === "running").length,
     [threadToolCalls],
@@ -2575,7 +2574,7 @@ export function ChatView({
       ) : (
         <div className="flex min-h-0 flex-1 flex-col">
           <VirtualMessageList
-            items={activeThread.items}
+            items={chatVisibleItems}
             getKey={getItemKey}
             estimateHeight={estimateThreadItemHeight}
             renderItem={renderItem}
@@ -2583,6 +2582,7 @@ export function ChatView({
             showJumpPills={showJumpPills}
             isStreaming={isStreaming}
             followChat={followChat}
+            onToggleFollowChat={toggleFollowChat}
             threadKey={activeThread.summary.thread_id}
           />
           {isStreaming &&
