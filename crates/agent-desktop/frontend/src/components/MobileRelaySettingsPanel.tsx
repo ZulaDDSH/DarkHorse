@@ -28,6 +28,7 @@ interface MobileRelaySettingsPanelProps {
 export function MobileRelaySettingsPanel({ onNotify }: MobileRelaySettingsPanelProps) {
   const [status, setStatus] = useState<MobileRelayStatus>(EMPTY_MOBILE_RELAY_STATUS);
   const [relayUrlInput, setRelayUrlInput] = useState("");
+  const [editingEndpoint, setEditingEndpoint] = useState(false);
   const [saving, setSaving] = useState(false);
   const [pairing, setPairing] = useState(false);
   const [ticket, setTicket] = useState<PairingTicket | null>(null);
@@ -35,21 +36,18 @@ export function MobileRelaySettingsPanel({ onNotify }: MobileRelaySettingsPanelP
   const [secondsLeft, setSecondsLeft] = useState<number>(0);
   const [copied, setCopied] = useState(false);
 
-  const refresh = useCallback(async (syncInput = false) => {
+  const refresh = useCallback(async () => {
     try {
       const next = await mobileRelayStatus();
       setStatus(next);
-      if (syncInput) {
-        setRelayUrlInput(next.relay_url);
-      }
     } catch {
       void 0;
     }
   }, []);
 
   useEffect(() => {
-    void refresh(true);
-    const id = window.setInterval(() => void refresh(false), 4000);
+    void refresh();
+    const id = window.setInterval(() => void refresh(), 4000);
     return () => window.clearInterval(id);
   }, [refresh]);
 
@@ -100,13 +98,17 @@ export function MobileRelaySettingsPanel({ onNotify }: MobileRelaySettingsPanelP
     };
   }, [ticket]);
 
+  const hasConfiguredEndpoint = Boolean(status.relay_url?.trim());
+
   const handleSave = async (nextEnabled?: boolean) => {
     setSaving(true);
     try {
       const enabled = nextEnabled ?? status.enabled;
-      const next = await mobileRelayConfigure(relayUrlInput.trim(), enabled);
+      const effectiveUrl = relayUrlInput.trim() || status.relay_url.trim();
+      const next = await mobileRelayConfigure(effectiveUrl, enabled);
       setStatus(next);
-      setRelayUrlInput(next.relay_url);
+      setRelayUrlInput("");
+      setEditingEndpoint(false);
       if (!enabled) {
         setTicket(null);
       }
@@ -126,11 +128,13 @@ export function MobileRelaySettingsPanel({ onNotify }: MobileRelaySettingsPanelP
       if (relayUrlInput.trim() && relayUrlInput.trim() !== status.relay_url) {
         const next = await mobileRelayConfigure(relayUrlInput.trim(), true);
         setStatus(next);
+        setRelayUrlInput("");
+        setEditingEndpoint(false);
       }
       const created = await mobileRelayCreatePairing();
       setTicket(created);
       onNotify?.("Generated auto-rotating single-use pairing QR code (rotates every 60s)");
-      void refresh(false);
+      void refresh();
     } catch (err) {
       onNotify?.(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -177,7 +181,7 @@ export function MobileRelaySettingsPanel({ onNotify }: MobileRelaySettingsPanelP
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-base font-semibold text-white">
             <Smartphone className="h-5 w-5 text-sky-400" />
-            <span>Mobile Companion (End-to-End Encrypted Relay)</span>
+            <span>Mobile Companion (End-to-End Encrypted)</span>
           </div>
           <p className="text-xs text-[#9AA4B8]">
             Connect from your phone anywhere on 5G or Wi-Fi with zero open ports. All messages,
@@ -226,7 +230,7 @@ export function MobileRelaySettingsPanel({ onNotify }: MobileRelaySettingsPanelP
 
       {status.last_error && (
         <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
-          Relay status: {status.last_error}
+          Connection status: {status.last_error}
         </div>
       )}
 
@@ -234,35 +238,69 @@ export function MobileRelaySettingsPanel({ onNotify }: MobileRelaySettingsPanelP
         <div className="space-y-4 rounded-2xl border border-white/[0.08] bg-[#161922] p-5">
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <ShieldCheck className="h-4 w-4 text-emerald-400" />
-            <span>Relay Endpoint &amp; QR Pairing</span>
+            <span>Connection &amp; QR Pairing</span>
           </div>
           <div className="space-y-2">
-            <label className="block text-xs font-medium text-[#A8B2C5]">
-              Remote Relay URL
-            </label>
-            <div className="flex gap-2">
-              <input
-                type="url"
-                value={relayUrlInput}
-                onChange={(e) => setRelayUrlInput(e.target.value)}
-                placeholder="https://your-relay.example.com"
-                className="min-w-0 flex-1 rounded-xl border border-white/10 bg-[#0F1219] px-3 py-2 text-xs text-white outline-none focus:border-sky-400/60"
-              />
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => void handleSave(status.enabled)}
-                className="rounded-xl border border-white/10 bg-white/[0.06] px-3.5 py-2 text-xs font-medium text-white hover:bg-white/[0.12]"
-              >
-                Save
-              </button>
+            <div className="flex items-center justify-between">
+              <label className="block text-xs font-medium text-[#A8B2C5]">
+                Private Connection Endpoint
+              </label>
+              {hasConfiguredEndpoint && !editingEndpoint && (
+                <span className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-medium text-emerald-200">
+                  Configured (hidden)
+                </span>
+              )}
             </div>
+            {hasConfiguredEndpoint && !editingEndpoint ? (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#0F1219] px-3 py-2 text-xs text-[#9AA4B8]">
+                <span>Private endpoint saved locally (hidden for privacy)</span>
+                <button
+                  type="button"
+                  onClick={() => setEditingEndpoint(true)}
+                  className="shrink-0 rounded-lg border border-white/10 bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/[0.12]"
+                >
+                  Change
+                </button>
+              </div>
+            ) : (
+              <div className="flex gap-2">
+                <input
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={relayUrlInput}
+                  onChange={(e) => setRelayUrlInput(e.target.value)}
+                  placeholder="Paste private HTTPS endpoint…"
+                  className="min-w-0 flex-1 rounded-xl border border-white/10 bg-[#0F1219] px-3 py-2 text-xs text-white outline-none focus:border-sky-400/60"
+                />
+                <button
+                  type="button"
+                  disabled={saving || !relayUrlInput.trim()}
+                  onClick={() => void handleSave(status.enabled)}
+                  className="rounded-xl border border-white/10 bg-white/[0.06] px-3.5 py-2 text-xs font-medium text-white hover:bg-white/[0.12] disabled:opacity-45"
+                >
+                  Save
+                </button>
+                {editingEndpoint && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRelayUrlInput("");
+                      setEditingEndpoint(false);
+                    }}
+                    className="rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs text-[#9AA4B8] hover:text-white"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
             <button
               type="button"
-              disabled={pairing || !relayUrlInput.trim()}
+              disabled={pairing || (!hasConfiguredEndpoint && !relayUrlInput.trim())}
               onClick={() => void handleCreatePairing()}
               className="inline-flex items-center gap-2 rounded-xl border border-sky-400/45 bg-sky-500/20 px-4 py-2 text-xs font-semibold text-sky-100 hover:bg-sky-500/30 disabled:opacity-45"
             >
@@ -332,7 +370,7 @@ export function MobileRelaySettingsPanel({ onNotify }: MobileRelaySettingsPanelP
             </div>
             <button
               type="button"
-              onClick={() => void refresh(false)}
+              onClick={() => void refresh()}
               className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-[#A8B2C5] hover:bg-white/[0.08]"
             >
               <RefreshCw className="h-3 w-3" />

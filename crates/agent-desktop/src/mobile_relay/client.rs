@@ -471,7 +471,7 @@ impl MobileRelayManager {
                             let mut g = manager.inner.write().await;
                             g.connected = false;
                             g.connected_clients = 0;
-                            g.last_error = Some(err.to_string());
+                            g.last_error = Some(redact_urls(&err.to_string()));
                         }
                         tokio::select! {
                             _ = shutdown_rx.changed() => {
@@ -805,6 +805,25 @@ where
     S: futures_util::Sink<Message> + Unpin,
 {
     let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, write.close()).await;
+}
+
+fn redact_urls(input: &str) -> String {
+    input
+        .split_whitespace()
+        .map(|token| {
+            let lower = token.to_ascii_lowercase();
+            if lower.contains("http://")
+                || lower.contains("https://")
+                || lower.contains("ws://")
+                || lower.contains("wss://")
+            {
+                "[redacted-endpoint]"
+            } else {
+                token
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn relay_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
