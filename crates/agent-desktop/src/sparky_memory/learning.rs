@@ -102,7 +102,7 @@ fn write_learning_log_at(dir: &Path, entries: &[SparkyLearningEntry]) -> Result<
         out.push('\n');
     }
     fs::write(&tmp, out).map_err(|err| format!("failed to write Sparky learning log: {err}"))?;
-    fs::rename(&tmp, &path)
+    crate::sparky_persona::commit_temp_file(&tmp, &path)
         .map_err(|err| format!("failed to commit Sparky learning log: {err}"))?;
     Ok(())
 }

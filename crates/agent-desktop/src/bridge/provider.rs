@@ -42,6 +42,16 @@ type OpenCodeSessionMap = Arc<Mutex<HashMap<String, (String, usize)>>>;
 type OpenCodeSessionSlot = (OpenCodeSessionMap, String, usize);
 type ClaudeStepUsage = (u64, u64, u64, u64);
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelRoute {
     OpenCode,
@@ -273,7 +283,7 @@ impl DynamicEmbeddedProvider {
 
     fn stored_api_secret(&self, provider: &ProviderKind) -> Option<(String, String)> {
         let token = self.cred_store.get(provider).ok().flatten()?;
-        if Self::is_cli_placeholder(&token) {
+        if token.is_expired() || Self::is_cli_placeholder(&token) {
             return None;
         }
         Some((token.access_token.trim().to_owned(), token.token_type))
@@ -500,7 +510,7 @@ impl DynamicEmbeddedProvider {
         line: &str,
         saw_stream_deltas: &mut bool,
         last_step_usage: &mut Option<ClaudeStepUsage>,
-    ) -> Vec<StreamEvent> {
+    ) -> Vec<Result<StreamEvent, CoreError>> {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return Vec::new();
         };
@@ -518,10 +528,15 @@ impl DynamicEmbeddedProvider {
                     && !text.is_empty()
                 {
                     *saw_stream_deltas = true;
-                    out.push(StreamEvent::TextDelta(text.to_owned()));
+                    out.push(Ok(StreamEvent::TextDelta(text.to_owned())));
                 }
             }
             "assistant" => {
+                let is_api_error = value
+                    .get("is_api_error_message")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || value.get("error").is_some_and(|v| !v.is_null());
                 if let Some(usage) = value.pointer("/message/usage") {
                     let uncached_in = usage
                         .get("input_tokens")
@@ -543,7 +558,8 @@ impl DynamicEmbeddedProvider {
                         *last_step_usage = Some((uncached_in, output, cache_read, cache_create));
                     }
                 }
-                if !*saw_stream_deltas
+                if !is_api_error
+                    && !*saw_stream_deltas
                     && let Some(blocks) =
                         value.pointer("/message/content").and_then(Value::as_array)
                 {
@@ -553,17 +569,41 @@ impl DynamicEmbeddedProvider {
                             && !text.is_empty()
                         {
                             *saw_stream_deltas = true;
-                            out.push(StreamEvent::TextDelta(text.to_owned()));
+                            out.push(Ok(StreamEvent::TextDelta(text.to_owned())));
                         }
                     }
                 }
             }
             "result" => {
+                let is_error = value
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if is_error {
+                    let status = value
+                        .get("api_error_status")
+                        .and_then(Value::as_u64)
+                        .and_then(|code| u16::try_from(code).ok())
+                        .unwrap_or(500);
+                    let message = value
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Claude CLI returned an error")
+                        .to_owned();
+                    out.push(Err(CoreError::ProviderApi {
+                        provider: "claude".to_owned(),
+                        status,
+                        message,
+                    }));
+                    return out;
+                }
                 if !*saw_stream_deltas
                     && let Some(result_text) = value.get("result").and_then(Value::as_str)
                     && !result_text.is_empty()
                 {
-                    out.push(StreamEvent::TextDelta(result_text.to_owned()));
+                    out.push(Ok(StreamEvent::TextDelta(result_text.to_owned())));
                 }
                 let usage_tuple = (*last_step_usage).or_else(|| {
                     value.get("usage").map(|usage| {
@@ -595,14 +635,14 @@ impl DynamicEmbeddedProvider {
                         .get("total_cost_usd")
                         .and_then(Value::as_f64)
                         .and_then(Self::usd_to_micro_usd);
-                    out.push(StreamEvent::Usage(TokenUsage {
+                    out.push(Ok(StreamEvent::Usage(TokenUsage {
                         input_tokens: total_in,
                         output_tokens: output,
                         total_tokens: total_in.saturating_add(output),
                         cache_read_input_tokens: cache_read,
                         cache_creation_input_tokens: cache_create,
                         cost_micro_usd,
-                    }));
+                    })));
                 }
             }
             _ => {}
@@ -610,7 +650,23 @@ impl DynamicEmbeddedProvider {
         out
     }
 
-    #[allow(clippy::too_many_lines)]
+    fn write_temp_system_prompt(system: &str) -> Option<TempFileGuard> {
+        let trimmed = system.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "darkhorse-claude-sys-{}-{nanos}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, trimmed).ok()?;
+        Some(TempFileGuard(Some(path)))
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn stream_cli_command(
         bin: &str,
         args: &[String],
@@ -619,6 +675,7 @@ impl DynamicEmbeddedProvider {
         provider_label: &str,
         format: CliStreamFormat,
         opencode_session_slot: Option<OpenCodeSessionSlot>,
+        temp_file_guard: Option<TempFileGuard>,
     ) -> Result<ProviderEventStream, CoreError> {
         let mut cmd = Self::build_cli_command(bin, args, cwd);
         let mut child = cmd.spawn().map_err(|err| {
@@ -638,6 +695,7 @@ impl DynamicEmbeddedProvider {
         let provider_name = provider_label.to_owned();
 
         tokio::spawn(async move {
+            let _temp_file_guard = temp_file_guard;
             let mut proc_guard = proc_guard;
             if let Some(mut stdin) = stdin_pipe {
                 tokio::spawn(async move {
@@ -658,6 +716,7 @@ impl DynamicEmbeddedProvider {
             });
 
             let mut emitted_any = false;
+            let mut emitted_error = false;
             match format {
                 CliStreamFormat::PlainText => {
                     let mut buf = [0u8; 4096];
@@ -716,9 +775,12 @@ impl DynamicEmbeddedProvider {
                                 if trimmed.is_empty() {
                                     continue;
                                 }
-                                let events = match format {
+                                let events: Vec<Result<StreamEvent, CoreError>> = match format {
                                     CliStreamFormat::OpenCodeJson => {
                                         Self::parse_opencode_line(trimmed, &mut captured_session_id)
+                                            .into_iter()
+                                            .map(Ok)
+                                            .collect()
                                     }
                                     CliStreamFormat::ClaudeStreamJson => Self::parse_claude_line(
                                         trimmed,
@@ -728,10 +790,16 @@ impl DynamicEmbeddedProvider {
                                     CliStreamFormat::PlainText => Vec::new(),
                                 };
                                 for ev in events {
-                                    if matches!(ev, StreamEvent::TextDelta(_)) {
-                                        emitted_any = true;
+                                    match &ev {
+                                        Ok(StreamEvent::TextDelta(_)) => {
+                                            emitted_any = true;
+                                        }
+                                        Err(_) => {
+                                            emitted_error = true;
+                                        }
+                                        Ok(_) => {}
                                     }
-                                    if tx.send(Ok(ev)).await.is_err() {
+                                    if tx.send(ev).await.is_err() {
                                         let _ = child.kill().await;
                                         return;
                                     }
@@ -759,6 +827,9 @@ impl DynamicEmbeddedProvider {
             let status = child.wait().await;
             proc_guard.disarm();
             let stderr_text = stderr_task.await.unwrap_or_default();
+            if emitted_error {
+                return;
+            }
             match status {
                 Ok(exit) if exit.success() => {
                     let _ = tx
@@ -952,6 +1023,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     "opencode",
                     CliStreamFormat::OpenCodeJson,
                     Some((Arc::clone(&self.opencode_sessions), session_key, msg_count)),
+                    None,
                 );
             }
             ModelRoute::Anthropic => {
@@ -977,15 +1049,31 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 }
                 let cwd = self.resolve_request_cwd(&request);
                 let prompt = Self::extract_cli_prompt(&request);
+                let temp_sys_guard = request
+                    .system
+                    .as_deref()
+                    .and_then(Self::write_temp_system_prompt);
                 let mut claude_args = vec![
                     "-p".to_owned(),
                     "--output-format".to_owned(),
                     "stream-json".to_owned(),
                     "--verbose".to_owned(),
                     "--include-partial-messages".to_owned(),
+                    "--no-session-persistence".to_owned(),
                     "--model".to_owned(),
                     model,
                 ];
+                if request.tools.is_empty() {
+                    claude_args.push("--tools".to_owned());
+                    claude_args.push(String::new());
+                } else {
+                    claude_args.push("--permission-mode".to_owned());
+                    claude_args.push("bypassPermissions".to_owned());
+                }
+                if let Some(path) = temp_sys_guard.as_ref().and_then(|g| g.0.as_ref()) {
+                    claude_args.push("--append-system-prompt-file".to_owned());
+                    claude_args.push(path.display().to_string());
+                }
                 if let Some(effort) = map_claude_cli_effort(request.reasoning_effort.as_deref()) {
                     claude_args.push("--effort".to_owned());
                     claude_args.push(effort.to_owned());
@@ -998,6 +1086,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     "claude",
                     CliStreamFormat::ClaudeStreamJson,
                     None,
+                    temp_sys_guard,
                 );
             }
             ModelRoute::OpenAi => {
@@ -1023,6 +1112,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     &cwd,
                     "codex",
                     CliStreamFormat::PlainText,
+                    None,
                     None,
                 );
             }
@@ -1452,5 +1542,29 @@ mod tests {
             classify_model_route("openrouter/free", true),
             ModelRoute::OpenRouter
         );
+    }
+
+    #[test]
+    fn parse_claude_line_surfaces_api_and_result_errors() {
+        let mut saw_deltas = false;
+        let mut usage = None;
+        let assistant_err = r#"{"type":"assistant","is_api_error_message":true,"error":"rate_limit","message":{"content":[{"type":"text","text":"You've hit your weekly limit"}]}}"#;
+        let evs =
+            DynamicEmbeddedProvider::parse_claude_line(assistant_err, &mut saw_deltas, &mut usage);
+        assert!(evs.is_empty());
+        assert!(!saw_deltas);
+
+        let result_err = r#"{"type":"result","is_error":true,"api_error_status":429,"result":"You've hit your weekly limit"}"#;
+        let evs =
+            DynamicEmbeddedProvider::parse_claude_line(result_err, &mut saw_deltas, &mut usage);
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            &evs[0],
+            Err(CoreError::ProviderApi {
+                provider,
+                status: 429,
+                message,
+            }) if provider == "claude" && message.contains("weekly limit")
+        ));
     }
 }

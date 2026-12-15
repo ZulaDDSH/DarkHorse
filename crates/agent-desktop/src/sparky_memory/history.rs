@@ -84,7 +84,8 @@ fn write_all_entries(dir: &Path, entries: &[SparkyAskMessage]) -> Result<(), Str
         }
     }
     fs::write(&tmp, out).map_err(|err| format!("failed to write Sparky ask history: {err}"))?;
-    fs::rename(&tmp, &path).map_err(|err| format!("failed to commit Sparky ask history: {err}"))?;
+    crate::sparky_persona::commit_temp_file(&tmp, &path)
+        .map_err(|err| format!("failed to commit Sparky ask history: {err}"))?;
     Ok(())
 }
 

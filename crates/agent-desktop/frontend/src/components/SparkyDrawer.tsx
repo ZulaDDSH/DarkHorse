@@ -242,7 +242,7 @@ export function SparkyDrawer({
   const isCheckingChats = Boolean(
     lastUserItem &&
       lastUserItem.kind === "user_message" &&
-      lastUserItem.text.trimStart().startsWith(SPARKY_CONTEXT_OPEN),
+      lastUserItem.text.includes(SPARKY_CONTEXT_OPEN),
   );
 
   useEffect(() => {
