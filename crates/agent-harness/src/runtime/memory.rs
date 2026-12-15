@@ -231,6 +231,7 @@ impl HarnessRuntime {
         Ok(MemoryGraphResult { snapshot })
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn memory_ask(
         &self,
         params: &MemoryAskParams,
@@ -327,6 +328,7 @@ impl HarnessRuntime {
             temperature: Some(0.1),
             reasoning_effort: None,
             session_id: None,
+            access_mode: Some(agent_protocol::AccessMode::ReadOnly),
         };
 
         let mut stream = self.provider.stream_completion(req).await?;
@@ -472,6 +474,7 @@ impl HarnessRuntime {
             temperature: Some(0.0),
             reasoning_effort: None,
             session_id: None,
+            access_mode: Some(agent_protocol::AccessMode::ReadOnly),
         };
 
         let mut stream = self.provider.stream_completion(req).await?;

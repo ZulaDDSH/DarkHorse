@@ -1376,6 +1376,7 @@ impl HarnessRuntime {
 
             let mut budget_reservation = Some(self.begin_provider_quota_call(&model)?);
 
+            let effective_access_mode = access_mode_override.unwrap_or_else(|| self.access_mode());
             let req = CompletionRequest {
                 model: model.clone(),
                 system: system_prompt.clone(),
@@ -1385,6 +1386,7 @@ impl HarnessRuntime {
                 temperature: None,
                 reasoning_effort: reasoning_effort.clone(),
                 session_id: Some(thread_id.to_string()),
+                access_mode: Some(effective_access_mode),
             };
 
             let mut stream = tokio::select! {

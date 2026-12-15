@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use agent_protocol::ProviderKind;
+use agent_protocol::{AccessMode, ProviderKind};
 use async_trait::async_trait;
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
@@ -115,6 +115,8 @@ pub struct CompletionRequest {
     pub reasoning_effort: Option<String>,
     #[serde(skip)]
     pub session_id: Option<String>,
+    #[serde(skip)]
+    pub access_mode: Option<AccessMode>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

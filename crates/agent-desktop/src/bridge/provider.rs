@@ -22,7 +22,7 @@ use agent_core::{
     OpenAiCompatibleProvider, OpenAiProvider, ProviderEventStream, StoredToken, StreamEvent,
     TokenUsage,
 };
-use agent_protocol::{AuthMode, ProviderKind};
+use agent_protocol::{AccessMode, AuthMode, ProviderKind};
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -661,25 +661,90 @@ impl DynamicEmbeddedProvider {
         out
     }
 
+    fn private_temp_dir() -> Result<PathBuf, CoreError> {
+        let dir = directories::ProjectDirs::from("dev", "darkhorse", "DarkHorse")
+            .map_or_else(std::env::temp_dir, |dirs| dirs.cache_dir().join("tmp"));
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            CoreError::InvalidConfig(format!(
+                "failed to create private temporary directory for Claude system prompt: {err}"
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(dir)
+    }
+
     fn write_temp_system_prompt(system: &str) -> Result<Option<TempFileGuard>, CoreError> {
+        use std::io::Write as _;
+
         let trimmed = system.trim();
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let path = std::env::temp_dir().join(format!(
-            "darkhorse-claude-sys-{}-{nanos}.txt",
-            std::process::id()
-        ));
-        let guard = TempFileGuard(Some(path.clone()));
-        std::fs::write(&path, trimmed).map_err(|err| {
+        let dir = Self::private_temp_dir()?;
+        let path = dir.join(format!("darkhorse-claude-sys-{}.txt", uuid::Uuid::new_v4()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path).map_err(|err| {
+            CoreError::InvalidConfig(format!(
+                "failed to create temporary Claude system prompt file: {err}"
+            ))
+        })?;
+        let guard = TempFileGuard(Some(path));
+        file.write_all(trimmed.as_bytes()).map_err(|err| {
             CoreError::InvalidConfig(format!(
                 "failed to write temporary Claude system prompt file: {err}"
             ))
         })?;
         Ok(Some(guard))
+    }
+
+    fn build_claude_cli_args(
+        model: &str,
+        request: &CompletionRequest,
+        system_prompt_path: Option<&Path>,
+    ) -> Vec<String> {
+        let mut claude_args = vec![
+            "-p".to_owned(),
+            "--output-format".to_owned(),
+            "stream-json".to_owned(),
+            "--verbose".to_owned(),
+            "--include-partial-messages".to_owned(),
+            "--no-session-persistence".to_owned(),
+            "--model".to_owned(),
+            model.to_owned(),
+        ];
+        let is_read_only =
+            request.tools.is_empty() || matches!(request.access_mode, Some(AccessMode::ReadOnly));
+        if is_read_only {
+            claude_args.push("--tools".to_owned());
+            claude_args.push(String::new());
+            claude_args.push("--disallowedTools".to_owned());
+            claude_args.push("mcp__*".to_owned());
+        } else if matches!(
+            request.access_mode,
+            Some(AccessMode::WorkspaceWrite | AccessMode::FullAccess)
+        ) {
+            claude_args.push("--permission-mode".to_owned());
+            claude_args.push("bypassPermissions".to_owned());
+        }
+        if let Some(path) = system_prompt_path {
+            claude_args.push("--append-system-prompt-file".to_owned());
+            claude_args.push(path.display().to_string());
+        }
+        if let Some(effort) = map_claude_cli_effort(request.reasoning_effort.as_deref()) {
+            claude_args.push("--effort".to_owned());
+            claude_args.push(effort.to_owned());
+        }
+        claude_args
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -1069,33 +1134,11 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     Some(sys) => Self::write_temp_system_prompt(sys)?,
                     None => None,
                 };
-                let mut claude_args = vec![
-                    "-p".to_owned(),
-                    "--output-format".to_owned(),
-                    "stream-json".to_owned(),
-                    "--verbose".to_owned(),
-                    "--include-partial-messages".to_owned(),
-                    "--no-session-persistence".to_owned(),
-                    "--model".to_owned(),
-                    model,
-                ];
-                if request.tools.is_empty() {
-                    claude_args.push("--tools".to_owned());
-                    claude_args.push(String::new());
-                    claude_args.push("--disallowedTools".to_owned());
-                    claude_args.push("mcp__*".to_owned());
-                } else {
-                    claude_args.push("--permission-mode".to_owned());
-                    claude_args.push("bypassPermissions".to_owned());
-                }
-                if let Some(path) = temp_sys_guard.as_ref().and_then(|g| g.0.as_ref()) {
-                    claude_args.push("--append-system-prompt-file".to_owned());
-                    claude_args.push(path.display().to_string());
-                }
-                if let Some(effort) = map_claude_cli_effort(request.reasoning_effort.as_deref()) {
-                    claude_args.push("--effort".to_owned());
-                    claude_args.push(effort.to_owned());
-                }
+                let claude_args = Self::build_claude_cli_args(
+                    &model,
+                    &request,
+                    temp_sys_guard.as_ref().and_then(|g| g.0.as_deref()),
+                );
                 return Self::stream_cli_command(
                     "claude",
                     &claude_args,
@@ -1600,5 +1643,49 @@ mod tests {
                 message,
             }) if provider == "claude" && message == "permission denied; tool failed"
         ));
+    }
+
+    #[test]
+    fn build_claude_cli_args_respects_read_only_even_with_tools() {
+        let sample_tool = agent_core::ToolSpec {
+            name: "write_file".to_owned(),
+            description: "write".to_owned(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let read_only_req = CompletionRequest {
+            model: "claude-sonnet-4-6".to_owned(),
+            system: None,
+            messages: Vec::new(),
+            tools: vec![sample_tool.clone()],
+            max_tokens: None,
+            temperature: None,
+            reasoning_effort: None,
+            session_id: None,
+            access_mode: Some(AccessMode::ReadOnly),
+        };
+        let ro_args = DynamicEmbeddedProvider::build_claude_cli_args(
+            "claude-sonnet-4-6",
+            &read_only_req,
+            None,
+        );
+        assert!(ro_args.iter().any(|a| a == "--tools"));
+        assert!(ro_args.iter().any(|a| a == "mcp__*"));
+        assert!(!ro_args.iter().any(|a| a == "bypassPermissions"));
+
+        let write_req = CompletionRequest {
+            access_mode: Some(AccessMode::WorkspaceWrite),
+            ..read_only_req.clone()
+        };
+        let rw_args =
+            DynamicEmbeddedProvider::build_claude_cli_args("claude-sonnet-4-6", &write_req, None);
+        assert!(rw_args.iter().any(|a| a == "bypassPermissions"));
+
+        let unset_req = CompletionRequest {
+            access_mode: None,
+            ..read_only_req
+        };
+        let unset_args =
+            DynamicEmbeddedProvider::build_claude_cli_args("claude-sonnet-4-6", &unset_req, None);
+        assert!(!unset_args.iter().any(|a| a == "bypassPermissions"));
     }
 }

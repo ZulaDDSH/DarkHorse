@@ -559,6 +559,7 @@ mod tests {
             temperature: Some(0.4),
             reasoning_effort: effort.map(str::to_owned),
             session_id: None,
+            access_mode: None,
         }
     }
 
