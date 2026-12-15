@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import {
   Boxes,
   Brain,
@@ -36,7 +36,7 @@ interface PaletteItem {
   id: string;
   label: string;
   category: string;
-  icon: JSX.Element;
+  icon: ReactNode;
   run: () => void;
 }
 
