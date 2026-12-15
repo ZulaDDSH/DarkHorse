@@ -57,7 +57,7 @@ impl HarnessConfig {
     pub fn new(workspace_dir: PathBuf, default_model: impl Into<String>) -> Self {
         Self {
             default_model: default_model.into(),
-            max_tool_steps: 16,
+            max_tool_steps: 128,
             max_output_bytes: 32 * 1024,
             max_output_lines: 400,
             workspace_dir,

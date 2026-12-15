@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { ArrowDown, ArrowUp } from "lucide-react";
+import { ArrowDown, ArrowDownToLine, ArrowUp } from "lucide-react";
 
 interface VirtualMessageListProps<T> {
   items: readonly T[];
@@ -18,6 +18,7 @@ interface VirtualMessageListProps<T> {
   showJumpPills?: boolean;
   isStreaming?: boolean;
   followChat?: boolean;
+  onToggleFollowChat?: (follow: boolean) => void;
   threadKey: string;
 }
 
@@ -35,9 +36,13 @@ export function VirtualMessageList<T>({
   showJumpPills = true,
   isStreaming = false,
   followChat = true,
+  onToggleFollowChat,
   threadKey,
 }: VirtualMessageListProps<T>) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const followChatRef = useRef(followChat);
+  followChatRef.current = followChat;
   const heightsRef = useRef<Map<string, number>>(new Map());
   const rowNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const nodeKeyMapRef = useRef<WeakMap<Element, string>>(new WeakMap());
@@ -129,6 +134,21 @@ export function VirtualMessageList<T>({
     setDistanceFromBottom(dist);
     isAtBottomRef.current = dist <= BOTTOM_STICKY_THRESHOLD_PX;
   }, []);
+
+  useEffect(() => {
+    const contentEl = contentRef.current;
+    if (!contentEl || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const el = scrollRef.current;
+      if (!el || !followChatRef.current) return;
+      el.scrollTop = el.scrollHeight;
+      isAtBottomRef.current = true;
+      setScrollTop(el.scrollTop);
+      setDistanceFromBottom(0);
+    });
+    observer.observe(contentEl);
+    return () => observer.disconnect();
+  }, [shouldVirtualize, threadKey]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -235,7 +255,7 @@ export function VirtualMessageList<T>({
             })}
           </div>
         ) : (
-          <div className="w-full space-y-3.5">
+          <div ref={contentRef} className="w-full space-y-3.5">
             {items.map((item, index) => (
               <div key={getKey(item)}>{renderItem(item, index)}</div>
             ))}
@@ -243,11 +263,38 @@ export function VirtualMessageList<T>({
         )}
       </div>
 
-      {(showTopPill || showLatestPill) && (
+      {(showTopPill || showLatestPill || Boolean(onToggleFollowChat)) && (
         <div
           aria-label="Transcript scroll controls"
           className="absolute right-6 bottom-4 z-20 flex items-center overflow-hidden rounded-full border border-white/[0.12] bg-[#141720]/95 text-xs font-medium text-slate-200 shadow-xl backdrop-blur-md"
         >
+          {onToggleFollowChat && (
+            <button
+              type="button"
+              onClick={() => {
+                const next = !followChat;
+                onToggleFollowChat(next);
+                if (next) {
+                  scrollToLatest();
+                }
+              }}
+              aria-pressed={followChat}
+              title={
+                followChat
+                  ? "Following chat: ON (click to pause auto-scroll)"
+                  : "Following chat: OFF (click to follow latest)"
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 transition hover:bg-[#22252d] ${
+                followChat ? "text-emerald-300" : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <ArrowDownToLine className="h-3.5 w-3.5" />
+              <span>{followChat ? "Following" : "Follow"}</span>
+            </button>
+          )}
+          {onToggleFollowChat && (showTopPill || showLatestPill) && (
+            <span className="h-4 w-px bg-white/[0.1]" aria-hidden="true" />
+          )}
           {showTopPill && (
             <button
               type="button"
