@@ -210,11 +210,88 @@ impl McpManager {
             .map(|cfg| cfg.name.clone())
             .collect();
 
+        let enabled_count = enabled_names.len();
         let mut all_registered = Vec::new();
+        let mut failures = Vec::new();
         for name in enabled_names {
-            let mut tools = self.discover_and_register(&name, registry).await?;
-            all_registered.append(&mut tools);
+            match self.discover_and_register(&name, registry).await {
+                Ok(mut tools) => all_registered.append(&mut tools),
+                Err(err) => {
+                    tracing::warn!(server = %name, error = %err, "MCP server discovery failed");
+                    failures.push((name, err.to_string()));
+                }
+            }
         }
-        Ok(all_registered)
+        if failures.is_empty() {
+            return Ok(all_registered);
+        }
+        // Tools from the healthy servers stay registered; report every
+        // failing server rather than only the first.
+        let servers = failures
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message = failures
+            .iter()
+            .map(|(name, err)| format!("{name}: {err}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(ToolsError::Mcp {
+            server: servers,
+            message: format!(
+                "{} of {} enabled server(s) failed discovery ({} tool(s) registered from the rest): {message}",
+                failures.len(),
+                enabled_count,
+                all_registered.len()
+            ),
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use agent_core::ToolRegistry;
+    use agent_protocol::{McpServerConfig, McpTransport};
+
+    use super::{McpManager, McpToolAdapter};
+    use crate::mcp::client::stdio_tests::MOCK_SERVER;
+
+    #[tokio::test]
+    async fn register_all_enabled_keeps_going_after_a_failing_server() {
+        let mut manager = McpManager::new();
+        manager.add_server(McpServerConfig {
+            name: "a_broken".to_owned(),
+            enabled: true,
+            transport: McpTransport::Stdio {
+                command: "/nonexistent/mcp-server-binary".to_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        });
+        manager.add_server(McpServerConfig {
+            name: "b_working".to_owned(),
+            enabled: true,
+            transport: McpTransport::Stdio {
+                command: "sh".to_owned(),
+                args: vec!["-c".to_owned(), MOCK_SERVER.to_owned()],
+                env: BTreeMap::new(),
+            },
+        });
+
+        let mut registry = ToolRegistry::new();
+        let err = manager
+            .register_all_enabled(&mut registry)
+            .await
+            .expect_err("broken server is reported");
+        assert!(err.to_string().contains("a_broken"), "{err}");
+        assert!(
+            registry
+                .get(&McpToolAdapter::namespaced_name("b_working", "echo"))
+                .is_some()
+        );
     }
 }

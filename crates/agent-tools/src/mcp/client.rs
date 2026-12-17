@@ -22,6 +22,8 @@ use crate::error::ToolsError;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_MCP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpToolInfo {
@@ -98,6 +100,7 @@ pub struct McpClient {
     oauth_provider: ProviderKind,
     cli_headers: BTreeMap<String, String>,
     stdio_session: Mutex<Option<StdioSession>>,
+    http_session_id: Mutex<Option<String>>,
 }
 
 impl McpClient {
@@ -112,6 +115,7 @@ impl McpClient {
             oauth_provider,
             cli_headers: BTreeMap::new(),
             stdio_session: Mutex::new(None),
+            http_session_id: Mutex::new(None),
         }
     }
 
@@ -172,9 +176,21 @@ impl McpClient {
             .rpc_request("initialize", Some(Self::initialize_params()))
             .await?;
 
-        if matches!(self.config.transport, McpTransport::Stdio { .. }) {
-            let notif = JsonRpcNotification::new("notifications/initialized", Some(json!({})));
-            self.send_stdio_notification(&notif).await?;
+        let notif = JsonRpcNotification::new("notifications/initialized", Some(json!({})));
+        match &self.config.transport {
+            McpTransport::Stdio { .. } => self.send_stdio_notification(&notif).await?,
+            McpTransport::StreamableHttp { url, headers } => {
+                // Servers that predate the notification may reject it; that
+                // must not fail an otherwise successful initialize.
+                if let Err(err) = self.send_http_notification(url, headers, &notif).await {
+                    tracing::warn!(
+                        server = %self.config.name,
+                        error = %err,
+                        "MCP server rejected notifications/initialized"
+                    );
+                }
+            }
+            _ => {}
         }
 
         Ok(result)
@@ -401,26 +417,9 @@ impl McpClient {
         transport_headers: &BTreeMap<String, String>,
         request: &JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ToolsError> {
-        let header_map = self.build_http_headers(transport_headers)?;
-
-        let resp = timeout(
-            self.timeout,
-            self.http.post(url).headers(header_map).json(request).send(),
-        )
-        .await
-        .map_err(|_| ToolsError::Timeout {
-            command: format!("mcp:{}:{}", self.config.name, request.method),
-            timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
-        })??;
-
-        let status = resp.status();
-        let content_type = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_owned();
-        let body = resp.text().await?;
+        let (status, content_type, body) = self
+            .post_http(url, transport_headers, request, &request.method)
+            .await?;
 
         if !status.is_success() {
             return Err(ToolsError::Mcp {
@@ -439,6 +438,99 @@ impl McpClient {
                 message: format!("failed to parse JSON-RPC response: {err}"),
             })?;
         Ok(parsed)
+    }
+
+    async fn send_http_notification(
+        &self,
+        url: &str,
+        transport_headers: &BTreeMap<String, String>,
+        notification: &JsonRpcNotification,
+    ) -> Result<(), ToolsError> {
+        let (status, _content_type, body) = self
+            .post_http(url, transport_headers, notification, &notification.method)
+            .await?;
+        if !status.is_success() {
+            return Err(ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: format!("HTTP {}: {}", status.as_u16(), body.trim()),
+            });
+        }
+        Ok(())
+    }
+
+    /// POSTs one JSON-RPC message, echoing and recording `Mcp-Session-Id`.
+    /// Sending and reading the (size-capped) body share one timeout.
+    async fn post_http<T: Serialize + Sync>(
+        &self,
+        url: &str,
+        transport_headers: &BTreeMap<String, String>,
+        message: &T,
+        method: &str,
+    ) -> Result<(reqwest::StatusCode, String, String), ToolsError> {
+        let mut header_map = self.build_http_headers(transport_headers)?;
+        if let Some(session_id) = self.http_session_id.lock().await.clone()
+            && let Ok(value) = HeaderValue::from_str(&session_id)
+        {
+            header_map.insert(MCP_SESSION_ID_HEADER, value);
+        }
+
+        let exchange = async {
+            let mut resp = self
+                .http
+                .post(url)
+                .headers(header_map)
+                .json(message)
+                .send()
+                .await?;
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let session_id = resp
+                .headers()
+                .get(MCP_SESSION_ID_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+
+            let mut body = Vec::new();
+            while let Some(chunk) = resp.chunk().await? {
+                if body.len().saturating_add(chunk.len()) > MAX_HTTP_BODY_BYTES {
+                    return Err(ToolsError::Mcp {
+                        server: self.config.name.clone(),
+                        message: format!("HTTP response body exceeds {MAX_HTTP_BODY_BYTES} bytes"),
+                    });
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok((status, content_type, session_id, body))
+        };
+
+        let (status, content_type, session_id, body) = timeout(self.timeout, exchange)
+            .await
+            .map_err(|_| ToolsError::Timeout {
+                command: format!("mcp:{}:{method}", self.config.name),
+                timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
+            })??;
+
+        {
+            let mut stored = self.http_session_id.lock().await;
+            if let Some(id) = session_id {
+                *stored = Some(id);
+            } else if status == reqwest::StatusCode::NOT_FOUND && stored.is_some() {
+                // The server dropped our session; forget it so a later
+                // initialize starts a fresh one.
+                *stored = None;
+            }
+        }
+
+        Ok((
+            status,
+            content_type,
+            String::from_utf8_lossy(&body).into_owned(),
+        ))
     }
 
     fn build_http_headers(
@@ -515,7 +607,7 @@ fn parse_sse_jsonrpc(server: &str, body: &str) -> Result<JsonRpcResponse, ToolsE
 
 #[cfg(all(test, unix))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
-mod stdio_tests {
+pub(crate) mod stdio_tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
@@ -526,7 +618,7 @@ mod stdio_tests {
 
     // Answers only after a full initialize handshake, prints a non-JSON log
     // line before every response, and exits without answering `die`.
-    const MOCK_SERVER: &str = r#"
+    pub(crate) const MOCK_SERVER: &str = r#"
 inited=0
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -539,6 +631,8 @@ while IFS= read -r line; do
   case "$method" in
     initialize)
       printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":"2024-11-05","capabilities":{}}}\n' "$id" ;;
+    tools/list)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"tools":[{"name":"echo","description":"","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
     tools/call)
       case "$line" in
         *'"name":"die"'*) exit 0 ;;
