@@ -10,6 +10,17 @@ use crate::error::ControlError;
 const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const BRANCH_PREFIX: &str = "darkhorse";
 
+/// Short stable digest (FNV-1a) of the raw task id, so ids that sanitize to
+/// the same name still get distinct branches and worktree directories.
+fn id_digest(task_id: &TaskNodeId) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in task_id.as_str().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:08x}", hash >> 32)
+}
+
 #[derive(Debug, Clone)]
 pub struct WorktreeManager {
     repo_root: PathBuf,
@@ -48,7 +59,7 @@ impl WorktreeManager {
             .collect();
         let trimmed = safe.trim_matches('-');
         let suffix = if trimmed.is_empty() { "task" } else { trimmed };
-        format!("{BRANCH_PREFIX}/{suffix}")
+        format!("{BRANCH_PREFIX}/{suffix}-{}", id_digest(task_id))
     }
 
     pub fn path_for(&self, task_id: &TaskNodeId) -> PathBuf {
@@ -57,11 +68,9 @@ impl WorktreeManager {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
             .collect();
-        self.worktree_root.join(if safe.is_empty() {
-            "task".to_owned()
-        } else {
-            safe
-        })
+        let stem = if safe.is_empty() { "task" } else { &safe };
+        self.worktree_root
+            .join(format!("{stem}-{}", id_digest(task_id)))
     }
 
     pub async fn create(&self, task_id: &TaskNodeId) -> Result<WorkerMapping, ControlError> {
@@ -333,8 +342,36 @@ mod tests {
     #[test]
     fn branch_names_are_deterministic_and_git_safe() {
         let id = TaskNodeId::new("abc/123 def");
-        assert_eq!(WorktreeManager::branch_for(&id), "darkhorse/abc-123-def");
+        let branch = WorktreeManager::branch_for(&id);
+        assert_eq!(branch, WorktreeManager::branch_for(&id));
+        assert!(branch.starts_with("darkhorse/abc-123-def-"), "{branch}");
+        assert!(
+            branch
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '/')
+        );
         let manager = WorktreeManager::new(PathBuf::from("."), PathBuf::from("/tmp/wt"));
-        assert!(manager.path_for(&id).ends_with("abc123def"));
+        let path = manager.path_for(&id);
+        assert!(
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("abc123def-")),
+            "{}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn ids_that_sanitize_alike_get_distinct_names() {
+        let manager = WorktreeManager::new(PathBuf::from("."), PathBuf::from("/tmp/wt"));
+        let a = TaskNodeId::new("fix/a");
+        let b = TaskNodeId::new("fix a");
+        let c = TaskNodeId::new("fixa");
+        assert_ne!(
+            WorktreeManager::branch_for(&a),
+            WorktreeManager::branch_for(&b)
+        );
+        assert_ne!(manager.path_for(&a), manager.path_for(&b));
+        assert_ne!(manager.path_for(&a), manager.path_for(&c));
     }
 }
