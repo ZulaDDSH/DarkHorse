@@ -5,14 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::{
-    ContextCompactor, CoreError, JsonlSessionStore, MockProvider, StreamEvent, Tool,
+    ContextCompactor, CoreError, JsonlSessionStore, MockProvider, SessionRecord, StreamEvent, Tool,
     ToolCallRequest, ToolContext, ToolRegistry,
 };
 use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessError, HarnessRuntime, PolicyEngine, SandboxPolicy,
 };
 use agent_protocol::{
-    ApprovalKind, HarnessEvent, ThreadCreateParams, ThreadId, ToolOutputEnvelope, TurnId,
+    ApprovalKind, GoalStartParams, HarnessEvent, ThreadCreateParams, ThreadId, ToolOutputEnvelope,
+    TurnId,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -197,5 +198,46 @@ async fn cancel_interrupts_a_running_tool() -> TestResult {
 
     let result = tokio::time::timeout(Duration::from_secs(5), handle).await??;
     assert!(matches!(result, Err(HarnessError::TurnCancelled { .. })));
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_stop_lets_the_running_turn_finish_its_cleanup() -> TestResult {
+    let dir = tempdir()?;
+    let rt = make_runtime(
+        dir.path(),
+        vec![tool_call("call_s", "slow_tool", json!({}))],
+    )?;
+    let thread = rt.create_thread(ThreadCreateParams::default())?;
+    let mut events = rt.subscribe();
+    rt.start_goal(GoalStartParams {
+        thread_id: thread.thread_id.clone(),
+        goal: "sleep a while".to_owned(),
+        model: None,
+        compact_at_tokens: None,
+        access_mode: None,
+        max_iterations: Some(1),
+        team_mode: None,
+    })?;
+
+    let started = wait_for_event(&mut events, |ev| {
+        matches!(ev, HarnessEvent::ToolCallStarted { .. })
+    })
+    .await?;
+    let HarnessEvent::ToolCallStarted { turn_id, .. } = started else {
+        return Err("expected ToolCallStarted".into());
+    };
+    assert!(rt.stop_goal(&thread.thread_id));
+    wait_for_event(&mut events, |ev| {
+        matches!(ev, HarnessEvent::GoalStopped { .. })
+    })
+    .await?;
+
+    assert!(!rt.is_thread_running(&thread.thread_id));
+    let (_, records) = rt.resume_thread(&thread.thread_id)?;
+    assert!(records.iter().any(|rec| matches!(
+        rec,
+        SessionRecord::Event(HarnessEvent::TurnFailed { turn_id: t, .. }) if *t == turn_id
+    )));
     Ok(())
 }
