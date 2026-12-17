@@ -130,6 +130,14 @@ fn make_runtime_with(
     root: &Path,
     provider: Arc<MockProvider>,
 ) -> Result<Arc<HarnessRuntime>, Box<dyn std::error::Error>> {
+    make_runtime_with_broker(root, provider, ApprovalBroker::default())
+}
+
+fn make_runtime_with_broker(
+    root: &Path,
+    provider: Arc<MockProvider>,
+    broker: ApprovalBroker,
+) -> Result<Arc<HarnessRuntime>, Box<dyn std::error::Error>> {
     let mut tools = ToolRegistry::new();
     tools.register(Arc::new(SlowTool));
     tools.register(Arc::new(GatedWriteTool));
@@ -138,7 +146,7 @@ fn make_runtime_with(
         provider,
         Arc::new(tools),
         Arc::new(policy),
-        Arc::new(ApprovalBroker::default()),
+        Arc::new(broker),
         JsonlSessionStore::new(root.join("sessions")),
         ContextCompactor::new(64_000, 4),
         HarnessConfig::new(root.to_path_buf(), "mock-model"),
@@ -402,5 +410,45 @@ async fn second_turn_on_a_busy_thread_is_rejected() -> TestResult {
     assert!(rt.cancel_turn(&first));
     let result = tokio::time::timeout(Duration::from_secs(5), handle).await??;
     assert!(matches!(result, Err(HarnessError::TurnCancelled { .. })));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unanswered_rehydrated_approval_is_not_rehydrated_again() -> TestResult {
+    let dir = tempdir()?;
+    let first = make_runtime(
+        dir.path(),
+        vec![tool_call(
+            "call_w",
+            "write_file",
+            json!({ "path": "a.txt" }),
+        )],
+    )?;
+    let thread = first.create_thread(ThreadCreateParams::default())?;
+    let mut events = first.subscribe();
+    let handle = spawn_turn(&first, &thread.thread_id, &TurnId::new_v4(), "write");
+    wait_for_event(&mut events, |ev| {
+        matches!(ev, HarnessEvent::ApprovalRequested { .. })
+    })
+    .await?;
+    handle.abort();
+    let _ = handle.await;
+
+    let second = make_runtime_with_broker(
+        dir.path(),
+        Arc::new(MockProvider::new(Vec::new())),
+        ApprovalBroker::new(Duration::from_millis(50)),
+    )?;
+    let mut events = second.subscribe();
+    assert_eq!(second.recover_incomplete_turns()?.rehydrated_approvals, 1);
+    assert_eq!(second.approvals().pending_replay_events().len(), 1);
+    wait_for_event(&mut events, |ev| {
+        matches!(ev, HarnessEvent::TurnInterrupted { .. })
+    })
+    .await?;
+    assert_eq!(second.approvals().pending_replay_events().len(), 0);
+
+    let third = make_runtime(dir.path(), Vec::new())?;
+    assert_eq!(third.recover_incomplete_turns()?.rehydrated_approvals, 0);
     Ok(())
 }

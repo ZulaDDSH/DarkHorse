@@ -25,6 +25,7 @@ pub struct ApprovalBroker {
 struct PendingApproval {
     tx: oneshot::Sender<ApprovalDecision>,
     full_access_covers: bool,
+    replay: Option<HarnessEvent>,
 }
 
 /// Approvals that switching to full access must not answer: project hooks consent and explorer subagents.
@@ -115,6 +116,7 @@ impl ApprovalBroker {
                 PendingApproval {
                     tx,
                     full_access_covers: full_access_covers(&summary, &details),
+                    replay: None,
                 },
             );
         }
@@ -189,6 +191,42 @@ impl ApprovalBroker {
         &self,
         request: &ApprovalRequest,
     ) -> Result<oneshot::Receiver<ApprovalDecision>, HarnessError> {
+        self.rehydrate_pending_with_replay(request, None)
+    }
+
+    /// Like `rehydrate_pending`, keeping the request event so clients that connect later can be shown it.
+    pub fn rehydrate_pending_for(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        request: &ApprovalRequest,
+    ) -> Result<oneshot::Receiver<ApprovalDecision>, HarnessError> {
+        let replay = HarnessEvent::ApprovalRequested {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            request: request.clone(),
+        };
+        self.rehydrate_pending_with_replay(request, Some(replay))
+    }
+
+    /// `ApprovalRequested` events for rehydrated approvals that are still waiting on the user.
+    pub fn pending_replay_events(&self) -> Vec<HarnessEvent> {
+        self.pending
+            .lock()
+            .map(|guard| {
+                guard
+                    .values()
+                    .filter_map(|entry| entry.replay.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn rehydrate_pending_with_replay(
+        &self,
+        request: &ApprovalRequest,
+        replay: Option<HarnessEvent>,
+    ) -> Result<oneshot::Receiver<ApprovalDecision>, HarnessError> {
         let (tx, rx) = oneshot::channel();
         let mut guard = self
             .pending
@@ -199,6 +237,7 @@ impl ApprovalBroker {
             PendingApproval {
                 tx,
                 full_access_covers: full_access_covers(&request.summary, &request.details),
+                replay,
             },
         );
         Ok(rx)

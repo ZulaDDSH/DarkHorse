@@ -82,7 +82,11 @@ impl HarnessRuntime {
                 IncompleteTurnKind::WaitingApproval(pending) => {
                     let mut rehydrated_ids = Vec::with_capacity(pending.len());
                     for item in pending {
-                        let rx = self.approvals.rehydrate_pending(&item.request)?;
+                        let rx = self.approvals.rehydrate_pending_for(
+                            &thread_id,
+                            &item.turn_id,
+                            &item.request,
+                        )?;
                         rehydrated_ids.push(item.request.id.clone());
                         summary.rehydrated_approvals =
                             summary.rehydrated_approvals.saturating_add(1);
@@ -146,6 +150,34 @@ impl HarnessRuntime {
                                     }
                                     Err(err) => {
                                         warn!(error = %err, "rehydrated approval waiter ended");
+                                        // Close it in the journal so the next start does not rehydrate it again.
+                                        let resolved = HarnessEvent::ApprovalResolved {
+                                            thread_id: tid.clone(),
+                                            turn_id: tid_turn.clone(),
+                                            approval_id: req.id.clone(),
+                                            decision: ApprovalDecision::Deny {
+                                                reason: Some(format!(
+                                                    "approval was not answered after restart: {err}"
+                                                )),
+                                            },
+                                        };
+                                        let _ = rt.event_tx.send(resolved.clone());
+                                        let _ = rt
+                                            .sessions
+                                            .append(&tid, &SessionRecord::Event(resolved));
+                                        let interrupted = HarnessEvent::TurnInterrupted {
+                                            thread_id: tid.clone(),
+                                            turn_id: tid_turn.clone(),
+                                            status: FrameStatus::Interrupted,
+                                            reason: Some(
+                                                "pending approval expired after restart".to_owned(),
+                                            ),
+                                            interrupted_at: Utc::now(),
+                                        };
+                                        let _ = rt.event_tx.send(interrupted.clone());
+                                        let _ = rt
+                                            .sessions
+                                            .append(&tid, &SessionRecord::Event(interrupted));
                                     }
                                 }
                             });

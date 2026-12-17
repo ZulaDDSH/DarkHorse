@@ -1234,6 +1234,16 @@ async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
     let mut events = runtime.subscribe();
     let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<JsonRpcResponse>(64);
 
+    // Approvals rehydrated at startup were broadcast before any client connected.
+    for event in runtime.approvals().pending_replay_events() {
+        if let Ok(notif) = JsonRpcNotification::typed(names::HARNESS_EVENT, &event)
+            && let Ok(serialized) = serde_json::to_string(&RpcMessage::Notification(notif))
+            && sink.send(Message::Text(serialized.into())).await.is_err()
+        {
+            return;
+        }
+    }
+
     loop {
         tokio::select! {
             ws_msg = stream.next() => {
