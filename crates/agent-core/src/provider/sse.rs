@@ -5,6 +5,22 @@ use serde_json::{Value, json};
 use crate::error::CoreError;
 use crate::provider::{StreamEvent, TokenUsage, ToolCallRequest};
 
+/// Appends `chunk` to `buffer` with CRLF normalized to LF. A trailing `\r` is
+/// held back in `pending_cr` so a `\r\n` split across two chunks still
+/// normalizes.
+fn push_normalized(buffer: &mut String, pending_cr: &mut bool, chunk: &str) {
+    let mut joined = String::with_capacity(chunk.len() + 1);
+    if std::mem::take(pending_cr) {
+        joined.push('\r');
+    }
+    joined.push_str(chunk);
+    if joined.ends_with('\r') {
+        joined.pop();
+        *pending_cr = true;
+    }
+    buffer.push_str(&joined.replace("\r\n", "\n"));
+}
+
 /// Incremental UTF-8 decoder for network byte chunks. Bytes of a multibyte
 /// character split across chunks are carried over to the next chunk instead
 /// of being replaced with U+FFFD; only genuinely invalid bytes are replaced.
@@ -54,6 +70,7 @@ impl Utf8ChunkDecoder {
 #[derive(Debug, Default)]
 pub struct AnthropicSseParser {
     buffer: String,
+    pending_cr: bool,
     current_event: Option<String>,
     active_tool: Option<(String, String, String)>,
     input_tokens: u64,
@@ -67,7 +84,7 @@ impl AnthropicSseParser {
     }
 
     pub fn push_chunk(&mut self, chunk: &str) -> Result<Vec<StreamEvent>, CoreError> {
-        self.buffer.push_str(&chunk.replace("\r\n", "\n"));
+        push_normalized(&mut self.buffer, &mut self.pending_cr, chunk);
         let mut out = Vec::new();
 
         while let Some(pos) = self.buffer.find("\n\n") {
@@ -81,6 +98,9 @@ impl AnthropicSseParser {
 
     pub fn finish(&mut self) -> Result<Vec<StreamEvent>, CoreError> {
         let mut out = Vec::new();
+        if std::mem::take(&mut self.pending_cr) {
+            self.buffer.push('\r');
+        }
         if !self.buffer.trim().is_empty() {
             let block = std::mem::take(&mut self.buffer);
             self.parse_block(&block, &mut out)?;
@@ -247,6 +267,7 @@ impl AnthropicSseParser {
 #[derive(Debug, Default)]
 pub struct OpenAiSseParser {
     buffer: String,
+    pending_cr: bool,
     pending_tools: BTreeMap<usize, (String, String, String)>,
     finished_emitted: bool,
 }
@@ -257,7 +278,7 @@ impl OpenAiSseParser {
     }
 
     pub fn push_chunk(&mut self, chunk: &str) -> Result<Vec<StreamEvent>, CoreError> {
-        self.buffer.push_str(&chunk.replace("\r\n", "\n"));
+        push_normalized(&mut self.buffer, &mut self.pending_cr, chunk);
         let mut out = Vec::new();
 
         while let Some(pos) = self.buffer.find("\n\n") {
@@ -271,6 +292,9 @@ impl OpenAiSseParser {
 
     pub fn finish(&mut self) -> Result<Vec<StreamEvent>, CoreError> {
         let mut out = Vec::new();
+        if std::mem::take(&mut self.pending_cr) {
+            self.buffer.push('\r');
+        }
         if !self.buffer.trim().is_empty() {
             let block = std::mem::take(&mut self.buffer);
             self.parse_block(&block, &mut out)?;
@@ -494,6 +518,27 @@ mod tests {
         assert_eq!(
             events,
             vec![StreamEvent::TextDelta("ok \u{1F600}".to_owned())]
+        );
+    }
+
+    #[test]
+    fn crlf_split_across_chunks_still_terminates_events() {
+        let mut parser = OpenAiSseParser::new();
+        let mut events = parser
+            .push_chunk("data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\r")
+            .unwrap_or_default();
+        events.extend(parser.push_chunk("\n\r").unwrap_or_default());
+        events.extend(
+            parser
+                .push_chunk("\ndata: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\r\n\r\n")
+                .unwrap_or_default(),
+        );
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::TextDelta("a".to_owned()),
+                StreamEvent::TextDelta("b".to_owned()),
+            ]
         );
     }
 }
