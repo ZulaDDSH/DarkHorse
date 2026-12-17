@@ -9,7 +9,7 @@ use agent_desktop::{
     UpdaterManager, commands, spawn_tauri_event_bridge,
 };
 use clap::Parser;
-use tauri::Manager;
+use tauri::{Emitter as _, Manager};
 use tokio::sync::watch;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -312,12 +312,19 @@ fn main() -> anyhow::Result<()> {
                     )
                     .await;
                     let term_for_evict = reaper_terminal.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let evicted = tokio::task::spawn_blocking(move || {
                         term_for_evict.evict_idle(std::time::Duration::from_secs(
                             agent_desktop::DEFAULT_IDLE_EVICT_SECS,
-                        ));
+                        ))
                     })
-                    .await;
+                    .await
+                    .unwrap_or_default();
+                    for session_id in evicted {
+                        let _ = reaper_app.emit(
+                            agent_desktop::TERMINAL_EXIT_EVENT,
+                            agent_desktop::TerminalExitEvent { session_id },
+                        );
+                    }
                 }
             });
             let bridge_for_ws = setup_bridge.clone();

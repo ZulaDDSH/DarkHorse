@@ -514,9 +514,12 @@ impl TerminalManager {
         Ok(())
     }
 
-    pub fn evict_idle(&self, max_idle: Duration) -> usize {
+    /// Kills terminals idle for at least `max_idle` and returns their session ids so the
+    /// caller can emit [`TERMINAL_EXIT_EVENT`]; the reader thread no longer owns the slot
+    /// once it is evicted, so it will not emit one itself.
+    pub fn evict_idle(&self, max_idle: Duration) -> Vec<String> {
         let now = Instant::now();
-        let evicted: Vec<LiveTerminal> = match self.sessions.lock() {
+        let evicted: Vec<(String, LiveTerminal)> = match self.sessions.lock() {
             Ok(mut guard) => {
                 let stale_ids: Vec<String> = guard
                     .iter()
@@ -534,20 +537,21 @@ impl TerminalManager {
                 stale_ids
                     .into_iter()
                     .filter_map(|id| match guard.remove(&id) {
-                        Some(TerminalSlot::Running(term)) => Some(term),
+                        Some(TerminalSlot::Running(term)) => Some((id, term)),
                         _ => None,
                     })
                     .collect()
             }
             Err(_) => Vec::new(),
         };
-        let count = evicted.len();
-        for term in evicted {
+        let mut ids = Vec::with_capacity(evicted.len());
+        for (id, term) in evicted {
             if let Some(pid) = term.pid {
                 agent_tools::kill_process_tree(pid);
             }
+            ids.push(id);
         }
-        count
+        ids
     }
 
     pub fn kill_all(&self) {
@@ -570,6 +574,60 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::{append_bounded_utf8, decode_utf8_chunk, has_cmd_metacharacters};
+
+    #[cfg(unix)]
+    #[test]
+    fn evict_idle_reports_evicted_session_ids() -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+        use super::{LiveTerminal, TerminalManager, TerminalSlot};
+
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| e.to_string())?;
+        let mut cmd = CommandBuilder::new("sleep");
+        cmd.arg("30");
+        let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+        let pid = child.process_id();
+        drop(pair.slave);
+        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+
+        let manager = TerminalManager::new();
+        manager
+            .sessions
+            .lock()
+            .map_err(|_| "terminal state lock poisoned")?
+            .insert(
+                "quiet".to_owned(),
+                TerminalSlot::Running(LiveTerminal {
+                    generation: 1,
+                    master: pair.master,
+                    writer: Arc::new(Mutex::new(writer)),
+                    output_buf: Arc::new(Mutex::new(VecDeque::new())),
+                    last_active: Arc::new(Mutex::new(Instant::now())),
+                    pid,
+                }),
+            );
+
+        assert_eq!(
+            manager.evict_idle(Duration::from_secs(3600)),
+            Vec::<String>::new()
+        );
+        let evicted = manager.evict_idle(Duration::ZERO);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(evicted, vec!["quiet".to_owned()]);
+        assert_eq!(manager.evict_idle(Duration::ZERO), Vec::<String>::new());
+        Ok(())
+    }
 
     #[test]
     fn decode_utf8_chunk_handles_split_multibyte_sequences() {
