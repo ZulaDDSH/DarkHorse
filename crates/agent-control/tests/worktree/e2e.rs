@@ -506,3 +506,73 @@ async fn worktree_scoped_controller_runs_workers_in_the_worktree() {
         "main checkout must stay untouched"
     );
 }
+
+#[tokio::test]
+async fn detached_head_integration_moves_head_to_merged_work() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    git(&repo, &["checkout", "--detach"]);
+    let head_before = git(&repo, &["rev-parse", "HEAD"]);
+
+    let provider: Arc<dyn LlmProvider> = Arc::new(MockProvider::new(vec![
+        text_turn("scouted"),
+        vec![
+            Ok(StreamEvent::ToolCall(ToolCallRequest {
+                id: "w1".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: json!({"path": "worker.txt"}),
+            })),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("tool_use".to_owned()),
+            }),
+        ],
+        text_turn("implemented"),
+    ]));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(WriteStub));
+    let store = HierarchyStore::new(temp.path().join("data").join("projects"));
+    let policy = Arc::new(
+        PolicyEngine::new(SandboxPolicy::workspace_default(repo.clone())).expect("policy"),
+    );
+    let (event_tx, _events) = broadcast::channel(256);
+    let coordinator = SwarmCoordinator::new(
+        provider,
+        Arc::new(tools),
+        policy,
+        Arc::new(ApprovalBroker::default()),
+        event_tx.clone(),
+        "mock-v1".to_owned(),
+    )
+    .with_access_mode_provider(Arc::new(|| AccessMode::FullAccess));
+    let mut config = ControlConfig::new("mock-v1", &repo).with_worktrees();
+    config.gate = VerificationGate::default();
+    config.max_tasks = 2;
+    let controller = MasterController::new(store, coordinator, event_tx, repo.clone(), config);
+    let project = controller
+        .ensure_project("fixture", &repo)
+        .expect("project");
+    let session = controller
+        .create_session(&project.id, "detached run")
+        .expect("session");
+
+    let outcome = controller
+        .run(session, Some("refactor crates/agent-core"), None)
+        .await
+        .expect("run");
+
+    assert_eq!(outcome.status, SessionStatus::Completed);
+    let detached = Command::new("git")
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .current_dir(&repo)
+        .status()
+        .expect("spawn git");
+    assert!(!detached.success(), "HEAD must stay detached");
+    assert_ne!(git(&repo, &["rev-parse", "HEAD"]), head_before);
+    assert!(
+        repo.join("worker.txt").exists(),
+        "merged edit must be checked out"
+    );
+    assert_eq!(git(&repo, &["branch", "--list", "darkhorse/gate/*"]), "");
+    assert_eq!(worktree_count(&repo), 1);
+}

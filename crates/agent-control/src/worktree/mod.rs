@@ -197,11 +197,47 @@ impl WorktreeManager {
         Ok(out.trim().to_owned())
     }
 
+    /// Ref to return to after integration: the checked-out branch name, or
+    /// the commit sha when `HEAD` is detached (`rev-parse --abbrev-ref` would
+    /// only report the literal `HEAD`, which cannot be checked out again).
+    async fn original_ref(&self) -> Result<String, ControlError> {
+        if let Ok(branch) = self
+            .run_git(
+                &self.repo_root,
+                "symbolic-ref",
+                &[
+                    "symbolic-ref".to_owned(),
+                    "--quiet".to_owned(),
+                    "--short".to_owned(),
+                    "HEAD".to_owned(),
+                ],
+            )
+            .await
+        {
+            let branch = branch.trim();
+            if !branch.is_empty() {
+                return Ok(branch.to_owned());
+            }
+        }
+        let sha = self
+            .run_git(
+                &self.repo_root,
+                "rev-parse HEAD",
+                &[
+                    "rev-parse".to_owned(),
+                    "--verify".to_owned(),
+                    "HEAD".to_owned(),
+                ],
+            )
+            .await?;
+        Ok(sha.trim().to_owned())
+    }
+
     pub async fn begin_integration(
         &self,
         session_id: &str,
     ) -> Result<(String, String), ControlError> {
-        let original = self.current_branch().await?;
+        let original = self.original_ref().await?;
         let safe: String = session_id
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
