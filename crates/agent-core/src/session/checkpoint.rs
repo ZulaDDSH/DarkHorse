@@ -427,6 +427,11 @@ impl CheckpointStore {
             return Err(CoreError::dirty_workspace_conflict(conflicts));
         }
 
+        let canonical_root = fs::canonicalize(workspace_dir)?;
+        for rel in manifest.files.keys() {
+            ensure_restore_target_inside(&canonical_root, &workspace_dir.join(rel), rel)?;
+        }
+
         let mut restored = 0usize;
         if force {
             for rel in &extra_files {
@@ -446,6 +451,7 @@ impl CheckpointStore {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
+            ensure_restore_target_inside(&canonical_root, &target, rel)?;
             fs::write(&target, bytes)?;
             restored = restored.saturating_add(1);
         }
@@ -579,6 +585,41 @@ fn list_git_untracked_files(workspace_dir: &Path) -> Result<Vec<String>, CoreErr
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect())
+}
+
+/// Refuses to restore a backup file whose destination would resolve outside
+/// the workspace, e.g. through a directory replaced by a symlink, or that is
+/// itself a symlink.
+fn ensure_restore_target_inside(
+    canonical_root: &Path,
+    target: &Path,
+    rel: &str,
+) -> Result<(), CoreError> {
+    let outside = || {
+        CoreError::InvalidConfig(format!(
+            "refusing to restore `{rel}`: destination resolves outside the workspace"
+        ))
+    };
+    if fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(outside());
+    }
+    let mut ancestor = target.parent();
+    while let Some(dir) = ancestor {
+        match fs::canonicalize(dir) {
+            Ok(canonical) => {
+                return if canonical.starts_with(canonical_root) {
+                    Ok(())
+                } else {
+                    Err(outside())
+                };
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                ancestor = dir.parent();
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(outside())
 }
 
 fn collect_workspace_files(
@@ -817,5 +858,31 @@ mod tests {
         assert!(matches!(err, CoreError::InvalidConfig(_)));
         assert!(ws.join("later.rs").is_file());
         assert!(ws.join("app.rs").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_backup_rewind_refuses_to_write_through_symlinked_dir() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(ws.join("sub")).expect("create ws");
+        fs::create_dir_all(&outside).expect("create outside");
+        fs::write(ws.join("sub/file.txt"), "v1").expect("write v1");
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        let info = checkpoints.record(&tid, 0, &ws).expect("record checkpoint");
+        assert_eq!(info.storage_kind, CheckpointStorageKind::FileBackup);
+
+        fs::remove_dir_all(ws.join("sub")).expect("remove sub");
+        std::os::unix::fs::symlink(&outside, ws.join("sub")).expect("symlink sub");
+
+        let err = checkpoints
+            .rewind(&sessions, &tid, 0, true)
+            .expect_err("must refuse symlinked destination");
+        assert!(matches!(err, CoreError::InvalidConfig(_)));
+        assert!(!outside.join("file.txt").exists());
     }
 }
