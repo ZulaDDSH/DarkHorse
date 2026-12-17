@@ -66,8 +66,9 @@ async fn read_bounded_line_async<R: AsyncBufRead + Unpin>(
 
         let chunk_len = available.len();
         if buf.len().saturating_add(chunk_len) > hard_cap {
-            let actual = buf.len().saturating_add(chunk_len);
             reader.consume(chunk_len);
+            let rest = discard_through_newline_async(reader).await?;
+            let actual = buf.len().saturating_add(chunk_len).saturating_add(rest);
             return Err(ProtocolError::LineTooLong {
                 max_bytes: max_line_bytes,
                 actual_bytes: actual,
@@ -75,6 +76,28 @@ async fn read_bounded_line_async<R: AsyncBufRead + Unpin>(
         }
         buf.extend_from_slice(available);
         reader.consume(chunk_len);
+    }
+}
+
+/// Drops the remainder of an oversized line, through its `\n`, so the next
+/// read starts on a frame boundary. Returns the number of payload bytes
+/// dropped. Memory use stays bounded by the reader's buffer.
+async fn discard_through_newline_async<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<usize, ProtocolError> {
+    let mut dropped = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(dropped);
+        }
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            reader.consume(newline_pos + 1);
+            return Ok(dropped.saturating_add(newline_pos));
+        }
+        let chunk_len = available.len();
+        reader.consume(chunk_len);
+        dropped = dropped.saturating_add(chunk_len);
     }
 }
 
@@ -93,4 +116,29 @@ fn check_payload_limit(buf: Vec<u8>, max_line_bytes: usize) -> Result<Vec<u8>, P
         });
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_line_is_dropped_whole_and_next_frame_still_parses() {
+        let codec = StdioCodec::new(16);
+        let wire = format!("\"{}\"\n{{\"ok\":true}}\n", "x".repeat(40));
+        let mut reader = tokio::io::BufReader::with_capacity(8, wire.as_bytes());
+        let first: Result<Option<serde_json::Value>, _> =
+            read_message_async(&codec, &mut reader).await;
+        assert!(matches!(
+            first,
+            Err(ProtocolError::LineTooLong {
+                actual_bytes: 42,
+                ..
+            })
+        ));
+        let next: Option<serde_json::Value> =
+            read_message_async(&codec, &mut reader).await.expect("next");
+        assert_eq!(next, Some(serde_json::json!({"ok": true})));
+    }
 }
