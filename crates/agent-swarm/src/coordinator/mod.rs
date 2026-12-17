@@ -611,10 +611,16 @@ impl SwarmCoordinator {
             .get(tool_name)
             .ok_or_else(|| CoreError::ToolNotFound(tool_name.to_owned()))?;
 
-        let decision =
-            evaluate_tool_decision(child_policy, tool.approval_kind(), tool_name, &arguments);
-        let auto_approve = task.role != AgentRole::Explorer
-            && self.live_access_mode() == Some(AccessMode::FullAccess);
+        let access_mode = self.live_access_mode().unwrap_or_default();
+        let decision = evaluate_tool_decision(
+            child_policy,
+            tool.approval_kind(),
+            tool_name,
+            &arguments,
+            access_mode,
+        );
+        let auto_approve =
+            task.role != AgentRole::Explorer && access_mode == AccessMode::FullAccess;
 
         match decision {
             PolicyDecision::Allow => {}
