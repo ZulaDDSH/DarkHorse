@@ -11,8 +11,8 @@ use agent_core::{
 };
 use agent_harness::{ApprovalBroker, PolicyEngine, SandboxPolicy};
 use agent_protocol::{
-    ApprovalDecision, ApprovalKind, HarnessEvent, ProviderKind, ThreadId, ToolOutputEnvelope,
-    TurnId,
+    AccessMode, ApprovalDecision, ApprovalKind, HarnessEvent, ProviderKind, ThreadId,
+    ToolOutputEnvelope, TurnId,
 };
 use agent_swarm::{
     AgentRole, AgentScope, SubAgentTask, SwarmBudget, SwarmCoordinator, SwarmError, SwarmPlan,
@@ -179,16 +179,24 @@ async fn explorer_cannot_bypass_read_only_policy_or_widen_scope() -> TestResult 
         Err(SwarmError::PolicyViolation { .. })
     ));
 
-    let provider = Arc::new(MockProvider::new(vec![vec![
-        Ok(StreamEvent::ToolCall(ToolCallRequest {
-            id: "c1".to_owned(),
-            name: "write_file".to_owned(),
-            arguments: json!({"path": "hack.txt", "content": "nope"}),
-        })),
-        Ok(StreamEvent::Finished {
-            stop_reason: Some("tool_use".to_owned()),
-        }),
-    ]]));
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            Ok(StreamEvent::ToolCall(ToolCallRequest {
+                id: "c1".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: json!({"path": "hack.txt", "content": "nope"}),
+            })),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("tool_use".to_owned()),
+            }),
+        ],
+        vec![
+            Ok(StreamEvent::TextDelta("write was refused".to_owned())),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("stop".to_owned()),
+            }),
+        ],
+    ]));
 
     let mut tools = ToolRegistry::new();
     tools.register(Arc::new(WriteFileStub));
@@ -196,7 +204,7 @@ async fn explorer_cannot_bypass_read_only_policy_or_widen_scope() -> TestResult 
     let policy = Arc::new(PolicyEngine::new(parent_cfg)?);
     let (event_tx, _rx) = broadcast::channel(64);
     let coordinator = SwarmCoordinator::new(
-        provider,
+        provider.clone(),
         Arc::new(tools),
         policy,
         Arc::new(ApprovalBroker::default()),
@@ -218,11 +226,21 @@ async fn explorer_cannot_bypass_read_only_policy_or_widen_scope() -> TestResult 
         budget: SwarmBudget::default(),
     };
 
-    let res = coordinator
+    let report = coordinator
         .run_plan(&ThreadId::new_v4(), &TurnId::new_v4(), plan)
-        .await;
-    assert!(matches!(res, Err(SwarmError::PolicyViolation { .. })));
+        .await?;
+    assert_eq!(report.explorer_results.len(), 1);
     assert!(!workspace.join("hack.txt").exists());
+    let recorded = provider.recorded_requests().await;
+    let tool_result = recorded
+        .get(1)
+        .and_then(|req| req.messages.last())
+        .map(|msg| msg.content.clone())
+        .unwrap_or_default();
+    assert!(
+        tool_result.contains("was not run"),
+        "denied call must come back as a tool error: {tool_result}"
+    );
 
     Ok(())
 }
@@ -502,5 +520,88 @@ async fn end_to_end_explorer_implementer_verifier_pipeline() -> TestResult {
     assert!(progress.contains(&("implementer".to_owned(), "completed".to_owned())));
     assert!(progress.contains(&("verifier".to_owned(), "completed".to_owned())));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_access_mode_hard_denies_subagent_writes() -> TestResult {
+    let dir = tempdir()?;
+    let workspace = dir.path().to_path_buf();
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            Ok(StreamEvent::ToolCall(ToolCallRequest {
+                id: "w1".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: json!({"path": "out.txt", "content": "x"}),
+            })),
+            Ok(StreamEvent::ToolCall(ToolCallRequest {
+                id: "w2".to_owned(),
+                name: "no_such_tool".to_owned(),
+                arguments: json!({}),
+            })),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("tool_use".to_owned()),
+            }),
+        ],
+        vec![
+            Ok(StreamEvent::TextDelta("gave up".to_owned())),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("stop".to_owned()),
+            }),
+        ],
+    ]));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(WriteFileStub));
+    let policy = Arc::new(PolicyEngine::new(SandboxPolicy::workspace_default(
+        workspace.clone(),
+    ))?);
+    let (event_tx, mut rx) = broadcast::channel(128);
+    let coordinator = SwarmCoordinator::new(
+        provider,
+        Arc::new(tools),
+        policy,
+        Arc::new(ApprovalBroker::new(Duration::from_secs(5))),
+        event_tx,
+        "mock",
+    )
+    .with_access_mode_provider(Arc::new(|| AccessMode::ReadOnly));
+
+    let task = SubAgentTask::new(
+        AgentRole::Implementer,
+        "Write out.txt".to_owned(),
+        AgentScope::WorkspaceScoped {
+            root: workspace.clone(),
+        },
+    );
+    let res = tokio::time::timeout(
+        Duration::from_secs(10),
+        coordinator.run_subagent(
+            &ThreadId::new_v4(),
+            &TurnId::new_v4(),
+            task,
+            String::new(),
+            SwarmBudget::default(),
+        ),
+    )
+    .await??;
+    assert!(res.succeeded);
+    assert_eq!(res.summary, "gave up");
+    assert!(!workspace.join("out.txt").exists());
+
+    let mut approvals_requested = 0usize;
+    let mut errored_calls = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            HarnessEvent::ApprovalRequested { .. } => approvals_requested += 1,
+            HarnessEvent::ToolCallCompleted {
+                tool_name,
+                is_error: true,
+                ..
+            } => errored_calls.push(tool_name),
+            _ => {}
+        }
+    }
+    assert_eq!(approvals_requested, 0);
+    assert_eq!(errored_calls, vec!["write_file", "no_such_tool"]);
     Ok(())
 }

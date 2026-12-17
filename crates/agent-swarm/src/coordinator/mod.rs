@@ -29,6 +29,21 @@ use crate::types::{AgentRole, SubAgentResult, SubAgentTask, SwarmBudget, SwarmPl
 
 pub use policy::derive_child_policy;
 
+fn is_recoverable_tool_error(err: &SwarmError) -> bool {
+    matches!(
+        err,
+        SwarmError::PolicyViolation { .. }
+            | SwarmError::Harness(
+                HarnessError::PolicyDenied { .. }
+                    | HarnessError::ApprovalDenied { .. }
+                    | HarnessError::ApprovalTimedOut { .. }
+                    | HarnessError::ApprovalChannelClosed { .. }
+                    | HarnessError::Core(CoreError::ToolNotFound(_))
+            )
+            | SwarmError::Core(CoreError::ToolNotFound(_))
+    )
+}
+
 type AccessModeProvider = Arc<dyn Fn() -> AccessMode + Send + Sync>;
 type BudgetProvider = Arc<dyn Fn() -> SwarmBudget + Send + Sync>;
 
@@ -558,7 +573,7 @@ impl SwarmCoordinator {
             }
 
             for call in tool_calls {
-                let envelope = self
+                let executed = self
                     .execute_sub_agent_tool(
                         thread_id,
                         turn_id,
@@ -568,7 +583,14 @@ impl SwarmCoordinator {
                         &call.name,
                         call.arguments,
                     )
-                    .await?;
+                    .await;
+                let envelope = match executed {
+                    Ok(envelope) => envelope,
+                    Err(err) if is_recoverable_tool_error(&err) => {
+                        self.rejected_tool_envelope(thread_id, turn_id, &call.id, &call.name, &err)
+                    }
+                    Err(err) => return Err(err),
+                };
                 let content = serde_json::to_string(&envelope)?;
                 messages.push(ChatMessage::tool_result(call.id, call.name, content));
             }
@@ -720,6 +742,33 @@ impl SwarmCoordinator {
         });
 
         Ok(envelope)
+    }
+
+    fn rejected_tool_envelope(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        call_id: &str,
+        tool_name: &str,
+        err: &SwarmError,
+    ) -> ToolOutputEnvelope {
+        let stderr = truncate_head_tail(
+            &format!("tool `{tool_name}` was not run: {err}"),
+            self.max_output_bytes,
+            self.max_output_lines,
+        );
+        let mut envelope =
+            ToolOutputEnvelope::from_output(Some(1), 0, String::new(), stderr.content);
+        envelope.truncated = envelope.truncated || stderr.truncated;
+        let _ = self.event_tx.send(HarnessEvent::ToolCallCompleted {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: ItemId::new(call_id),
+            tool_name: tool_name.to_owned(),
+            output: envelope.clone(),
+            is_error: true,
+        });
+        envelope
     }
 
     fn emit_budget_warning(&self, snap: ProviderQuotaSnapshot) {
