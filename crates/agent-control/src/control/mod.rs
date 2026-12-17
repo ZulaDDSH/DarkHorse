@@ -5,6 +5,8 @@ pub use auto_queue::{AutoQueueConfig, AutoQueueWorker};
 pub use scheduler::ScheduleRunner;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_core::{ChatMessage, HierarchyStore, ThreadRecord, truncate_head_tail};
 use agent_protocol::hierarchy::dag::MAX_TASK_NODES;
@@ -423,7 +425,8 @@ impl MasterController {
             }
             self.emit_session(session);
 
-            let mut join: JoinSet<(TaskNodeId, Result<WorkerOutcome, String>)> = JoinSet::new();
+            let mut join: JoinSet<(TaskNodeId, Result<WorkerOutcome, String>, u64)> =
+                JoinSet::new();
             for node in dispatched {
                 let coordinator = self.coordinator.clone();
                 let master_id = master.id.clone();
@@ -435,7 +438,9 @@ impl MasterController {
 
                 join.spawn(async move {
                     let mut attempt = 0usize;
+                    let mut spent = 0u64;
                     loop {
+                        let attempt_tokens = Arc::new(AtomicU64::new(0));
                         let outcome = dispatch_node(
                             &coordinator,
                             &node,
@@ -444,15 +449,17 @@ impl MasterController {
                             model.clone(),
                             steps,
                             timeout_ms,
+                            Arc::clone(&attempt_tokens),
                         )
                         .await;
+                        spent = spent.saturating_add(attempt_tokens.load(Ordering::Relaxed));
                         match outcome {
-                            Ok(ok) => return (node.id.clone(), Ok(ok)),
+                            Ok(ok) => return (node.id.clone(), Ok(ok), spent),
                             Err(err) if attempt < retries => {
                                 attempt += 1;
                                 warn!(task = %node.id, error = %err, "retrying worker task");
                             }
-                            Err(err) => return (node.id.clone(), Err(err.to_string())),
+                            Err(err) => return (node.id.clone(), Err(err.to_string()), spent),
                         }
                     }
                 });
@@ -460,14 +467,14 @@ impl MasterController {
 
             while let Some(joined) = join.join_next().await {
                 match joined {
-                    Ok((id, Ok(outcome))) => {
+                    Ok((id, Ok(outcome), spent)) => {
                         let status = if outcome.succeeded {
                             TaskStatus::Succeeded
                         } else {
                             TaskStatus::Failed
                         };
                         session.task_dag.set_status(&id, status);
-                        session.budget.charge(1, outcome.tokens_used);
+                        session.budget.charge(1, spent);
                         if let Err(err) = self.commit_worktree(session, &id).await {
                             warn!(task = %id, error = %err, "failed to commit worker worktree; failing the task");
                             session.task_dag.set_status(&id, TaskStatus::Failed);
@@ -488,8 +495,9 @@ impl MasterController {
                             self.store.touch_thread(&updated)?;
                         }
                     }
-                    Ok((id, Err(reason))) => {
+                    Ok((id, Err(reason), spent)) => {
                         session.task_dag.set_status(&id, TaskStatus::Failed);
+                        session.budget.charge(1, spent);
                         warn!(task = %id, error = %reason, "worker task failed");
                     }
                     Err(join_err) => {
@@ -594,10 +602,10 @@ impl MasterController {
 #[derive(Debug, Clone)]
 struct WorkerOutcome {
     succeeded: bool,
-    tokens_used: u64,
     summary: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_node(
     coordinator: &SwarmCoordinator,
     node: &TaskNode,
@@ -606,6 +614,7 @@ async fn dispatch_node(
     model: String,
     steps: usize,
     timeout_ms: u64,
+    tokens: Arc<AtomicU64>,
 ) -> Result<WorkerOutcome, ControlError> {
     let role = match node.role {
         WorkerRole::Scout => AgentRole::Explorer,
@@ -668,7 +677,9 @@ async fn dispatch_node(
         },
     };
 
-    let report = coordinator.run_plan(thread_id, turn_id, plan).await?;
+    let report = coordinator
+        .run_plan_metered(thread_id, turn_id, plan, tokens)
+        .await?;
     let summary = report
         .implementer_result
         .as_ref()
@@ -679,7 +690,6 @@ async fn dispatch_node(
 
     Ok(WorkerOutcome {
         succeeded: report.succeeded,
-        tokens_used: report.total_tokens,
         summary,
     })
 }

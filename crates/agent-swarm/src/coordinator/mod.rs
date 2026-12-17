@@ -232,12 +232,25 @@ impl SwarmCoordinator {
         turn_id: &TurnId,
         plan: SwarmPlan,
     ) -> Result<SwarmReport, SwarmError> {
+        self.run_plan_metered(thread_id, turn_id, plan, Arc::new(AtomicU64::new(0)))
+            .await
+    }
+
+    /// Like [`Self::run_plan`], but accumulates spent tokens into
+    /// `total_tokens` so callers can account for runs that fail or time out.
+    pub async fn run_plan_metered(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        plan: SwarmPlan,
+        total_tokens: Arc<AtomicU64>,
+    ) -> Result<SwarmReport, SwarmError> {
         plan.budget.validate()?;
         let timeout_ms = plan.budget.timeout_ms;
 
         tokio::time::timeout(
             Duration::from_millis(timeout_ms),
-            self.run_plan_inner(thread_id, turn_id, plan),
+            self.run_plan_inner(thread_id, turn_id, plan, total_tokens),
         )
         .await
         .map_err(|_| SwarmError::Timeout { timeout_ms })?
@@ -248,8 +261,8 @@ impl SwarmCoordinator {
         thread_id: &ThreadId,
         turn_id: &TurnId,
         plan: SwarmPlan,
+        total_tokens: Arc<AtomicU64>,
     ) -> Result<SwarmReport, SwarmError> {
-        let total_tokens = Arc::new(AtomicU64::new(0));
         let budget = plan.budget;
 
         let explorer_results = self
