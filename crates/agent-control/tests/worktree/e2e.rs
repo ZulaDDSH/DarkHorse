@@ -441,3 +441,68 @@ async fn remove_keeps_worktree_with_uncommitted_changes() {
     assert!(root.join("pending.txt").exists());
     assert_eq!(worktree_count(&repo), 2);
 }
+
+#[tokio::test]
+async fn worktree_scoped_controller_runs_workers_in_the_worktree() {
+    let temp = TempDir::new().expect("tempdir");
+    let main = temp.path().join("main");
+    let worktree = temp.path().join("card-wt");
+    fs::create_dir_all(&main).expect("main dir");
+    fs::create_dir_all(&worktree).expect("worktree dir");
+
+    let provider: Arc<dyn LlmProvider> = Arc::new(MockProvider::new(vec![
+        text_turn("scouted"),
+        vec![
+            Ok(StreamEvent::ToolCall(ToolCallRequest {
+                id: "w1".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: json!({"path": "card.txt"}),
+            })),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("tool_use".to_owned()),
+            }),
+        ],
+        text_turn("implemented"),
+    ]));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(WriteStub));
+    let store = HierarchyStore::new(temp.path().join("data").join("projects"));
+    let policy = Arc::new(
+        PolicyEngine::new(SandboxPolicy::workspace_default(main.clone())).expect("policy"),
+    );
+    let (event_tx, _events) = broadcast::channel(256);
+    let coordinator = SwarmCoordinator::new(
+        provider,
+        Arc::new(tools),
+        policy,
+        Arc::new(ApprovalBroker::default()),
+        event_tx.clone(),
+        "mock-v1".to_owned(),
+    )
+    .with_access_mode_provider(Arc::new(|| AccessMode::FullAccess));
+    let mut config = ControlConfig::new("mock-v1", &main).without_gate();
+    config.max_tasks = 2;
+    let controller = MasterController::new(store, coordinator, event_tx, main.clone(), config);
+
+    let scoped = controller
+        .scoped_for_worktree(worktree.clone(), None)
+        .expect("scoped controller");
+    let project = scoped.ensure_project("card", &worktree).expect("project");
+    let session = scoped
+        .create_session(&project.id, "card run")
+        .expect("session");
+    let outcome = scoped
+        .run(session, Some("implement the card"), None)
+        .await
+        .expect("run");
+
+    assert_eq!(outcome.status, SessionStatus::Completed);
+    assert!(
+        worktree.join("card.txt").exists(),
+        "edit must land in the worktree"
+    );
+    assert!(
+        !main.join("card.txt").exists(),
+        "main checkout must stay untouched"
+    );
+}

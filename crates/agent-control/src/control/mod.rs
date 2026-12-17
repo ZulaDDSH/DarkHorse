@@ -135,21 +135,22 @@ impl MasterController {
         &self,
         exec_dir: PathBuf,
         budgets: Option<std::sync::Arc<agent_core::ProviderBudgetStore>>,
-    ) -> Self {
+    ) -> Result<Self, ControlError> {
         let mut config = self.config.clone();
         config.use_worktrees = false;
+        let scoped = self.coordinator.with_workspace_root(exec_dir.clone())?;
         let coordinator = match budgets {
-            Some(store) => self.coordinator.clone().with_budget_store(store),
-            None => self.coordinator.clone(),
+            Some(store) => scoped.with_budget_store(store),
+            None => scoped,
         };
-        Self {
+        Ok(Self {
             store: self.store.clone(),
             coordinator,
             config,
             planner: Box::new(HeuristicPlanner::new()),
             workspace_root: exec_dir,
             event_tx: self.event_tx.clone(),
-        }
+        })
     }
 
     pub fn ensure_project(
