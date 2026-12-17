@@ -31,33 +31,62 @@ pub fn kill_process_tree(pid: u32) {
 
 #[cfg(not(windows))]
 pub fn kill_process_tree(pid: u32) {
-    let group_target = format!("-{pid}");
-    let pid_str = pid.to_string();
-    let _ = Command::new("kill")
-        .args(["-TERM", &group_target])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("kill")
-        .args(["-TERM", &pid_str])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    signal_then_kill(&[format!("-{pid}"), pid.to_string()]);
+}
+
+/// Kills the process group led by `pid` without signalling `pid` itself.
+/// Safe to call after the group leader has been reaped: a pgid cannot be
+/// reused while group members are still alive.
+#[cfg(not(windows))]
+pub(crate) fn kill_process_group(pid: u32) {
+    signal_then_kill(&[format!("-{pid}")]);
+}
+
+/// Windows has no process groups to target once the parent has exited, and
+/// a tree kill by a reaped pid could hit an unrelated process.
+#[cfg(windows)]
+pub(crate) fn kill_process_group(_pid: u32) {}
+
+#[cfg(not(windows))]
+fn signal_then_kill(targets: &[String]) {
+    for target in targets {
+        let _ = Command::new("kill")
+            .args(["-TERM", "--", target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     std::thread::sleep(std::time::Duration::from_millis(120));
-    let _ = Command::new("kill")
-        .args(["-KILL", &group_target])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("kill")
-        .args(["-KILL", &pid_str])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    for target in targets {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Runs [`kill_process_tree`] on the blocking pool so async callers do not
+/// stall a runtime worker on the `kill` subprocesses and the grace sleep.
+pub async fn kill_process_tree_async(pid: u32) {
+    let _ = tokio::task::spawn_blocking(move || kill_process_tree(pid)).await;
+}
+
+pub(crate) async fn kill_process_group_async(pid: u32) {
+    let _ = tokio::task::spawn_blocking(move || kill_process_group(pid)).await;
+}
+
+/// Kills the tree without blocking the current thread when called inside a
+/// tokio runtime (e.g. from `Drop` in async code).
+pub(crate) fn kill_process_tree_detached(pid: u32) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            drop(handle.spawn_blocking(move || kill_process_tree(pid)));
+        }
+        Err(_) => kill_process_tree(pid),
+    }
 }
 
 #[derive(Debug)]
@@ -82,7 +111,7 @@ impl ProcessTreeGuard {
 impl Drop for ProcessTreeGuard {
     fn drop(&mut self) {
         if let Some(pid) = self.pid.take() {
-            kill_process_tree(pid);
+            kill_process_tree_detached(pid);
         }
     }
 }

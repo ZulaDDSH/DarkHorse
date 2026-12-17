@@ -83,7 +83,7 @@ struct StdioSession {
 impl Drop for StdioSession {
     fn drop(&mut self) {
         if let Some(pid) = self.pid {
-            crate::process::kill_process_tree(pid);
+            crate::process::kill_process_tree_detached(pid);
         }
     }
 }
@@ -244,6 +244,8 @@ impl McpClient {
             let mut cmd = Command::new(command);
             #[cfg(windows)]
             cmd.creation_flags(0x0800_0000);
+            #[cfg(unix)]
+            cmd.process_group(0);
             cmd.args(args)
                 .envs(env)
                 .stdin(Stdio::piped())
