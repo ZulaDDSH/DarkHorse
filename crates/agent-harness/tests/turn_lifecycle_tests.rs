@@ -362,3 +362,45 @@ async fn new_turn_closes_tool_calls_left_open_by_an_interrupted_turn() -> TestRe
     assert_every_tool_call_answered(&last.messages);
     Ok(())
 }
+
+#[tokio::test]
+async fn second_turn_on_a_busy_thread_is_rejected() -> TestResult {
+    let dir = tempdir()?;
+    let rt = make_runtime(
+        dir.path(),
+        vec![tool_call("call_s", "slow_tool", json!({}))],
+    )?;
+    let thread = rt.create_thread(ThreadCreateParams::default())?;
+    let mut events = rt.subscribe();
+    let first = TurnId::new_v4();
+    let handle = spawn_turn(&rt, &thread.thread_id, &first, "sleep");
+    wait_for_event(&mut events, |ev| {
+        matches!(ev, HarnessEvent::ToolCallStarted { .. })
+    })
+    .await?;
+
+    let second = rt
+        .run_turn(
+            &thread.thread_id,
+            &TurnId::new_v4(),
+            "again".to_owned(),
+            None,
+        )
+        .await;
+    assert!(matches!(second, Err(HarnessError::InvalidState(_))));
+
+    let busy = agent_harness::dispatch_request(
+        &rt,
+        agent_protocol::JsonRpcRequest::new(
+            agent_protocol::RequestId::new("t2"),
+            agent_protocol::methods::names::TURN_START,
+            Some(json!({ "thread_id": thread.thread_id, "input": "again" })),
+        ),
+    );
+    assert!(busy.is_error());
+
+    assert!(rt.cancel_turn(&first));
+    let result = tokio::time::timeout(Duration::from_secs(5), handle).await??;
+    assert!(matches!(result, Err(HarnessError::TurnCancelled { .. })));
+    Ok(())
+}

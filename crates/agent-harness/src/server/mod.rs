@@ -284,6 +284,13 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::TURN_START => match parse_params::<TurnStartParams>(params_val) {
+            Ok(params) if runtime.is_thread_running(&params.thread_id) => JsonRpcResponse::err(
+                Some(id),
+                JsonRpcError::invalid_params(format!(
+                    "a turn is already running on thread `{}`; cancel it or wait for it to finish",
+                    params.thread_id
+                )),
+            ),
             Ok(params) => {
                 if let Some(enabled) = params.team_mode {
                     runtime.set_thread_team_mode(&params.thread_id, enabled);

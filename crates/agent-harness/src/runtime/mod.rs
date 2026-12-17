@@ -1388,6 +1388,11 @@ impl HarnessRuntime {
                 .active_turns
                 .lock()
                 .map_err(|_| HarnessError::InvalidState("active_turns lock poisoned".to_owned()))?;
+            if guard.values().any(|(tid, _)| tid == thread_id) {
+                return Err(HarnessError::InvalidState(format!(
+                    "a turn is already running on thread `{thread_id}`; cancel it or wait for it to finish"
+                )));
+            }
             guard.insert(turn_id.clone(), (thread_id.clone(), cancel_tx));
         }
 
