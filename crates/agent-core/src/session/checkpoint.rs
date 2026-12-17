@@ -247,6 +247,7 @@ impl CheckpointStore {
         manifest: &CheckpointManifest,
         force: bool,
     ) -> Result<usize, CoreError> {
+        verify_git_snapshot_objects(workspace_dir, &manifest.info.snapshot_ref)?;
         let untracked = list_git_untracked_files(workspace_dir)?;
         if !force {
             let mut conflicts = Vec::new();
@@ -537,6 +538,29 @@ fn list_git_tracked_files(workspace_dir: &Path) -> Result<Vec<String>, CoreError
         .collect())
 }
 
+/// Confirms the snapshot tree and every object it references still exist in
+/// the repository. Snapshot trees are not referenced by any ref, so `git gc`
+/// may prune them; rewinding must fail before any workspace file is removed.
+fn verify_git_snapshot_objects(workspace_dir: &Path, tree_oid: &str) -> Result<(), CoreError> {
+    if tree_oid.is_empty() || !tree_oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(CoreError::InvalidConfig(format!(
+            "invalid git checkpoint snapshot ref `{tree_oid}`"
+        )));
+    }
+    let output = git_command()
+        .arg("-C")
+        .arg(workspace_dir)
+        .args(["rev-list", "--objects", "--quiet", tree_oid])
+        .output()?;
+    if !output.status.success() {
+        return Err(CoreError::InvalidConfig(format!(
+            "git checkpoint snapshot {tree_oid} is no longer available: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 fn list_git_untracked_files(workspace_dir: &Path) -> Result<Vec<String>, CoreError> {
     let output = git_command()
         .arg("-C")
@@ -750,5 +774,48 @@ mod tests {
         );
         assert!(!ws.join("scratch.txt").exists());
         assert_eq!(sessions.load(&tid).expect("load").len(), 1);
+    }
+
+    #[test]
+    fn git_rewind_with_pruned_snapshot_leaves_workspace_untouched() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        fs::create_dir_all(&ws).expect("create repo dir");
+        let init = git_command()
+            .arg("-C")
+            .arg(&ws)
+            .arg("init")
+            .output()
+            .expect("git init");
+        assert!(init.status.success());
+        fs::write(ws.join("app.rs"), "v1\n").expect("write v1");
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        let info = checkpoints
+            .record(&tid, 0, &ws)
+            .expect("record git checkpoint");
+        assert_eq!(info.storage_kind, CheckpointStorageKind::GitTree);
+
+        fs::write(ws.join("later.rs"), "added after checkpoint\n").expect("write later");
+        let add = git_command()
+            .arg("-C")
+            .arg(&ws)
+            .args(["add", "later.rs"])
+            .output()
+            .expect("git add");
+        assert!(add.status.success());
+
+        let oid = &info.snapshot_ref;
+        let object = ws.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+        fs::remove_file(&object).expect("remove snapshot tree object");
+
+        let err = checkpoints
+            .rewind(&sessions, &tid, 0, true)
+            .expect_err("rewind must fail when the snapshot is gone");
+        assert!(matches!(err, CoreError::InvalidConfig(_)));
+        assert!(ws.join("later.rs").is_file());
+        assert!(ws.join("app.rs").is_file());
     }
 }
