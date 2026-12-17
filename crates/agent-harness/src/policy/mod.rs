@@ -158,6 +158,12 @@ pub fn split_shell_segments(command: &str) -> Vec<String> {
                 current.push('$');
             }
             '`' => push_segment(&mut segments, &mut current),
+            // `2>&1` / `<&3` duplicate descriptors; the `&` is not a separator.
+            '>' | '<' if chars.peek() == Some(&'&') => {
+                current.push(ch);
+                current.push('&');
+                chars.next();
+            }
             ';' | '\n' | '|' | '&' => {
                 push_segment(&mut segments, &mut current);
             }
@@ -166,6 +172,76 @@ pub fn split_shell_segments(command: &str) -> Vec<String> {
     }
     push_segment(&mut segments, &mut current);
     segments
+}
+
+/// Returns true when `command` contains an unquoted `<`/`>` redirection
+/// other than descriptor duplication (`2>&1`) or `/dev/null`. Such
+/// redirections read or write arbitrary files, so they must not ride on an
+/// allow-listed program name.
+pub fn has_file_redirection(command: &str) -> bool {
+    let chars: Vec<char> = command.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(active) = quote {
+            if ch == '\\' && active == '"' {
+                i += 2;
+                continue;
+            }
+            if ch == active {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                i += 2;
+                continue;
+            }
+            '\'' | '"' => quote = Some(ch),
+            '>' | '<' => {
+                let mut j = i + 1;
+                let mut dup = false;
+                match chars.get(j) {
+                    // process substitution or here-doc/here-string
+                    Some('(') => return true,
+                    Some('<') if ch == '<' => return true,
+                    Some('>' | '|') => j += 1,
+                    Some('&') => {
+                        dup = true;
+                        j += 1;
+                    }
+                    _ => {}
+                }
+                while chars.get(j).is_some_and(|c| *c == ' ' || *c == '\t') {
+                    j += 1;
+                }
+                let start = j;
+                while chars.get(j).is_some_and(|c| {
+                    !c.is_whitespace() && !matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')')
+                }) {
+                    j += 1;
+                }
+                let target: String = chars[start..j].iter().collect();
+                let harmless = if dup {
+                    target == "-"
+                        || (!target.is_empty() && target.chars().all(|c| c.is_ascii_digit()))
+                } else {
+                    target == "/dev/null"
+                };
+                if !harmless {
+                    return true;
+                }
+                i = j;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 fn push_segment(segments: &mut Vec<String>, current: &mut String) {
@@ -377,6 +453,14 @@ impl PolicyEngine {
     }
 
     pub fn evaluate_shell(&self, command: &str) -> PolicyDecision {
+        self.evaluate_shell_with_env(command, None)
+    }
+
+    /// Like [`Self::evaluate_shell`], but also considers the model-supplied
+    /// `env` map of a `shell_exec` call. Any environment override (e.g.
+    /// `LD_PRELOAD`, `PATH`, `GIT_CONFIG_*`) can change what an allow-listed
+    /// program does, so it disables the allow-list shortcut.
+    pub fn evaluate_shell_with_env(&self, command: &str, env: Option<&Value>) -> PolicyDecision {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return PolicyDecision::Deny {
@@ -406,22 +490,30 @@ impl PolicyEngine {
             }
         }
 
-        let explicitly_allowed = segments.iter().all(|segment| {
-            let normalized = normalize_command(segment);
-            let program = program_name(&normalized);
-            self.policy.allowed_commands.iter().any(|allowed| {
-                let allowed_lower = allowed.trim().to_ascii_lowercase();
-                if allowed_lower.is_empty() {
-                    return false;
-                }
-                if allowed_lower.contains(' ') {
-                    normalized == allowed_lower
-                        || normalized.starts_with(&format!("{allowed_lower} "))
-                } else {
-                    program == allowed_lower
-                }
-            })
+        let env_overrides = env.is_some_and(|value| match value {
+            Value::Null => false,
+            Value::Object(map) => !map.is_empty(),
+            _ => true,
         });
+
+        let explicitly_allowed = !env_overrides
+            && !has_file_redirection(trimmed)
+            && segments.iter().all(|segment| {
+                let normalized = normalize_command(segment);
+                let program = program_name(&normalized);
+                self.policy.allowed_commands.iter().any(|allowed| {
+                    let allowed_lower = allowed.trim().to_ascii_lowercase();
+                    if allowed_lower.is_empty() {
+                        return false;
+                    }
+                    if allowed_lower.contains(' ') {
+                        normalized == allowed_lower
+                            || normalized.starts_with(&format!("{allowed_lower} "))
+                    } else {
+                        program == allowed_lower
+                    }
+                })
+            });
 
         if explicitly_allowed {
             return PolicyDecision::Allow;
@@ -433,10 +525,14 @@ impl PolicyEngine {
             };
         }
 
+        let details = match env {
+            Some(env) if env_overrides => json!({ "command": trimmed, "env": env }),
+            _ => json!({ "command": trimmed }),
+        };
         PolicyDecision::RequireApproval {
             kind: ApprovalKind::ShellCommand,
             summary: format!("Run shell command: {trimmed}"),
-            details: json!({ "command": trimmed }),
+            details,
         }
     }
 
@@ -494,6 +590,70 @@ impl PolicyEngine {
             };
         }
         PolicyDecision::Allow
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod shell_tests {
+    use super::{PolicyDecision, PolicyEngine, SandboxPolicy, has_file_redirection};
+    use serde_json::json;
+
+    fn engine(allowed: &[&str]) -> (tempfile::TempDir, PolicyEngine) {
+        let ws = tempfile::tempdir().expect("ws");
+        let mut policy = SandboxPolicy::workspace_default(ws.path().to_path_buf());
+        policy.allowed_commands = allowed.iter().map(|s| (*s).to_owned()).collect();
+        let engine = PolicyEngine::new(policy).expect("engine");
+        (ws, engine)
+    }
+
+    #[test]
+    fn redirection_to_a_file_requires_approval() {
+        let (_ws, engine) = engine(&["git status", "cat", "cargo"]);
+        assert_eq!(engine.evaluate_shell("git status"), PolicyDecision::Allow);
+        for cmd in [
+            "git status > ~/.bashrc",
+            "git status >> notes.txt",
+            "cat < /etc/shadow",
+            "cat <(id)",
+            "cat <<EOF",
+            "cargo test 2>/tmp/x",
+        ] {
+            assert!(
+                matches!(
+                    engine.evaluate_shell(cmd),
+                    PolicyDecision::RequireApproval { .. }
+                ),
+                "{cmd} was auto-allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn descriptor_dup_and_dev_null_stay_allowed() {
+        let (_ws, engine) = engine(&["cargo"]);
+        assert_eq!(
+            engine.evaluate_shell("cargo test 2>&1"),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            engine.evaluate_shell("cargo build >/dev/null 2>&1"),
+            PolicyDecision::Allow
+        );
+        assert!(!has_file_redirection("echo 'a > b'"));
+    }
+
+    #[test]
+    fn env_overrides_disable_allow_list() {
+        let (_ws, engine) = engine(&["git status"]);
+        assert_eq!(
+            engine.evaluate_shell_with_env("git status", Some(&json!({}))),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.evaluate_shell_with_env("git status", Some(&json!({ "GIT_CONFIG_COUNT": "1" }))),
+            PolicyDecision::RequireApproval { .. }
+        ));
     }
 }
 
