@@ -798,6 +798,13 @@ impl HarnessRuntime {
             )));
         }
 
+        if matches!(tool_name, SPAWN_SUBAGENT_TOOL_NAME | SPAWN_TEAM_TOOL_NAME)
+            && !self.is_thread_team_mode(thread_id)
+        {
+            // Not advertised outside team mode, so the model must not be able to call it either.
+            return Err(agent_core::CoreError::ToolNotFound(tool_name.to_owned()).into());
+        }
+
         let tool = self
             .tools
             .get(tool_name)
@@ -812,12 +819,14 @@ impl HarnessRuntime {
         let thread_workspace = self.resolve_thread_workspace(thread_id);
         let thread_policy = self.policy_for_workspace(&thread_workspace);
         let policy_ref = thread_policy.as_ref().unwrap_or(&self.policy);
+        let path_defaults_to_root = tool.input_schema().pointer("/properties/path").is_some();
         let decision = Self::evaluate_tool_policy_with(
             policy_ref,
             tool.approval_kind(),
             tool_name,
             &arguments,
             access_mode,
+            path_defaults_to_root,
         );
 
         match decision {
@@ -1957,9 +1966,11 @@ impl HarnessRuntime {
             tool_name,
             arguments,
             access_mode,
+            false,
         )
     }
 
+    /// `path_defaults_to_root`: the tool takes an optional `path` and reads the workspace root without one.
     #[allow(clippy::too_many_lines)]
     fn evaluate_tool_policy_with(
         policy: &PolicyEngine,
@@ -1967,8 +1978,16 @@ impl HarnessRuntime {
         tool_name: &str,
         arguments: &Value,
         access_mode: AccessMode,
+        path_defaults_to_root: bool,
     ) -> PolicyDecision {
         match tool_name {
+            SPAWN_SUBAGENT_TOOL_NAME | SPAWN_TEAM_TOOL_NAME
+                if access_mode == AccessMode::ReadOnly =>
+            {
+                return PolicyDecision::Deny {
+                    reason: format!("access mode is read-only; `{tool_name}` is disabled"),
+                };
+            }
             "memory_search" | "memory_read" | "memory_commitments" => {
                 return policy.evaluate_memory_read();
             }
@@ -2086,6 +2105,8 @@ impl HarnessRuntime {
                     } else {
                         policy.evaluate_file_read(&PathBuf::from(path_str))
                     }
+                } else if path_defaults_to_root && access_mode != AccessMode::FullAccess {
+                    policy.evaluate_file_read(policy.canonical_root())
                 } else {
                     PolicyDecision::Allow
                 }
@@ -2321,6 +2342,148 @@ mod access_mode_tests {
         );
         assert_eq!(eff(None, AccessMode::FullAccess), AccessMode::FullAccess);
         assert_eq!(eff(None, AccessMode::ReadOnly), AccessMode::ReadOnly);
+    }
+
+    #[test]
+    fn spawn_tools_are_denied_in_read_only_and_no_path_reads_respect_read_slices()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let slice = tmp.path().join("slice");
+        std::fs::create_dir_all(&slice)?;
+        let mut sliced = SandboxPolicy::workspace_default(tmp.path().to_path_buf());
+        sliced.allowed_read_paths = Some(vec![slice]);
+        let policy = PolicyEngine::new(sliced)?;
+        let eval = |name: &str, args: serde_json::Value, mode, defaults_to_root| {
+            HarnessRuntime::evaluate_tool_policy_with(
+                &policy,
+                None,
+                name,
+                &args,
+                mode,
+                defaults_to_root,
+            )
+        };
+
+        assert!(matches!(
+            eval(
+                super::SPAWN_SUBAGENT_TOOL_NAME,
+                json!({}),
+                AccessMode::ReadOnly,
+                false
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            eval(
+                super::SPAWN_TEAM_TOOL_NAME,
+                json!({}),
+                AccessMode::ReadOnly,
+                false
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            eval("grep_search", json!({}), AccessMode::ReadOnly, true),
+            PolicyDecision::Deny { .. }
+        ));
+        assert_eq!(
+            eval(
+                "grep_search",
+                json!({"path": "slice"}),
+                AccessMode::ReadOnly,
+                true
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            eval(
+                "skill_read",
+                json!({"name": "x"}),
+                AccessMode::ReadOnly,
+                false
+            ),
+            PolicyDecision::Allow
+        );
+        Ok(())
+    }
+
+    struct SpawnStub;
+
+    #[async_trait::async_trait]
+    impl agent_core::Tool for SpawnStub {
+        fn name(&self) -> &'static str {
+            super::SPAWN_SUBAGENT_TOOL_NAME
+        }
+        fn description(&self) -> &'static str {
+            "spawns"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type": "object"})
+        }
+        fn approval_kind(&self) -> Option<ApprovalKind> {
+            None
+        }
+        async fn execute(
+            &self,
+            _input: serde_json::Value,
+            _ctx: &agent_core::ToolContext,
+        ) -> Result<agent_protocol::ToolOutputEnvelope, agent_core::CoreError> {
+            Ok(agent_protocol::ToolOutputEnvelope::from_output(
+                Some(0),
+                0,
+                "spawned".to_owned(),
+                String::new(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_tools_only_run_in_team_mode() -> Result<(), Box<dyn std::error::Error>> {
+        use agent_protocol::{ItemId, ThreadCreateParams, TurnId};
+
+        let tmp = tempfile::tempdir()?;
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(SpawnStub));
+        let rt = HarnessRuntime::new(
+            Arc::new(MockProvider::new(Vec::new())),
+            Arc::new(tools),
+            Arc::new(PolicyEngine::new(SandboxPolicy::workspace_default(
+                tmp.path().to_path_buf(),
+            ))?),
+            Arc::new(ApprovalBroker::default()),
+            JsonlSessionStore::new(tmp.path().join("sessions")),
+            ContextCompactor::new(32_000, 8),
+            HarnessConfig::new(tmp.path().to_path_buf(), "test-model"),
+        );
+        let thread = rt.create_thread(ThreadCreateParams::default())?;
+        let hidden = rt
+            .execute_tool_with_policy(
+                &thread.thread_id,
+                &TurnId::new_v4(),
+                &ItemId::new_v4(),
+                super::SPAWN_SUBAGENT_TOOL_NAME,
+                json!({}),
+            )
+            .await;
+        assert!(matches!(
+            hidden,
+            Err(crate::error::HarnessError::Core(
+                agent_core::CoreError::ToolNotFound(_)
+            ))
+        ));
+
+        rt.set_thread_team_mode(&thread.thread_id, true);
+        let shown = rt
+            .execute_tool_with_policy(
+                &thread.thread_id,
+                &TurnId::new_v4(),
+                &ItemId::new_v4(),
+                super::SPAWN_SUBAGENT_TOOL_NAME,
+                json!({}),
+            )
+            .await?;
+        assert_eq!(shown.stdout, "spawned");
+        Ok(())
     }
 
     struct FileWriteStub;
