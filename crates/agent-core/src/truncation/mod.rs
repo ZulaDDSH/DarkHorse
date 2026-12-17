@@ -3,6 +3,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_RING_BUFFER_BYTES: usize = 64 * 1024;
+/// Upper bound on bytes written to a spill file; output past it is dropped
+/// from the file (the in-memory head/tail view is unaffected).
+pub const DEFAULT_MAX_SPILL_BYTES: u64 = 32 * 1024 * 1024;
 const RING_HEAD_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +27,9 @@ pub struct OutputRingBuffer {
     overflowed: bool,
     spill_path: Option<PathBuf>,
     spill_file: Option<File>,
+    max_spill_bytes: u64,
+    spilled_bytes: u64,
+    spill_capped: bool,
 }
 
 impl OutputRingBuffer {
@@ -41,6 +47,9 @@ impl OutputRingBuffer {
             overflowed: false,
             spill_path: None,
             spill_file: None,
+            max_spill_bytes: DEFAULT_MAX_SPILL_BYTES,
+            spilled_bytes: 0,
+            spill_capped: false,
         }
     }
 
@@ -50,14 +59,36 @@ impl OutputRingBuffer {
         buf
     }
 
+    /// Overrides the spill-file size cap (default [`DEFAULT_MAX_SPILL_BYTES`]).
+    pub const fn with_max_spill_bytes(mut self, max_spill_bytes: u64) -> Self {
+        self.max_spill_bytes = max_spill_bytes;
+        self
+    }
+
+    fn write_spill(&mut self, data: &[u8]) {
+        let Some(file) = self.spill_file.as_mut() else {
+            return;
+        };
+        let room = self.max_spill_bytes.saturating_sub(self.spilled_bytes);
+        let take = usize::try_from(room).unwrap_or(usize::MAX).min(data.len());
+        if take > 0 && file.write_all(&data[..take]).is_ok() {
+            self.spilled_bytes = self.spilled_bytes.saturating_add(take as u64);
+        }
+        if take < data.len() {
+            self.spill_capped = true;
+            let _ = file.flush();
+            self.spill_file = None;
+        }
+    }
+
     pub fn push(&mut self, chunk: &[u8]) {
         if chunk.is_empty() {
             return;
         }
         self.total_bytes = self.total_bytes.saturating_add(chunk.len());
 
-        if let Some(file) = self.spill_file.as_mut() {
-            let _ = file.write_all(chunk);
+        if self.spill_file.is_some() {
+            self.write_spill(chunk);
         }
 
         let mut rest = chunk;
@@ -95,22 +126,17 @@ impl OutputRingBuffer {
         if !self.overflowed {
             self.overflowed = true;
             if self.spill_file.is_none()
-                && let Some(path) = self.spill_path.as_ref()
+                && let Some(path) = self.spill_path.clone()
+                && let Some(file) = open_spill_file(&path)
             {
-                if let Some(parent) = path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if let Ok(mut file) = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(path)
-                {
-                    let _ = file.write_all(&self.head);
-                    let _ = file.write_all(&self.tail);
-                    let _ = file.write_all(newly_arrived);
-                    self.spill_file = Some(file);
-                }
+                self.spill_file = Some(file);
+                let head = std::mem::take(&mut self.head);
+                let tail = std::mem::take(&mut self.tail);
+                self.write_spill(&head);
+                self.write_spill(&tail);
+                self.write_spill(newly_arrived);
+                self.head = head;
+                self.tail = tail;
             }
         }
     }
@@ -132,7 +158,7 @@ impl OutputRingBuffer {
     }
 
     pub fn spill_path(&self) -> Option<&Path> {
-        if self.spill_file.is_some() {
+        if self.spill_file.is_some() || self.spilled_bytes > 0 {
             self.spill_path.as_deref()
         } else {
             None
@@ -143,7 +169,7 @@ impl OutputRingBuffer {
         if let Some(mut file) = self.spill_file.take() {
             let _ = file.flush();
         }
-        let spilled = if self.overflowed {
+        let spilled = if self.overflowed && self.spilled_bytes > 0 {
             self.spill_path.clone()
         } else {
             None
@@ -157,6 +183,11 @@ impl OutputRingBuffer {
             .total_bytes
             .saturating_sub(self.head.len().saturating_add(self.tail.len()));
         let marker = match spilled.as_ref() {
+            Some(path) if self.spill_capped => format!(
+                "\n... [omitted {omitted} bytes; first {} bytes spilled to {}] ...\n",
+                self.spilled_bytes,
+                path.display()
+            ),
             Some(path) => format!(
                 "\n... [omitted {omitted} bytes; full output spilled to {}] ...\n",
                 path.display()
@@ -169,6 +200,23 @@ impl OutputRingBuffer {
         combined.extend_from_slice(&self.tail);
         (combined, true, spilled)
     }
+}
+
+/// Opens a fresh spill file, refusing to write through a symlinked spill
+/// directory (or its parent) or to reuse an existing path.
+fn open_spill_file(path: &Path) -> Option<File> {
+    let parent = path.parent()?;
+    fs::create_dir_all(parent).ok()?;
+    for dir in [Some(parent), parent.parent()].into_iter().flatten() {
+        if fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return None;
+        }
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .ok()
 }
 
 pub fn collapse_ansi_and_spinners(raw: &str) -> String {
@@ -361,6 +409,44 @@ mod tests {
     use std::fmt::Write;
 
     use super::{DEFAULT_RING_BUFFER_BYTES, OutputRingBuffer, collapse_ansi_and_spinners};
+
+    #[test]
+    fn spill_file_is_capped() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let spill = dir.path().join("artifacts").join("tool-cap.log");
+        let mut ring =
+            OutputRingBuffer::with_spill_path(1024, spill.clone()).with_max_spill_bytes(10 * 1024);
+        let block = vec![b'B'; 4096];
+        for _ in 0..16 {
+            ring.push(&block);
+        }
+        let (rendered, truncated, spilled_path) = ring.finish_bytes();
+        assert!(truncated);
+        assert_eq!(spilled_path.as_deref(), Some(spill.as_path()));
+        assert_eq!(std::fs::read(&spill)?.len(), 10 * 1024);
+        let rendered = String::from_utf8_lossy(&rendered);
+        assert!(rendered.contains("first 10240 bytes spilled"), "{rendered}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_refuses_symlinked_artifacts_dir() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let ws_meta = dir.path().join(".darkhorse");
+        std::fs::create_dir(&ws_meta)?;
+        std::os::unix::fs::symlink(outside.path(), ws_meta.join("artifacts"))?;
+        let spill = ws_meta.join("artifacts").join("tool-link.log");
+
+        let mut ring = OutputRingBuffer::with_spill_path(1024, spill);
+        ring.push(&vec![b'C'; 8192]);
+        let (_rendered, truncated, spilled_path) = ring.finish_bytes();
+        assert!(truncated);
+        assert_eq!(spilled_path, None);
+        assert_eq!(std::fs::read_dir(outside.path())?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn ansi_and_spinner_collapse_reduces_five_hundred_redraws_to_one_line() {
