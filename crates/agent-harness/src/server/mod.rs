@@ -979,64 +979,88 @@ impl StdioServer {
             warn!(error = %err, "startup session recovery failed");
         }
 
-        let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<JsonRpcResponse>(64);
-        let mut resp_tx = Some(resp_tx);
-        let mut eof = false;
-
-        loop {
-            if eof {
-                let Some(resp) = resp_rx.recv().await else {
+        // The line reader is not cancel-safe, so it runs on its own future and never sits in select!.
+        let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<
+            Result<Option<RpcMessage>, agent_protocol::ProtocolError>,
+        >(16);
+        let codec = &self.codec;
+        let reader_loop = async move {
+            loop {
+                let incoming =
+                    agent_core::codec::read_message_async::<_, RpcMessage>(codec, &mut reader)
+                        .await;
+                let at_eof = matches!(incoming, Ok(None));
+                if in_tx.send(incoming).await.is_err() || at_eof {
                     break;
-                };
-                agent_core::codec::write_message_async(
-                    &self.codec,
-                    &mut writer,
-                    &RpcMessage::Response(resp),
-                )
-                .await?;
-                continue;
-            }
-            tokio::select! {
-                incoming = agent_core::codec::read_message_async::<_, RpcMessage>(&self.codec, &mut reader) => {
-                    match incoming {
-                        Ok(Some(RpcMessage::Request(req))) => {
-                            if let Some(tx) = resp_tx.clone() {
-                                let rt = Arc::clone(&runtime);
-                                tokio::spawn(async move {
-                                    let resp = dispatch_request_async(&rt, req).await;
-                                    let _ = tx.send(resp).await;
-                                });
-                            }
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            eof = true;
-                            resp_tx.take();
-                        }
-                        Err(err) => {
-                            let resp = JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string()));
-                            agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
-                        }
-                    }
-                }
-                Some(resp) = resp_rx.recv() => {
-                    agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
-                }
-                event = events.recv() => {
-                    match event {
-                        Ok(ev) => {
-                            if let Ok(notif) = JsonRpcNotification::typed(names::HARNESS_EVENT, &ev) {
-                                agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Notification(notif)).await?;
-                            }
-                        }
-                        Err(RecvError::Lagged(_)) => {}
-                        Err(RecvError::Closed) => break,
-                    }
                 }
             }
-        }
+            std::future::pending::<()>().await;
+        };
 
-        Ok(())
+        let main_loop = async {
+            let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<JsonRpcResponse>(64);
+            let mut resp_tx = Some(resp_tx);
+            let mut eof = false;
+
+            loop {
+                if eof {
+                    let Some(resp) = resp_rx.recv().await else {
+                        break;
+                    };
+                    agent_core::codec::write_message_async(
+                        &self.codec,
+                        &mut writer,
+                        &RpcMessage::Response(resp),
+                    )
+                    .await?;
+                    continue;
+                }
+                tokio::select! {
+                    incoming = in_rx.recv() => {
+                        match incoming {
+                            Some(Ok(Some(RpcMessage::Request(req)))) => {
+                                if let Some(tx) = resp_tx.clone() {
+                                    let rt = Arc::clone(&runtime);
+                                    tokio::spawn(async move {
+                                        let resp = dispatch_request_async(&rt, req).await;
+                                        let _ = tx.send(resp).await;
+                                    });
+                                }
+                            }
+                            Some(Ok(Some(_))) => {}
+                            Some(Ok(None)) | None => {
+                                eof = true;
+                                resp_tx.take();
+                            }
+                            Some(Err(err)) => {
+                                let resp = JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string()));
+                                agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
+                            }
+                        }
+                    }
+                    Some(resp) = resp_rx.recv() => {
+                        agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
+                    }
+                    event = events.recv() => {
+                        match event {
+                            Ok(ev) => {
+                                if let Ok(notif) = JsonRpcNotification::typed(names::HARNESS_EVENT, &ev) {
+                                    agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Notification(notif)).await?;
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+            Ok::<(), HarnessError>(())
+        };
+
+        tokio::select! {
+            res = main_loop => res,
+            () = reader_loop => Ok(()),
+        }
     }
 }
 
