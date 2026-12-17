@@ -40,6 +40,100 @@ impl SandboxPolicy {
     }
 }
 
+const MAX_SYMLINK_HOPS: usize = 40;
+
+fn path_resolve_denied(reason: String) -> HarnessError {
+    HarnessError::PolicyDenied {
+        action: "path_resolve".to_owned(),
+        reason,
+    }
+}
+
+/// Resolves `candidate` component by component, following every existing
+/// symlink (including dangling ones) so the result reflects where a write
+/// would actually land. Components below the first missing one are appended
+/// as-is; `..` or an absolute link target there is rejected.
+fn resolve_allowing_missing_tail(
+    candidate: &Path,
+    requested: &Path,
+) -> Result<PathBuf, HarnessError> {
+    let mut pending: Vec<std::ffi::OsString> = candidate
+        .components()
+        .map(|comp| comp.as_os_str().to_os_string())
+        .collect();
+    pending.reverse();
+
+    let mut resolved = PathBuf::new();
+    let mut missing = false;
+    let mut hops = 0usize;
+    while let Some(part) = pending.pop() {
+        let part_path = Path::new(&part);
+        match part_path.components().next() {
+            Some(Component::Prefix(_) | Component::RootDir) => {
+                if missing {
+                    return Err(path_resolve_denied(format!(
+                        "disallowed path component in target {}",
+                        requested.display()
+                    )));
+                }
+                resolved.push(part_path);
+            }
+            Some(Component::CurDir) | None => {}
+            Some(Component::ParentDir) => {
+                if missing {
+                    return Err(path_resolve_denied(format!(
+                        "disallowed path component in target {}",
+                        requested.display()
+                    )));
+                }
+                resolved.pop();
+            }
+            Some(Component::Normal(name)) => {
+                if missing {
+                    resolved.push(name);
+                    continue;
+                }
+                let next = resolved.join(name);
+                match fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(path_resolve_denied(format!(
+                                "too many levels of symbolic links in {}",
+                                requested.display()
+                            )));
+                        }
+                        let target = fs::read_link(&next)?;
+                        let mut parts: Vec<std::ffi::OsString> = target
+                            .components()
+                            .map(|comp| comp.as_os_str().to_os_string())
+                            .collect();
+                        parts.reverse();
+                        pending.extend(parts);
+                    }
+                    Ok(_) => resolved = next,
+                    Err(_) => {
+                        if resolved.as_os_str().is_empty() {
+                            return Err(path_resolve_denied(format!(
+                                "no existing ancestor for path {}",
+                                requested.display()
+                            )));
+                        }
+                        resolved = fs::canonicalize(&resolved)?;
+                        resolved.push(name);
+                        missing = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !missing {
+        resolved = fs::canonicalize(&resolved)?;
+    }
+    Ok(resolved)
+}
+
 pub fn split_shell_segments(command: &str) -> Vec<String> {
     let mut segments = Vec::new();
     let mut current = String::new();
@@ -193,50 +287,11 @@ impl PolicyEngine {
             self.canonical_root.join(path)
         };
 
-        if candidate.exists() {
-            return Ok(fs::canonicalize(&candidate)?);
+        if let Ok(canon) = fs::canonicalize(&candidate) {
+            return Ok(canon);
         }
 
-        let mut existing = candidate.clone();
-        let mut suffix_parts = Vec::new();
-        while !existing.exists() {
-            let Some(file_name) = existing.file_name() else {
-                return Err(HarnessError::PolicyDenied {
-                    action: "path_resolve".to_owned(),
-                    reason: format!("no existing ancestor for path {}", path.display()),
-                });
-            };
-            suffix_parts.push(file_name.to_os_string());
-            let Some(parent) = existing.parent() else {
-                return Err(HarnessError::PolicyDenied {
-                    action: "path_resolve".to_owned(),
-                    reason: format!("cannot resolve parent of {}", path.display()),
-                });
-            };
-            existing = parent.to_path_buf();
-        }
-
-        let mut resolved = fs::canonicalize(&existing)?;
-        for part in suffix_parts.into_iter().rev() {
-            let part_path = Path::new(&part);
-            for comp in part_path.components() {
-                match comp {
-                    Component::Normal(seg) => resolved.push(seg),
-                    Component::CurDir => {}
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                        return Err(HarnessError::PolicyDenied {
-                            action: "path_resolve".to_owned(),
-                            reason: format!(
-                                "disallowed path component in target {}",
-                                path.display()
-                            ),
-                        });
-                    }
-                }
-            }
-        }
-
-        Ok(resolved)
+        resolve_allowing_missing_tail(&candidate, path)
     }
 
     pub fn evaluate_file_write(&self, path: &Path) -> PolicyDecision {
@@ -439,5 +494,51 @@ impl PolicyEngine {
             };
         }
         PolicyDecision::Allow
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod symlink_tests {
+    use super::{PolicyDecision, PolicyEngine, SandboxPolicy};
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    #[test]
+    fn dangling_symlink_escaping_workspace_is_denied() {
+        let outer = tempfile::tempdir().expect("outer");
+        let ws = outer.path().join("ws");
+        std::fs::create_dir(&ws).expect("ws");
+        symlink(outer.path().join("outside.txt"), ws.join("evil")).expect("symlink");
+        symlink("../outside-rel.txt", ws.join("evil_rel")).expect("symlink");
+
+        let engine = PolicyEngine::new(SandboxPolicy::workspace_default(ws)).expect("engine");
+        assert!(matches!(
+            engine.evaluate_file_write(Path::new("evil")),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            engine.evaluate_file_write(Path::new("evil_rel")),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            engine.evaluate_file_write(Path::new("evil/child.txt")),
+            PolicyDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn dangling_symlink_inside_workspace_resolves_to_target() {
+        let ws = tempfile::tempdir().expect("ws");
+        symlink("sub/new.txt", ws.path().join("link")).expect("symlink");
+        let engine = PolicyEngine::new(SandboxPolicy::workspace_default(ws.path().to_path_buf()))
+            .expect("engine");
+        let resolved = engine
+            .canonicalize_target(Path::new("link"))
+            .expect("resolve");
+        assert_eq!(
+            resolved,
+            engine.canonical_root().join("sub").join("new.txt")
+        );
     }
 }
