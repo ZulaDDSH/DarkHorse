@@ -269,6 +269,10 @@ pub struct OpenAiSseParser {
     buffer: String,
     pending_cr: bool,
     pending_tools: BTreeMap<usize, (String, String, String)>,
+    /// Chat-completions usage is cumulative for the request and some
+    /// compatible servers repeat it on several chunks; only the last report
+    /// is emitted, when the stream ends.
+    pending_usage: Option<TokenUsage>,
     finished_emitted: bool,
 }
 
@@ -300,6 +304,9 @@ impl OpenAiSseParser {
             self.parse_block(&block, &mut out)?;
         }
         self.flush_pending_tools(&mut out)?;
+        if let Some(usage) = self.pending_usage.take() {
+            out.push(StreamEvent::Usage(usage));
+        }
         Ok(out)
     }
 
@@ -337,6 +344,9 @@ impl OpenAiSseParser {
         let payload_str = data_lines.join("\n");
         if payload_str.trim() == "[DONE]" {
             self.flush_pending_tools(out)?;
+            if let Some(usage) = self.pending_usage.take() {
+                out.push(StreamEvent::Usage(usage));
+            }
             if !self.finished_emitted {
                 self.finished_emitted = true;
                 out.push(StreamEvent::Finished { stop_reason: None });
@@ -410,14 +420,14 @@ impl OpenAiSseParser {
                 .get("total_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or_else(|| input.saturating_add(output));
-            out.push(StreamEvent::Usage(TokenUsage {
+            self.pending_usage = Some(TokenUsage {
                 input_tokens: input,
                 output_tokens: output,
                 total_tokens: total,
                 cache_read_input_tokens: cached,
                 cache_creation_input_tokens: 0,
                 cost_micro_usd: None,
-            }));
+            });
         }
 
         if let Some(choices) = payload.get("choices").and_then(Value::as_array) {
@@ -540,5 +550,50 @@ mod tests {
                 StreamEvent::TextDelta("b".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn openai_repeated_cumulative_usage_is_reported_once() {
+        let mut parser = OpenAiSseParser::new();
+        let mut events = parser
+            .push_chunk(concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],",
+                "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}],",
+                "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n",
+                "data: [DONE]\n\n",
+            ))
+            .unwrap_or_default();
+        events.extend(parser.finish().unwrap_or_default());
+        let usages: Vec<&TokenUsage> = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::Usage(usage) => Some(usage),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 1);
+        assert_eq!(usages[0].output_tokens, 2);
+        assert_eq!(usages[0].total_tokens, 12);
+    }
+
+    #[test]
+    fn openai_usage_without_done_is_flushed_on_finish() {
+        let mut parser = OpenAiSseParser::new();
+        let mut events = parser
+            .push_chunk(
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n",
+            )
+            .unwrap_or_default();
+        assert_eq!(events, Vec::new());
+        events.extend(parser.finish().unwrap_or_default());
+        assert!(matches!(
+            events.as_slice(),
+            [StreamEvent::Usage(TokenUsage {
+                input_tokens: 3,
+                output_tokens: 4,
+                ..
+            })]
+        ));
     }
 }
