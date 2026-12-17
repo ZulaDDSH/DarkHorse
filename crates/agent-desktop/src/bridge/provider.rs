@@ -67,6 +67,31 @@ enum ModelRoute {
     GenericCompat,
 }
 
+const MAX_CLI_IDENTIFIER_LEN: usize = 256;
+
+/// Model and session ids are passed through `cmd /C` on Windows, so only a
+/// conservative charset without whitespace or cmd.exe metacharacters is accepted.
+pub(crate) fn is_safe_cli_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_CLI_IDENTIFIER_LEN
+        && !value.starts_with('-')
+        && value.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(ch, '.' | '_' | ':' | '/' | '@' | '+' | '-' | '[' | ']')
+        })
+}
+
+fn ensure_safe_cli_identifier(kind: &str, value: &str) -> Result<(), CoreError> {
+    if is_safe_cli_identifier(value) {
+        Ok(())
+    } else {
+        Err(CoreError::InvalidConfig(format!(
+            "{kind} `{}` contains characters that are not allowed for CLI providers",
+            value.escape_debug()
+        )))
+    }
+}
+
 fn classify_model_route(model: &str, has_openrouter: bool) -> ModelRoute {
     let lower = model.trim().to_ascii_lowercase();
     if lower.starts_with("opencode/")
@@ -1048,12 +1073,14 @@ impl LlmProvider for DynamicEmbeddedProvider {
                         Err(err) => return Err(err),
                     }
                 }
+                ensure_safe_cli_identifier("model id", &model)?;
                 let msg_count = request.messages.len();
                 let reuse_session = self.opencode_sessions.lock().ok().and_then(|guard| {
                     guard
                         .get(&session_key)
                         .filter(|(_, prev_count)| msg_count == prev_count.saturating_add(2))
                         .map(|(sid, _)| sid.clone())
+                        .filter(|sid| is_safe_cli_identifier(sid))
                 });
                 let (mut args, prompt) =
                     if let (Some(sid), Some(last_user)) =
@@ -1128,6 +1155,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                         .stream_completion(request)
                         .await;
                 }
+                ensure_safe_cli_identifier("model id", &model)?;
                 let cwd = self.resolve_request_cwd(&request);
                 let prompt = Self::extract_cli_prompt(&request);
                 let temp_sys_guard = match request.system.as_deref() {
@@ -1159,6 +1187,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 if let Some((secret, _)) = self.stored_api_secret(&ProviderKind::OpenAi) {
                     return OpenAiProvider::new(secret).stream_completion(request).await;
                 }
+                ensure_safe_cli_identifier("model id", &model)?;
                 let cwd = self.resolve_request_cwd(&request);
                 let prompt = Self::extract_cli_prompt(&request);
                 let mut codex_args = vec!["exec".to_owned(), "--model".to_owned(), model];
@@ -1414,6 +1443,48 @@ pub(super) fn embedded_provider_with_shared_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_identifier_validator_accepts_model_and_session_ids() {
+        for ok in [
+            "claude-opus-4-5",
+            "opus[1m]",
+            "gpt-5.1-codex",
+            "opencode/anthropic/claude-sonnet-4.5",
+            "openrouter/meta-llama/llama-3.1-70b@latest",
+            "vendor:model+variant",
+            "ses_01JABCDEF0123456789",
+        ] {
+            assert!(is_safe_cli_identifier(ok), "{ok} should be accepted");
+        }
+    }
+
+    #[test]
+    fn cli_identifier_validator_rejects_cmd_metacharacters_and_flags() {
+        for bad in [
+            "",
+            "gpt-5&calc",
+            "model|whoami",
+            "model>out.txt",
+            "model<in",
+            "a^b",
+            "%COMSPEC%",
+            "model!x!",
+            "model(1)",
+            "model\"x",
+            "two words",
+            "tab\tsep",
+            "line\nbreak",
+            "--dangerous-flag",
+            "-m",
+        ] {
+            assert!(!is_safe_cli_identifier(bad), "{bad:?} should be rejected");
+        }
+        assert!(!is_safe_cli_identifier(
+            &"a".repeat(MAX_CLI_IDENTIFIER_LEN + 1)
+        ));
+        assert!(ensure_safe_cli_identifier("model id", "gpt&calc").is_err());
+    }
 
     #[test]
     fn resolve_custom_compat_token_uses_default_or_custom_base_url() {
