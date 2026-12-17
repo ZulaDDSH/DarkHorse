@@ -2057,7 +2057,7 @@ impl HarnessRuntime {
                     .or_else(|| arguments.get("cmd"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let base = policy.evaluate_shell(cmd);
+                let base = policy.evaluate_shell_with_env(cmd, arguments.get("env"));
                 if access_mode == AccessMode::FullAccess
                     && matches!(base, PolicyDecision::RequireApproval { .. })
                 {

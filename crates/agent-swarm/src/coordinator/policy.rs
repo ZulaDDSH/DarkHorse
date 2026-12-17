@@ -214,7 +214,7 @@ pub(crate) fn evaluate_tool_decision(
                 .or_else(|| arguments.get("cmd"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            policy.evaluate_shell(cmd)
+            policy.evaluate_shell_with_env(cmd, arguments.get("env"))
         }
         Some(ApprovalKind::NetworkAccess) => {
             if read_only_mode {
@@ -448,5 +448,32 @@ mod tests {
             &AgentScope::GitWorktree { path: stray },
         );
         assert!(matches!(denied, Err(SwarmError::PolicyViolation { .. })));
+    }
+    #[test]
+    fn shell_env_overrides_disable_the_allow_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = SandboxPolicy::workspace_default(dir.path().to_path_buf());
+        cfg.allowed_commands = vec!["git".to_owned()];
+        let policy = PolicyEngine::new(cfg).expect("engine");
+        let mode = AccessMode::WorkspaceWrite;
+        let plain = evaluate_tool_decision(
+            &policy,
+            Some(ApprovalKind::ShellCommand),
+            "shell_exec",
+            &json!({"command": "git status"}),
+            mode,
+        );
+        assert!(matches!(plain, PolicyDecision::Allow), "{plain:?}");
+        let with_env = evaluate_tool_decision(
+            &policy,
+            Some(ApprovalKind::ShellCommand),
+            "shell_exec",
+            &json!({"command": "git status", "env": {"GIT_CONFIG_COUNT": "1"}}),
+            mode,
+        );
+        assert!(
+            matches!(with_env, PolicyDecision::RequireApproval { .. }),
+            "{with_env:?}"
+        );
     }
 }
