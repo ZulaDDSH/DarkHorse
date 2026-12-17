@@ -583,10 +583,19 @@ impl PolicyEngine {
             };
         }
         if scope == MemoryScope::Global {
+            let mut details = details.clone();
+            if let Some(map) = details.as_object_mut() {
+                map.insert(
+                    "memory_tool".to_owned(),
+                    Value::String(tool_name.to_owned()),
+                );
+            } else {
+                details = json!({ "memory_tool": tool_name, "arguments": details });
+            }
             return PolicyDecision::RequireApproval {
                 kind: ApprovalKind::FileWrite,
                 summary: format!("{tool_name} in global memory scope requires approval"),
-                details: details.clone(),
+                details,
             };
         }
         PolicyDecision::Allow

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -7,6 +8,7 @@ use agent_protocol::{
 };
 use chrono::Utc;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::error::HarnessError;
@@ -31,11 +33,31 @@ pub fn approval_scope_key(kind: ApprovalKind, details: &Value) -> String {
     };
     match kind {
         ApprovalKind::ShellCommand => format!("shell:{}", text("command")),
+        ApprovalKind::FileWrite if details.get("memory_tool").is_some() => format!(
+            "memory_write:{}:{}",
+            text("memory_tool"),
+            value_digest(Some(details))
+        ),
         ApprovalKind::FileWrite => format!("file_write:{}", text("path")),
         ApprovalKind::NetworkAccess => format!("network:{}", text("url")),
-        ApprovalKind::McpTool => format!("mcp:{}:{}", text("server"), text("tool")),
+        ApprovalKind::McpTool => format!(
+            "mcp:{}:{}:{}",
+            text("server"),
+            text("tool"),
+            value_digest(details.get("arguments"))
+        ),
         _ => format!("kind:{kind:?}"),
     }
+}
+
+fn value_digest(value: Option<&Value>) -> String {
+    let serialized = value.map(Value::to_string).unwrap_or_default();
+    Sha256::digest(serialized.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
 }
 
 impl Default for ApprovalBroker {
@@ -249,5 +271,41 @@ impl ApprovalBroker {
         if let Ok(mut guard) = self.session_approved.lock() {
             guard.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_protocol::ApprovalKind;
+    use serde_json::json;
+
+    use super::approval_scope_key;
+
+    #[test]
+    fn session_keys_cover_only_the_exact_action() {
+        let mcp_a = json!({"server": "gh", "tool": "create_issue", "arguments": {"title": "a"}});
+        let mcp_b = json!({"server": "gh", "tool": "create_issue", "arguments": {"title": "b"}});
+        assert_ne!(
+            approval_scope_key(ApprovalKind::McpTool, &mcp_a),
+            approval_scope_key(ApprovalKind::McpTool, &mcp_b)
+        );
+        assert_eq!(
+            approval_scope_key(ApprovalKind::McpTool, &mcp_a),
+            approval_scope_key(ApprovalKind::McpTool, &mcp_a.clone())
+        );
+
+        let mem_a = json!({"memory_tool": "memory_save", "scope": "global", "content": "a"});
+        let mem_b = json!({"memory_tool": "memory_delete", "scope": "global", "id": "x"});
+        let file_no_path = json!({});
+        let mem_a_key = approval_scope_key(ApprovalKind::FileWrite, &mem_a);
+        assert_ne!(
+            mem_a_key,
+            approval_scope_key(ApprovalKind::FileWrite, &mem_b)
+        );
+        assert_ne!(
+            mem_a_key,
+            approval_scope_key(ApprovalKind::FileWrite, &file_no_path)
+        );
+        assert!(mem_a_key.starts_with("memory_write:memory_save:"));
     }
 }
