@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::{
-    ContextCompactor, CoreError, JsonlSessionStore, MockProvider, SessionRecord, StreamEvent, Tool,
-    ToolCallRequest, ToolContext, ToolRegistry,
+    ChatMessage, ContextCompactor, CoreError, JsonlSessionStore, MessageRole, MockProvider,
+    SessionRecord, StreamEvent, Tool, ToolCallRequest, ToolContext, ToolRegistry,
 };
 use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessError, HarnessRuntime, PolicyEngine, SandboxPolicy,
@@ -80,8 +80,9 @@ impl Tool for GatedWriteTool {
     async fn execute(
         &self,
         _input: Value,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
     ) -> Result<ToolOutputEnvelope, CoreError> {
+        std::fs::write(ctx.workspace_dir.join("written.txt"), "x")?;
         Ok(ToolOutputEnvelope::from_output(
             Some(0),
             0,
@@ -99,16 +100,42 @@ fn tool_call(id: &str, name: &str, arguments: Value) -> Vec<Result<StreamEvent, 
     }))]
 }
 
+fn text(reply: &str) -> Vec<Result<StreamEvent, CoreError>> {
+    vec![Ok(StreamEvent::TextDelta(reply.to_owned()))]
+}
+
+fn assert_every_tool_call_answered(messages: &[ChatMessage]) {
+    for (index, msg) in messages.iter().enumerate() {
+        for call in &msg.tool_calls {
+            assert!(
+                messages[index + 1..].iter().any(|later| {
+                    later.role == MessageRole::Tool
+                        && later.tool_call_id.as_deref() == Some(call.id.as_str())
+                }),
+                "tool call `{}` has no tool result",
+                call.id
+            );
+        }
+    }
+}
+
 fn make_runtime(
     root: &Path,
     script: Vec<Vec<Result<StreamEvent, CoreError>>>,
+) -> Result<Arc<HarnessRuntime>, Box<dyn std::error::Error>> {
+    make_runtime_with(root, Arc::new(MockProvider::new(script)))
+}
+
+fn make_runtime_with(
+    root: &Path,
+    provider: Arc<MockProvider>,
 ) -> Result<Arc<HarnessRuntime>, Box<dyn std::error::Error>> {
     let mut tools = ToolRegistry::new();
     tools.register(Arc::new(SlowTool));
     tools.register(Arc::new(GatedWriteTool));
     let policy = PolicyEngine::new(SandboxPolicy::workspace_default(root.to_path_buf()))?;
     Ok(Arc::new(HarnessRuntime::new(
-        Arc::new(MockProvider::new(script)),
+        provider,
         Arc::new(tools),
         Arc::new(policy),
         Arc::new(ApprovalBroker::default()),
@@ -181,10 +208,11 @@ async fn cancel_interrupts_a_turn_waiting_on_approval() -> TestResult {
 #[tokio::test]
 async fn cancel_interrupts_a_running_tool() -> TestResult {
     let dir = tempdir()?;
-    let rt = make_runtime(
-        dir.path(),
-        vec![tool_call("call_s", "slow_tool", json!({}))],
-    )?;
+    let provider = Arc::new(MockProvider::new(vec![
+        tool_call("call_s", "slow_tool", json!({})),
+        text("next turn ok"),
+    ]));
+    let rt = make_runtime_with(dir.path(), provider.clone())?;
     let thread = rt.create_thread(ThreadCreateParams::default())?;
     let mut events = rt.subscribe();
     let turn_id = TurnId::new_v4();
@@ -198,6 +226,19 @@ async fn cancel_interrupts_a_running_tool() -> TestResult {
 
     let result = tokio::time::timeout(Duration::from_secs(5), handle).await??;
     assert!(matches!(result, Err(HarnessError::TurnCancelled { .. })));
+
+    let reply = rt
+        .run_turn(
+            &thread.thread_id,
+            &TurnId::new_v4(),
+            "again".to_owned(),
+            None,
+        )
+        .await?;
+    assert_eq!(reply, "next turn ok");
+    let requests = provider.recorded_requests().await;
+    let last = requests.last().ok_or("no provider request")?;
+    assert_every_tool_call_answered(&last.messages);
     Ok(())
 }
 
@@ -239,5 +280,85 @@ async fn goal_stop_lets_the_running_turn_finish_its_cleanup() -> TestResult {
         rec,
         SessionRecord::Event(HarnessEvent::TurnFailed { turn_id: t, .. }) if *t == turn_id
     )));
+    Ok(())
+}
+
+#[tokio::test]
+async fn approved_rehydrated_call_runs_before_the_turn_resumes() -> TestResult {
+    let dir = tempdir()?;
+    let first = make_runtime(
+        dir.path(),
+        vec![tool_call(
+            "call_w",
+            "write_file",
+            json!({ "path": "a.txt" }),
+        )],
+    )?;
+    let thread = first.create_thread(ThreadCreateParams::default())?;
+    let mut events = first.subscribe();
+    let handle = spawn_turn(&first, &thread.thread_id, &TurnId::new_v4(), "write");
+    wait_for_event(&mut events, |ev| {
+        matches!(ev, HarnessEvent::ApprovalRequested { .. })
+    })
+    .await?;
+    handle.abort();
+    let _ = handle.await;
+
+    let provider = Arc::new(MockProvider::new(vec![text("resumed")]));
+    let second = make_runtime_with(dir.path(), provider.clone())?;
+    let mut events = second.subscribe();
+    let summary = second.recover_incomplete_turns()?;
+    assert_eq!(summary.rehydrated_approvals, 1);
+    let pending = second.approvals().pending_ids();
+    let approval_id = pending.first().ok_or("no rehydrated approval")?;
+    assert!(second.resolve_approval(approval_id, agent_protocol::ApprovalDecision::ApproveOnce));
+
+    wait_for_event(&mut events, |ev| {
+        matches!(ev, HarnessEvent::TurnCompleted { .. })
+    })
+    .await?;
+    assert!(dir.path().join("written.txt").exists());
+    let requests = provider.recorded_requests().await;
+    let last = requests.last().ok_or("no provider request")?;
+    assert_every_tool_call_answered(&last.messages);
+    Ok(())
+}
+
+#[tokio::test]
+async fn new_turn_closes_tool_calls_left_open_by_an_interrupted_turn() -> TestResult {
+    let dir = tempdir()?;
+    let first = make_runtime(
+        dir.path(),
+        vec![tool_call(
+            "call_w",
+            "write_file",
+            json!({ "path": "a.txt" }),
+        )],
+    )?;
+    let thread = first.create_thread(ThreadCreateParams::default())?;
+    let mut events = first.subscribe();
+    let handle = spawn_turn(&first, &thread.thread_id, &TurnId::new_v4(), "write");
+    wait_for_event(&mut events, |ev| {
+        matches!(ev, HarnessEvent::ApprovalRequested { .. })
+    })
+    .await?;
+    handle.abort();
+    let _ = handle.await;
+
+    let provider = Arc::new(MockProvider::new(vec![text("fresh")]));
+    let second = make_runtime_with(dir.path(), provider.clone())?;
+    let reply = second
+        .run_turn(
+            &thread.thread_id,
+            &TurnId::new_v4(),
+            "start over".to_owned(),
+            None,
+        )
+        .await?;
+    assert_eq!(reply, "fresh");
+    assert!(!dir.path().join("written.txt").exists());
+    let requests = provider.recorded_requests().await;
+    let last = requests.last().ok_or("no provider request")?;
+    assert_every_tool_call_answered(&last.messages);
     Ok(())
 }

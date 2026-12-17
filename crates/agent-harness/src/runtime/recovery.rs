@@ -131,6 +131,9 @@ impl HarnessRuntime {
                                                     "approved rehydrated turn has completed/mutating in-flight tools; not auto-replaying tool execution"
                                                 );
                                             }
+                                            if matches!(decision, ApprovalDecision::ApproveOnce) {
+                                                rt.approvals.grant_once(req.kind, &req.details);
+                                            }
                                             let resumed_turn_id = TurnId::new_v4();
                                             if let Err(err) = rt
                                                 .resume_turn_from_journal(&tid, &resumed_turn_id)
@@ -138,6 +141,7 @@ impl HarnessRuntime {
                                             {
                                                 warn!(error = %err, "approved rehydrated turn resume failed");
                                             }
+                                            rt.approvals.revoke_once(req.kind, &req.details);
                                         }
                                     }
                                     Err(err) => {

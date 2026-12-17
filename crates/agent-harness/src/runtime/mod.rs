@@ -1471,6 +1471,16 @@ impl HarnessRuntime {
             })
             .collect();
 
+        self.settle_unanswered_tool_calls(
+            thread_id,
+            turn_id,
+            input.is_none(),
+            access_mode_override,
+            &cancel_rx,
+            &mut messages,
+        )
+        .await?;
+
         if let Some(user_input) = input {
             let user_event = HarnessEvent::UserMessage {
                 thread_id: thread_id.clone(),
@@ -1749,64 +1759,183 @@ impl HarnessRuntime {
                 return Ok(assistant_text);
             }
 
-            for call in tool_calls {
-                if *cancel_rx.borrow() {
-                    return Err(HarnessError::TurnCancelled {
-                        turn_id: turn_id.clone(),
-                    });
-                }
-                let item_id = ItemId::new(call.id.clone());
-                let effective_access_mode =
-                    effective_turn_access_mode(access_mode_override, self.access_mode());
-                let executed = self
-                    .execute_tool_with_access_mode(
-                        thread_id,
-                        turn_id,
-                        &item_id,
-                        &call.name,
-                        call.arguments,
-                        effective_access_mode,
-                    )
-                    .await;
-
-                let envelope = match executed {
-                    Ok(envelope) => envelope,
-                    Err(err) if Self::is_recoverable_tool_error(&err) => {
-                        // A denied or blocked tool must not end the turn. The model receives an error result and can pick another path; previously one Deny...
-                        let denied = self.bound_tool_output(ToolOutputEnvelope::from_output(
-                            Some(1),
-                            0,
-                            String::new(),
-                            format!("tool `{}` was not run: {err}", call.name),
-                        ));
-                        let completed = HarnessEvent::ToolCallCompleted {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            item_id: item_id.clone(),
-                            tool_name: call.name.clone(),
-                            output: denied.clone(),
-                            is_error: true,
-                        };
-                        let _ = self.event_tx.send(completed.clone());
-                        let _ = self
-                            .sessions
-                            .append(thread_id, &SessionRecord::Event(completed));
-                        self.mark_tool_item_completed(thread_id, &item_id);
-                        denied
-                    }
-                    Err(err) => return Err(err),
-                };
-                let content = serde_json::to_string(&envelope)?;
-                let tool_msg = ChatMessage::tool_result(call.id, call.name, content);
-                self.sessions
-                    .append(thread_id, &SessionRecord::Message(tool_msg.clone()))?;
-                messages.push(tool_msg);
-            }
+            self.run_tool_calls(
+                thread_id,
+                turn_id,
+                &tool_calls,
+                access_mode_override,
+                &cancel_rx,
+                &mut messages,
+            )
+            .await?;
         }
 
         Err(HarnessError::MaxStepsExceeded {
             max_steps: self.config.max_tool_steps,
         })
+    }
+
+    async fn run_tool_calls(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        tool_calls: &[ToolCallRequest],
+        access_mode_override: Option<AccessMode>,
+        cancel_rx: &watch::Receiver<bool>,
+        messages: &mut Vec<ChatMessage>,
+    ) -> Result<(), HarnessError> {
+        for (index, call) in tool_calls.iter().enumerate() {
+            let envelope = match self
+                .run_one_tool_call(thread_id, turn_id, call, access_mode_override, cancel_rx)
+                .await
+            {
+                Ok(envelope) => envelope,
+                Err(err) => {
+                    // Every tool_use must be answered in the journal or the next request is rejected.
+                    let unrun = self.answer_unrun_tool_calls(
+                        thread_id,
+                        &tool_calls[index..],
+                        &err.to_string(),
+                    );
+                    messages.extend(unrun);
+                    return Err(err);
+                }
+            };
+            let content = serde_json::to_string(&envelope)?;
+            let tool_msg = ChatMessage::tool_result(call.id.clone(), call.name.clone(), content);
+            self.sessions
+                .append(thread_id, &SessionRecord::Message(tool_msg.clone()))?;
+            messages.push(tool_msg);
+        }
+        Ok(())
+    }
+
+    async fn run_one_tool_call(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        call: &ToolCallRequest,
+        access_mode_override: Option<AccessMode>,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> Result<ToolOutputEnvelope, HarnessError> {
+        if *cancel_rx.borrow() {
+            return Err(HarnessError::TurnCancelled {
+                turn_id: turn_id.clone(),
+            });
+        }
+        let item_id = ItemId::new(call.id.clone());
+        let effective_access_mode =
+            effective_turn_access_mode(access_mode_override, self.access_mode());
+        let executed = self
+            .execute_tool_with_access_mode(
+                thread_id,
+                turn_id,
+                &item_id,
+                &call.name,
+                call.arguments.clone(),
+                effective_access_mode,
+            )
+            .await;
+
+        match executed {
+            Ok(envelope) => Ok(envelope),
+            Err(err) if Self::is_recoverable_tool_error(&err) => {
+                // A denied or blocked tool must not end the turn. The model receives an error result and can pick another path; previously one Deny...
+                let denied = self.bound_tool_output(ToolOutputEnvelope::from_output(
+                    Some(1),
+                    0,
+                    String::new(),
+                    format!("tool `{}` was not run: {err}", call.name),
+                ));
+                let completed = HarnessEvent::ToolCallCompleted {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item_id: item_id.clone(),
+                    tool_name: call.name.clone(),
+                    output: denied.clone(),
+                    is_error: true,
+                };
+                let _ = self.event_tx.send(completed.clone());
+                let _ = self
+                    .sessions
+                    .append(thread_id, &SessionRecord::Event(completed));
+                self.mark_tool_item_completed(thread_id, &item_id);
+                Ok(denied)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn answer_unrun_tool_calls(
+        &self,
+        thread_id: &ThreadId,
+        calls: &[ToolCallRequest],
+        reason: &str,
+    ) -> Vec<ChatMessage> {
+        calls
+            .iter()
+            .map(|call| {
+                let envelope = ToolOutputEnvelope::from_output(
+                    Some(1),
+                    0,
+                    String::new(),
+                    format!("tool `{}` did not complete: {reason}", call.name),
+                );
+                let content = serde_json::to_string(&envelope)
+                    .unwrap_or_else(|_| format!("tool `{}` did not complete: {reason}", call.name));
+                let msg = ChatMessage::tool_result(call.id.clone(), call.name.clone(), content);
+                let _ = self
+                    .sessions
+                    .append(thread_id, &SessionRecord::Message(msg.clone()));
+                msg
+            })
+            .collect()
+    }
+
+    /// Answers tool calls a previous turn left without results: a resumed turn runs them, a new turn closes them.
+    async fn settle_unanswered_tool_calls(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        resuming: bool,
+        access_mode_override: Option<AccessMode>,
+        cancel_rx: &watch::Receiver<bool>,
+        messages: &mut Vec<ChatMessage>,
+    ) -> Result<(), HarnessError> {
+        let unanswered = unanswered_tool_calls(messages);
+        if unanswered.is_empty() {
+            return Ok(());
+        }
+        if !resuming {
+            let closed = self.answer_unrun_tool_calls(
+                thread_id,
+                &unanswered,
+                "the turn ended before this call ran",
+            );
+            messages.extend(closed);
+            return Ok(());
+        }
+        for call in &unanswered {
+            if self.journal_has_completed_tool_for_item(thread_id, &ItemId::new(call.id.clone())) {
+                let closed = self.answer_unrun_tool_calls(
+                    thread_id,
+                    std::slice::from_ref(call),
+                    "the turn was interrupted after this call ran; its result was not recorded",
+                );
+                messages.extend(closed);
+                continue;
+            }
+            self.run_tool_calls(
+                thread_id,
+                turn_id,
+                std::slice::from_ref(call),
+                access_mode_override,
+                cancel_rx,
+                messages,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2003,6 +2132,32 @@ impl HarnessRuntime {
         env.stderr = err_t.content;
         env
     }
+}
+
+fn unanswered_tool_calls(messages: &[ChatMessage]) -> Vec<ToolCallRequest> {
+    let Some(last_assistant) = messages
+        .iter()
+        .rposition(|msg| msg.role == agent_core::MessageRole::Assistant)
+    else {
+        return Vec::new();
+    };
+    let trailing = &messages[last_assistant + 1..];
+    if trailing
+        .iter()
+        .any(|msg| msg.role != agent_core::MessageRole::Tool)
+    {
+        return Vec::new();
+    }
+    let answered: HashSet<&str> = trailing
+        .iter()
+        .filter_map(|msg| msg.tool_call_id.as_deref())
+        .collect();
+    messages[last_assistant]
+        .tool_calls
+        .iter()
+        .filter(|call| !answered.contains(call.id.as_str()))
+        .cloned()
+        .collect()
 }
 
 pub(crate) fn access_mode_rank(mode: AccessMode) -> u8 {

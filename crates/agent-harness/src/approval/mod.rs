@@ -15,6 +15,7 @@ use crate::error::HarnessError;
 pub struct ApprovalBroker {
     pending: Mutex<HashMap<ApprovalId, oneshot::Sender<ApprovalDecision>>>,
     session_approved: Mutex<HashSet<String>>,
+    approved_once: Mutex<HashMap<String, usize>>,
     default_timeout: Duration,
 }
 
@@ -48,6 +49,7 @@ impl ApprovalBroker {
         Self {
             pending: Mutex::new(HashMap::new()),
             session_approved: Mutex::new(HashSet::new()),
+            approved_once: Mutex::new(HashMap::new()),
             default_timeout,
         }
     }
@@ -64,7 +66,7 @@ impl ApprovalBroker {
             .lock()
             .is_ok_and(|guard| guard.contains(&scope));
 
-        if already_approved {
+        if already_approved || self.take_approved_once(&scope) {
             return Ok(None);
         }
 
@@ -87,6 +89,33 @@ impl ApprovalBroker {
         };
 
         Ok(Some((request, rx)))
+    }
+
+    /// Lets the next request for exactly this action through once (an approval given before a restart).
+    pub fn grant_once(&self, kind: ApprovalKind, details: &Value) {
+        if let Ok(mut guard) = self.approved_once.lock() {
+            *guard.entry(approval_scope_key(kind, details)).or_insert(0) += 1;
+        }
+    }
+
+    pub fn revoke_once(&self, kind: ApprovalKind, details: &Value) {
+        if let Ok(mut guard) = self.approved_once.lock() {
+            guard.remove(&approval_scope_key(kind, details));
+        }
+    }
+
+    fn take_approved_once(&self, scope: &str) -> bool {
+        let Ok(mut guard) = self.approved_once.lock() else {
+            return false;
+        };
+        let Some(count) = guard.get_mut(scope) else {
+            return false;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            guard.remove(scope);
+        }
+        true
     }
 
     /// Re-hydrates an unresolved approval from the execution journal into the broker
