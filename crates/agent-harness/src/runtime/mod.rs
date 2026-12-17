@@ -803,6 +803,12 @@ impl HarnessRuntime {
             .get(tool_name)
             .ok_or_else(|| agent_core::CoreError::ToolNotFound(tool_name.to_owned()))?;
 
+        let mut cancel_rx = self
+            .active_turns
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(turn_id).map(|(_, tx)| tx.subscribe()));
+
         let thread_workspace = self.resolve_thread_workspace(thread_id);
         let thread_policy = self.policy_for_workspace(&thread_workspace);
         let policy_ref = thread_policy.as_ref().unwrap_or(&self.policy);
@@ -840,10 +846,22 @@ impl HarnessRuntime {
                         .sessions
                         .append(thread_id, &SessionRecord::Event(requested_event));
 
-                    let approval_decision = self
-                        .approvals
-                        .await_pending(thread_id, turn_id, request.clone(), rx, &self.event_tx)
-                        .await?;
+                    let approval_decision = tokio::select! {
+                        biased;
+                        () = wait_for_optional_cancel(&mut cancel_rx) => {
+                            self.abandon_pending_approval(thread_id, turn_id, &request);
+                            return Err(HarnessError::TurnCancelled {
+                                turn_id: turn_id.clone(),
+                            });
+                        }
+                        res = self.approvals.await_pending(
+                            thread_id,
+                            turn_id,
+                            request.clone(),
+                            rx,
+                            &self.event_tx,
+                        ) => res?,
+                    };
 
                     let resolved_event = HarnessEvent::ApprovalResolved {
                         thread_id: thread_id.clone(),
@@ -864,12 +882,6 @@ impl HarnessRuntime {
                 }
             }
         }
-
-        let mut cancel_rx = self
-            .active_turns
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(turn_id).map(|(_, tx)| tx.subscribe()));
 
         let mut effective_hooks = load_hooks_toml(&self.skills_global_dir().join("hooks.toml"))?;
         effective_hooks.retain(|h| h.enabled);
@@ -940,6 +952,7 @@ impl HarnessRuntime {
                         let approval_decision = tokio::select! {
                             biased;
                             () = wait_for_optional_cancel(&mut cancel_rx) => {
+                                self.abandon_pending_approval(thread_id, turn_id, &request);
                                 return Err(HarnessError::TurnCancelled {
                                     turn_id: turn_id.clone(),
                                 });
@@ -1047,7 +1060,37 @@ impl HarnessRuntime {
             ctx.timeout = std::time::Duration::from_secs(600);
         }
 
-        let (envelope, is_error) = match tool.execute(arguments.clone(), &ctx).await {
+        let execution = tokio::select! {
+            biased;
+            () = wait_for_optional_cancel(&mut cancel_rx) => None,
+            res = tool.execute(arguments.clone(), &ctx) => Some(res),
+        };
+        let Some(execution) = execution else {
+            let cancelled_env = self.bound_tool_output(ToolOutputEnvelope::from_output(
+                Some(1),
+                0,
+                String::new(),
+                format!("tool `{tool_name}` was cancelled with its turn"),
+            ));
+            let completed_event = HarnessEvent::ToolCallCompleted {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                item_id: item_id.clone(),
+                tool_name: tool_name.to_owned(),
+                output: cancelled_env,
+                is_error: true,
+            };
+            let _ = self.event_tx.send(completed_event.clone());
+            let _ = self
+                .sessions
+                .append(thread_id, &SessionRecord::Event(completed_event));
+            self.mark_tool_item_completed(thread_id, item_id);
+            return Err(HarnessError::TurnCancelled {
+                turn_id: turn_id.clone(),
+            });
+        };
+
+        let (envelope, is_error) = match execution {
             Ok(raw) => {
                 self.emit_board_update_from_tool_output(tool_name, &raw.stdout);
                 (self.bound_tool_output(raw), false)
@@ -1103,6 +1146,27 @@ impl HarnessRuntime {
         }
 
         Ok(envelope)
+    }
+
+    fn abandon_pending_approval(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        request: &agent_protocol::ApprovalRequest,
+    ) {
+        self.approvals.cancel_pending(&request.id);
+        let resolved_event = HarnessEvent::ApprovalResolved {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            approval_id: request.id.clone(),
+            decision: ApprovalDecision::Deny {
+                reason: Some("turn cancelled".to_owned()),
+            },
+        };
+        let _ = self.event_tx.send(resolved_event.clone());
+        let _ = self
+            .sessions
+            .append(thread_id, &SessionRecord::Event(resolved_event));
     }
 
     pub async fn run_turn(

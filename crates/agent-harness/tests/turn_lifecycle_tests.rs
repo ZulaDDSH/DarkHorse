@@ -1,0 +1,201 @@
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_core::{
+    ContextCompactor, CoreError, JsonlSessionStore, MockProvider, StreamEvent, Tool,
+    ToolCallRequest, ToolContext, ToolRegistry,
+};
+use agent_harness::{
+    ApprovalBroker, HarnessConfig, HarnessError, HarnessRuntime, PolicyEngine, SandboxPolicy,
+};
+use agent_protocol::{
+    ApprovalKind, HarnessEvent, ThreadCreateParams, ThreadId, ToolOutputEnvelope, TurnId,
+};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tempfile::tempdir;
+use tokio::sync::broadcast;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+struct SlowTool;
+
+#[async_trait]
+impl Tool for SlowTool {
+    fn name(&self) -> &'static str {
+        "slow_tool"
+    }
+
+    fn description(&self) -> &'static str {
+        "Sleeps for a long time"
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object" })
+    }
+
+    fn approval_kind(&self) -> Option<ApprovalKind> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        _input: Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolOutputEnvelope, CoreError> {
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        Ok(ToolOutputEnvelope::from_output(
+            Some(0),
+            0,
+            "slept".to_owned(),
+            String::new(),
+        ))
+    }
+}
+
+struct GatedWriteTool;
+
+#[async_trait]
+impl Tool for GatedWriteTool {
+    fn name(&self) -> &'static str {
+        "write_file"
+    }
+
+    fn description(&self) -> &'static str {
+        "Writes a file after approval"
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({ "type": "object", "properties": { "path": { "type": "string" } } })
+    }
+
+    fn approval_kind(&self) -> Option<ApprovalKind> {
+        Some(ApprovalKind::FileWrite)
+    }
+
+    async fn execute(
+        &self,
+        _input: Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolOutputEnvelope, CoreError> {
+        Ok(ToolOutputEnvelope::from_output(
+            Some(0),
+            0,
+            "written".to_owned(),
+            String::new(),
+        ))
+    }
+}
+
+fn tool_call(id: &str, name: &str, arguments: Value) -> Vec<Result<StreamEvent, CoreError>> {
+    vec![Ok(StreamEvent::ToolCall(ToolCallRequest {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        arguments,
+    }))]
+}
+
+fn make_runtime(
+    root: &Path,
+    script: Vec<Vec<Result<StreamEvent, CoreError>>>,
+) -> Result<Arc<HarnessRuntime>, Box<dyn std::error::Error>> {
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(SlowTool));
+    tools.register(Arc::new(GatedWriteTool));
+    let policy = PolicyEngine::new(SandboxPolicy::workspace_default(root.to_path_buf()))?;
+    Ok(Arc::new(HarnessRuntime::new(
+        Arc::new(MockProvider::new(script)),
+        Arc::new(tools),
+        Arc::new(policy),
+        Arc::new(ApprovalBroker::default()),
+        JsonlSessionStore::new(root.join("sessions")),
+        ContextCompactor::new(64_000, 4),
+        HarnessConfig::new(root.to_path_buf(), "mock-model"),
+    )))
+}
+
+async fn wait_for_event<F>(
+    rx: &mut broadcast::Receiver<HarnessEvent>,
+    mut pred: F,
+) -> Result<HarnessEvent, Box<dyn std::error::Error>>
+where
+    F: FnMut(&HarnessEvent) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(remaining, rx.recv()).await??;
+        if pred(&ev) {
+            return Ok(ev);
+        }
+    }
+}
+
+fn spawn_turn(
+    rt: &Arc<HarnessRuntime>,
+    thread_id: &ThreadId,
+    turn_id: &TurnId,
+    input: &str,
+) -> tokio::task::JoinHandle<Result<String, HarnessError>> {
+    let rt = Arc::clone(rt);
+    let thread_id = thread_id.clone();
+    let turn_id = turn_id.clone();
+    let input = input.to_owned();
+    tokio::spawn(async move { rt.run_turn(&thread_id, &turn_id, input, None).await })
+}
+
+#[tokio::test]
+async fn cancel_interrupts_a_turn_waiting_on_approval() -> TestResult {
+    let dir = tempdir()?;
+    let rt = make_runtime(
+        dir.path(),
+        vec![tool_call(
+            "call_w",
+            "write_file",
+            json!({ "path": "a.txt" }),
+        )],
+    )?;
+    let thread = rt.create_thread(ThreadCreateParams::default())?;
+    let mut events = rt.subscribe();
+    let turn_id = TurnId::new_v4();
+    let handle = spawn_turn(&rt, &thread.thread_id, &turn_id, "write");
+
+    wait_for_event(&mut events, |ev| {
+        matches!(ev, HarnessEvent::ApprovalRequested { .. })
+    })
+    .await?;
+    assert_eq!(rt.approvals().pending_ids().len(), 1);
+    assert!(rt.cancel_turn(&turn_id));
+
+    let result = tokio::time::timeout(Duration::from_secs(5), handle).await??;
+    assert!(matches!(result, Err(HarnessError::TurnCancelled { .. })));
+    assert_eq!(rt.approvals().pending_ids().len(), 0);
+    assert!(!rt.is_thread_running(&thread.thread_id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_interrupts_a_running_tool() -> TestResult {
+    let dir = tempdir()?;
+    let rt = make_runtime(
+        dir.path(),
+        vec![tool_call("call_s", "slow_tool", json!({}))],
+    )?;
+    let thread = rt.create_thread(ThreadCreateParams::default())?;
+    let mut events = rt.subscribe();
+    let turn_id = TurnId::new_v4();
+    let handle = spawn_turn(&rt, &thread.thread_id, &turn_id, "sleep");
+
+    wait_for_event(&mut events, |ev| {
+        matches!(ev, HarnessEvent::ToolCallStarted { .. })
+    })
+    .await?;
+    assert!(rt.cancel_turn(&turn_id));
+
+    let result = tokio::time::timeout(Duration::from_secs(5), handle).await??;
+    assert!(matches!(result, Err(HarnessError::TurnCancelled { .. })));
+    Ok(())
+}

@@ -200,6 +200,15 @@ impl ApprovalBroker {
         }
     }
 
+    /// Drops a pending approval whose waiter is gone, so it can no longer be resolved.
+    pub fn cancel_pending(&self, approval_id: &ApprovalId) -> bool {
+        self.pending
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(approval_id))
+            .is_some()
+    }
+
     pub fn pending_ids(&self) -> Vec<ApprovalId> {
         self.pending
             .lock()
