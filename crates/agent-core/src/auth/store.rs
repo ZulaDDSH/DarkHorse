@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use agent_protocol::ProviderKind;
@@ -120,10 +121,22 @@ impl CredentialStore {
             fs::create_dir_all(parent)?;
         }
         let serialized = serde_json::to_string_pretty(file)?;
-        let tmp_path = self.path.with_extension("json.tmp");
-        fs::write(&tmp_path, serialized)?;
-        restrict_file_permissions(&tmp_path)?;
-        fs::rename(&tmp_path, &self.path)?;
+        let tmp_path = self
+            .path
+            .with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+        let result = (|| -> Result<(), CoreError> {
+            let mut tmp = open_private_new_file(&tmp_path)?;
+            restrict_file_permissions(&tmp_path)?;
+            tmp.write_all(serialized.as_bytes())?;
+            tmp.sync_all()?;
+            drop(tmp);
+            fs::rename(&tmp_path, &self.path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        result?;
         restrict_file_permissions(&self.path)?;
         Ok(())
     }
@@ -511,6 +524,24 @@ impl CredentialStore {
 }
 
 #[cfg(unix)]
+fn open_private_new_file(path: &Path) -> Result<fs::File, CoreError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    Ok(fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?)
+}
+
+#[cfg(not(unix))]
+fn open_private_new_file(path: &Path) -> Result<fs::File, CoreError> {
+    Ok(fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?)
+}
+
+#[cfg(unix)]
 fn restrict_file_permissions(path: &Path) -> Result<(), CoreError> {
     use std::os::unix::fs::PermissionsExt as _;
     let perms = fs::Permissions::from_mode(0o600);
@@ -610,5 +641,29 @@ mod tests {
                 .and_then(|t| t.refresh_token),
             Some("r2".to_owned())
         );
+    }
+
+    #[test]
+    fn credential_file_is_private_and_leaves_no_tmp_files() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("credentials.json");
+        let store = CredentialStore::new(path.clone());
+        store
+            .set(&ProviderKind::OpenAi, token("a", "r"))
+            .expect("set");
+        store
+            .set(&ProviderKind::Anthropic, token("b", "s"))
+            .expect("set again");
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("credentials.json")]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }
