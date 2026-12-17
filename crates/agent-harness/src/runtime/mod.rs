@@ -1540,7 +1540,8 @@ impl HarnessRuntime {
 
             let mut budget_reservation = Some(self.begin_provider_quota_call(&model)?);
 
-            let effective_access_mode = access_mode_override.unwrap_or_else(|| self.access_mode());
+            let effective_access_mode =
+                effective_turn_access_mode(access_mode_override, self.access_mode());
             let req = CompletionRequest {
                 model: model.clone(),
                 system: system_prompt.clone(),
@@ -1691,11 +1692,8 @@ impl HarnessRuntime {
                     });
                 }
                 let item_id = ItemId::new(call.id.clone());
-                let live_access_mode = self.access_mode();
-                let effective_access_mode = match access_mode_override {
-                    Some(AccessMode::ReadOnly) => AccessMode::ReadOnly,
-                    _ => live_access_mode,
-                };
+                let effective_access_mode =
+                    effective_turn_access_mode(access_mode_override, self.access_mode());
                 let executed = self
                     .execute_tool_with_access_mode(
                         thread_id,
@@ -1943,6 +1941,25 @@ impl HarnessRuntime {
     }
 }
 
+pub(crate) fn access_mode_rank(mode: AccessMode) -> u8 {
+    match mode {
+        AccessMode::WorkspaceWrite => 1,
+        AccessMode::FullAccess => 2,
+        _ => 0,
+    }
+}
+
+/// A turn-level override can only narrow the live mode; a live upgrade applies only without one.
+pub(crate) fn effective_turn_access_mode(
+    override_mode: Option<AccessMode>,
+    live_mode: AccessMode,
+) -> AccessMode {
+    match override_mode {
+        Some(mode) if access_mode_rank(mode) < access_mode_rank(live_mode) => mode,
+        _ => live_mode,
+    }
+}
+
 async fn wait_for_optional_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
     if let Some(rx) = cancel_rx.as_mut() {
         wait_for_cancel(rx).await;
@@ -2056,6 +2073,123 @@ mod access_mode_tests {
 
         rt.set_access_mode(AccessMode::FullAccess);
         assert_eq!(rt.access_mode(), AccessMode::FullAccess);
+        Ok(())
+    }
+
+    #[test]
+    fn turn_override_only_narrows_the_live_access_mode() {
+        use super::effective_turn_access_mode as eff;
+        assert_eq!(
+            eff(Some(AccessMode::WorkspaceWrite), AccessMode::FullAccess),
+            AccessMode::WorkspaceWrite
+        );
+        assert_eq!(
+            eff(Some(AccessMode::ReadOnly), AccessMode::FullAccess),
+            AccessMode::ReadOnly
+        );
+        assert_eq!(
+            eff(Some(AccessMode::FullAccess), AccessMode::WorkspaceWrite),
+            AccessMode::WorkspaceWrite
+        );
+        assert_eq!(
+            eff(Some(AccessMode::WorkspaceWrite), AccessMode::ReadOnly),
+            AccessMode::ReadOnly
+        );
+        assert_eq!(eff(None, AccessMode::FullAccess), AccessMode::FullAccess);
+        assert_eq!(eff(None, AccessMode::ReadOnly), AccessMode::ReadOnly);
+    }
+
+    struct FileWriteStub;
+
+    #[async_trait::async_trait]
+    impl agent_core::Tool for FileWriteStub {
+        fn name(&self) -> &'static str {
+            "write_file"
+        }
+        fn description(&self) -> &'static str {
+            "writes a file"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {"path": {"type": "string"}}})
+        }
+        fn approval_kind(&self) -> Option<ApprovalKind> {
+            Some(ApprovalKind::FileWrite)
+        }
+        async fn execute(
+            &self,
+            input: serde_json::Value,
+            ctx: &agent_core::ToolContext,
+        ) -> Result<agent_protocol::ToolOutputEnvelope, agent_core::CoreError> {
+            let rel = input
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("out.txt");
+            std::fs::write(ctx.workspace_dir.join(rel), "x")?;
+            Ok(agent_protocol::ToolOutputEnvelope::from_output(
+                Some(0),
+                0,
+                "ok".to_owned(),
+                String::new(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_level_workspace_write_is_enforced_under_global_full_access()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use agent_core::{SessionRecord, StreamEvent, ToolCallRequest};
+        use agent_protocol::{HarnessEvent, ThreadCreateParams, TurnId};
+
+        let tmp = tempfile::tempdir()?;
+        let provider = Arc::new(MockProvider::new(vec![
+            vec![Ok(StreamEvent::ToolCall(ToolCallRequest {
+                id: "call_w".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: json!({"path": "out.txt"}),
+            }))],
+            vec![Ok(StreamEvent::TextDelta("done".to_owned()))],
+        ]));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(FileWriteStub));
+        let policy = PolicyEngine::new(SandboxPolicy::workspace_default(tmp.path().to_path_buf()))?;
+        let rt = HarnessRuntime::new(
+            provider.clone(),
+            Arc::new(tools),
+            Arc::new(policy),
+            Arc::new(ApprovalBroker::new(std::time::Duration::from_millis(50))),
+            JsonlSessionStore::new(tmp.path().join("sessions")),
+            ContextCompactor::new(32_000, 8),
+            HarnessConfig::new(tmp.path().to_path_buf(), "test-model"),
+        );
+        rt.set_access_mode(AccessMode::FullAccess);
+        let thread = rt.create_thread(ThreadCreateParams::default())?;
+
+        let reply = rt
+            .run_turn_with_access_mode(
+                &thread.thread_id,
+                &TurnId::new_v4(),
+                "write it".to_owned(),
+                None,
+                None,
+                Some(AccessMode::WorkspaceWrite),
+            )
+            .await?;
+        assert_eq!(reply, "done");
+        assert!(
+            !tmp.path().join("out.txt").exists(),
+            "the write must wait for approval instead of running as full access"
+        );
+        let (_, records) = rt.resume_thread(&thread.thread_id)?;
+        assert!(records.iter().any(|rec| matches!(
+            rec,
+            SessionRecord::Event(HarnessEvent::ApprovalRequested { .. })
+        )));
+        let requests = provider.recorded_requests().await;
+        assert!(
+            requests
+                .iter()
+                .all(|req| req.access_mode == Some(AccessMode::WorkspaceWrite))
+        );
         Ok(())
     }
 }

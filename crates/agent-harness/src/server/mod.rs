@@ -51,7 +51,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::error::HarnessError;
-use crate::runtime::HarnessRuntime;
+use crate::runtime::{HarnessRuntime, access_mode_rank};
 
 #[allow(clippy::too_many_lines)]
 pub async fn dispatch_request_async(
@@ -1154,14 +1154,6 @@ fn origin_is_allowed(headers: &HeaderMap) -> bool {
                 .strip_prefix(allowed)
                 .is_some_and(|rest| rest.starts_with(':'))
     })
-}
-
-fn access_mode_rank(mode: AccessMode) -> u8 {
-    match mode {
-        AccessMode::WorkspaceWrite => 1,
-        AccessMode::FullAccess => 2,
-        _ => 0,
-    }
 }
 
 fn restrict_access_mode(current: AccessMode, requested: Option<AccessMode>) -> AccessMode {
