@@ -467,7 +467,10 @@ impl MasterController {
                         };
                         session.task_dag.set_status(&id, status);
                         session.budget.charge(1, outcome.tokens_used);
-                        self.commit_worktree(session, &id).await;
+                        if let Err(err) = self.commit_worktree(session, &id).await {
+                            warn!(task = %id, error = %err, "failed to commit worker worktree; failing the task");
+                            session.task_dag.set_status(&id, TaskStatus::Failed);
+                        }
 
                         if let Some(worker) =
                             threads.iter().find(|t| t.task_id.as_ref() == Some(&id))
@@ -500,23 +503,26 @@ impl MasterController {
         Ok(())
     }
 
-    async fn commit_worktree(&self, session: &mut Session, task_id: &TaskNodeId) {
+    async fn commit_worktree(
+        &self,
+        session: &Session,
+        task_id: &TaskNodeId,
+    ) -> Result<(), ControlError> {
         let Some(mapping) = session
             .worktrees
             .iter()
             .find(|mapping| &mapping.task_id == task_id)
             .cloned()
         else {
-            return;
+            return Ok(());
         };
         let manager = WorktreeManager::new(
             self.workspace_root.clone(),
             self.config.worktree_root.clone(),
         );
         let message = format!("darkhorse worker {}", mapping.task_id);
-        if let Err(err) = manager.commit_all(&mapping, &message).await {
-            warn!(task = %task_id, error = %err, "failed to commit worker worktree");
-        }
+        manager.commit_all(&mapping, &message).await?;
+        Ok(())
     }
 
     fn ensure_master_thread(&self, session: &Session) -> Result<ThreadInfo, ControlError> {

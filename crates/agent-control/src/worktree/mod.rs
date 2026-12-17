@@ -256,7 +256,24 @@ impl WorktreeManager {
         Ok(())
     }
 
+    /// Removes a worker worktree, refusing when it still holds uncommitted
+    /// changes so they are never discarded.
     pub async fn remove(&self, mapping: &WorkerMapping) -> Result<(), ControlError> {
+        let worktree = PathBuf::from(&mapping.path);
+        let status = self
+            .run_git(
+                &worktree,
+                "status",
+                &["status".to_owned(), "--porcelain".to_owned()],
+            )
+            .await?;
+        if !status.trim().is_empty() {
+            return Err(ControlError::Git {
+                operation: "worktree remove".to_owned(),
+                cwd: worktree.display().to_string(),
+                message: "worktree has uncommitted changes; keeping it".to_owned(),
+            });
+        }
         self.run_git(
             &self.repo_root,
             "worktree remove",

@@ -7,11 +7,16 @@ use agent_control::{
     ControlConfig, GateCommand, MasterController, VerificationGate, WorktreeManager,
 };
 use agent_core::{
-    HierarchyStore, LlmProvider, MockProvider, StreamEvent, TokenUsage, ToolRegistry,
+    CoreError, HierarchyStore, LlmProvider, MockProvider, StreamEvent, TokenUsage, Tool,
+    ToolCallRequest, ToolContext, ToolRegistry,
 };
 use agent_harness::{ApprovalBroker, PolicyEngine, SandboxPolicy};
-use agent_protocol::{SessionStatus, TaskNodeId, TaskStatus};
+use agent_protocol::{
+    AccessMode, ApprovalKind, SessionStatus, TaskNodeId, TaskStatus, ToolOutputEnvelope,
+};
 use agent_swarm::SwarmCoordinator;
+use async_trait::async_trait;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 
@@ -292,4 +297,147 @@ async fn worker_edits_stay_isolated_until_merge() {
     manager.remove(&mapping).await.expect("remove worktree");
     assert_eq!(worktree_count(&repo), 1);
     assert!(!worktree_root.exists());
+}
+
+struct WriteStub;
+
+#[async_trait]
+impl Tool for WriteStub {
+    fn name(&self) -> &'static str {
+        "write_file"
+    }
+
+    fn description(&self) -> &'static str {
+        "Writes a file in the workspace"
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn approval_kind(&self) -> Option<ApprovalKind> {
+        Some(ApprovalKind::FileWrite)
+    }
+
+    async fn execute(
+        &self,
+        input: Value,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutputEnvelope, CoreError> {
+        let rel = input.get("path").and_then(Value::as_str).unwrap_or("x.txt");
+        fs::write(ctx.workspace_dir.join(rel), "worker edit\n")?;
+        Ok(ToolOutputEnvelope::from_output(
+            Some(0),
+            1,
+            "ok".to_owned(),
+            String::new(),
+        ))
+    }
+}
+
+fn text_turn(text: &str) -> Vec<Result<StreamEvent, CoreError>> {
+    vec![
+        Ok(StreamEvent::TextDelta(text.to_owned())),
+        Ok(StreamEvent::Finished {
+            stop_reason: Some("end_turn".to_owned()),
+        }),
+    ]
+}
+
+#[tokio::test]
+async fn failed_worker_commit_fails_session_and_keeps_edits() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let hooks = temp.path().join("hooks");
+    fs::create_dir_all(&hooks).expect("hooks dir");
+    let hook = hooks.join("pre-commit");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("hook");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    git(
+        &repo,
+        &["config", "core.hooksPath", hooks.to_str().expect("utf8")],
+    );
+    let head_before = git(&repo, &["rev-parse", "HEAD"]);
+
+    let provider: Arc<dyn LlmProvider> = Arc::new(MockProvider::new(vec![
+        text_turn("scouted"),
+        vec![
+            Ok(StreamEvent::ToolCall(ToolCallRequest {
+                id: "w1".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: json!({"path": "worker.txt"}),
+            })),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("tool_use".to_owned()),
+            }),
+        ],
+        text_turn("implemented"),
+        text_turn("verified"),
+    ]));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(WriteStub));
+    let store = HierarchyStore::new(temp.path().join("data").join("projects"));
+    let policy = Arc::new(
+        PolicyEngine::new(SandboxPolicy::workspace_default(repo.clone())).expect("policy"),
+    );
+    let (event_tx, _events) = broadcast::channel(256);
+    let coordinator = SwarmCoordinator::new(
+        provider,
+        Arc::new(tools),
+        policy,
+        Arc::new(ApprovalBroker::default()),
+        event_tx.clone(),
+        "mock-v1".to_owned(),
+    )
+    .with_access_mode_provider(Arc::new(|| AccessMode::FullAccess));
+    let mut config = ControlConfig::new("mock-v1", &repo).with_worktrees();
+    config.gate = VerificationGate::default();
+    let controller = MasterController::new(store, coordinator, event_tx, repo.clone(), config);
+    let project = controller
+        .ensure_project("fixture", &repo)
+        .expect("project");
+    let session = controller
+        .create_session(&project.id, "rejected commit")
+        .expect("session");
+
+    let outcome = controller
+        .run(session.clone(), Some("refactor crates/agent-core"), None)
+        .await
+        .expect("run");
+
+    assert_eq!(outcome.status, SessionStatus::Failed);
+    let reloaded = controller.find_session(&session.id).expect("reload");
+    let mapping = reloaded
+        .worktrees
+        .first()
+        .expect("worktree mapping")
+        .clone();
+    let edit = PathBuf::from(&mapping.path).join("worker.txt");
+    assert!(edit.exists(), "uncommitted worker edit must survive");
+    assert_eq!(worktree_count(&repo), 2, "worktree kept");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head_before);
+    assert!(!repo.join("worker.txt").exists());
+}
+
+#[tokio::test]
+async fn remove_keeps_worktree_with_uncommitted_changes() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let manager = WorktreeManager::new(repo.clone(), repo.join(".darkhorse").join("worktrees"));
+    let mapping = manager
+        .create(&TaskNodeId::new("dirty"))
+        .await
+        .expect("create worktree");
+    let root = PathBuf::from(&mapping.path);
+    fs::write(root.join("pending.txt"), "not committed\n").expect("write");
+
+    assert!(manager.remove(&mapping).await.is_err());
+    assert!(root.join("pending.txt").exists());
+    assert_eq!(worktree_count(&repo), 2);
 }
