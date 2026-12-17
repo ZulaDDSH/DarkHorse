@@ -8,7 +8,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::Emitter as _;
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::sync::{RwLock, Semaphore, mpsc, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -30,6 +30,7 @@ const MAX_QUEUED_SPARKY_REPLIES: usize = 32;
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CONCURRENT_MOBILE_RPCS: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MobileRelayStatus {
@@ -49,6 +50,7 @@ enum HostCommand {
     RotateHost(String),
     BroadcastSnapshot,
     SendSparkyReply { text: String },
+    SendEncrypted { target: String, payload: Value },
 }
 
 #[derive(Debug)]
@@ -69,6 +71,7 @@ pub struct MobileRelayManager {
     inner: Arc<RwLock<RelayInner>>,
     cmd_tx: mpsc::UnboundedSender<HostCommand>,
     cmd_rx: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<HostCommand>>>>,
+    rpc_permits: Arc<Semaphore>,
 }
 
 impl Default for MobileRelayManager {
@@ -107,6 +110,7 @@ impl MobileRelayManager {
             })),
             cmd_tx,
             cmd_rx: Arc::new(tokio::sync::Mutex::new(Some(cmd_rx))),
+            rpc_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_MOBILE_RPCS)),
         }
     }
 
@@ -432,6 +436,13 @@ impl MobileRelayManager {
                                                 break;
                                             }
                                         }
+                                        HostCommand::SendEncrypted { target, payload } => {
+                                            if let Ok(frame) = manager.seal_for_target(&target, payload).await
+                                                && !send_text_bounded(&mut write, frame).await
+                                            {
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
                                 incoming = read.next() => {
@@ -743,24 +754,33 @@ impl MobileRelayManager {
                     method,
                     Some(params),
                 );
-                let res_payload = match bridge.forward_request(rpc_req).await {
-                    Ok(resp) => {
-                        if let Some(err) = resp.error {
-                            json!({ "kind": "rpc_res", "id": req_id, "error": err.message })
-                        } else {
-                            json!({ "kind": "rpc_res", "id": req_id, "result": resp.result })
+                // Run the request off the relay loop so pings and host commands keep
+                // flowing; the reply is sealed by the loop to keep sequence numbers ordered.
+                let bridge = bridge.clone();
+                let cmd_tx = self.cmd_tx.clone();
+                let permits = Arc::clone(&self.rpc_permits);
+                tauri::async_runtime::spawn(async move {
+                    let Ok(_permit) = permits.acquire_owned().await else {
+                        return;
+                    };
+                    let res_payload = match bridge.forward_request(rpc_req).await {
+                        Ok(resp) => {
+                            if let Some(err) = resp.error {
+                                json!({ "kind": "rpc_res", "id": req_id, "error": err.message })
+                            } else {
+                                json!({ "kind": "rpc_res", "id": req_id, "result": resp.result })
+                            }
                         }
-                    }
-                    Err(err) => {
-                        json!({ "kind": "rpc_res", "id": req_id, "error": err.to_string() })
-                    }
-                };
-                if let Ok(frame) = self.seal_for_target(&from, res_payload).await {
-                    out.push(frame);
-                }
-                if let Ok(snap) = self.build_encrypted_snapshot(bridge, "*").await {
-                    out.push(snap);
-                }
+                        Err(err) => {
+                            json!({ "kind": "rpc_res", "id": req_id, "error": err.to_string() })
+                        }
+                    };
+                    let _ = cmd_tx.send(HostCommand::SendEncrypted {
+                        target: from,
+                        payload: res_payload,
+                    });
+                    let _ = cmd_tx.send(HostCommand::BroadcastSnapshot);
+                });
             }
             "sparky_ask" => {
                 let prompt = decrypted
