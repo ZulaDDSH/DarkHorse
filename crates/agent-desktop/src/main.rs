@@ -88,7 +88,7 @@ fn main() -> anyhow::Result<()> {
     let bridge = DesktopApp::new(config.clone());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    info!(url = %config.harness_url, "launching DarkHorse Studio Tauri v2 shell");
+    info!(url = %config.display_harness_url(), "launching DarkHorse Studio Tauri v2 shell");
     let setup_bridge = bridge.clone();
     let browser_manager = BrowserTabManager::with_default_storage();
     let setup_browser = browser_manager.clone();
