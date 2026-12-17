@@ -391,7 +391,14 @@ impl MasterController {
                                 path: mapping.path.clone(),
                                 branch: mapping.branch.clone(),
                             };
-                            session.add_worker_mapping(mapping);
+                            if let Err(err) = session.add_worker_mapping(mapping.clone()) {
+                                warn!(task = %node.id, error = %err, "cannot track another worker worktree; failing the task");
+                                if let Err(remove_err) = manager.remove(&mapping).await {
+                                    warn!(worktree = %mapping.path, error = %remove_err, "failed to remove untracked worktree");
+                                }
+                                session.task_dag.set_status(&node.id, TaskStatus::Failed);
+                                continue;
+                            }
                         }
                         Err(err) => {
                             warn!(task = %node.id, error = %err, "worktree creation failed; failing the task instead of falling back to the primary workspace");
