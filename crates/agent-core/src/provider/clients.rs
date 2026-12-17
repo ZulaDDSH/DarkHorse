@@ -7,7 +7,7 @@ use reqwest::Client;
 use serde_json::{Value, json};
 
 use crate::error::CoreError;
-use crate::provider::sse::{AnthropicSseParser, OpenAiSseParser};
+use crate::provider::sse::{AnthropicSseParser, OpenAiSseParser, Utf8ChunkDecoder};
 use crate::provider::{CompletionRequest, LlmProvider, MessageRole, ProviderEventStream};
 
 #[derive(Debug, Clone)]
@@ -256,20 +256,21 @@ impl LlmProvider for AnthropicProvider {
             (
                 byte_stream,
                 AnthropicSseParser::new(),
+                Utf8ChunkDecoder::new(),
                 VecDeque::new(),
                 false,
             ),
-            |(mut bytes, mut parser, mut queue, mut eof)| async move {
+            |(mut bytes, mut parser, mut decoder, mut queue, mut eof)| async move {
                 loop {
                     if let Some(item) = queue.pop_front() {
-                        return Some((item, (bytes, parser, queue, eof)));
+                        return Some((item, (bytes, parser, decoder, queue, eof)));
                     }
                     if eof {
                         return None;
                     }
                     match bytes.next().await {
                         Some(Ok(chunk)) => {
-                            let text = String::from_utf8_lossy(&chunk);
+                            let text = decoder.decode(&chunk);
                             match parser.push_chunk(&text) {
                                 Ok(events) => queue.extend(events.into_iter().map(Ok)),
                                 Err(err) => queue.push_back(Err(err)),
@@ -281,6 +282,13 @@ impl LlmProvider for AnthropicProvider {
                         }
                         None => {
                             eof = true;
+                            let tail = decoder.finish();
+                            if !tail.is_empty() {
+                                match parser.push_chunk(&tail) {
+                                    Ok(events) => queue.extend(events.into_iter().map(Ok)),
+                                    Err(err) => queue.push_back(Err(err)),
+                                }
+                            }
                             match parser.finish() {
                                 Ok(events) => queue.extend(events.into_iter().map(Ok)),
                                 Err(err) => queue.push_back(Err(err)),
@@ -474,18 +482,24 @@ impl LlmProvider for OpenAiProvider {
 
         let byte_stream = resp.bytes_stream();
         let event_stream = futures_util::stream::unfold(
-            (byte_stream, OpenAiSseParser::new(), VecDeque::new(), false),
-            |(mut bytes, mut parser, mut queue, mut eof)| async move {
+            (
+                byte_stream,
+                OpenAiSseParser::new(),
+                Utf8ChunkDecoder::new(),
+                VecDeque::new(),
+                false,
+            ),
+            |(mut bytes, mut parser, mut decoder, mut queue, mut eof)| async move {
                 loop {
                     if let Some(item) = queue.pop_front() {
-                        return Some((item, (bytes, parser, queue, eof)));
+                        return Some((item, (bytes, parser, decoder, queue, eof)));
                     }
                     if eof {
                         return None;
                     }
                     match bytes.next().await {
                         Some(Ok(chunk)) => {
-                            let text = String::from_utf8_lossy(&chunk);
+                            let text = decoder.decode(&chunk);
                             match parser.push_chunk(&text) {
                                 Ok(events) => queue.extend(events.into_iter().map(Ok)),
                                 Err(err) => queue.push_back(Err(err)),
@@ -497,6 +511,13 @@ impl LlmProvider for OpenAiProvider {
                         }
                         None => {
                             eof = true;
+                            let tail = decoder.finish();
+                            if !tail.is_empty() {
+                                match parser.push_chunk(&tail) {
+                                    Ok(events) => queue.extend(events.into_iter().map(Ok)),
+                                    Err(err) => queue.push_back(Err(err)),
+                                }
+                            }
                             match parser.finish() {
                                 Ok(events) => queue.extend(events.into_iter().map(Ok)),
                                 Err(err) => queue.push_back(Err(err)),

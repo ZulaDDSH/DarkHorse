@@ -5,6 +5,52 @@ use serde_json::{Value, json};
 use crate::error::CoreError;
 use crate::provider::{StreamEvent, TokenUsage, ToolCallRequest};
 
+/// Incremental UTF-8 decoder for network byte chunks. Bytes of a multibyte
+/// character split across chunks are carried over to the next chunk instead
+/// of being replaced with U+FFFD; only genuinely invalid bytes are replaced.
+#[derive(Debug, Default)]
+pub(crate) struct Utf8ChunkDecoder {
+    carry: Vec<u8>,
+}
+
+impl Utf8ChunkDecoder {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn decode(&mut self, chunk: &[u8]) -> String {
+        self.carry.extend_from_slice(chunk);
+        let mut out = String::with_capacity(self.carry.len());
+        loop {
+            match std::str::from_utf8(&self.carry) {
+                Ok(text) => {
+                    out.push_str(text);
+                    self.carry.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    out.push_str(&String::from_utf8_lossy(&self.carry[..valid]));
+                    if let Some(bad_len) = err.error_len() {
+                        out.push(char::REPLACEMENT_CHARACTER);
+                        self.carry.drain(..valid + bad_len);
+                    } else {
+                        self.carry.drain(..valid);
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn finish(&mut self) -> String {
+        let rest = String::from_utf8_lossy(&self.carry).into_owned();
+        self.carry.clear();
+        rest
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct AnthropicSseParser {
     buffer: String,
@@ -396,5 +442,58 @@ impl OpenAiSseParser {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_decoder_carries_multibyte_char_split_across_chunks() {
+        let text = "data: {\"t\":\"hi \u{1F600} there\"}\n\n";
+        let bytes = text.as_bytes();
+        let emoji_start = text.find('\u{1F600}').unwrap_or_default();
+        let mut decoder = Utf8ChunkDecoder::new();
+        let mut out = String::new();
+        out.push_str(&decoder.decode(&bytes[..emoji_start + 2]));
+        out.push_str(&decoder.decode(&bytes[emoji_start + 2..emoji_start + 3]));
+        out.push_str(&decoder.decode(&bytes[emoji_start + 3..]));
+        out.push_str(&decoder.finish());
+        assert_eq!(out, text);
+        assert!(!out.contains(char::REPLACEMENT_CHARACTER));
+    }
+
+    #[test]
+    fn utf8_decoder_replaces_only_invalid_bytes() {
+        let mut decoder = Utf8ChunkDecoder::new();
+        let mut out = decoder.decode(b"a\xffb\xe2\x82");
+        assert_eq!(out, "a\u{FFFD}b");
+        out.push_str(&decoder.decode(b"\xac!"));
+        assert_eq!(out, "a\u{FFFD}b\u{20AC}!");
+        let mut truncated = Utf8ChunkDecoder::new();
+        assert_eq!(truncated.decode(b"x\xe2\x82"), "x");
+        assert_eq!(truncated.finish(), "\u{FFFD}");
+    }
+
+    #[test]
+    fn anthropic_parser_keeps_emoji_split_across_network_chunks() {
+        let stream = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok \u{1F600}\"}}\n\n";
+        let bytes = stream.as_bytes();
+        let split = stream.find('\u{1F600}').unwrap_or_default() + 1;
+        let mut decoder = Utf8ChunkDecoder::new();
+        let mut parser = AnthropicSseParser::new();
+        let mut events = parser
+            .push_chunk(&decoder.decode(&bytes[..split]))
+            .unwrap_or_default();
+        events.extend(
+            parser
+                .push_chunk(&decoder.decode(&bytes[split..]))
+                .unwrap_or_default(),
+        );
+        assert_eq!(
+            events,
+            vec![StreamEvent::TextDelta("ok \u{1F600}".to_owned())]
+        );
     }
 }
