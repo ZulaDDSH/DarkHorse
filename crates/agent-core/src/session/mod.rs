@@ -3,7 +3,7 @@ pub mod fork;
 pub mod recovery;
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use agent_protocol::{HarnessEvent, ThreadId, ThreadSummary};
@@ -72,9 +72,66 @@ impl JsonlSessionStore {
         let mut line = serde_json::to_string(record)?;
         line.push('\n');
 
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)?;
+        Self::repair_torn_tail(&path, &mut file)?;
         file.write_all(line.as_bytes())?;
         file.flush()?;
+        Ok(())
+    }
+
+    /// A crash mid-append can leave a final line without its trailing newline.
+    /// Appending after it would glue the next record onto the torn bytes and
+    /// make the file unloadable, so drop the torn tail first (or terminate it
+    /// if it is actually a complete record).
+    fn repair_torn_tail(path: &Path, file: &mut fs::File) -> Result<(), CoreError> {
+        const BLOCK: u64 = 64 * 1024;
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let mut last = [0u8; 1];
+        file.seek(SeekFrom::Start(len - 1))?;
+        file.read_exact(&mut last)?;
+        if last[0] == b'\n' {
+            return Ok(());
+        }
+
+        let mut tail: Vec<u8> = Vec::new();
+        let mut end = len;
+        let mut line_start = 0u64;
+        while end > 0 {
+            let start = end.saturating_sub(BLOCK);
+            let mut block = vec![0u8; usize::try_from(end - start).unwrap_or(0)];
+            file.seek(SeekFrom::Start(start))?;
+            file.read_exact(&mut block)?;
+            if let Some(pos) = block.iter().rposition(|&b| b == b'\n') {
+                line_start = start + pos as u64 + 1;
+                block.drain(..=pos);
+                block.extend_from_slice(&tail);
+                tail = block;
+                break;
+            }
+            block.extend_from_slice(&tail);
+            tail = block;
+            end = start;
+        }
+
+        let complete = std::str::from_utf8(&tail)
+            .is_ok_and(|text| serde_json::from_str::<SessionRecord>(text.trim()).is_ok());
+        if complete {
+            file.write_all(b"\n")?;
+        } else {
+            warn!(
+                path = %path.display(),
+                bytes = tail.len(),
+                "dropping torn trailing JSONL session frame before append"
+            );
+            file.set_len(line_start)?;
+        }
         Ok(())
     }
 
@@ -159,10 +216,10 @@ impl JsonlSessionStore {
         if !path.is_file() {
             return Err(CoreError::SessionNotFound(thread_id.clone()));
         }
-        let content = fs::read_to_string(&path)?;
+        let content = fs::read(&path)?;
         let count = content
-            .lines()
-            .filter(|line| !line.trim().is_empty())
+            .split(|&b| b == b'\n')
+            .filter(|line| line.iter().any(|b| !b.is_ascii_whitespace()))
             .count();
         Ok(count as u64)
     }
@@ -291,22 +348,27 @@ impl JsonlSessionStore {
     }
 
     fn load_from_path(path: &Path) -> Result<Vec<SessionRecord>, CoreError> {
-        let content = fs::read_to_string(path)?;
-        let raw_lines: Vec<&str> = content.lines().collect();
+        let content = fs::read(path)?;
+        let raw_lines: Vec<&[u8]> = content.split(|&b| b == b'\n').collect();
         let last_non_empty = raw_lines
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, line)| !line.trim().is_empty())
+            .find(|(_, line)| line.iter().any(|b| !b.is_ascii_whitespace()))
             .map(|(idx, _)| idx);
 
         let mut records = Vec::new();
         for (idx, line) in raw_lines.iter().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+            if !line.iter().any(|b| !b.is_ascii_whitespace()) {
                 continue;
             }
-            match serde_json::from_str::<SessionRecord>(trimmed) {
+            let parsed = std::str::from_utf8(line)
+                .map_err(|err| err.to_string())
+                .and_then(|text| {
+                    serde_json::from_str::<SessionRecord>(text.trim())
+                        .map_err(|err| err.to_string())
+                });
+            match parsed {
                 Ok(record) => records.push(record),
                 Err(err) => {
                     if Some(idx) == last_non_empty {
@@ -320,7 +382,7 @@ impl JsonlSessionStore {
                         return Err(CoreError::SessionCorrupted {
                             path: path.to_path_buf(),
                             line: idx + 1,
-                            reason: err.to_string(),
+                            reason: err,
                         });
                     }
                 }

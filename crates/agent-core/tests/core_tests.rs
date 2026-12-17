@@ -493,6 +493,67 @@ fn jsonl_session_store_recovers_partial_tail_and_errors_mid_file() -> TestResult
 }
 
 #[test]
+fn jsonl_session_store_appends_cleanly_after_torn_tail() -> TestResult {
+    let dir = tempdir()?;
+    let store = JsonlSessionStore::new(dir.path().to_path_buf());
+    let now = Utc::now();
+    let thread_id = ThreadId::new_v4();
+    let summary = ThreadSummary {
+        thread_id: thread_id.clone(),
+        title: Some("Torn tail".to_owned()),
+        workspace_dir: None,
+        created_at: now,
+        updated_at: now,
+        turn_count: 1,
+    };
+    store.create_thread(summary.clone())?;
+
+    let path = store.thread_path(&thread_id);
+    let mut file = OpenOptions::new().append(true).open(&path)?;
+    let torn = "{\"record\":\"message\",\"role\":\"user\",\"content\":\"caf\u{e9} \u{1F600}";
+    let torn_bytes = torn.as_bytes();
+    file.write_all(&torn_bytes[..torn_bytes.len() - 2])?;
+    file.flush()?;
+    drop(file);
+
+    let records = store.load(&thread_id)?;
+    assert_eq!(records.len(), 1);
+
+    store.append(
+        &thread_id,
+        &SessionRecord::Message(ChatMessage::user("first after crash")),
+    )?;
+    store.append(
+        &thread_id,
+        &SessionRecord::Message(ChatMessage::user("second after crash")),
+    )?;
+
+    let (header, records) = store.resume_thread(&thread_id)?;
+    assert_eq!(header, summary);
+    assert_eq!(
+        records,
+        vec![
+            SessionRecord::Header(summary.clone()),
+            SessionRecord::Message(ChatMessage::user("first after crash")),
+            SessionRecord::Message(ChatMessage::user("second after crash")),
+        ]
+    );
+    assert_eq!(store.frame_count(&thread_id)?, 3);
+
+    let complete_id = ThreadId::new_v4();
+    let complete_path = store.thread_path(&complete_id);
+    let header_line = serde_json::to_string(&SessionRecord::Header(summary))?;
+    fs::write(&complete_path, header_line)?;
+    store.append(
+        &complete_id,
+        &SessionRecord::Message(ChatMessage::user("kept")),
+    )?;
+    assert_eq!(store.load(&complete_id)?.len(), 2);
+
+    Ok(())
+}
+
+#[test]
 fn head_tail_truncation_and_context_compaction() {
     let small = "line 1\nline 2";
     let unchanged = truncate_head_tail(small, 1024, 10);
