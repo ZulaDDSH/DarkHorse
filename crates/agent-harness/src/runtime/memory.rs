@@ -485,11 +485,7 @@ impl HarnessRuntime {
             }
         }
 
-        let trimmed = raw.trim();
-        let json_slice = trimmed
-            .find('[')
-            .and_then(|start| trimmed.rfind(']').map(|end| &trimmed[start..=end]))
-            .unwrap_or(trimmed);
+        let json_slice = extract_json_array(raw.trim());
 
         let Ok(items) = serde_json::from_str::<Vec<LlmOrganizeClassification>>(json_slice) else {
             return Ok(());
@@ -881,4 +877,26 @@ fn excerpt_text(text: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}...", collapsed[..end].trim_end())
+}
+
+fn extract_json_array(text: &str) -> &str {
+    text.find('[')
+        .and_then(|start| {
+            text.rfind(']')
+                .filter(|&end| end > start)
+                .map(|end| &text[start..=end])
+        })
+        .unwrap_or(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_json_array;
+
+    #[test]
+    fn json_array_extraction_tolerates_reversed_brackets() {
+        assert_eq!(extract_json_array("x [1, 2] y"), "[1, 2]");
+        assert_eq!(extract_json_array("] nothing ["), "] nothing [");
+        assert_eq!(extract_json_array("no brackets"), "no brackets");
+    }
 }
