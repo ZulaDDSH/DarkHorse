@@ -15,10 +15,21 @@ use crate::error::HarnessError;
 
 #[derive(Debug)]
 pub struct ApprovalBroker {
-    pending: Mutex<HashMap<ApprovalId, oneshot::Sender<ApprovalDecision>>>,
+    pending: Mutex<HashMap<ApprovalId, PendingApproval>>,
     session_approved: Mutex<HashSet<String>>,
     approved_once: Mutex<HashMap<String, usize>>,
     default_timeout: Duration,
+}
+
+#[derive(Debug)]
+struct PendingApproval {
+    tx: oneshot::Sender<ApprovalDecision>,
+    full_access_covers: bool,
+}
+
+/// Approvals that switching to full access must not answer: project hooks consent and explorer subagents.
+fn full_access_covers(summary: &str, details: &Value) -> bool {
+    details.get("hooks_file").is_none() && !summary.starts_with("[explorer]")
 }
 
 /// A session approval must cover only the exact action the user saw, never a whole approval kind.
@@ -99,7 +110,13 @@ impl ApprovalBroker {
             let mut guard = self.pending.lock().map_err(|_| {
                 HarnessError::InvalidState("approval broker lock poisoned".to_owned())
             })?;
-            guard.insert(approval_id.clone(), tx);
+            guard.insert(
+                approval_id.clone(),
+                PendingApproval {
+                    tx,
+                    full_access_covers: full_access_covers(&summary, &details),
+                },
+            );
         }
 
         let request = ApprovalRequest {
@@ -142,14 +159,22 @@ impl ApprovalBroker {
 
     /// Re-hydrates an unresolved approval from the execution journal into the broker
     /// so the user can approve or deny it after a restart.
-    /// Approves and unblocks all currently pending approval waiters (used when the user
-    /// switches the session to `AccessMode::FullAccess` mid-turn).
+    /// Approves and unblocks the pending tool approvals that full access covers (used when the
+    /// user switches the session to `AccessMode::FullAccess` mid-turn).
     pub fn approve_all_pending(&self) -> usize {
         let drained: Vec<oneshot::Sender<ApprovalDecision>> = {
             let Ok(mut guard) = self.pending.lock() else {
                 return 0;
             };
-            guard.drain().map(|(_, tx)| tx).collect()
+            let ids: Vec<ApprovalId> = guard
+                .iter()
+                .filter(|(_, entry)| entry.full_access_covers)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.iter()
+                .filter_map(|id| guard.remove(id))
+                .map(|entry| entry.tx)
+                .collect()
         };
         let mut count = 0;
         for tx in drained {
@@ -169,7 +194,13 @@ impl ApprovalBroker {
             .pending
             .lock()
             .map_err(|_| HarnessError::InvalidState("approval broker lock poisoned".to_owned()))?;
-        guard.insert(request.id.clone(), tx);
+        guard.insert(
+            request.id.clone(),
+            PendingApproval {
+                tx,
+                full_access_covers: full_access_covers(&request.summary, &request.details),
+            },
+        );
         Ok(rx)
     }
 
@@ -246,7 +277,7 @@ impl ApprovalBroker {
             .ok()
             .and_then(|mut guard| guard.remove(approval_id));
         match sender {
-            Some(tx) => tx.send(decision).is_ok(),
+            Some(entry) => entry.tx.send(decision).is_ok(),
             None => false,
         }
     }
@@ -280,6 +311,41 @@ mod tests {
     use serde_json::json;
 
     use super::approval_scope_key;
+
+    #[test]
+    fn full_access_switch_leaves_hooks_and_explorer_approvals_pending()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let broker = super::ApprovalBroker::default();
+        let tool = broker
+            .create_pending(
+                ApprovalKind::ShellCommand,
+                "Run shell command: ls".to_owned(),
+                json!({"command": "ls"}),
+            )?
+            .ok_or("tool approval was not created")?;
+        let hooks = broker
+            .create_pending(
+                ApprovalKind::ShellCommand,
+                "Approve project lifecycle hooks".to_owned(),
+                json!({"command": "hooks:x:1", "hooks_file": "x", "digest": "1"}),
+            )?
+            .ok_or("hooks approval was not created")?;
+        let explorer = broker
+            .create_pending(
+                ApprovalKind::FileWrite,
+                "[explorer] Write file a.txt".to_owned(),
+                json!({"path": "a.txt"}),
+            )?
+            .ok_or("explorer approval was not created")?;
+
+        assert_eq!(broker.approve_all_pending(), 1);
+        let pending = broker.pending_ids();
+        assert_eq!(pending.len(), 2);
+        assert!(!pending.contains(&tool.0.id));
+        assert!(pending.contains(&hooks.0.id));
+        assert!(pending.contains(&explorer.0.id));
+        Ok(())
+    }
 
     #[test]
     fn session_keys_cover_only_the_exact_action() {
