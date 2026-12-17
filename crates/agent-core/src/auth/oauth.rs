@@ -139,83 +139,40 @@ impl OAuthFlow {
         let port = listener.local_addr()?.port();
 
         let handle = tokio::spawn(async move {
-            let accepted = tokio::time::timeout(timeout, listener.accept())
-                .await
-                .map_err(|_| CoreError::Timeout("oauth loopback callback timed out".to_owned()))?;
-            let (mut stream, _) = accepted?;
-
-            let mut reader = BufReader::new(&mut stream);
-            let mut request_line = String::new();
-            let bytes_read = reader.read_line(&mut request_line).await?;
-            if bytes_read == 0 {
-                return Err(CoreError::OAuth(
-                    "empty loopback callback request".to_owned(),
-                ));
-            }
-
-            let target = request_line
-                .split_whitespace()
-                .nth(1)
-                .ok_or_else(|| CoreError::OAuth("malformed HTTP request line".to_owned()))?;
-
-            let parsed = Url::parse(&format!("http://127.0.0.1:{port}{target}"))?;
-            if parsed.path() != "/callback" {
-                let _ = write_http_response(
-                    &mut stream,
-                    "404 Not Found",
-                    "<html><body>Invalid callback path.</body></html>",
-                )
-                .await;
-                return Err(CoreError::OAuth(format!(
-                    "unexpected callback path: {}",
-                    parsed.path()
-                )));
-            }
-
-            let mut code = None;
-            let mut state = None;
-            let mut error = None;
-            for (k, v) in parsed.query_pairs() {
-                match k.as_ref() {
-                    "code" => code = Some(v.into_owned()),
-                    "state" => state = Some(v.into_owned()),
-                    "error" => error = Some(v.into_owned()),
-                    _ => {}
+            let deadline = tokio::time::Instant::now() + timeout;
+            let mut pending = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else {
+                            continue;
+                        };
+                        if pending.len() >= LOOPBACK_MAX_PENDING {
+                            continue;
+                        }
+                        let expected = expected_state.clone();
+                        pending.spawn(async move {
+                            tokio::time::timeout(
+                                LOOPBACK_READ_TIMEOUT,
+                                handle_loopback_connection(&mut stream, port, &expected),
+                            )
+                            .await
+                        });
+                    }
+                    Some(joined) = pending.join_next(), if !pending.is_empty() => {
+                        match joined {
+                            Ok(Ok(Ok(Some(code)))) => return Ok(code),
+                            Ok(Ok(Err(err))) => return Err(err),
+                            _ => {}
+                        }
+                    }
+                    () = tokio::time::sleep_until(deadline) => {
+                        return Err(CoreError::Timeout(
+                            "oauth loopback callback timed out".to_owned(),
+                        ));
+                    }
                 }
             }
-
-            if let Some(err_code) = error {
-                let _ = write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "<html><body>Authentication failed. You may close this window.</body></html>",
-                )
-                .await;
-                return Err(CoreError::OAuth(format!("provider error: {err_code}")));
-            }
-
-            if state.as_deref() != Some(expected_state.as_str()) {
-                let _ = write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "<html><body>State mismatch.</body></html>",
-                )
-                .await;
-                return Err(CoreError::OAuth("oauth state mismatch".to_owned()));
-            }
-
-            let auth_code = code.ok_or_else(|| {
-                CoreError::OAuth("missing `code` parameter in callback".to_owned())
-            })?;
-
-            write_http_response(
-                &mut stream,
-                "200 OK",
-                "<html><body>DarkHorse authentication complete. You may close this window.</body></html>",
-            )
-            .await?;
-
-            Ok(auth_code)
         });
 
         Ok((port, handle))
@@ -309,6 +266,90 @@ impl OAuthFlow {
             model: None,
         })
     }
+}
+
+/// Upper bound on how long a single loopback connection may take to send its
+/// request line.
+const LOOPBACK_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Connections handled at once; stray idle connections (e.g. browser
+/// preconnects) are served concurrently so they cannot stall the callback.
+const LOOPBACK_MAX_PENDING: usize = 16;
+
+/// Handles one loopback connection. Returns `Ok(Some(code))` for a valid
+/// callback, `Ok(None)` for unrelated or malformed requests (the listener
+/// keeps waiting), and `Err` when the provider reported a failure.
+async fn handle_loopback_connection(
+    stream: &mut tokio::net::TcpStream,
+    port: u16,
+    expected_state: &str,
+) -> Result<Option<String>, CoreError> {
+    let mut reader = BufReader::new(&mut *stream);
+    let mut request_line = String::new();
+    match reader.read_line(&mut request_line).await {
+        Ok(0) | Err(_) => return Ok(None),
+        Ok(_) => {}
+    }
+
+    let Some(target) = request_line.split_whitespace().nth(1) else {
+        return Ok(None);
+    };
+    let Ok(parsed) = Url::parse(&format!("http://127.0.0.1:{port}{target}")) else {
+        return Ok(None);
+    };
+    if parsed.path() != "/callback" {
+        let _ = write_http_response(
+            stream,
+            "404 Not Found",
+            "<html><body>Invalid callback path.</body></html>",
+        )
+        .await;
+        return Ok(None);
+    }
+
+    let mut code = None;
+    let mut state = None;
+    let mut error = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "code" => code = Some(v.into_owned()),
+            "state" => state = Some(v.into_owned()),
+            "error" => error = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+
+    if state.as_deref() != Some(expected_state) {
+        let _ = write_http_response(
+            stream,
+            "400 Bad Request",
+            "<html><body>State mismatch.</body></html>",
+        )
+        .await;
+        return Ok(None);
+    }
+
+    if let Some(err_code) = error {
+        let _ = write_http_response(
+            stream,
+            "400 Bad Request",
+            "<html><body>Authentication failed. You may close this window.</body></html>",
+        )
+        .await;
+        return Err(CoreError::OAuth(format!("provider error: {err_code}")));
+    }
+
+    let auth_code =
+        code.ok_or_else(|| CoreError::OAuth("missing `code` parameter in callback".to_owned()))?;
+
+    write_http_response(
+        stream,
+        "200 OK",
+        "<html><body>DarkHorse authentication complete. You may close this window.</body></html>",
+    )
+    .await?;
+
+    Ok(Some(auth_code))
 }
 
 async fn write_http_response(

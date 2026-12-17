@@ -59,6 +59,30 @@ async fn spawn_one_shot_http_server(
 }
 
 #[tokio::test]
+async fn oauth_loopback_ignores_stray_connections() -> TestResult {
+    let state = OAuthFlow::generate_state();
+    let (cb_port, cb_handle) =
+        OAuthFlow::listen_loopback_callback(state.clone(), Duration::from_secs(5)).await?;
+
+    let _idle = tokio::net::TcpStream::connect(("127.0.0.1", cb_port)).await?;
+    let favicon = reqwest::get(format!("http://127.0.0.1:{cb_port}/favicon.ico")).await?;
+    assert_eq!(favicon.status().as_u16(), 404);
+    let wrong_state = reqwest::get(format!(
+        "http://127.0.0.1:{cb_port}/callback?code=x&state=other"
+    ))
+    .await?;
+    assert_eq!(wrong_state.status().as_u16(), 400);
+
+    let resp = reqwest::get(format!(
+        "http://127.0.0.1:{cb_port}/callback?code=real_code&state={state}"
+    ))
+    .await?;
+    assert!(resp.status().is_success());
+    assert_eq!(cb_handle.await??, "real_code");
+    Ok(())
+}
+
+#[tokio::test]
 async fn oauth_pkce_loopback_and_token_exchange() -> TestResult {
     let pkce = OAuthFlow::generate_pkce();
     assert_eq!(pkce.method, "S256");
