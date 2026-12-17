@@ -638,6 +638,19 @@ impl MobileRelayManager {
         };
 
         let kind = decrypted.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind != "pair_hello" {
+            let paired = {
+                let g = self.inner.read().await;
+                is_frame_from_paired_device(&g.config, &decrypted)
+            };
+            if !paired {
+                warn!(
+                    kind,
+                    "rejected mobile relay frame from unpaired or revoked device"
+                );
+                return Vec::new();
+            }
+        }
         let mut out = Vec::new();
 
         match kind {
@@ -790,6 +803,16 @@ impl MobileRelayManager {
     }
 }
 
+/// Every phone-originated frame except `pair_hello` must name a device that is
+/// still in the paired list, so a revoked device that kept the shared key is ignored.
+fn is_frame_from_paired_device(config: &MobileRelayConfig, payload: &Value) -> bool {
+    payload
+        .get("device_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|id| config.is_paired_device(id))
+}
+
 async fn send_text_bounded<S>(write: &mut S, text: String) -> bool
 where
     S: futures_util::Sink<Message> + Unpin,
@@ -889,4 +912,32 @@ fn build_host_ws_url(relay_url: &str, relay_id: &str, host_hash: &str) -> Result
         .append_pair("role", "host")
         .append_pair("auth", host_hash);
     Ok(url.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn frames_must_name_a_currently_paired_device() {
+        let mut cfg = MobileRelayConfig::default();
+        let (dev, _secret) = cfg.register_device("Phone");
+
+        let ok = json!({ "kind": "rpc_req", "device_id": dev.id, "method": "ping" });
+        assert!(is_frame_from_paired_device(&cfg, &ok));
+
+        let missing = json!({ "kind": "rpc_req", "method": "ping" });
+        assert!(!is_frame_from_paired_device(&cfg, &missing));
+
+        let empty = json!({ "kind": "snapshot_req", "device_id": "" });
+        assert!(!is_frame_from_paired_device(&cfg, &empty));
+
+        let unknown = json!({ "kind": "sparky_ask", "device_id": "not-a-device" });
+        assert!(!is_frame_from_paired_device(&cfg, &unknown));
+
+        cfg.revoke_device(&dev.id);
+        assert!(!is_frame_from_paired_device(&cfg, &ok));
+    }
 }
