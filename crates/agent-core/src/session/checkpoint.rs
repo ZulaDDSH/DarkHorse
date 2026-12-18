@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read, Write as _};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[allow(unused_mut)]
 fn git_command() -> Command {
@@ -26,6 +27,10 @@ use crate::session::JsonlSessionStore;
 
 pub const MAX_CHECKPOINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_CHECKPOINT_FILES: usize = 10_000;
+/// Longest a git-tree capture may take before it is abandoned. Captures run before every turn,
+/// so a git process that stalls (a slow clean filter, a hung file system) must not hold the
+/// turn indefinitely.
+pub const GIT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CheckpointManifest {
@@ -62,11 +67,22 @@ pub struct RewindOutcome {
 #[derive(Debug, Clone)]
 pub struct CheckpointStore {
     root_dir: PathBuf,
+    capture_timeout: Duration,
 }
 
 impl CheckpointStore {
     pub fn new(root_dir: PathBuf) -> Self {
-        Self { root_dir }
+        Self {
+            root_dir,
+            capture_timeout: GIT_CAPTURE_TIMEOUT,
+        }
+    }
+
+    /// Replaces the git-tree capture deadline, [`GIT_CAPTURE_TIMEOUT`] by default.
+    #[must_use]
+    pub fn with_capture_timeout(mut self, timeout: Duration) -> Self {
+        self.capture_timeout = timeout;
+        self
     }
 
     pub fn from_sessions_dir(sessions_root: &Path) -> Self {
@@ -210,8 +226,9 @@ impl CheckpointStore {
         frame_id: u64,
         workspace_dir: &Path,
     ) -> Result<CheckpointManifest, CoreError> {
-        let tree_oid = self.snapshot_git_tree(workspace_dir)?;
-        let files = self.hash_tree_files(workspace_dir, &tree_oid)?;
+        let deadline = Instant::now() + self.capture_timeout;
+        let tree_oid = self.snapshot_git_tree(workspace_dir, deadline)?;
+        let files = self.hash_tree_files(workspace_dir, &tree_oid, deadline)?;
 
         let info = CheckpointInfo {
             thread_id: thread_id.clone(),
@@ -230,23 +247,37 @@ impl CheckpointStore {
     /// `git add -A` into an empty index produces. A cached index per workspace lets git skip
     /// unchanged files by stat data. Each run works on its own copy of that cache, so concurrent
     /// runs never share a lock and an interrupted run never leaves one behind.
-    fn snapshot_git_tree(&self, workspace_dir: &Path) -> Result<String, CoreError> {
+    fn snapshot_git_tree(
+        &self,
+        workspace_dir: &Path,
+        deadline: Instant,
+    ) -> Result<String, CoreError> {
         let cache = self.persistent_index_path(workspace_dir)?;
         let work = cache.with_file_name(format!("snapshot-{}.index", Uuid::new_v4()));
-        let result = snapshot_with_cached_index(workspace_dir, &cache, &work);
+        let git = Git {
+            workspace_dir,
+            deadline,
+        };
+        let result = snapshot_with_cached_index(&git, &cache, &work);
         let _ = fs::remove_file(&work);
         let _ = fs::remove_file(index_lock_path(&work));
         result
     }
 
-    /// SHA-256 of the raw bytes of every file in `tree_oid`. A per-workspace cache keyed by
-    /// stat data means only files changed since the last capture are read again.
+    /// SHA-256 of every entry in `tree_oid` as it is on disk: a file's raw bytes, or a
+    /// symlink's target text. A per-workspace cache keyed by stat data means only entries
+    /// changed since the last capture are read again.
     fn hash_tree_files(
         &self,
         workspace_dir: &Path,
         tree_oid: &str,
+        deadline: Instant,
     ) -> Result<BTreeMap<String, String>, CoreError> {
-        let paths = list_git_tree_paths(workspace_dir, tree_oid)?;
+        let git = Git {
+            workspace_dir,
+            deadline,
+        };
+        let paths = list_git_tree_paths(&git, tree_oid)?;
         let cache_path = self
             .persistent_index_path(workspace_dir)?
             .with_extension("hashes");
@@ -264,8 +295,11 @@ impl CheckpointStore {
         let mut files = BTreeMap::new();
         let mut next = BTreeMap::new();
         for rel in paths {
+            git.check_deadline("hashing workspace files")?;
             let full_path = workspace_dir.join(&rel);
-            let stamp = fs::metadata(&full_path).ok().and_then(|m| file_stamp(&m));
+            let stamp = fs::symlink_metadata(&full_path)
+                .ok()
+                .and_then(|m| file_stamp(&m));
             let cached = stamp.and_then(|stamp| {
                 previous
                     .get(&rel)
@@ -274,7 +308,7 @@ impl CheckpointStore {
             });
             let hash = match cached {
                 Some(hash) => hash,
-                None => sha256_file(&full_path).unwrap_or_default(),
+                None => sha256_entry(&full_path).unwrap_or_default(),
             };
             if let Some(stamp) = stamp
                 && !hash.is_empty()
@@ -324,7 +358,7 @@ impl CheckpointStore {
                 let full_path = workspace_dir.join(rel);
                 let unchanged_snapshot_file =
                     manifest.files.get(rel).is_some_and(|expected_hash| {
-                        sha256_file(&full_path).is_ok_and(|actual| &actual == expected_hash)
+                        sha256_entry(&full_path).is_ok_and(|actual| &actual == expected_hash)
                     });
                 if !unchanged_snapshot_file {
                     conflicts.push(rel.clone());
@@ -332,12 +366,10 @@ impl CheckpointStore {
             }
             for (rel, expected_hash) in &manifest.files {
                 let full_path = workspace_dir.join(rel);
-                if !full_path.is_file() {
-                    conflicts.push(rel.clone());
-                    continue;
-                }
+                // A dangling symlink still counts as present: its target text is what git
+                // stores and what the manifest hashed.
                 let unchanged =
-                    sha256_file(&full_path).is_ok_and(|actual| &actual == expected_hash);
+                    sha256_entry(&full_path).is_ok_and(|actual| &actual == expected_hash);
                 if !unchanged {
                     conflicts.push(rel.clone());
                 }
@@ -561,24 +593,16 @@ fn is_git_worktree(workspace_dir: &Path) -> bool {
         })
 }
 
-fn list_git_tree_paths(workspace_dir: &Path, tree_oid: &str) -> Result<Vec<String>, CoreError> {
-    let output = git_command()
-        .arg("-C")
-        .arg(workspace_dir)
-        .args(["ls-tree", "-r", "-z", "--name-only", tree_oid])
-        .output()?;
+fn list_git_tree_paths(git: &Git<'_>, tree_oid: &str) -> Result<Vec<String>, CoreError> {
+    let output = git.run(
+        None,
+        &["ls-tree", "-r", "-z", "--name-only", tree_oid],
+        None,
+    )?;
     if !output.status.success() {
-        return Err(CoreError::InvalidConfig(format!(
-            "git ls-tree failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        return Err(git_failed("ls-tree", &output));
     }
-    Ok(output
-        .stdout
-        .split(|&b| b == 0)
-        .filter(|name| !name.is_empty())
-        .map(|name| String::from_utf8_lossy(name).into_owned())
-        .collect())
+    Ok(split_nul(&output.stdout))
 }
 
 fn file_stamp(meta: &fs::Metadata) -> Option<FileStamp> {
@@ -616,7 +640,7 @@ fn stamp_is_settled(stamp: FileStamp, settled_before: Duration) -> bool {
 }
 
 fn snapshot_with_cached_index(
-    workspace_dir: &Path,
+    git: &Git<'_>,
     cache: &Path,
     work: &Path,
 ) -> Result<String, CoreError> {
@@ -624,18 +648,18 @@ fn snapshot_with_cached_index(
     let previous = fs::read_to_string(&fingerprint_path).ok();
     let reused = previous.is_some() && fs::copy(cache, work).is_ok();
     if reused {
-        drop_ignored_entries(workspace_dir, work)?;
+        drop_ignored_entries(git, work)?;
     }
-    stage_all(workspace_dir, work)?;
-    let mut fingerprint = attributes_fingerprint(workspace_dir, work)?;
+    stage_all(git, work)?;
+    let mut fingerprint = attributes_fingerprint(git, work)?;
     if reused && previous.as_deref() != Some(fingerprint.as_str()) {
         // Normalization rules changed, so matching stat data no longer proves a cached blob is
         // what `git add` would store today. Rebuild from an empty index.
         fs::remove_file(work)?;
-        stage_all(workspace_dir, work)?;
-        fingerprint = attributes_fingerprint(workspace_dir, work)?;
+        stage_all(git, work)?;
+        fingerprint = attributes_fingerprint(git, work)?;
     }
-    let tree_oid = write_tree(workspace_dir, work)?;
+    let tree_oid = write_tree(git, work)?;
     // The cache only speeds up the next run, so failing to replace it is not an error.
     if fs::rename(work, cache).is_ok() {
         let _ = fs::write(&fingerprint_path, fingerprint);
@@ -649,81 +673,54 @@ fn index_lock_path(index_path: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn stage_all(workspace_dir: &Path, index_path: &Path) -> Result<(), CoreError> {
-    let output = git_command()
-        .arg("-C")
-        .arg(workspace_dir)
-        .args(["-c", "core.autocrlf=false"])
-        .env("GIT_INDEX_FILE", index_path)
-        .args(["add", "-A"])
-        .output()?;
+fn stage_all(git: &Git<'_>, index_path: &Path) -> Result<(), CoreError> {
+    let output = git.run(
+        Some(index_path),
+        &["-c", "core.autocrlf=false", "add", "-A"],
+        None,
+    )?;
     if !output.status.success() {
-        return Err(CoreError::InvalidConfig(format!(
-            "git add failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        return Err(git_failed("add", &output));
     }
     Ok(())
 }
 
-fn write_tree(workspace_dir: &Path, index_path: &Path) -> Result<String, CoreError> {
-    let output = git_command()
-        .arg("-C")
-        .arg(workspace_dir)
-        .env("GIT_INDEX_FILE", index_path)
-        .arg("write-tree")
-        .output()?;
+fn write_tree(git: &Git<'_>, index_path: &Path) -> Result<String, CoreError> {
+    let output = git.run(Some(index_path), &["write-tree"], None)?;
     if !output.status.success() {
-        return Err(CoreError::InvalidConfig(format!(
-            "git write-tree failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        return Err(git_failed("write-tree", &output));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 /// Removes entries that the ignore rules now exclude. `git add -A` never drops an indexed file
 /// just because it became ignored, and an empty index would not contain it.
-fn drop_ignored_entries(workspace_dir: &Path, index_path: &Path) -> Result<(), CoreError> {
-    let listed = git_command()
-        .arg("-C")
-        .arg(workspace_dir)
-        .env("GIT_INDEX_FILE", index_path)
-        .args([
+fn drop_ignored_entries(git: &Git<'_>, index_path: &Path) -> Result<(), CoreError> {
+    let listed = git.run(
+        Some(index_path),
+        &[
             "ls-files",
             "-z",
             "--cached",
             "--ignored",
             "--exclude-standard",
-        ])
-        .output()?;
+        ],
+        None,
+    )?;
     if !listed.status.success() {
-        return Err(CoreError::InvalidConfig(format!(
-            "git ls-files failed: {}",
-            String::from_utf8_lossy(&listed.stderr).trim()
-        )));
+        return Err(git_failed("ls-files", &listed));
     }
     if listed.stdout.is_empty() {
         return Ok(());
     }
-    let mut child = git_command()
-        .arg("-C")
-        .arg(workspace_dir)
-        .env("GIT_INDEX_FILE", index_path)
-        .args(["update-index", "--force-remove", "-z", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&listed.stdout)?;
-    }
-    let output = child.wait_with_output()?;
+    // `-z` on both sides: names travel NUL-terminated and unquoted, whatever they contain.
+    let output = git.run(
+        Some(index_path),
+        &["update-index", "--force-remove", "-z", "--stdin"],
+        Some(&listed.stdout),
+    )?;
     if !output.status.success() {
-        return Err(CoreError::InvalidConfig(format!(
-            "git update-index failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        return Err(git_failed("update-index", &output));
     }
     Ok(())
 }
@@ -731,38 +728,28 @@ fn drop_ignored_entries(workspace_dir: &Path, index_path: &Path) -> Result<(), C
 /// Identifies the rules that decide how `git add` normalizes file content: every
 /// `.gitattributes` in the index, the repository and global attribute files, and the config
 /// that affects conversion. A change means cached blobs may no longer match.
-fn attributes_fingerprint(workspace_dir: &Path, index_path: &Path) -> Result<String, CoreError> {
+fn attributes_fingerprint(git: &Git<'_>, index_path: &Path) -> Result<String, CoreError> {
     let mut hasher = Sha256::new();
-    let in_index = git_command()
-        .arg("-C")
-        .arg(workspace_dir)
-        .env("GIT_INDEX_FILE", index_path)
-        .args(["ls-files", "-s", "-z", "--", ":(glob)**/.gitattributes"])
-        .output()?;
+    let in_index = git.run(
+        Some(index_path),
+        &["ls-files", "-s", "-z", "--", ":(glob)**/.gitattributes"],
+        None,
+    )?;
     if !in_index.status.success() {
-        return Err(CoreError::InvalidConfig(format!(
-            "git ls-files failed: {}",
-            String::from_utf8_lossy(&in_index.stderr).trim()
-        )));
+        return Err(git_failed("ls-files", &in_index));
     }
     hasher.update(&in_index.stdout);
 
     let mut attribute_files = Vec::new();
-    if let Some(path) = git_stdout(
-        workspace_dir,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "info/attributes",
-        ],
-    ) {
+    if let Some(path) = git.stdout(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "info/attributes",
+    ]) {
         attribute_files.push(PathBuf::from(path));
     }
-    match git_stdout(
-        workspace_dir,
-        &["config", "--path", "--get", "core.attributesFile"],
-    ) {
+    match git.stdout(&["config", "--path", "--get", "core.attributesFile"]) {
         Some(path) if !path.is_empty() => attribute_files.push(PathBuf::from(path)),
         _ => {
             let config_home = std::env::var_os("XDG_CONFIG_HOME")
@@ -785,31 +772,134 @@ fn attributes_fingerprint(workspace_dir: &Path, index_path: &Path) -> Result<Str
         }
         hasher.update([0]);
     }
-    if let Some(config) = git_stdout(
-        workspace_dir,
-        &[
-            "config",
-            "--get-regexp",
-            r"^(filter\..*|core\.eol|core\.safecrlf|core\.checkroundtripencoding)$",
-        ],
-    ) {
+    if let Some(config) = git.stdout(&[
+        "config",
+        "--get-regexp",
+        r"^(filter\..*|core\.eol|core\.safecrlf|core\.checkroundtripencoding)$",
+    ]) {
         hasher.update(config.as_bytes());
     }
     Ok(sha256_digest_hex(hasher))
 }
 
-/// Trimmed stdout of a git command, or `None` when it fails or prints nothing useful.
-fn git_stdout(workspace_dir: &Path, args: &[&str]) -> Option<String> {
-    let output = git_command()
-        .arg("-C")
-        .arg(workspace_dir)
-        .args(args)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+/// Runs git for one capture in one workspace. Every call shares the capture's deadline, and a
+/// call still running when it passes is killed.
+struct Git<'a> {
+    workspace_dir: &'a Path,
+    deadline: Instant,
+}
+
+impl Git<'_> {
+    fn check_deadline(&self, step: &str) -> Result<(), CoreError> {
+        if Instant::now() >= self.deadline {
+            return Err(capture_timed_out(step));
+        }
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        index_path: Option<&Path>,
+        args: &[&str],
+        input: Option<&[u8]>,
+    ) -> Result<Output, CoreError> {
+        let step = args
+            .iter()
+            .find(|arg| !arg.starts_with('-') && !arg.contains('='));
+        let step = format!("git {}", step.copied().unwrap_or("command"));
+        self.check_deadline(&step)?;
+
+        let mut cmd = git_command();
+        cmd.arg("-C").arg(self.workspace_dir).args(args);
+        if let Some(index_path) = index_path {
+            cmd.env("GIT_INDEX_FILE", index_path);
+        }
+        cmd.stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cmd.spawn()?;
+
+        // Pipes are drained and fed on their own threads so a full pipe can never stop the
+        // deadline from being enforced. On timeout they are left to finish on their own, since
+        // a helper git started (a clean filter) may still hold the pipes open.
+        let feeder = match (input, child.stdin.take()) {
+            (Some(bytes), Some(mut stdin)) => {
+                let bytes = bytes.to_vec();
+                Some(thread::spawn(move || stdin.write_all(&bytes)))
+            }
+            _ => None,
+        };
+        let stdout = child.stdout.take().map(drain);
+        let stderr = child.stderr.take().map(drain);
+
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= self.deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(capture_timed_out(&step));
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+        if let Some(feeder) = feeder
+            && let Ok(Err(err)) = feeder.join()
+        {
+            return Err(err.into());
+        }
+        let collect = |reader: Option<thread::JoinHandle<Vec<u8>>>| {
+            reader
+                .and_then(|reader| reader.join().ok())
+                .unwrap_or_default()
+        };
+        Ok(Output {
+            status,
+            stdout: collect(stdout),
+            stderr: collect(stderr),
+        })
+    }
+
+    /// Trimmed stdout of a git command, or `None` when it fails.
+    fn stdout(&self, args: &[&str]) -> Option<String> {
+        let output = self.run(None, args, None).ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+}
+
+fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
+}
+
+fn capture_timed_out(step: &str) -> CoreError {
+    CoreError::InvalidConfig(format!(
+        "workspace checkpoint abandoned: {step} did not finish before the capture deadline"
+    ))
+}
+
+fn git_failed(step: &str, output: &Output) -> CoreError {
+    CoreError::InvalidConfig(format!(
+        "git {step} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
+fn split_nul(raw: &[u8]) -> Vec<String> {
+    raw.split(|&b| b == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect()
 }
 
 fn list_git_tracked_files(workspace_dir: &Path) -> Result<Vec<String>, CoreError> {
@@ -902,6 +992,16 @@ fn normalize_relative_path(root: &Path, full: &Path) -> Result<String, CoreError
         }
     }
     Ok(parts.join("/"))
+}
+
+/// SHA-256 of a workspace entry the way git snapshots it: a symlink's target text (never the
+/// file it points to), otherwise the file's raw bytes.
+fn sha256_entry(path: &Path) -> Result<String, CoreError> {
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        let target = fs::read_link(path)?;
+        return Ok(sha256_hex(target.to_string_lossy().as_bytes()));
+    }
+    sha256_file(path)
 }
 
 fn sha256_file(path: &Path) -> Result<String, CoreError> {
@@ -1446,5 +1546,213 @@ mod tests {
         let raw = fs::read_to_string(checkpoints.manifest_path(&tid, 1)).expect("manifest");
         let manifest: CheckpointManifest = serde_json::from_str(&raw).expect("parse manifest");
         assert_eq!(manifest.files.get("app.rs"), Some(&sha256_hex(b"bbbb\n")));
+    }
+
+    fn manifest_files(
+        checkpoints: &CheckpointStore,
+        tid: &ThreadId,
+        frame: u64,
+    ) -> BTreeMap<String, String> {
+        let raw = fs::read_to_string(checkpoints.manifest_path(tid, frame)).expect("manifest");
+        let manifest: CheckpointManifest = serde_json::from_str(&raw).expect("parse manifest");
+        manifest.files
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_rewind_flags_a_retargeted_symlink() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("first.txt"), "same\n").expect("write first");
+        fs::write(ws.join("second.txt"), "same\n").expect("write second");
+        std::os::unix::fs::symlink("first.txt", ws.join("link.txt")).expect("symlink");
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        // Same bytes behind the link, but the link itself now says something else, and a
+        // rewind would silently put the old target back.
+        fs::remove_file(ws.join("link.txt")).expect("remove link");
+        std::os::unix::fs::symlink("second.txt", ws.join("link.txt")).expect("retarget");
+        sessions
+            .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+            .expect("append");
+        let err = checkpoints
+            .rewind(&sessions, &tid, 0, false)
+            .expect_err("retargeted link must conflict");
+        match err {
+            CoreError::DirtyWorkspaceConflict {
+                conflicting_files, ..
+            } => {
+                assert_eq!(conflicting_files, vec!["link.txt".to_owned()]);
+            }
+            other => panic!("expected a dirty-workspace conflict, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_rewind_ignores_edits_behind_a_symlink_to_an_ignored_file() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join(".gitignore"), "build/\n").expect("write gitignore");
+        fs::create_dir_all(ws.join("build")).expect("build dir");
+        fs::write(ws.join("build/out.txt"), "v1\n").expect("write output");
+        std::os::unix::fs::symlink("build/out.txt", ws.join("latest.txt")).expect("symlink");
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        // The snapshot holds the link, not the ignored file it points to, so a rewind never
+        // touches that file and editing it is no reason to refuse.
+        fs::write(ws.join("build/out.txt"), "v2\n").expect("rebuild output");
+        sessions
+            .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+            .expect("append");
+        checkpoints
+            .rewind(&sessions, &tid, 0, false)
+            .expect("unchanged link must rewind without force");
+        assert_eq!(
+            fs::read_to_string(ws.join("build/out.txt")).expect("read output"),
+            "v2\n"
+        );
+    }
+
+    #[test]
+    fn git_checkpoint_leaves_out_files_the_repository_tracks_but_ignores() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("app.rs"), "v1\n").expect("write app");
+        fs::write(ws.join("local.env"), "SECRET=1\n").expect("write local config");
+        git(&ws, &["add", "app.rs", "local.env"]);
+        fs::write(ws.join(".gitignore"), "local.env\n").expect("write gitignore");
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        let info = checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        assert_eq!(info.snapshot_ref, fresh_index_tree(&ws, dir.path()));
+        assert!(!manifest_files(&checkpoints, &tid, 0).contains_key("local.env"));
+    }
+
+    #[test]
+    fn git_checkpoint_drops_ignored_entries_with_unusual_names() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("keep.rs"), "v1\n").expect("write keep");
+        let odd = ["line\nbreak.log", "\"quoted\" name.log", "tab\there.log"];
+        for name in odd {
+            fs::write(ws.join(name), "tmp\n").expect("write odd name");
+        }
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        assert_eq!(
+            checkpoints.record(&tid, 0, &ws).expect("first").file_count,
+            4
+        );
+
+        fs::write(ws.join(".gitignore"), "*.log\n").expect("write gitignore");
+        let info = checkpoints.record(&tid, 1, &ws).expect("second capture");
+        assert_eq!(info.snapshot_ref, fresh_index_tree(&ws, dir.path()));
+        let files = manifest_files(&checkpoints, &tid, 1);
+        assert_eq!(
+            files.keys().cloned().collect::<Vec<_>>(),
+            vec![".gitignore".to_owned(), "keep.rs".to_owned()]
+        );
+    }
+
+    /// A repository whose `*.slow` files pass through a clean filter that takes `seconds`.
+    #[cfg(unix)]
+    fn slow_repo(ws: &Path, seconds: u32) {
+        init_repo(ws);
+        git(
+            ws,
+            &[
+                "config",
+                "filter.slow.clean",
+                &format!("sleep {seconds}; cat"),
+            ],
+        );
+        fs::write(ws.join(".gitattributes"), "*.slow filter=slow\n").expect("attributes");
+        fs::write(ws.join("data.slow"), "payload\n").expect("write slow file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_capture_in_one_workspace_does_not_wait_for_another() {
+        let dir = tempdir().expect("tempdir");
+        let slow_ws = dir.path().join("slow");
+        slow_repo(&slow_ws, 3);
+        let fast_ws = dir.path().join("fast");
+        init_repo(&fast_ws);
+        fs::write(fast_ws.join("app.rs"), "v1\n").expect("write app");
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let slow_tid = seed_thread(&sessions, &slow_ws);
+        let fast_tid = seed_thread(&sessions, &fast_ws);
+
+        std::thread::scope(|scope| {
+            let slow = scope.spawn(|| checkpoints.record(&slow_tid, 0, &slow_ws));
+            std::thread::sleep(Duration::from_millis(300));
+            let started = Instant::now();
+            checkpoints
+                .record(&fast_tid, 0, &fast_ws)
+                .expect("fast capture");
+            let waited = started.elapsed();
+            assert!(
+                waited < Duration::from_millis(1500),
+                "capture in an unrelated workspace waited {waited:?}"
+            );
+            slow.join().expect("join").expect("slow capture");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_capture_gives_up_at_the_deadline_and_recovers() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        slow_repo(&ws, 30);
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir())
+            .with_capture_timeout(Duration::from_secs(1));
+        let tid = seed_thread(&sessions, &ws);
+        let started = Instant::now();
+        let err = checkpoints
+            .record(&tid, 0, &ws)
+            .expect_err("a stalled git must not hold the capture");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(err.to_string().contains("capture deadline"), "{err}");
+        assert!(checkpoints.get(&tid, 0).expect("get").is_none());
+        let leftovers: Vec<_> = fs::read_dir(checkpoints.root_dir().join("indexes"))
+            .expect("indexes dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("snapshot-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        git(&ws, &["config", "--unset", "filter.slow.clean"]);
+        let info = checkpoints
+            .record(&tid, 0, &ws)
+            .expect("capture after the stall");
+        assert_eq!(info.snapshot_ref, fresh_index_tree(&ws, dir.path()));
     }
 }
