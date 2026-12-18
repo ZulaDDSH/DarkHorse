@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write as _;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 #[allow(unused_mut)]
 fn git_command() -> Command {
@@ -25,10 +27,23 @@ use crate::session::JsonlSessionStore;
 pub const MAX_CHECKPOINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_CHECKPOINT_FILES: usize = 10_000;
 
+/// How the per-file hashes in a manifest were computed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ManifestHashKind {
+    /// SHA-256 of the raw file bytes (file backups and pre-`git_blob` git manifests).
+    #[default]
+    Sha256,
+    /// Git blob object ids, taken from the snapshot tree itself.
+    GitBlob,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CheckpointManifest {
     info: CheckpointInfo,
     files: BTreeMap<String, String>,
+    #[serde(default)]
+    hash_kind: ManifestHashKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,11 +57,16 @@ pub struct RewindOutcome {
 #[derive(Debug, Clone)]
 pub struct CheckpointStore {
     root_dir: PathBuf,
+    /// Serializes git captures so concurrent turns never race on the same persistent index.
+    git_capture_lock: Arc<Mutex<()>>,
 }
 
 impl CheckpointStore {
     pub fn new(root_dir: PathBuf) -> Self {
-        Self { root_dir }
+        Self {
+            root_dir,
+            git_capture_lock: Arc::new(Mutex::new(())),
+        }
     }
 
     pub fn from_sessions_dir(sessions_root: &Path) -> Self {
@@ -190,18 +210,24 @@ impl CheckpointStore {
         frame_id: u64,
         workspace_dir: &Path,
     ) -> Result<CheckpointManifest, CoreError> {
-        fs::create_dir_all(&self.root_dir)?;
-        let tmp_index = self.root_dir.join(format!("index-{}.tmp", Uuid::new_v4()));
+        let _capture = self
+            .git_capture_lock
+            .lock()
+            .map_err(|_| CoreError::InvalidConfig("checkpoint git lock poisoned".to_owned()))?;
+        let index_path = self.persistent_index_path(workspace_dir)?;
+        if !index_path.is_file() {
+            seed_index_from_repo(workspace_dir, &index_path);
+        }
 
         let add_output = git_command()
             .arg("-C")
             .arg(workspace_dir)
             .args(["-c", "core.autocrlf=false"])
-            .env("GIT_INDEX_FILE", &tmp_index)
+            .env("GIT_INDEX_FILE", &index_path)
             .args(["add", "-A"])
             .output()?;
         if !add_output.status.success() {
-            let _ = fs::remove_file(&tmp_index);
+            let _ = fs::remove_file(&index_path);
             return Err(CoreError::InvalidConfig(format!(
                 "git add failed: {}",
                 String::from_utf8_lossy(&add_output.stderr).trim()
@@ -211,12 +237,11 @@ impl CheckpointStore {
         let tree_output = git_command()
             .arg("-C")
             .arg(workspace_dir)
-            .env("GIT_INDEX_FILE", &tmp_index)
+            .env("GIT_INDEX_FILE", &index_path)
             .arg("write-tree")
             .output()?;
-        let _ = fs::remove_file(&tmp_index);
-
         if !tree_output.status.success() {
+            let _ = fs::remove_file(&index_path);
             return Err(CoreError::InvalidConfig(format!(
                 "git write-tree failed: {}",
                 String::from_utf8_lossy(&tree_output.stderr).trim()
@@ -238,7 +263,22 @@ impl CheckpointStore {
             created_at: Utc::now(),
         };
 
-        Ok(CheckpointManifest { info, files })
+        Ok(CheckpointManifest {
+            info,
+            files,
+            hash_kind: ManifestHashKind::GitBlob,
+        })
+    }
+
+    /// Index file reused across checkpoints of one workspace. Reusing it lets `git add -A`
+    /// skip unchanged files by stat data instead of re-reading the whole working tree.
+    fn persistent_index_path(&self, workspace_dir: &Path) -> Result<PathBuf, CoreError> {
+        let indexes_dir = self.root_dir.join("indexes");
+        fs::create_dir_all(&indexes_dir)?;
+        let canonical =
+            fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+        let key = sha256_hex(canonical.to_string_lossy().as_bytes());
+        Ok(indexes_dir.join(format!("{key}.index")))
     }
 
     fn restore_git_tree(
@@ -250,25 +290,29 @@ impl CheckpointStore {
         let untracked = list_git_untracked_files(workspace_dir)?;
         if !force {
             let mut conflicts = Vec::new();
+            let mut candidates: Vec<&String> = untracked
+                .iter()
+                .filter(|rel| manifest.files.contains_key(*rel))
+                .collect();
+            for rel in manifest.files.keys() {
+                if workspace_dir.join(rel).is_file() {
+                    candidates.push(rel);
+                }
+            }
+            candidates.sort();
+            candidates.dedup();
+            let current = current_file_hashes(workspace_dir, manifest.hash_kind, &candidates)?;
             for rel in &untracked {
-                let full_path = workspace_dir.join(rel);
-                let unchanged_snapshot_file =
-                    manifest.files.get(rel).is_some_and(|expected_hash| {
-                        sha256_file(&full_path).is_ok_and(|actual| &actual == expected_hash)
-                    });
+                let unchanged_snapshot_file = manifest
+                    .files
+                    .get(rel)
+                    .is_some_and(|expected| current.get(rel) == Some(expected));
                 if !unchanged_snapshot_file {
                     conflicts.push(rel.clone());
                 }
             }
             for (rel, expected_hash) in &manifest.files {
-                let full_path = workspace_dir.join(rel);
-                if !full_path.is_file() {
-                    conflicts.push(rel.clone());
-                    continue;
-                }
-                let unchanged =
-                    sha256_file(&full_path).is_ok_and(|actual| &actual == expected_hash);
-                if !unchanged {
+                if current.get(rel) != Some(expected_hash) {
                     conflicts.push(rel.clone());
                 }
             }
@@ -376,7 +420,11 @@ impl CheckpointStore {
             created_at: Utc::now(),
         };
 
-        Ok(CheckpointManifest { info, files })
+        Ok(CheckpointManifest {
+            info,
+            files,
+            hash_kind: ManifestHashKind::Sha256,
+        })
     }
 
     fn restore_file_backup(
@@ -491,6 +539,8 @@ fn is_git_worktree(workspace_dir: &Path) -> bool {
         })
 }
 
+/// Lists the blob id of every file in `tree_oid`. The ids come from the tree itself, so this
+/// never re-reads the working tree.
 fn list_git_tree_files(
     workspace_dir: &Path,
     tree_oid: &str,
@@ -498,7 +548,7 @@ fn list_git_tree_files(
     let output = git_command()
         .arg("-C")
         .arg(workspace_dir)
-        .args(["ls-tree", "-r", "-z", "--name-only", tree_oid])
+        .args(["ls-tree", "-r", "-z", tree_oid])
         .output()?;
     if !output.status.success() {
         return Err(CoreError::InvalidConfig(format!(
@@ -508,16 +558,103 @@ fn list_git_tree_files(
     }
 
     let mut files = BTreeMap::new();
-    for raw_name in output.stdout.split(|&b| b == 0) {
-        if raw_name.is_empty() {
+    for raw_entry in output.stdout.split(|&b| b == 0) {
+        if raw_entry.is_empty() {
             continue;
         }
-        let rel = String::from_utf8_lossy(raw_name).into_owned();
-        let full_path = workspace_dir.join(&rel);
-        let hash = sha256_file(&full_path).unwrap_or_default();
-        files.insert(rel, hash);
+        let entry = String::from_utf8_lossy(raw_entry);
+        let Some((meta, rel)) = entry.split_once('\t') else {
+            return Err(CoreError::InvalidConfig(format!(
+                "unexpected git ls-tree entry: {entry}"
+            )));
+        };
+        let Some(oid) = meta.split(' ').nth(2) else {
+            return Err(CoreError::InvalidConfig(format!(
+                "unexpected git ls-tree entry: {entry}"
+            )));
+        };
+        files.insert(rel.to_owned(), oid.to_owned());
     }
     Ok(files)
+}
+
+/// Seeds a new persistent index from the repository's own index so its stat cache is reused
+/// from the first capture. Without a seed `git add -A` still produces the right tree, only slower.
+fn seed_index_from_repo(workspace_dir: &Path, index_path: &Path) {
+    let Ok(output) = git_command()
+        .arg("-C")
+        .arg(workspace_dir)
+        .args(["rev-parse", "--path-format=absolute", "--git-path", "index"])
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let repo_index = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if repo_index.is_file() && fs::copy(&repo_index, index_path).is_err() {
+        let _ = fs::remove_file(index_path);
+    }
+}
+
+/// Hashes the current content of `paths` the same way the manifest recorded them.
+fn current_file_hashes(
+    workspace_dir: &Path,
+    kind: ManifestHashKind,
+    paths: &[&String],
+) -> Result<BTreeMap<String, String>, CoreError> {
+    let mut out = BTreeMap::new();
+    if paths.is_empty() {
+        return Ok(out);
+    }
+    match kind {
+        ManifestHashKind::Sha256 => {
+            for rel in paths {
+                if let Ok(hash) = sha256_file(&workspace_dir.join(rel)) {
+                    out.insert((*rel).clone(), hash);
+                }
+            }
+        }
+        ManifestHashKind::GitBlob => {
+            let mut child = git_command()
+                .arg("-C")
+                .arg(workspace_dir)
+                .args(["-c", "core.autocrlf=false", "hash-object", "--stdin-paths"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let mut input = String::new();
+            for rel in paths {
+                input.push_str(rel);
+                input.push('\n');
+            }
+            // Write from a separate thread: git streams ids back while it reads paths, so a
+            // single-threaded write could fill the stdout pipe and block both processes.
+            let writer = child
+                .stdin
+                .take()
+                .map(|mut stdin| std::thread::spawn(move || stdin.write_all(input.as_bytes())));
+            let output = child.wait_with_output()?;
+            if let Some(writer) = writer {
+                writer.join().map_err(|_| {
+                    CoreError::InvalidConfig("hash-object writer panicked".to_owned())
+                })??;
+            }
+            if !output.status.success() {
+                return Err(CoreError::InvalidConfig(format!(
+                    "git hash-object failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for (rel, oid) in paths.iter().zip(stdout.lines()) {
+                out.insert((*rel).clone(), oid.trim().to_owned());
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn list_git_tracked_files(workspace_dir: &Path) -> Result<Vec<String>, CoreError> {
@@ -750,5 +887,161 @@ mod tests {
         );
         assert!(!ws.join("scratch.txt").exists());
         assert_eq!(sessions.load(&tid).expect("load").len(), 1);
+    }
+
+    fn git(ws: &Path, args: &[&str]) -> String {
+        let out = git_command()
+            .arg("-C")
+            .arg(ws)
+            .args(["-c", "core.autocrlf=false"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn init_repo(ws: &Path) {
+        fs::create_dir_all(ws).expect("create repo dir");
+        git(ws, &["init", "-q"]);
+    }
+
+    /// Tree id of the working tree as a fresh, empty index sees it (the old capture path).
+    fn fresh_index_tree(ws: &Path, scratch: &Path) -> String {
+        let idx = scratch.join("fresh.index");
+        let _ = fs::remove_file(&idx);
+        let add = git_command()
+            .arg("-C")
+            .arg(ws)
+            .args(["-c", "core.autocrlf=false", "add", "-A"])
+            .env("GIT_INDEX_FILE", &idx)
+            .output()
+            .expect("git add");
+        assert!(add.status.success());
+        let tree = git_command()
+            .arg("-C")
+            .arg(ws)
+            .arg("write-tree")
+            .env("GIT_INDEX_FILE", &idx)
+            .output()
+            .expect("git write-tree");
+        assert!(tree.status.success());
+        let _ = fs::remove_file(&idx);
+        String::from_utf8_lossy(&tree.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn git_checkpoint_reuses_persistent_index_and_matches_fresh_snapshot() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("tracked.rs"), "v1\n").expect("write tracked");
+        fs::write(ws.join("gone.rs"), "bye\n").expect("write gone");
+        git(&ws, &["add", "tracked.rs", "gone.rs"]);
+        fs::write(ws.join("untracked.bin"), vec![7u8; 4096]).expect("write untracked");
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+
+        let first = checkpoints.record(&tid, 0, &ws).expect("first capture");
+        assert_eq!(first.snapshot_ref, fresh_index_tree(&ws, dir.path()));
+        assert_eq!(first.file_count, 3);
+        let index_path = checkpoints.persistent_index_path(&ws).expect("index path");
+        assert!(
+            index_path.is_file(),
+            "persistent index must survive a capture"
+        );
+
+        // Modify, delete and add between frames: the reused index must still track the tree.
+        fs::write(ws.join("tracked.rs"), "v2\n").expect("modify tracked");
+        fs::remove_file(ws.join("gone.rs")).expect("delete file");
+        fs::write(ws.join("new.rs"), "fresh\n").expect("add file");
+
+        let second = checkpoints.record(&tid, 1, &ws).expect("second capture");
+        assert_eq!(second.snapshot_ref, fresh_index_tree(&ws, dir.path()));
+        assert_ne!(second.snapshot_ref, first.snapshot_ref);
+        assert_eq!(second.file_count, 3);
+
+        // Manifest hashes are the snapshot's blob ids, not a second read of the tree.
+        let raw = fs::read_to_string(checkpoints.manifest_path(&tid, 1)).expect("manifest");
+        let manifest: CheckpointManifest = serde_json::from_str(&raw).expect("parse manifest");
+        assert_eq!(manifest.hash_kind, ManifestHashKind::GitBlob);
+        assert_eq!(
+            manifest.files.get("tracked.rs").map(String::as_str),
+            Some(git(&ws, &["hash-object", "tracked.rs"]).as_str())
+        );
+        assert!(!manifest.files.contains_key("gone.rs"));
+    }
+
+    #[test]
+    fn git_checkpoint_rewinds_without_force_when_workspace_is_unchanged() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("app.rs"), "v1\n").expect("write v1");
+        git(&ws, &["add", "app.rs"]);
+        fs::write(ws.join("notes.txt"), "draft\n").expect("write untracked");
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+        sessions
+            .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+            .expect("append");
+
+        let outcome = checkpoints
+            .rewind(&sessions, &tid, 0, false)
+            .expect("unchanged workspace must rewind without force");
+        assert_eq!(outcome.truncated_frames, 1);
+        assert_eq!(fs::read_to_string(ws.join("app.rs")).expect("read"), "v1\n");
+        assert_eq!(
+            fs::read_to_string(ws.join("notes.txt")).expect("read"),
+            "draft\n"
+        );
+    }
+
+    #[test]
+    fn legacy_sha256_git_manifest_still_rewinds() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("app.rs"), "v1\n").expect("write v1");
+        git(&ws, &["add", "app.rs"]);
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        // Rewrite the manifest the way older builds stored it: sha256 hashes, no hash_kind.
+        let path = checkpoints.manifest_path(&tid, 0);
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("parse");
+        let legacy = serde_json::json!({ "app.rs": sha256_hex(b"v1\n") });
+        value["files"] = legacy;
+        value.as_object_mut().expect("object").remove("hash_kind");
+        fs::write(&path, serde_json::to_string(&value).expect("encode")).expect("write");
+
+        sessions
+            .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+            .expect("append");
+        checkpoints
+            .rewind(&sessions, &tid, 0, false)
+            .expect("legacy manifest must still compare by sha256");
+
+        fs::write(ws.join("app.rs"), "v2\n").expect("write v2");
+        sessions
+            .append(&tid, &SessionRecord::Message(ChatMessage::user("again")))
+            .expect("append");
+        let err = checkpoints
+            .rewind(&sessions, &tid, 0, false)
+            .expect_err("changed file must conflict");
+        assert!(matches!(err, CoreError::DirtyWorkspaceConflict { .. }));
     }
 }

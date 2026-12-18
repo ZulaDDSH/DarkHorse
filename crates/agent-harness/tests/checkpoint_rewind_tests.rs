@@ -364,3 +364,71 @@ async fn ws_server_boot_marks_incomplete_turns_interrupted_without_calling_the_m
     );
     Ok(())
 }
+
+struct TextOnlyProvider;
+
+#[async_trait]
+impl LlmProvider for TextOnlyProvider {
+    fn provider_kind(&self) -> ProviderKind {
+        ProviderKind::OpenAi
+    }
+
+    async fn stream_completion(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<ProviderEventStream, CoreError> {
+        let events: Vec<Result<StreamEvent, CoreError>> = vec![
+            Ok(StreamEvent::TextDelta("ok".to_owned())),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("end_turn".to_owned()),
+            }),
+        ];
+        Ok(Box::pin(stream::iter(events)) as Pin<Box<dyn futures_util::Stream<Item = _> + Send>>)
+    }
+}
+
+#[tokio::test]
+async fn turn_checkpoints_capture_the_thread_workspace_not_the_runtime_default() -> TestResult {
+    let dir = tempdir()?;
+    let runtime_default = dir.path().join("app-default");
+    let thread_ws = dir.path().join("project");
+    fs::create_dir_all(&runtime_default)?;
+    fs::create_dir_all(&thread_ws)?;
+    fs::write(runtime_default.join("unrelated.txt"), "not this project")?;
+    fs::write(thread_ws.join("main.rs"), "fn main() {}\n")?;
+
+    let policy = Arc::new(PolicyEngine::new(SandboxPolicy::workspace_default(
+        runtime_default.clone(),
+    ))?);
+    let runtime = HarnessRuntime::new(
+        Arc::new(TextOnlyProvider),
+        Arc::new(ToolRegistry::new()),
+        policy,
+        Arc::new(ApprovalBroker::new(Duration::from_secs(5))),
+        JsonlSessionStore::new(dir.path().join("sessions")),
+        ContextCompactor::new(8_192, 6),
+        HarnessConfig::new(runtime_default.clone(), "gpt-4o"),
+    );
+
+    let thread = runtime.create_thread(ThreadCreateParams {
+        title: Some("thread-workspace".to_owned()),
+        workspace_dir: Some(thread_ws.to_string_lossy().into_owned()),
+        model: None,
+        session_id: None,
+    })?;
+    let reply = runtime
+        .run_turn(&thread.thread_id, &TurnId::new_v4(), "hi".to_owned(), None)
+        .await?;
+    assert_eq!(reply, "ok");
+
+    let checkpoints = runtime.list_checkpoints(&thread.thread_id)?;
+    assert!(!checkpoints.is_empty(), "turn must record a checkpoint");
+    for info in &checkpoints {
+        assert_eq!(
+            std::path::PathBuf::from(&info.workspace_dir),
+            thread_ws,
+            "checkpoint must snapshot the thread's workspace"
+        );
+    }
+    Ok(())
+}
