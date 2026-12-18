@@ -6,7 +6,7 @@ use agent_core::auth::CredentialStore;
 use agent_core::codec::{read_message_async, write_message_async};
 use agent_protocol::{
     JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpServerConfig, McpTransport,
-    ProviderKind, RequestId, RpcMessage, StdioCodec,
+    ProtocolError, ProviderKind, RequestId, RpcMessage, StdioCodec,
 };
 use reqwest::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -22,6 +22,8 @@ use crate::error::ToolsError;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_MCP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpToolInfo {
@@ -83,7 +85,7 @@ struct StdioSession {
 impl Drop for StdioSession {
     fn drop(&mut self) {
         if let Some(pid) = self.pid {
-            crate::process::kill_process_tree(pid);
+            crate::process::kill_process_tree_detached(pid);
         }
     }
 }
@@ -98,6 +100,7 @@ pub struct McpClient {
     oauth_provider: ProviderKind,
     cli_headers: BTreeMap<String, String>,
     stdio_session: Mutex<Option<StdioSession>>,
+    http_session_id: Mutex<Option<String>>,
 }
 
 impl McpClient {
@@ -112,6 +115,7 @@ impl McpClient {
             oauth_provider,
             cli_headers: BTreeMap::new(),
             stdio_session: Mutex::new(None),
+            http_session_id: Mutex::new(None),
         }
     }
 
@@ -156,20 +160,37 @@ impl McpClient {
         false
     }
 
-    pub async fn initialize(&self) -> Result<Value, ToolsError> {
-        let params = json!({
+    fn initialize_params() -> Value {
+        json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {},
             "clientInfo": {
                 "name": "darkhorse",
                 "version": env!("CARGO_PKG_VERSION"),
             }
-        });
-        let result = self.rpc_request("initialize", Some(params)).await?;
+        })
+    }
 
-        if matches!(self.config.transport, McpTransport::Stdio { .. }) {
-            let notif = JsonRpcNotification::new("notifications/initialized", Some(json!({})));
-            self.send_stdio_notification(&notif).await?;
+    pub async fn initialize(&self) -> Result<Value, ToolsError> {
+        let result = self
+            .rpc_request("initialize", Some(Self::initialize_params()))
+            .await?;
+
+        let notif = JsonRpcNotification::new("notifications/initialized", Some(json!({})));
+        match &self.config.transport {
+            McpTransport::Stdio { .. } => self.send_stdio_notification(&notif).await?,
+            McpTransport::StreamableHttp { url, headers } => {
+                // Servers that predate the notification may reject it; that
+                // must not fail an otherwise successful initialize.
+                if let Err(err) = self.send_http_notification(url, headers, &notif).await {
+                    tracing::warn!(
+                        server = %self.config.name,
+                        error = %err,
+                        "MCP server rejected notifications/initialized"
+                    );
+                }
+            }
+            _ => {}
         }
 
         Ok(result)
@@ -244,6 +265,8 @@ impl McpClient {
             let mut cmd = Command::new(command);
             #[cfg(windows)]
             cmd.creation_flags(0x0800_0000);
+            #[cfg(unix)]
+            cmd.process_group(0);
             cmd.args(args)
                 .envs(env)
                 .stdin(Stdio::piped())
@@ -301,16 +324,71 @@ impl McpClient {
         request: &JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ToolsError> {
         let mut guard = self.stdio_session.lock().await;
-        let session = self.ensure_stdio_session(command, args, env, &mut guard)?;
-        session.last_used_at = Instant::now();
+        let fresh = guard.is_none();
+        let result = async {
+            let session = self.ensure_stdio_session(command, args, env, &mut guard)?;
+            session.last_used_at = Instant::now();
+            if fresh && request.method != "initialize" {
+                self.stdio_handshake(session).await?;
+            }
+            self.stdio_exchange(session, request).await
+        }
+        .await;
+        if result.is_err() {
+            // An i/o error, timeout or unreadable frame leaves the child dead
+            // or the stream out of sync; drop it so the next call respawns
+            // and re-initializes.
+            *guard = None;
+        }
+        result
+    }
 
+    /// Re-runs the initialize handshake on a session that was (re)spawned
+    /// outside of an explicit `initialize` call.
+    async fn stdio_handshake(&self, session: &mut StdioSession) -> Result<(), ToolsError> {
+        let init = JsonRpcRequest::new(
+            RequestId::new_v4(),
+            "initialize",
+            Some(Self::initialize_params()),
+        );
+        let resp = self.stdio_exchange(session, &init).await?;
+        if let Some(err) = resp.error {
+            return Err(ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: format!(
+                    "JSON-RPC error {} during re-initialize: {}",
+                    err.code, err.message
+                ),
+            });
+        }
+        let notif = JsonRpcNotification::new("notifications/initialized", Some(json!({})));
+        write_message_async(&self.codec, &mut session.stdin, &notif).await?;
+        Ok(())
+    }
+
+    async fn stdio_exchange(
+        &self,
+        session: &mut StdioSession,
+        request: &JsonRpcRequest,
+    ) -> Result<JsonRpcResponse, ToolsError> {
         write_message_async(&self.codec, &mut session.stdin, request).await?;
 
         let expected_id = request.id.clone();
         let read_fut = async {
             loop {
                 let maybe_msg: Option<RpcMessage> =
-                    read_message_async(&self.codec, &mut session.stdout).await?;
+                    match read_message_async(&self.codec, &mut session.stdout).await {
+                        Ok(msg) => msg,
+                        // Servers sometimes log to stdout or send frames we
+                        // cannot model; skip them instead of failing the call.
+                        Err(
+                            ProtocolError::Json(_)
+                            | ProtocolError::EmptyFrame
+                            | ProtocolError::InvalidUtf8(_)
+                            | ProtocolError::InvalidJsonRpcVersion { .. },
+                        ) => continue,
+                        Err(err) => return Err(err.into()),
+                    };
                 let Some(msg) = maybe_msg else {
                     return Err(ToolsError::Mcp {
                         server: self.config.name.clone(),
@@ -339,26 +417,9 @@ impl McpClient {
         transport_headers: &BTreeMap<String, String>,
         request: &JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ToolsError> {
-        let header_map = self.build_http_headers(transport_headers)?;
-
-        let resp = timeout(
-            self.timeout,
-            self.http.post(url).headers(header_map).json(request).send(),
-        )
-        .await
-        .map_err(|_| ToolsError::Timeout {
-            command: format!("mcp:{}:{}", self.config.name, request.method),
-            timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
-        })??;
-
-        let status = resp.status();
-        let content_type = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_owned();
-        let body = resp.text().await?;
+        let (status, content_type, body) = self
+            .post_http(url, transport_headers, request, &request.method)
+            .await?;
 
         if !status.is_success() {
             return Err(ToolsError::Mcp {
@@ -377,6 +438,99 @@ impl McpClient {
                 message: format!("failed to parse JSON-RPC response: {err}"),
             })?;
         Ok(parsed)
+    }
+
+    async fn send_http_notification(
+        &self,
+        url: &str,
+        transport_headers: &BTreeMap<String, String>,
+        notification: &JsonRpcNotification,
+    ) -> Result<(), ToolsError> {
+        let (status, _content_type, body) = self
+            .post_http(url, transport_headers, notification, &notification.method)
+            .await?;
+        if !status.is_success() {
+            return Err(ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: format!("HTTP {}: {}", status.as_u16(), body.trim()),
+            });
+        }
+        Ok(())
+    }
+
+    /// POSTs one JSON-RPC message, echoing and recording `Mcp-Session-Id`.
+    /// Sending and reading the (size-capped) body share one timeout.
+    async fn post_http<T: Serialize + Sync>(
+        &self,
+        url: &str,
+        transport_headers: &BTreeMap<String, String>,
+        message: &T,
+        method: &str,
+    ) -> Result<(reqwest::StatusCode, String, String), ToolsError> {
+        let mut header_map = self.build_http_headers(transport_headers)?;
+        if let Some(session_id) = self.http_session_id.lock().await.clone()
+            && let Ok(value) = HeaderValue::from_str(&session_id)
+        {
+            header_map.insert(MCP_SESSION_ID_HEADER, value);
+        }
+
+        let exchange = async {
+            let mut resp = self
+                .http
+                .post(url)
+                .headers(header_map)
+                .json(message)
+                .send()
+                .await?;
+            let status = resp.status();
+            let content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let session_id = resp
+                .headers()
+                .get(MCP_SESSION_ID_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+
+            let mut body = Vec::new();
+            while let Some(chunk) = resp.chunk().await? {
+                if body.len().saturating_add(chunk.len()) > MAX_HTTP_BODY_BYTES {
+                    return Err(ToolsError::Mcp {
+                        server: self.config.name.clone(),
+                        message: format!("HTTP response body exceeds {MAX_HTTP_BODY_BYTES} bytes"),
+                    });
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok((status, content_type, session_id, body))
+        };
+
+        let (status, content_type, session_id, body) = timeout(self.timeout, exchange)
+            .await
+            .map_err(|_| ToolsError::Timeout {
+                command: format!("mcp:{}:{method}", self.config.name),
+                timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
+            })??;
+
+        {
+            let mut stored = self.http_session_id.lock().await;
+            if let Some(id) = session_id {
+                *stored = Some(id);
+            } else if status == reqwest::StatusCode::NOT_FOUND && stored.is_some() {
+                // The server dropped our session; forget it so a later
+                // initialize starts a fresh one.
+                *stored = None;
+            }
+        }
+
+        Ok((
+            status,
+            content_type,
+            String::from_utf8_lossy(&body).into_owned(),
+        ))
     }
 
     fn build_http_headers(
@@ -449,4 +603,79 @@ fn parse_sse_jsonrpc(server: &str, body: &str) -> Result<JsonRpcResponse, ToolsE
         server: server.to_owned(),
         message: format!("invalid SSE JSON-RPC frame: {err}"),
     })
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+pub(crate) mod stdio_tests {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use agent_protocol::{McpServerConfig, McpTransport};
+    use serde_json::json;
+
+    use super::McpClient;
+
+    // Answers only after a full initialize handshake, prints a non-JSON log
+    // line before every response, and exits without answering `die`.
+    pub(crate) const MOCK_SERVER: &str = r#"
+inited=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    notifications/initialized) inited=1; continue ;;
+  esac
+  [ -z "$id" ] && continue
+  echo "log: handling $method"
+  case "$method" in
+    initialize)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":"2024-11-05","capabilities":{}}}\n' "$id" ;;
+    tools/list)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"tools":[{"name":"echo","description":"","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    tools/call)
+      case "$line" in
+        *'"name":"die"'*) exit 0 ;;
+      esac
+      if [ "$inited" = 1 ]; then
+        printf '{"jsonrpc":"2.0","id":"%s","result":{"content":[{"type":"text","text":"ok"}]}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32002,"message":"not initialized"}}\n' "$id"
+      fi ;;
+  esac
+done
+"#;
+
+    fn client() -> McpClient {
+        McpClient::new(McpServerConfig {
+            name: "mock".to_owned(),
+            enabled: true,
+            transport: McpTransport::Stdio {
+                command: "sh".to_owned(),
+                args: vec!["-c".to_owned(), MOCK_SERVER.to_owned()],
+                env: BTreeMap::new(),
+            },
+        })
+        .with_timeout(Duration::from_secs(10))
+    }
+
+    #[tokio::test]
+    async fn stdio_session_respawns_and_reinitializes_after_child_exit() {
+        let client = client();
+        client.initialize().await.expect("initialize");
+
+        let first = client
+            .call_tool("echo", json!({}))
+            .await
+            .expect("first call");
+        assert_eq!(first.render_text(), "ok");
+
+        assert!(client.call_tool("die", json!({})).await.is_err());
+
+        let after = client
+            .call_tool("echo", json!({}))
+            .await
+            .expect("call after respawn");
+        assert_eq!(after.render_text(), "ok");
+    }
 }

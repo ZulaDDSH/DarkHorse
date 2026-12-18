@@ -798,20 +798,35 @@ impl HarnessRuntime {
             )));
         }
 
+        if matches!(tool_name, SPAWN_SUBAGENT_TOOL_NAME | SPAWN_TEAM_TOOL_NAME)
+            && !self.is_thread_team_mode(thread_id)
+        {
+            // Not advertised outside team mode, so the model must not be able to call it either.
+            return Err(agent_core::CoreError::ToolNotFound(tool_name.to_owned()).into());
+        }
+
         let tool = self
             .tools
             .get(tool_name)
             .ok_or_else(|| agent_core::CoreError::ToolNotFound(tool_name.to_owned()))?;
 
+        let mut cancel_rx = self
+            .active_turns
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(turn_id).map(|(_, tx)| tx.subscribe()));
+
         let thread_workspace = self.resolve_thread_workspace(thread_id);
         let thread_policy = self.policy_for_workspace(&thread_workspace);
         let policy_ref = thread_policy.as_ref().unwrap_or(&self.policy);
+        let path_defaults_to_root = tool.input_schema().pointer("/properties/path").is_some();
         let decision = Self::evaluate_tool_policy_with(
             policy_ref,
             tool.approval_kind(),
             tool_name,
             &arguments,
             access_mode,
+            path_defaults_to_root,
         );
 
         match decision {
@@ -840,10 +855,22 @@ impl HarnessRuntime {
                         .sessions
                         .append(thread_id, &SessionRecord::Event(requested_event));
 
-                    let approval_decision = self
-                        .approvals
-                        .await_pending(thread_id, turn_id, request.clone(), rx, &self.event_tx)
-                        .await?;
+                    let approval_decision = tokio::select! {
+                        biased;
+                        () = wait_for_optional_cancel(&mut cancel_rx) => {
+                            self.abandon_pending_approval(thread_id, turn_id, &request);
+                            return Err(HarnessError::TurnCancelled {
+                                turn_id: turn_id.clone(),
+                            });
+                        }
+                        res = self.approvals.await_pending(
+                            thread_id,
+                            turn_id,
+                            request.clone(),
+                            rx,
+                            &self.event_tx,
+                        ) => res?,
+                    };
 
                     let resolved_event = HarnessEvent::ApprovalResolved {
                         thread_id: thread_id.clone(),
@@ -864,12 +891,6 @@ impl HarnessRuntime {
                 }
             }
         }
-
-        let mut cancel_rx = self
-            .active_turns
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(turn_id).map(|(_, tx)| tx.subscribe()));
 
         let mut effective_hooks = load_hooks_toml(&self.skills_global_dir().join("hooks.toml"))?;
         effective_hooks.retain(|h| h.enabled);
@@ -940,6 +961,7 @@ impl HarnessRuntime {
                         let approval_decision = tokio::select! {
                             biased;
                             () = wait_for_optional_cancel(&mut cancel_rx) => {
+                                self.abandon_pending_approval(thread_id, turn_id, &request);
                                 return Err(HarnessError::TurnCancelled {
                                     turn_id: turn_id.clone(),
                                 });
@@ -1047,7 +1069,37 @@ impl HarnessRuntime {
             ctx.timeout = std::time::Duration::from_secs(600);
         }
 
-        let (envelope, is_error) = match tool.execute(arguments.clone(), &ctx).await {
+        let execution = tokio::select! {
+            biased;
+            () = wait_for_optional_cancel(&mut cancel_rx) => None,
+            res = tool.execute(arguments.clone(), &ctx) => Some(res),
+        };
+        let Some(execution) = execution else {
+            let cancelled_env = self.bound_tool_output(ToolOutputEnvelope::from_output(
+                Some(1),
+                0,
+                String::new(),
+                format!("tool `{tool_name}` was cancelled with its turn"),
+            ));
+            let completed_event = HarnessEvent::ToolCallCompleted {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                item_id: item_id.clone(),
+                tool_name: tool_name.to_owned(),
+                output: cancelled_env,
+                is_error: true,
+            };
+            let _ = self.event_tx.send(completed_event.clone());
+            let _ = self
+                .sessions
+                .append(thread_id, &SessionRecord::Event(completed_event));
+            self.mark_tool_item_completed(thread_id, item_id);
+            return Err(HarnessError::TurnCancelled {
+                turn_id: turn_id.clone(),
+            });
+        };
+
+        let (envelope, is_error) = match execution {
             Ok(raw) => {
                 self.emit_board_update_from_tool_output(tool_name, &raw.stdout);
                 (self.bound_tool_output(raw), false)
@@ -1103,6 +1155,27 @@ impl HarnessRuntime {
         }
 
         Ok(envelope)
+    }
+
+    fn abandon_pending_approval(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        request: &agent_protocol::ApprovalRequest,
+    ) {
+        self.approvals.cancel_pending(&request.id);
+        let resolved_event = HarnessEvent::ApprovalResolved {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            approval_id: request.id.clone(),
+            decision: ApprovalDecision::Deny {
+                reason: Some("turn cancelled".to_owned()),
+            },
+        };
+        let _ = self.event_tx.send(resolved_event.clone());
+        let _ = self
+            .sessions
+            .append(thread_id, &SessionRecord::Event(resolved_event));
     }
 
     pub async fn run_turn(
@@ -1324,6 +1397,11 @@ impl HarnessRuntime {
                 .active_turns
                 .lock()
                 .map_err(|_| HarnessError::InvalidState("active_turns lock poisoned".to_owned()))?;
+            if guard.values().any(|(tid, _)| tid == thread_id) {
+                return Err(HarnessError::InvalidState(format!(
+                    "a turn is already running on thread `{thread_id}`; cancel it or wait for it to finish"
+                )));
+            }
             guard.insert(turn_id.clone(), (thread_id.clone(), cancel_tx));
         }
 
@@ -1406,6 +1484,16 @@ impl HarnessRuntime {
                 _ => None,
             })
             .collect();
+
+        self.settle_unanswered_tool_calls(
+            thread_id,
+            turn_id,
+            input.is_none(),
+            access_mode_override,
+            &cancel_rx,
+            &mut messages,
+        )
+        .await?;
 
         if let Some(user_input) = input {
             let user_event = HarnessEvent::UserMessage {
@@ -1540,7 +1628,8 @@ impl HarnessRuntime {
 
             let mut budget_reservation = Some(self.begin_provider_quota_call(&model)?);
 
-            let effective_access_mode = access_mode_override.unwrap_or_else(|| self.access_mode());
+            let effective_access_mode =
+                effective_turn_access_mode(access_mode_override, self.access_mode());
             let req = CompletionRequest {
                 model: model.clone(),
                 system: system_prompt.clone(),
@@ -1684,67 +1773,183 @@ impl HarnessRuntime {
                 return Ok(assistant_text);
             }
 
-            for call in tool_calls {
-                if *cancel_rx.borrow() {
-                    return Err(HarnessError::TurnCancelled {
-                        turn_id: turn_id.clone(),
-                    });
-                }
-                let item_id = ItemId::new(call.id.clone());
-                let live_access_mode = self.access_mode();
-                let effective_access_mode = match access_mode_override {
-                    Some(AccessMode::ReadOnly) => AccessMode::ReadOnly,
-                    _ => live_access_mode,
-                };
-                let executed = self
-                    .execute_tool_with_access_mode(
-                        thread_id,
-                        turn_id,
-                        &item_id,
-                        &call.name,
-                        call.arguments,
-                        effective_access_mode,
-                    )
-                    .await;
-
-                let envelope = match executed {
-                    Ok(envelope) => envelope,
-                    Err(err) if Self::is_recoverable_tool_error(&err) => {
-                        // A denied or blocked tool must not end the turn. The model receives an error result and can pick another path; previously one Deny...
-                        let denied = self.bound_tool_output(ToolOutputEnvelope::from_output(
-                            Some(1),
-                            0,
-                            String::new(),
-                            format!("tool `{}` was not run: {err}", call.name),
-                        ));
-                        let completed = HarnessEvent::ToolCallCompleted {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            item_id: item_id.clone(),
-                            tool_name: call.name.clone(),
-                            output: denied.clone(),
-                            is_error: true,
-                        };
-                        let _ = self.event_tx.send(completed.clone());
-                        let _ = self
-                            .sessions
-                            .append(thread_id, &SessionRecord::Event(completed));
-                        self.mark_tool_item_completed(thread_id, &item_id);
-                        denied
-                    }
-                    Err(err) => return Err(err),
-                };
-                let content = serde_json::to_string(&envelope)?;
-                let tool_msg = ChatMessage::tool_result(call.id, call.name, content);
-                self.sessions
-                    .append(thread_id, &SessionRecord::Message(tool_msg.clone()))?;
-                messages.push(tool_msg);
-            }
+            self.run_tool_calls(
+                thread_id,
+                turn_id,
+                &tool_calls,
+                access_mode_override,
+                &cancel_rx,
+                &mut messages,
+            )
+            .await?;
         }
 
         Err(HarnessError::MaxStepsExceeded {
             max_steps: self.config.max_tool_steps,
         })
+    }
+
+    async fn run_tool_calls(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        tool_calls: &[ToolCallRequest],
+        access_mode_override: Option<AccessMode>,
+        cancel_rx: &watch::Receiver<bool>,
+        messages: &mut Vec<ChatMessage>,
+    ) -> Result<(), HarnessError> {
+        for (index, call) in tool_calls.iter().enumerate() {
+            let envelope = match self
+                .run_one_tool_call(thread_id, turn_id, call, access_mode_override, cancel_rx)
+                .await
+            {
+                Ok(envelope) => envelope,
+                Err(err) => {
+                    // Every tool_use must be answered in the journal or the next request is rejected.
+                    let unrun = self.answer_unrun_tool_calls(
+                        thread_id,
+                        &tool_calls[index..],
+                        &err.to_string(),
+                    );
+                    messages.extend(unrun);
+                    return Err(err);
+                }
+            };
+            let content = serde_json::to_string(&envelope)?;
+            let tool_msg = ChatMessage::tool_result(call.id.clone(), call.name.clone(), content);
+            self.sessions
+                .append(thread_id, &SessionRecord::Message(tool_msg.clone()))?;
+            messages.push(tool_msg);
+        }
+        Ok(())
+    }
+
+    async fn run_one_tool_call(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        call: &ToolCallRequest,
+        access_mode_override: Option<AccessMode>,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> Result<ToolOutputEnvelope, HarnessError> {
+        if *cancel_rx.borrow() {
+            return Err(HarnessError::TurnCancelled {
+                turn_id: turn_id.clone(),
+            });
+        }
+        let item_id = ItemId::new(call.id.clone());
+        let effective_access_mode =
+            effective_turn_access_mode(access_mode_override, self.access_mode());
+        let executed = self
+            .execute_tool_with_access_mode(
+                thread_id,
+                turn_id,
+                &item_id,
+                &call.name,
+                call.arguments.clone(),
+                effective_access_mode,
+            )
+            .await;
+
+        match executed {
+            Ok(envelope) => Ok(envelope),
+            Err(err) if Self::is_recoverable_tool_error(&err) => {
+                // A denied or blocked tool must not end the turn. The model receives an error result and can pick another path; previously one Deny...
+                let denied = self.bound_tool_output(ToolOutputEnvelope::from_output(
+                    Some(1),
+                    0,
+                    String::new(),
+                    format!("tool `{}` was not run: {err}", call.name),
+                ));
+                let completed = HarnessEvent::ToolCallCompleted {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item_id: item_id.clone(),
+                    tool_name: call.name.clone(),
+                    output: denied.clone(),
+                    is_error: true,
+                };
+                let _ = self.event_tx.send(completed.clone());
+                let _ = self
+                    .sessions
+                    .append(thread_id, &SessionRecord::Event(completed));
+                self.mark_tool_item_completed(thread_id, &item_id);
+                Ok(denied)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn answer_unrun_tool_calls(
+        &self,
+        thread_id: &ThreadId,
+        calls: &[ToolCallRequest],
+        reason: &str,
+    ) -> Vec<ChatMessage> {
+        calls
+            .iter()
+            .map(|call| {
+                let envelope = ToolOutputEnvelope::from_output(
+                    Some(1),
+                    0,
+                    String::new(),
+                    format!("tool `{}` did not complete: {reason}", call.name),
+                );
+                let content = serde_json::to_string(&envelope)
+                    .unwrap_or_else(|_| format!("tool `{}` did not complete: {reason}", call.name));
+                let msg = ChatMessage::tool_result(call.id.clone(), call.name.clone(), content);
+                let _ = self
+                    .sessions
+                    .append(thread_id, &SessionRecord::Message(msg.clone()));
+                msg
+            })
+            .collect()
+    }
+
+    /// Answers tool calls a previous turn left without results: a resumed turn runs them, a new turn closes them.
+    async fn settle_unanswered_tool_calls(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        resuming: bool,
+        access_mode_override: Option<AccessMode>,
+        cancel_rx: &watch::Receiver<bool>,
+        messages: &mut Vec<ChatMessage>,
+    ) -> Result<(), HarnessError> {
+        let unanswered = unanswered_tool_calls(messages);
+        if unanswered.is_empty() {
+            return Ok(());
+        }
+        if !resuming {
+            let closed = self.answer_unrun_tool_calls(
+                thread_id,
+                &unanswered,
+                "the turn ended before this call ran",
+            );
+            messages.extend(closed);
+            return Ok(());
+        }
+        for call in &unanswered {
+            if self.journal_has_completed_tool_for_item(thread_id, &ItemId::new(call.id.clone())) {
+                let closed = self.answer_unrun_tool_calls(
+                    thread_id,
+                    std::slice::from_ref(call),
+                    "the turn was interrupted after this call ran; its result was not recorded",
+                );
+                messages.extend(closed);
+                continue;
+            }
+            self.run_tool_calls(
+                thread_id,
+                turn_id,
+                std::slice::from_ref(call),
+                access_mode_override,
+                cancel_rx,
+                messages,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1761,9 +1966,11 @@ impl HarnessRuntime {
             tool_name,
             arguments,
             access_mode,
+            false,
         )
     }
 
+    /// `path_defaults_to_root`: the tool takes an optional `path` and reads the workspace root without one.
     #[allow(clippy::too_many_lines)]
     fn evaluate_tool_policy_with(
         policy: &PolicyEngine,
@@ -1771,8 +1978,16 @@ impl HarnessRuntime {
         tool_name: &str,
         arguments: &Value,
         access_mode: AccessMode,
+        path_defaults_to_root: bool,
     ) -> PolicyDecision {
         match tool_name {
+            SPAWN_SUBAGENT_TOOL_NAME | SPAWN_TEAM_TOOL_NAME
+                if access_mode == AccessMode::ReadOnly =>
+            {
+                return PolicyDecision::Deny {
+                    reason: format!("access mode is read-only; `{tool_name}` is disabled"),
+                };
+            }
             "memory_search" | "memory_read" | "memory_commitments" => {
                 return policy.evaluate_memory_read();
             }
@@ -1842,7 +2057,7 @@ impl HarnessRuntime {
                     .or_else(|| arguments.get("cmd"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let base = policy.evaluate_shell(cmd);
+                let base = policy.evaluate_shell_with_env(cmd, arguments.get("env"));
                 if access_mode == AccessMode::FullAccess
                     && matches!(base, PolicyDecision::RequireApproval { .. })
                 {
@@ -1890,6 +2105,8 @@ impl HarnessRuntime {
                     } else {
                         policy.evaluate_file_read(&PathBuf::from(path_str))
                     }
+                } else if path_defaults_to_root && access_mode != AccessMode::FullAccess {
+                    policy.evaluate_file_read(policy.canonical_root())
                 } else {
                     PolicyDecision::Allow
                 }
@@ -1940,6 +2157,51 @@ impl HarnessRuntime {
         env.stdout = out_t.content;
         env.stderr = err_t.content;
         env
+    }
+}
+
+fn unanswered_tool_calls(messages: &[ChatMessage]) -> Vec<ToolCallRequest> {
+    let Some(last_assistant) = messages
+        .iter()
+        .rposition(|msg| msg.role == agent_core::MessageRole::Assistant)
+    else {
+        return Vec::new();
+    };
+    let trailing = &messages[last_assistant + 1..];
+    if trailing
+        .iter()
+        .any(|msg| msg.role != agent_core::MessageRole::Tool)
+    {
+        return Vec::new();
+    }
+    let answered: HashSet<&str> = trailing
+        .iter()
+        .filter_map(|msg| msg.tool_call_id.as_deref())
+        .collect();
+    messages[last_assistant]
+        .tool_calls
+        .iter()
+        .filter(|call| !answered.contains(call.id.as_str()))
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn access_mode_rank(mode: AccessMode) -> u8 {
+    match mode {
+        AccessMode::WorkspaceWrite => 1,
+        AccessMode::FullAccess => 2,
+        _ => 0,
+    }
+}
+
+/// A turn-level override can only narrow the live mode; a live upgrade applies only without one.
+pub(crate) fn effective_turn_access_mode(
+    override_mode: Option<AccessMode>,
+    live_mode: AccessMode,
+) -> AccessMode {
+    match override_mode {
+        Some(mode) if access_mode_rank(mode) < access_mode_rank(live_mode) => mode,
+        _ => live_mode,
     }
 }
 
@@ -2056,6 +2318,265 @@ mod access_mode_tests {
 
         rt.set_access_mode(AccessMode::FullAccess);
         assert_eq!(rt.access_mode(), AccessMode::FullAccess);
+        Ok(())
+    }
+
+    #[test]
+    fn turn_override_only_narrows_the_live_access_mode() {
+        use super::effective_turn_access_mode as eff;
+        assert_eq!(
+            eff(Some(AccessMode::WorkspaceWrite), AccessMode::FullAccess),
+            AccessMode::WorkspaceWrite
+        );
+        assert_eq!(
+            eff(Some(AccessMode::ReadOnly), AccessMode::FullAccess),
+            AccessMode::ReadOnly
+        );
+        assert_eq!(
+            eff(Some(AccessMode::FullAccess), AccessMode::WorkspaceWrite),
+            AccessMode::WorkspaceWrite
+        );
+        assert_eq!(
+            eff(Some(AccessMode::WorkspaceWrite), AccessMode::ReadOnly),
+            AccessMode::ReadOnly
+        );
+        assert_eq!(eff(None, AccessMode::FullAccess), AccessMode::FullAccess);
+        assert_eq!(eff(None, AccessMode::ReadOnly), AccessMode::ReadOnly);
+    }
+
+    #[test]
+    fn spawn_tools_are_denied_in_read_only_and_no_path_reads_respect_read_slices()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let slice = tmp.path().join("slice");
+        std::fs::create_dir_all(&slice)?;
+        let mut sliced = SandboxPolicy::workspace_default(tmp.path().to_path_buf());
+        sliced.allowed_read_paths = Some(vec![slice]);
+        let policy = PolicyEngine::new(sliced)?;
+        let eval = |name: &str, args: serde_json::Value, mode, defaults_to_root| {
+            HarnessRuntime::evaluate_tool_policy_with(
+                &policy,
+                None,
+                name,
+                &args,
+                mode,
+                defaults_to_root,
+            )
+        };
+
+        assert!(matches!(
+            eval(
+                super::SPAWN_SUBAGENT_TOOL_NAME,
+                json!({}),
+                AccessMode::ReadOnly,
+                false
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            eval(
+                super::SPAWN_TEAM_TOOL_NAME,
+                json!({}),
+                AccessMode::ReadOnly,
+                false
+            ),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            eval("grep_search", json!({}), AccessMode::ReadOnly, true),
+            PolicyDecision::Deny { .. }
+        ));
+        assert_eq!(
+            eval(
+                "grep_search",
+                json!({"path": "slice"}),
+                AccessMode::ReadOnly,
+                true
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            eval(
+                "skill_read",
+                json!({"name": "x"}),
+                AccessMode::ReadOnly,
+                false
+            ),
+            PolicyDecision::Allow
+        );
+        Ok(())
+    }
+
+    struct SpawnStub;
+
+    #[async_trait::async_trait]
+    impl agent_core::Tool for SpawnStub {
+        fn name(&self) -> &'static str {
+            super::SPAWN_SUBAGENT_TOOL_NAME
+        }
+        fn description(&self) -> &'static str {
+            "spawns"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type": "object"})
+        }
+        fn approval_kind(&self) -> Option<ApprovalKind> {
+            None
+        }
+        async fn execute(
+            &self,
+            _input: serde_json::Value,
+            _ctx: &agent_core::ToolContext,
+        ) -> Result<agent_protocol::ToolOutputEnvelope, agent_core::CoreError> {
+            Ok(agent_protocol::ToolOutputEnvelope::from_output(
+                Some(0),
+                0,
+                "spawned".to_owned(),
+                String::new(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_tools_only_run_in_team_mode() -> Result<(), Box<dyn std::error::Error>> {
+        use agent_protocol::{ItemId, ThreadCreateParams, TurnId};
+
+        let tmp = tempfile::tempdir()?;
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(SpawnStub));
+        let rt = HarnessRuntime::new(
+            Arc::new(MockProvider::new(Vec::new())),
+            Arc::new(tools),
+            Arc::new(PolicyEngine::new(SandboxPolicy::workspace_default(
+                tmp.path().to_path_buf(),
+            ))?),
+            Arc::new(ApprovalBroker::default()),
+            JsonlSessionStore::new(tmp.path().join("sessions")),
+            ContextCompactor::new(32_000, 8),
+            HarnessConfig::new(tmp.path().to_path_buf(), "test-model"),
+        );
+        let thread = rt.create_thread(ThreadCreateParams::default())?;
+        let hidden = rt
+            .execute_tool_with_policy(
+                &thread.thread_id,
+                &TurnId::new_v4(),
+                &ItemId::new_v4(),
+                super::SPAWN_SUBAGENT_TOOL_NAME,
+                json!({}),
+            )
+            .await;
+        assert!(matches!(
+            hidden,
+            Err(crate::error::HarnessError::Core(
+                agent_core::CoreError::ToolNotFound(_)
+            ))
+        ));
+
+        rt.set_thread_team_mode(&thread.thread_id, true);
+        let shown = rt
+            .execute_tool_with_policy(
+                &thread.thread_id,
+                &TurnId::new_v4(),
+                &ItemId::new_v4(),
+                super::SPAWN_SUBAGENT_TOOL_NAME,
+                json!({}),
+            )
+            .await?;
+        assert_eq!(shown.stdout, "spawned");
+        Ok(())
+    }
+
+    struct FileWriteStub;
+
+    #[async_trait::async_trait]
+    impl agent_core::Tool for FileWriteStub {
+        fn name(&self) -> &'static str {
+            "write_file"
+        }
+        fn description(&self) -> &'static str {
+            "writes a file"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {"path": {"type": "string"}}})
+        }
+        fn approval_kind(&self) -> Option<ApprovalKind> {
+            Some(ApprovalKind::FileWrite)
+        }
+        async fn execute(
+            &self,
+            input: serde_json::Value,
+            ctx: &agent_core::ToolContext,
+        ) -> Result<agent_protocol::ToolOutputEnvelope, agent_core::CoreError> {
+            let rel = input
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("out.txt");
+            std::fs::write(ctx.workspace_dir.join(rel), "x")?;
+            Ok(agent_protocol::ToolOutputEnvelope::from_output(
+                Some(0),
+                0,
+                "ok".to_owned(),
+                String::new(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_level_workspace_write_is_enforced_under_global_full_access()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use agent_core::{SessionRecord, StreamEvent, ToolCallRequest};
+        use agent_protocol::{HarnessEvent, ThreadCreateParams, TurnId};
+
+        let tmp = tempfile::tempdir()?;
+        let provider = Arc::new(MockProvider::new(vec![
+            vec![Ok(StreamEvent::ToolCall(ToolCallRequest {
+                id: "call_w".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: json!({"path": "out.txt"}),
+            }))],
+            vec![Ok(StreamEvent::TextDelta("done".to_owned()))],
+        ]));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(FileWriteStub));
+        let policy = PolicyEngine::new(SandboxPolicy::workspace_default(tmp.path().to_path_buf()))?;
+        let rt = HarnessRuntime::new(
+            provider.clone(),
+            Arc::new(tools),
+            Arc::new(policy),
+            Arc::new(ApprovalBroker::new(std::time::Duration::from_millis(50))),
+            JsonlSessionStore::new(tmp.path().join("sessions")),
+            ContextCompactor::new(32_000, 8),
+            HarnessConfig::new(tmp.path().to_path_buf(), "test-model"),
+        );
+        rt.set_access_mode(AccessMode::FullAccess);
+        let thread = rt.create_thread(ThreadCreateParams::default())?;
+
+        let reply = rt
+            .run_turn_with_access_mode(
+                &thread.thread_id,
+                &TurnId::new_v4(),
+                "write it".to_owned(),
+                None,
+                None,
+                Some(AccessMode::WorkspaceWrite),
+            )
+            .await?;
+        assert_eq!(reply, "done");
+        assert!(
+            !tmp.path().join("out.txt").exists(),
+            "the write must wait for approval instead of running as full access"
+        );
+        let (_, records) = rt.resume_thread(&thread.thread_id)?;
+        assert!(records.iter().any(|rec| matches!(
+            rec,
+            SessionRecord::Event(HarnessEvent::ApprovalRequested { .. })
+        )));
+        let requests = provider.recorded_requests().await;
+        assert!(
+            requests
+                .iter()
+                .all(|req| req.access_mode == Some(AccessMode::WorkspaceWrite))
+        );
         Ok(())
     }
 }

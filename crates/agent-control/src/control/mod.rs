@@ -5,6 +5,8 @@ pub use auto_queue::{AutoQueueConfig, AutoQueueWorker};
 pub use scheduler::ScheduleRunner;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_core::{ChatMessage, HierarchyStore, ThreadRecord, truncate_head_tail};
 use agent_protocol::hierarchy::dag::MAX_TASK_NODES;
@@ -135,21 +137,22 @@ impl MasterController {
         &self,
         exec_dir: PathBuf,
         budgets: Option<std::sync::Arc<agent_core::ProviderBudgetStore>>,
-    ) -> Self {
+    ) -> Result<Self, ControlError> {
         let mut config = self.config.clone();
         config.use_worktrees = false;
+        let scoped = self.coordinator.with_workspace_root(exec_dir.clone())?;
         let coordinator = match budgets {
-            Some(store) => self.coordinator.clone().with_budget_store(store),
-            None => self.coordinator.clone(),
+            Some(store) => scoped.with_budget_store(store),
+            None => scoped,
         };
-        Self {
+        Ok(Self {
             store: self.store.clone(),
             coordinator,
             config,
             planner: Box::new(HeuristicPlanner::new()),
             workspace_root: exec_dir,
             event_tx: self.event_tx.clone(),
-        }
+        })
     }
 
     pub fn ensure_project(
@@ -388,7 +391,14 @@ impl MasterController {
                                 path: mapping.path.clone(),
                                 branch: mapping.branch.clone(),
                             };
-                            session.add_worker_mapping(mapping);
+                            if let Err(err) = session.add_worker_mapping(mapping.clone()) {
+                                warn!(task = %node.id, error = %err, "cannot track another worker worktree; failing the task");
+                                if let Err(remove_err) = manager.remove(&mapping).await {
+                                    warn!(worktree = %mapping.path, error = %remove_err, "failed to remove untracked worktree");
+                                }
+                                session.task_dag.set_status(&node.id, TaskStatus::Failed);
+                                continue;
+                            }
                         }
                         Err(err) => {
                             warn!(task = %node.id, error = %err, "worktree creation failed; failing the task instead of falling back to the primary workspace");
@@ -422,7 +432,8 @@ impl MasterController {
             }
             self.emit_session(session);
 
-            let mut join: JoinSet<(TaskNodeId, Result<WorkerOutcome, String>)> = JoinSet::new();
+            let mut join: JoinSet<(TaskNodeId, Result<WorkerOutcome, String>, u64)> =
+                JoinSet::new();
             for node in dispatched {
                 let coordinator = self.coordinator.clone();
                 let master_id = master.id.clone();
@@ -434,7 +445,9 @@ impl MasterController {
 
                 join.spawn(async move {
                     let mut attempt = 0usize;
+                    let mut spent = 0u64;
                     loop {
+                        let attempt_tokens = Arc::new(AtomicU64::new(0));
                         let outcome = dispatch_node(
                             &coordinator,
                             &node,
@@ -443,15 +456,17 @@ impl MasterController {
                             model.clone(),
                             steps,
                             timeout_ms,
+                            Arc::clone(&attempt_tokens),
                         )
                         .await;
+                        spent = spent.saturating_add(attempt_tokens.load(Ordering::Relaxed));
                         match outcome {
-                            Ok(ok) => return (node.id.clone(), Ok(ok)),
+                            Ok(ok) => return (node.id.clone(), Ok(ok), spent),
                             Err(err) if attempt < retries => {
                                 attempt += 1;
                                 warn!(task = %node.id, error = %err, "retrying worker task");
                             }
-                            Err(err) => return (node.id.clone(), Err(err.to_string())),
+                            Err(err) => return (node.id.clone(), Err(err.to_string()), spent),
                         }
                     }
                 });
@@ -459,15 +474,18 @@ impl MasterController {
 
             while let Some(joined) = join.join_next().await {
                 match joined {
-                    Ok((id, Ok(outcome))) => {
+                    Ok((id, Ok(outcome), spent)) => {
                         let status = if outcome.succeeded {
                             TaskStatus::Succeeded
                         } else {
                             TaskStatus::Failed
                         };
                         session.task_dag.set_status(&id, status);
-                        session.budget.charge(1, outcome.tokens_used);
-                        self.commit_worktree(session, &id).await;
+                        session.budget.charge(1, spent);
+                        if let Err(err) = self.commit_worktree(session, &id).await {
+                            warn!(task = %id, error = %err, "failed to commit worker worktree; failing the task");
+                            session.task_dag.set_status(&id, TaskStatus::Failed);
+                        }
 
                         if let Some(worker) =
                             threads.iter().find(|t| t.task_id.as_ref() == Some(&id))
@@ -484,8 +502,9 @@ impl MasterController {
                             self.store.touch_thread(&updated)?;
                         }
                     }
-                    Ok((id, Err(reason))) => {
+                    Ok((id, Err(reason), spent)) => {
                         session.task_dag.set_status(&id, TaskStatus::Failed);
+                        session.budget.charge(1, spent);
                         warn!(task = %id, error = %reason, "worker task failed");
                     }
                     Err(join_err) => {
@@ -500,23 +519,26 @@ impl MasterController {
         Ok(())
     }
 
-    async fn commit_worktree(&self, session: &mut Session, task_id: &TaskNodeId) {
+    async fn commit_worktree(
+        &self,
+        session: &Session,
+        task_id: &TaskNodeId,
+    ) -> Result<(), ControlError> {
         let Some(mapping) = session
             .worktrees
             .iter()
             .find(|mapping| &mapping.task_id == task_id)
             .cloned()
         else {
-            return;
+            return Ok(());
         };
         let manager = WorktreeManager::new(
             self.workspace_root.clone(),
             self.config.worktree_root.clone(),
         );
         let message = format!("darkhorse worker {}", mapping.task_id);
-        if let Err(err) = manager.commit_all(&mapping, &message).await {
-            warn!(task = %task_id, error = %err, "failed to commit worker worktree");
-        }
+        manager.commit_all(&mapping, &message).await?;
+        Ok(())
     }
 
     fn ensure_master_thread(&self, session: &Session) -> Result<ThreadInfo, ControlError> {
@@ -587,10 +609,10 @@ impl MasterController {
 #[derive(Debug, Clone)]
 struct WorkerOutcome {
     succeeded: bool,
-    tokens_used: u64,
     summary: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_node(
     coordinator: &SwarmCoordinator,
     node: &TaskNode,
@@ -599,6 +621,7 @@ async fn dispatch_node(
     model: String,
     steps: usize,
     timeout_ms: u64,
+    tokens: Arc<AtomicU64>,
 ) -> Result<WorkerOutcome, ControlError> {
     let role = match node.role {
         WorkerRole::Scout => AgentRole::Explorer,
@@ -661,7 +684,9 @@ async fn dispatch_node(
         },
     };
 
-    let report = coordinator.run_plan(thread_id, turn_id, plan).await?;
+    let report = coordinator
+        .run_plan_metered(thread_id, turn_id, plan, tokens)
+        .await?;
     let summary = report
         .implementer_result
         .as_ref()
@@ -672,7 +697,6 @@ async fn dispatch_node(
 
     Ok(WorkerOutcome {
         succeeded: report.succeeded,
-        tokens_used: report.total_tokens,
         summary,
     })
 }

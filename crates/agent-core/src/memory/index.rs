@@ -38,6 +38,7 @@ pub fn open_or_init(scope_dir: &Path) -> Result<Connection, MemoryError> {
 
     match try_open_and_migrate(&db_path) {
         Ok(conn) => Ok(conn),
+        Err(err) if !index_needs_rebuild(&err) => Err(err),
         Err(err) => {
             warn!(
                 path = %db_path.display(),
@@ -516,12 +517,27 @@ fn upsert_in_tx(
     Ok(saved_commitments)
 }
 
+/// Only a database SQLite reports as corrupt or not a database, or one with
+/// an incompatible schema version, is thrown away and rebuilt. Transient
+/// failures (busy, locked, permissions, I/O) must not delete the index, which
+/// also holds commitment state that cannot be recovered from the notes.
+fn index_needs_rebuild(err: &MemoryError) -> bool {
+    match err {
+        MemoryError::Sqlite(sqlite_err) => matches!(
+            sqlite_err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+        ),
+        MemoryError::InvalidInput(_) => true,
+        _ => false,
+    }
+}
+
 fn try_open_and_migrate(db_path: &Path) -> Result<Connection, MemoryError> {
     let conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;\
          PRAGMA synchronous = NORMAL;\
-         PRAGMA busy_timeout = 5000;\
          PRAGMA cache_size = -4000;\
          PRAGMA mmap_size = 0;\
          PRAGMA temp_store = FILE;\
@@ -654,4 +670,59 @@ fn build_fts_query(tokens: &[String], joiner: &str) -> String {
         .map(|tok| format!("\"{}\"*", tok.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(joiner)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn sqlite_failure(code: std::os::raw::c_int) -> MemoryError {
+        MemoryError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        ))
+    }
+
+    #[test]
+    fn only_corruption_or_schema_mismatch_triggers_rebuild() {
+        assert!(index_needs_rebuild(&sqlite_failure(
+            rusqlite::ffi::SQLITE_CORRUPT
+        )));
+        assert!(index_needs_rebuild(&sqlite_failure(
+            rusqlite::ffi::SQLITE_NOTADB
+        )));
+        assert!(index_needs_rebuild(&MemoryError::InvalidInput(
+            "unsupported memory index schema version `9`".to_owned()
+        )));
+        assert!(!index_needs_rebuild(&sqlite_failure(
+            rusqlite::ffi::SQLITE_BUSY
+        )));
+        assert!(!index_needs_rebuild(&sqlite_failure(
+            rusqlite::ffi::SQLITE_CANTOPEN
+        )));
+        assert!(!index_needs_rebuild(&MemoryError::Io(
+            std::io::Error::other("disk")
+        )));
+    }
+
+    #[test]
+    fn garbage_index_file_is_rebuilt() {
+        let dir = tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join(INDEX_FILE_NAME),
+            b"this is not a sqlite database, just some bytes that are long enough",
+        )
+        .expect("write garbage");
+        let conn = open_or_init(dir.path()).expect("rebuilt index");
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema version");
+        assert_eq!(version, SCHEMA_VERSION);
+    }
 }

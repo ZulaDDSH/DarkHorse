@@ -59,6 +59,30 @@ async fn spawn_one_shot_http_server(
 }
 
 #[tokio::test]
+async fn oauth_loopback_ignores_stray_connections() -> TestResult {
+    let state = OAuthFlow::generate_state();
+    let (cb_port, cb_handle) =
+        OAuthFlow::listen_loopback_callback(state.clone(), Duration::from_secs(5)).await?;
+
+    let _idle = tokio::net::TcpStream::connect(("127.0.0.1", cb_port)).await?;
+    let favicon = reqwest::get(format!("http://127.0.0.1:{cb_port}/favicon.ico")).await?;
+    assert_eq!(favicon.status().as_u16(), 404);
+    let wrong_state = reqwest::get(format!(
+        "http://127.0.0.1:{cb_port}/callback?code=x&state=other"
+    ))
+    .await?;
+    assert_eq!(wrong_state.status().as_u16(), 400);
+
+    let resp = reqwest::get(format!(
+        "http://127.0.0.1:{cb_port}/callback?code=real_code&state={state}"
+    ))
+    .await?;
+    assert!(resp.status().is_success());
+    assert_eq!(cb_handle.await??, "real_code");
+    Ok(())
+}
+
+#[tokio::test]
 async fn oauth_pkce_loopback_and_token_exchange() -> TestResult {
     let pkce = OAuthFlow::generate_pkce();
     assert_eq!(pkce.method, "S256");
@@ -488,6 +512,67 @@ fn jsonl_session_store_recovers_partial_tail_and_errors_mid_file() -> TestResult
         store.load(&corrupt_id),
         Err(CoreError::SessionCorrupted { line: 2, .. })
     ));
+
+    Ok(())
+}
+
+#[test]
+fn jsonl_session_store_appends_cleanly_after_torn_tail() -> TestResult {
+    let dir = tempdir()?;
+    let store = JsonlSessionStore::new(dir.path().to_path_buf());
+    let now = Utc::now();
+    let thread_id = ThreadId::new_v4();
+    let summary = ThreadSummary {
+        thread_id: thread_id.clone(),
+        title: Some("Torn tail".to_owned()),
+        workspace_dir: None,
+        created_at: now,
+        updated_at: now,
+        turn_count: 1,
+    };
+    store.create_thread(summary.clone())?;
+
+    let path = store.thread_path(&thread_id);
+    let mut file = OpenOptions::new().append(true).open(&path)?;
+    let torn = "{\"record\":\"message\",\"role\":\"user\",\"content\":\"caf\u{e9} \u{1F600}";
+    let torn_bytes = torn.as_bytes();
+    file.write_all(&torn_bytes[..torn_bytes.len() - 2])?;
+    file.flush()?;
+    drop(file);
+
+    let records = store.load(&thread_id)?;
+    assert_eq!(records.len(), 1);
+
+    store.append(
+        &thread_id,
+        &SessionRecord::Message(ChatMessage::user("first after crash")),
+    )?;
+    store.append(
+        &thread_id,
+        &SessionRecord::Message(ChatMessage::user("second after crash")),
+    )?;
+
+    let (header, records) = store.resume_thread(&thread_id)?;
+    assert_eq!(header, summary);
+    assert_eq!(
+        records,
+        vec![
+            SessionRecord::Header(summary.clone()),
+            SessionRecord::Message(ChatMessage::user("first after crash")),
+            SessionRecord::Message(ChatMessage::user("second after crash")),
+        ]
+    );
+    assert_eq!(store.frame_count(&thread_id)?, 3);
+
+    let complete_id = ThreadId::new_v4();
+    let complete_path = store.thread_path(&complete_id);
+    let header_line = serde_json::to_string(&SessionRecord::Header(summary))?;
+    fs::write(&complete_path, header_line)?;
+    store.append(
+        &complete_id,
+        &SessionRecord::Message(ChatMessage::user("kept")),
+    )?;
+    assert_eq!(store.load(&complete_id)?.len(), 2);
 
     Ok(())
 }

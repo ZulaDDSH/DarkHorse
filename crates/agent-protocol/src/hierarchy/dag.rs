@@ -29,6 +29,9 @@ pub enum HierarchyError {
 
     #[error("task plan contains a dependency cycle involving `{id}`")]
     Cycle { id: TaskNodeId },
+
+    #[error("session already tracks the maximum of {max} worker worktrees")]
+    TooManyWorktrees { max: usize },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

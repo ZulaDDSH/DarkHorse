@@ -2,12 +2,13 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use agent_core::truncation::truncate_head_tail;
+use agent_core::truncation::{OutputRingBuffer, truncate_head_tail};
 use agent_core::{CoreError, Tool, ToolContext};
 use agent_protocol::{ApprovalKind, ToolOutputEnvelope};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -21,6 +22,41 @@ struct GitCommandOutput {
     stderr: String,
 }
 
+/// In-memory capture per stream; larger output keeps its head and tail.
+const GIT_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Config overrides applied to every read-only git invocation so repository
+/// config cannot make status/diff execute programs (fsmonitor hooks).
+const GIT_SAFE_CONFIG: [&str; 2] = ["-c", "core.fsmonitor=false"];
+
+/// Diff flags that stop repository config/attributes from running external
+/// diff drivers or textconv filters.
+const GIT_DIFF_SAFE_FLAGS: [&str; 2] = ["--no-ext-diff", "--no-textconv"];
+
+fn git_command_args(args: &[String]) -> Vec<String> {
+    GIT_SAFE_CONFIG
+        .iter()
+        .map(|s| (*s).to_owned())
+        .chain(args.iter().cloned())
+        .collect()
+}
+
+async fn read_capped<R: AsyncRead + Unpin>(pipe: Option<R>) -> std::io::Result<Vec<u8>> {
+    let Some(mut pipe) = pipe else {
+        return Ok(Vec::new());
+    };
+    let mut ring = OutputRingBuffer::new(GIT_CAPTURE_BYTES);
+    let mut chunk = vec![0u8; 8192];
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        ring.push(&chunk[..n]);
+    }
+    Ok(ring.finish_bytes().0)
+}
+
 async fn run_git(
     cwd: &Path,
     action: &str,
@@ -28,7 +64,7 @@ async fn run_git(
     max_duration: Duration,
 ) -> Result<GitCommandOutput, ToolsError> {
     let mut cmd = Command::new("git");
-    cmd.args(args)
+    cmd.args(git_command_args(args))
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -37,19 +73,30 @@ async fn run_git(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    let child = cmd.spawn()?;
-    let output = timeout(max_duration, child.wait_with_output())
-        .await
-        .map_err(|_| ToolsError::Timeout {
-            command: format!("git {}", args.join(" ")),
-            timeout_ms: u64::try_from(max_duration.as_millis()).unwrap_or(u64::MAX),
-        })??;
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let collect = async {
+        let (stdout, stderr, status) = tokio::join!(
+            read_capped(stdout_pipe),
+            read_capped(stderr_pipe),
+            child.wait()
+        );
+        Ok::<_, std::io::Error>((stdout?, stderr?, status?))
+    };
+    let (stdout_bytes, stderr_bytes, status) =
+        timeout(max_duration, collect)
+            .await
+            .map_err(|_| ToolsError::Timeout {
+                command: format!("git {}", args.join(" ")),
+                timeout_ms: u64::try_from(max_duration.as_millis()).unwrap_or(u64::MAX),
+            })??;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let exit_code = output.status.code();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    let exit_code = status.code();
 
-    if !output.status.success() {
+    if !status.success() {
         return Err(ToolsError::Git {
             action: action.to_owned(),
             exit_code,
@@ -252,6 +299,7 @@ impl Tool for GitDiffTool {
         };
 
         let mut args = vec!["diff".to_owned()];
+        args.extend(GIT_DIFF_SAFE_FLAGS.iter().map(|s| (*s).to_owned()));
         if params.staged {
             args.push("--cached".to_owned());
         }
@@ -289,5 +337,23 @@ impl Tool for GitDiffTool {
             stdout: out_trunc.content,
             stderr: err_trunc.content,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::{GIT_DIFF_SAFE_FLAGS, git_command_args};
+
+    #[test]
+    fn git_invocations_disable_fsmonitor() {
+        let args = git_command_args(&["status".to_owned()]);
+        assert_eq!(args, ["-c", "core.fsmonitor=false", "status"]);
+    }
+
+    #[test]
+    fn diff_disables_external_diff_and_textconv() {
+        assert!(GIT_DIFF_SAFE_FLAGS.contains(&"--no-ext-diff"));
+        assert!(GIT_DIFF_SAFE_FLAGS.contains(&"--no-textconv"));
     }
 }

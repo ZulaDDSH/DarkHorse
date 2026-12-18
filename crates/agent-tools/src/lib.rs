@@ -34,6 +34,7 @@ pub use plugins::{
 };
 pub use process::{
     MAX_CONCURRENT_WORKERS, ProcessTreeGuard, acquire_worker_permit, kill_process_tree,
+    kill_process_tree_async,
 };
 pub use registry::{
     register_board_tools, register_builtin_tools, register_builtin_tools_with_backend,

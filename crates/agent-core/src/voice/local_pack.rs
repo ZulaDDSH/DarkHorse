@@ -732,7 +732,52 @@ where
         )));
     }
     let total = resp.content_length().unwrap_or(0);
-    let mut file = fs::File::create(dest)?;
+    let part_path = partial_download_path(dest);
+    let result = stream_to_file(
+        resp,
+        &part_path,
+        stage,
+        label,
+        total,
+        pct_start,
+        pct_end,
+        on_progress,
+    )
+    .await
+    .and_then(|()| {
+        fs::rename(&part_path, dest)?;
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&part_path);
+    }
+    result
+}
+
+fn partial_download_path(dest: &Path) -> PathBuf {
+    let mut name = dest
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(".part");
+    dest.with_file_name(name)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_to_file<F>(
+    resp: reqwest::Response,
+    part_path: &Path,
+    stage: &str,
+    label: &str,
+    total: u64,
+    pct_start: u8,
+    pct_end: u8,
+    on_progress: &mut F,
+) -> Result<(), VoiceError>
+where
+    F: FnMut(LocalVoicePackProgress),
+{
+    let mut file = fs::File::create(part_path)?;
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
     let mut last_pct: u8 = pct_start;
@@ -768,7 +813,13 @@ where
             }
         }
     }
+    if total > 0 && downloaded != total {
+        return Err(VoiceError::Network(format!(
+            "download incomplete: received {downloaded} of {total} bytes"
+        )));
+    }
     file.flush()?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -817,6 +868,62 @@ mod tests {
         assert!(!status.installed);
         assert!(!status.tts_installed);
         assert!(!status.stt_installed);
+        Ok(())
+    }
+
+    async fn serve_once(response: Vec<u8>) -> Result<u16, std::io::Error> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(&response).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        Ok(port)
+    }
+
+    #[tokio::test]
+    async fn interrupted_download_leaves_no_installed_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("ggml-base.en.bin");
+        let port =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".to_vec()).await?;
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let result = download_file_with_progress(
+            &client,
+            &format!("http://127.0.0.1:{port}/model"),
+            &dest,
+            "whisper_model",
+            "test",
+            0,
+            100,
+            &mut |_| {},
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!dest.exists());
+        assert!(!partial_download_path(&dest).exists());
+
+        let port =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nmodel".to_vec()).await?;
+        download_file_with_progress(
+            &client,
+            &format!("http://127.0.0.1:{port}/model"),
+            &dest,
+            "whisper_model",
+            "test",
+            0,
+            100,
+            &mut |_| {},
+        )
+        .await?;
+        assert_eq!(fs::read(&dest)?, b"model");
+        assert!(!partial_download_path(&dest).exists());
         Ok(())
     }
 }

@@ -148,9 +148,25 @@ impl ContextCompactor {
             };
         }
 
-        let split_idx = non_system
+        let mut split_idx = non_system
             .len()
             .saturating_sub(self.preserve_recent_messages);
+        while split_idx > 0
+            && non_system
+                .get(split_idx)
+                .is_some_and(|msg| msg.role == MessageRole::Tool)
+        {
+            split_idx -= 1;
+        }
+        if split_idx == 0 {
+            return CompactionResult {
+                messages: messages.to_vec(),
+                compacted: false,
+                before_tokens: before_u64,
+                after_tokens: before_u64,
+                summary: None,
+            };
+        }
         let older = &non_system[..split_idx];
         let recent = &non_system[split_idx..];
 
@@ -219,5 +235,44 @@ mod tests {
             clamp_compact_tokens("claude-sonnet-5-5", Some(120_000)),
             120_000
         );
+    }
+
+    #[test]
+    fn compaction_keeps_tool_results_with_their_tool_call() {
+        let call = ChatMessage {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            name: None,
+            tool_calls: vec![crate::provider::ToolCallRequest {
+                id: "call_1".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: serde_json::json!({"path": "a.rs"}),
+            }],
+            tool_call_id: None,
+        };
+        let filler = "x".repeat(400);
+        let messages = vec![
+            ChatMessage::user(filler.clone()),
+            ChatMessage::assistant(filler.clone()),
+            ChatMessage::user(filler),
+            call,
+            ChatMessage::tool_result("call_1", "read_file", "a"),
+            ChatMessage::tool_result("call_1", "read_file", "b"),
+            ChatMessage::assistant("done"),
+        ];
+        let result = ContextCompactor::new(50, 3).compact(None, &messages);
+        assert!(result.compacted);
+        let first_recent = result
+            .messages
+            .iter()
+            .find(|msg| msg.role != MessageRole::System);
+        assert_eq!(first_recent.map(|m| m.role), Some(MessageRole::Assistant));
+        assert_eq!(first_recent.map(|m| m.tool_calls.len()), Some(1));
+        let tool_count = result
+            .messages
+            .iter()
+            .filter(|msg| msg.role == MessageRole::Tool)
+            .count();
+        assert_eq!(tool_count, 2);
     }
 }

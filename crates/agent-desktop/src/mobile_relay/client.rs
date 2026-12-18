@@ -8,7 +8,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::Emitter as _;
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::sync::{RwLock, Semaphore, mpsc, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -30,6 +30,7 @@ const MAX_QUEUED_SPARKY_REPLIES: usize = 32;
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CONCURRENT_MOBILE_RPCS: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MobileRelayStatus {
@@ -49,6 +50,7 @@ enum HostCommand {
     RotateHost(String),
     BroadcastSnapshot,
     SendSparkyReply { text: String },
+    SendEncrypted { target: String, payload: Value },
 }
 
 #[derive(Debug)]
@@ -69,6 +71,7 @@ pub struct MobileRelayManager {
     inner: Arc<RwLock<RelayInner>>,
     cmd_tx: mpsc::UnboundedSender<HostCommand>,
     cmd_rx: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<HostCommand>>>>,
+    rpc_permits: Arc<Semaphore>,
 }
 
 impl Default for MobileRelayManager {
@@ -107,6 +110,7 @@ impl MobileRelayManager {
             })),
             cmd_tx,
             cmd_rx: Arc::new(tokio::sync::Mutex::new(Some(cmd_rx))),
+            rpc_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_MOBILE_RPCS)),
         }
     }
 
@@ -432,6 +436,13 @@ impl MobileRelayManager {
                                                 break;
                                             }
                                         }
+                                        HostCommand::SendEncrypted { target, payload } => {
+                                            if let Ok(frame) = manager.seal_for_target(&target, payload).await
+                                                && !send_text_bounded(&mut write, frame).await
+                                            {
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
                                 incoming = read.next() => {
@@ -638,6 +649,19 @@ impl MobileRelayManager {
         };
 
         let kind = decrypted.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind != "pair_hello" {
+            let paired = {
+                let g = self.inner.read().await;
+                is_frame_from_paired_device(&g.config, &decrypted)
+            };
+            if !paired {
+                warn!(
+                    kind,
+                    "rejected mobile relay frame from unpaired or revoked device"
+                );
+                return Vec::new();
+            }
+        }
         let mut out = Vec::new();
 
         match kind {
@@ -730,24 +754,33 @@ impl MobileRelayManager {
                     method,
                     Some(params),
                 );
-                let res_payload = match bridge.forward_request(rpc_req).await {
-                    Ok(resp) => {
-                        if let Some(err) = resp.error {
-                            json!({ "kind": "rpc_res", "id": req_id, "error": err.message })
-                        } else {
-                            json!({ "kind": "rpc_res", "id": req_id, "result": resp.result })
+                // Run the request off the relay loop so pings and host commands keep
+                // flowing; the reply is sealed by the loop to keep sequence numbers ordered.
+                let bridge = bridge.clone();
+                let cmd_tx = self.cmd_tx.clone();
+                let permits = Arc::clone(&self.rpc_permits);
+                tauri::async_runtime::spawn(async move {
+                    let Ok(_permit) = permits.acquire_owned().await else {
+                        return;
+                    };
+                    let res_payload = match bridge.forward_request(rpc_req).await {
+                        Ok(resp) => {
+                            if let Some(err) = resp.error {
+                                json!({ "kind": "rpc_res", "id": req_id, "error": err.message })
+                            } else {
+                                json!({ "kind": "rpc_res", "id": req_id, "result": resp.result })
+                            }
                         }
-                    }
-                    Err(err) => {
-                        json!({ "kind": "rpc_res", "id": req_id, "error": err.to_string() })
-                    }
-                };
-                if let Ok(frame) = self.seal_for_target(&from, res_payload).await {
-                    out.push(frame);
-                }
-                if let Ok(snap) = self.build_encrypted_snapshot(bridge, "*").await {
-                    out.push(snap);
-                }
+                        Err(err) => {
+                            json!({ "kind": "rpc_res", "id": req_id, "error": err.to_string() })
+                        }
+                    };
+                    let _ = cmd_tx.send(HostCommand::SendEncrypted {
+                        target: from,
+                        payload: res_payload,
+                    });
+                    let _ = cmd_tx.send(HostCommand::BroadcastSnapshot);
+                });
             }
             "sparky_ask" => {
                 let prompt = decrypted
@@ -788,6 +821,16 @@ impl MobileRelayManager {
             g.pending_sparky_replies.push_front(text.clone());
         }
     }
+}
+
+/// Every phone-originated frame except `pair_hello` must name a device that is
+/// still in the paired list, so a revoked device that kept the shared key is ignored.
+fn is_frame_from_paired_device(config: &MobileRelayConfig, payload: &Value) -> bool {
+    payload
+        .get("device_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|id| config.is_paired_device(id))
 }
 
 async fn send_text_bounded<S>(write: &mut S, text: String) -> bool
@@ -889,4 +932,32 @@ fn build_host_ws_url(relay_url: &str, relay_id: &str, host_hash: &str) -> Result
         .append_pair("role", "host")
         .append_pair("auth", host_hash);
     Ok(url.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn frames_must_name_a_currently_paired_device() {
+        let mut cfg = MobileRelayConfig::default();
+        let (dev, _secret) = cfg.register_device("Phone");
+
+        let ok = json!({ "kind": "rpc_req", "device_id": dev.id, "method": "ping" });
+        assert!(is_frame_from_paired_device(&cfg, &ok));
+
+        let missing = json!({ "kind": "rpc_req", "method": "ping" });
+        assert!(!is_frame_from_paired_device(&cfg, &missing));
+
+        let empty = json!({ "kind": "snapshot_req", "device_id": "" });
+        assert!(!is_frame_from_paired_device(&cfg, &empty));
+
+        let unknown = json!({ "kind": "sparky_ask", "device_id": "not-a-device" });
+        assert!(!is_frame_from_paired_device(&cfg, &unknown));
+
+        cfg.revoke_device(&dev.id);
+        assert!(!is_frame_from_paired_device(&cfg, &ok));
+    }
 }

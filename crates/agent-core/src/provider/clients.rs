@@ -7,7 +7,7 @@ use reqwest::Client;
 use serde_json::{Value, json};
 
 use crate::error::CoreError;
-use crate::provider::sse::{AnthropicSseParser, OpenAiSseParser};
+use crate::provider::sse::{AnthropicSseParser, OpenAiSseParser, Utf8ChunkDecoder};
 use crate::provider::{CompletionRequest, LlmProvider, MessageRole, ProviderEventStream};
 
 #[derive(Debug, Clone)]
@@ -173,14 +173,24 @@ impl AnthropicProvider {
             });
         }
 
-        if let Some(system) = &request.system
-            && !system.trim().is_empty()
-        {
-            body["system"] = json!([{
-                "type": "text",
-                "text": system,
-                "cache_control": { "type": "ephemeral" },
-            }]);
+        let mut system_blocks: Vec<Value> = request
+            .system
+            .iter()
+            .chain(
+                request
+                    .messages
+                    .iter()
+                    .filter(|msg| msg.role == MessageRole::System)
+                    .map(|msg| &msg.content),
+            )
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| json!({ "type": "text", "text": text }))
+            .collect();
+        if let Some(obj) = system_blocks.last_mut().and_then(Value::as_object_mut) {
+            obj.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
+        }
+        if !system_blocks.is_empty() {
+            body["system"] = json!(system_blocks);
         }
         if thinking_budget.is_none()
             && let Some(temp) = request.temperature
@@ -256,20 +266,21 @@ impl LlmProvider for AnthropicProvider {
             (
                 byte_stream,
                 AnthropicSseParser::new(),
+                Utf8ChunkDecoder::new(),
                 VecDeque::new(),
                 false,
             ),
-            |(mut bytes, mut parser, mut queue, mut eof)| async move {
+            |(mut bytes, mut parser, mut decoder, mut queue, mut eof)| async move {
                 loop {
                     if let Some(item) = queue.pop_front() {
-                        return Some((item, (bytes, parser, queue, eof)));
+                        return Some((item, (bytes, parser, decoder, queue, eof)));
                     }
                     if eof {
                         return None;
                     }
                     match bytes.next().await {
                         Some(Ok(chunk)) => {
-                            let text = String::from_utf8_lossy(&chunk);
+                            let text = decoder.decode(&chunk);
                             match parser.push_chunk(&text) {
                                 Ok(events) => queue.extend(events.into_iter().map(Ok)),
                                 Err(err) => queue.push_back(Err(err)),
@@ -281,6 +292,13 @@ impl LlmProvider for AnthropicProvider {
                         }
                         None => {
                             eof = true;
+                            let tail = decoder.finish();
+                            if !tail.is_empty() {
+                                match parser.push_chunk(&tail) {
+                                    Ok(events) => queue.extend(events.into_iter().map(Ok)),
+                                    Err(err) => queue.push_back(Err(err)),
+                                }
+                            }
                             match parser.finish() {
                                 Ok(events) => queue.extend(events.into_iter().map(Ok)),
                                 Err(err) => queue.push_back(Err(err)),
@@ -474,18 +492,24 @@ impl LlmProvider for OpenAiProvider {
 
         let byte_stream = resp.bytes_stream();
         let event_stream = futures_util::stream::unfold(
-            (byte_stream, OpenAiSseParser::new(), VecDeque::new(), false),
-            |(mut bytes, mut parser, mut queue, mut eof)| async move {
+            (
+                byte_stream,
+                OpenAiSseParser::new(),
+                Utf8ChunkDecoder::new(),
+                VecDeque::new(),
+                false,
+            ),
+            |(mut bytes, mut parser, mut decoder, mut queue, mut eof)| async move {
                 loop {
                     if let Some(item) = queue.pop_front() {
-                        return Some((item, (bytes, parser, queue, eof)));
+                        return Some((item, (bytes, parser, decoder, queue, eof)));
                     }
                     if eof {
                         return None;
                     }
                     match bytes.next().await {
                         Some(Ok(chunk)) => {
-                            let text = String::from_utf8_lossy(&chunk);
+                            let text = decoder.decode(&chunk);
                             match parser.push_chunk(&text) {
                                 Ok(events) => queue.extend(events.into_iter().map(Ok)),
                                 Err(err) => queue.push_back(Err(err)),
@@ -497,6 +521,13 @@ impl LlmProvider for OpenAiProvider {
                         }
                         None => {
                             eof = true;
+                            let tail = decoder.finish();
+                            if !tail.is_empty() {
+                                match parser.push_chunk(&tail) {
+                                    Ok(events) => queue.extend(events.into_iter().map(Ok)),
+                                    Err(err) => queue.push_back(Err(err)),
+                                }
+                            }
                             match parser.finish() {
                                 Ok(events) => queue.extend(events.into_iter().map(Ok)),
                                 Err(err) => queue.push_back(Err(err)),
@@ -632,6 +663,37 @@ mod tests {
         assert_eq!(
             body["messages"][2]["content"][1]["tool_use_id"],
             json!("call_2")
+        );
+    }
+
+    #[test]
+    fn anthropic_folds_system_role_messages_into_system_blocks() {
+        let mut req = sample_request("claude-sonnet-4-6", None);
+        req.system = Some("base prompt".to_owned());
+        req.messages = vec![
+            ChatMessage::system("Compacted 3 earlier messages:"),
+            ChatMessage::user("next question"),
+        ];
+        let body = AnthropicProvider::build_request_body(&req);
+        let system = body["system"].as_array();
+        assert_eq!(system.map(Vec::len), Some(2));
+        assert_eq!(body["system"][0]["text"], json!("base prompt"));
+        assert!(body["system"][0].get("cache_control").is_none());
+        assert_eq!(
+            body["system"][1]["text"],
+            json!("Compacted 3 earlier messages:")
+        );
+        assert_eq!(
+            body["system"][1]["cache_control"]["type"],
+            json!("ephemeral")
+        );
+        assert_eq!(body["messages"].as_array().map(Vec::len), Some(1));
+
+        req.system = None;
+        let body = AnthropicProvider::build_request_body(&req);
+        assert_eq!(
+            body["system"][0]["text"],
+            json!("Compacted 3 earlier messages:")
         );
     }
 }

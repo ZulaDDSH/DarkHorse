@@ -101,10 +101,13 @@ impl ProviderBudgetStore {
         }
         let date = today_utc();
         let mut guard = self.lock_state()?;
+        let limit_changed = guard.limits.get(&key) != Some(&limit);
         if let Some(usage) = guard.daily.get_mut(&date).and_then(|day| day.get_mut(&key)) {
             let pct = compute_pct_used(usage.used_tokens, usage.used_micro_usd, &limit);
             if limit.mode != BudgetEnforcementMode::Pause || pct < 100 {
                 usage.paused = false;
+                usage.paused_acknowledged = false;
+            } else if limit_changed {
                 usage.paused_acknowledged = false;
             }
             if pct < limit.warn_pct {
@@ -274,7 +277,11 @@ impl ProviderBudgetStore {
                 usage.warning_emitted = true;
                 emit_warning = true;
             }
-            if pct >= 100 && limit.mode == BudgetEnforcementMode::Pause && !usage.paused {
+            if pct >= 100
+                && limit.mode == BudgetEnforcementMode::Pause
+                && !usage.paused
+                && !usage.paused_acknowledged
+            {
                 usage.paused = true;
                 usage.paused_acknowledged = false;
                 emit_warning = true;
@@ -531,4 +538,45 @@ fn collect_snapshots(
         .into_iter()
         .map(|key| build_snapshot(state, &key, date_utc))
         .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn acknowledged_pause_stays_resumed_until_limit_changes() {
+        let dir = tempdir().expect("tempdir");
+        let store = ProviderBudgetStore::open(dir.path().join("budget.json")).expect("open");
+        let mut limit = ProviderBudgetLimit::new("mock");
+        limit.max_tokens = Some(100);
+        limit.mode = BudgetEnforcementMode::Pause;
+        store.set_limit(limit.clone()).expect("set limit");
+
+        store.record_usage("mock", 150, 0).expect("record");
+        assert!(store.is_dispatch_paused(Some("mock")));
+
+        store.acknowledge_pause("mock").expect("ack");
+        assert!(!store.is_dispatch_paused(Some("mock")));
+        store.record_usage("mock", 10, 0).expect("record after ack");
+        assert!(!store.is_dispatch_paused(Some("mock")));
+
+        store.set_limit(limit.clone()).expect("same limit");
+        store
+            .record_usage("mock", 10, 0)
+            .expect("record same limit");
+        assert!(!store.is_dispatch_paused(Some("mock")));
+
+        limit.max_tokens = Some(120);
+        store.set_limit(limit).expect("changed limit");
+        store
+            .record_usage("mock", 10, 0)
+            .expect("record changed limit");
+        assert!(store.is_dispatch_paused(Some("mock")));
+
+        store.reset_today(Some("mock")).expect("reset");
+        assert!(!store.is_dispatch_paused(Some("mock")));
+    }
 }
