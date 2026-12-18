@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{Read, Write as _};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,7 @@ use agent_protocol::{CheckpointInfo, CheckpointStorageKind, ThreadId};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::error::CoreError;
@@ -68,6 +70,10 @@ pub struct RewindOutcome {
 pub struct CheckpointStore {
     root_dir: PathBuf,
     capture_timeout: Duration,
+    /// Cache keys of workspaces whose capture ran past the deadline. They are skipped until
+    /// the process restarts, so a workspace that cannot be snapshotted in time does not make
+    /// every turn wait out the full deadline again. The lock is never held across git.
+    timed_out: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl CheckpointStore {
@@ -75,6 +81,7 @@ impl CheckpointStore {
         Self {
             root_dir,
             capture_timeout: GIT_CAPTURE_TIMEOUT,
+            timed_out: Arc::default(),
         }
     }
 
@@ -226,9 +233,39 @@ impl CheckpointStore {
         frame_id: u64,
         workspace_dir: &Path,
     ) -> Result<CheckpointManifest, CoreError> {
+        let key = self.persistent_index_path(workspace_dir)?;
+        if self.has_timed_out(&key) {
+            return Err(CoreError::InvalidConfig(format!(
+                "workspace checkpoint skipped: an earlier capture of {} ran past the capture \
+                 deadline, so checkpoints for it are off until restart",
+                workspace_dir.display()
+            )));
+        }
         let deadline = Instant::now() + self.capture_timeout;
-        let tree_oid = self.snapshot_git_tree(workspace_dir, deadline)?;
-        let files = self.hash_tree_files(workspace_dir, &tree_oid, deadline)?;
+        let captured = self
+            .snapshot_git_tree(workspace_dir, deadline)
+            .and_then(|tree_oid| {
+                let files = self.hash_tree_files(workspace_dir, &tree_oid, deadline)?;
+                Ok((tree_oid, files))
+            });
+        let (tree_oid, files) = match captured {
+            Ok(captured) => captured,
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    self.timed_out
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key);
+                    warn!(
+                        workspace = %workspace_dir.display(),
+                        timeout_secs = self.capture_timeout.as_secs(),
+                        "workspace checkpoint capture timed out; skipping checkpoints for this \
+                         workspace until restart"
+                    );
+                }
+                return Err(err);
+            }
+        };
 
         let info = CheckpointInfo {
             thread_id: thread_id.clone(),
@@ -336,6 +373,13 @@ impl CheckpointStore {
     }
 
     /// Index file reused across checkpoints of one workspace.
+    fn has_timed_out(&self, key: &Path) -> bool {
+        self.timed_out
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(key)
+    }
+
     fn persistent_index_path(&self, workspace_dir: &Path) -> Result<PathBuf, CoreError> {
         let indexes_dir = self.root_dir.join("indexes");
         fs::create_dir_all(&indexes_dir)?;
@@ -1750,9 +1794,47 @@ mod tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
 
         git(&ws, &["config", "--unset", "filter.slow.clean"]);
-        let info = checkpoints
+        let restarted = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let info = restarted
             .record(&tid, 0, &ws)
-            .expect("capture after the stall");
+            .expect("capture after a restart");
         assert_eq!(info.snapshot_ref, fresh_index_tree(&ws, dir.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_capture_skips_a_timed_out_workspace_until_restart() {
+        let dir = tempdir().expect("tempdir");
+        let slow_ws = dir.path().join("slow");
+        slow_repo(&slow_ws, 30);
+        let other_ws = dir.path().join("other");
+        init_repo(&other_ws);
+        fs::write(other_ws.join("app.rs"), "v1\n").expect("write app");
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir())
+            .with_capture_timeout(Duration::from_secs(1));
+        let slow_tid = seed_thread(&sessions, &slow_ws);
+        let other_tid = seed_thread(&sessions, &other_ws);
+        checkpoints
+            .record(&slow_tid, 0, &slow_ws)
+            .expect_err("first capture times out");
+
+        // The next turn must not wait out the deadline again.
+        let started = Instant::now();
+        let err = checkpoints
+            .record(&slow_tid, 1, &slow_ws)
+            .expect_err("timed-out workspace is skipped");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(err.to_string().contains("until restart"), "{err}");
+
+        // Only that workspace is skipped.
+        checkpoints
+            .record(&other_tid, 0, &other_ws)
+            .expect("other workspace still captures");
     }
 }
