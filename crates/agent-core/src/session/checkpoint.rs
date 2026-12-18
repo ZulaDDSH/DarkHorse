@@ -45,17 +45,25 @@ const SETTLE_MARGIN: Duration = Duration::from_secs(2);
 const MANIFEST_VERSION: u32 = 1;
 const INDEX_CACHE_MAGIC: &[u8] = b"darkhorse-index-cache v1\n";
 /// Part of every cache fingerprint. Change it whenever cached index entries are produced
-/// differently, so caches written under the old rules are never reused.
-const CACHE_POLICY: &str = "index-cache v1";
+/// differently, so caches written under the old rules are never reused. v2: git compares
+/// change times and full stat data, so caches written when the repository relaxed that are
+/// not trusted.
+const CACHE_POLICY: &str = "index-cache v2";
 /// Settings every checkpoint git call runs with. Hooks and fsmonitor run programs and add
 /// nothing to a snapshot, and the index settings must not let cached entries skip a check.
-const GIT_SETTINGS: [&str; 5] = [
+const GIT_SETTINGS: [&str; 7] = [
     "core.fsmonitor=false",
     "core.ignoreStat=false",
     "core.untrackedCache=false",
     "core.splitIndex=false",
     "core.autocrlf=false",
+    "core.trustctime=true",
+    "core.checkStat=default",
 ];
+/// Config keys in a repository's own config that make checkpoints refuse it: filters run
+/// programs, and includes pull in config files the copy made for a capture would not cover.
+const REFUSED_REPOSITORY_CONFIG: &str =
+    r"^(filter\..*\.(clean|smudge|process)|include\..*|includeif\..*)$";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CheckpointManifest {
@@ -71,6 +79,10 @@ struct CheckpointManifest {
     /// SHA-256 of each symlink's own target bytes, which is what git stores for it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     links: BTreeMap<String, String>,
+    /// Tracked files the capture left out because the ignore rules matched them then. A
+    /// rewind keeps them even when the rules have changed since.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    omitted: BTreeSet<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -100,6 +112,15 @@ struct CachedHash {
     oid: String,
     link: bool,
     sha256: String,
+    /// For a symlink, the regular file it points to as older builds hash it.
+    #[serde(default)]
+    referent: Option<CachedReferent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedReferent {
+    stamp: FileStamp,
+    sha256: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +146,56 @@ struct RepoLocation {
     toplevel: PathBuf,
     /// The workspace directory relative to `toplevel`, with a trailing slash, or "".
     prefix: String,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+    objects_dir: PathBuf,
+}
+
+/// A private git directory for one capture or rewind. Git reads the repository's own config
+/// and rule files from copies made once, after they were checked, so a change to the
+/// repository later in the run cannot hand git a program to run. Objects are still read from
+/// and written to the repository.
+#[derive(Debug)]
+struct BoundRepo {
+    dir: PathBuf,
+    work_tree: PathBuf,
+    objects_dir: PathBuf,
+    /// The repository's `info/attributes` as copied, which is what git reads.
+    info_attributes: Option<Vec<u8>>,
+}
+
+impl Drop for BoundRepo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The rules fingerprint of an index, and whether every rule file had settled before the run.
+#[derive(Debug, PartialEq, Eq)]
+struct Rules {
+    digest: String,
+    settled: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestPoint {
+    RepositoryBound,
+    CacheLoaded,
+    FileRead,
+}
+
+/// Runs test code at a [`TestPoint`], standing in for something that changes the workspace
+/// while a capture runs.
+#[cfg(test)]
+#[derive(Clone)]
+struct TestHook(Arc<dyn Fn(TestPoint) + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestHook")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +219,8 @@ pub struct CheckpointStore {
     /// Makes the capture worker stall before it starts, standing in for a hung file system.
     #[cfg(test)]
     stall: Option<Duration>,
+    #[cfg(test)]
+    hook: Option<TestHook>,
 }
 
 impl CheckpointStore {
@@ -159,6 +232,8 @@ impl CheckpointStore {
             git_env: Arc::from(Vec::new()),
             #[cfg(test)]
             stall: None,
+            #[cfg(test)]
+            hook: None,
         }
     }
 
@@ -179,6 +254,19 @@ impl CheckpointStore {
     fn with_stall(mut self, stall: Duration) -> Self {
         self.stall = Some(stall);
         self
+    }
+
+    #[cfg(test)]
+    fn with_hook(mut self, hook: impl Fn(TestPoint) + Send + Sync + 'static) -> Self {
+        self.hook = Some(TestHook(Arc::new(hook)));
+        self
+    }
+
+    #[cfg(test)]
+    fn reached(&self, point: TestPoint) {
+        if let Some(hook) = &self.hook {
+            (hook.0)(point);
+        }
     }
 
     pub fn from_sessions_dir(sessions_root: &Path) -> Self {
@@ -330,12 +418,18 @@ impl CheckpointStore {
         thread::Builder::new()
             .name("checkpoint-capture".to_owned())
             .spawn(move || {
-                let _ = sender.send(store.capture(&worker_thread, frame_id, &worker_dir, deadline));
+                let result = store.capture(&worker_thread, frame_id, &worker_dir, deadline);
+                let _ = sender.send((result, Instant::now()));
             })?;
 
+        // The grace period is for the worker to stop git and clean up. A capture that only
+        // finished during it still missed the deadline.
         let wait = deadline.saturating_duration_since(Instant::now()) + CAPTURE_GRACE;
         let result = match receiver.recv_timeout(wait) {
-            Ok(result) => result,
+            Ok((Ok(_), finished)) if finished > deadline => {
+                Err(capture_timed_out("workspace capture"))
+            }
+            Ok((result, _)) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(capture_timed_out("workspace capture")),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(CoreError::InvalidConfig(
                 "workspace checkpoint capture stopped unexpectedly".to_owned(),
@@ -386,6 +480,9 @@ impl CheckpointStore {
             deadline,
             hooks_dir: self.root_dir.join("no-hooks"),
             env: &self.git_env,
+            bound: None,
+            #[cfg(test)]
+            hook: self.hook.as_ref(),
         }
     }
 
@@ -396,10 +493,32 @@ impl CheckpointStore {
         git: &Git<'_>,
         location: &RepoLocation,
     ) -> Result<CheckpointManifest, CoreError> {
-        refuse_repository_filters(git)?;
+        let bound = bind_repository(
+            &self.root_dir,
+            git,
+            location,
+            "workspace checkpoint skipped",
+        )?;
+        let bound_git = git.bound_to(&bound);
+        #[cfg(test)]
+        self.reached(TestPoint::RepositoryBound);
         let cache = self.index_cache_path(git.workspace_dir)?;
-        let tree_oid = snapshot_git_tree(git, location, &cache)?;
-        let (files, links) = hash_tree_entries(git, location, &tree_oid, &cache)?;
+        let tree_oid = snapshot_git_tree(&bound_git, location, &cache)?;
+        let (files, links) = hash_tree_entries(&bound_git, location, &tree_oid, &cache)?;
+        // Listing names runs no program, so the repository's own index can be read directly.
+        let omitted = list_paths(
+            git,
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--ignored",
+                "--exclude-standard",
+            ],
+        )?
+        .into_iter()
+        .filter(|rel| !files.contains_key(rel))
+        .collect();
 
         let info = CheckpointInfo {
             thread_id: thread_id.clone(),
@@ -416,6 +535,7 @@ impl CheckpointStore {
             files,
             version: MANIFEST_VERSION,
             links,
+            omitted,
         })
     }
 
@@ -447,7 +567,17 @@ impl CheckpointStore {
         force: bool,
     ) -> Result<usize, CoreError> {
         let git = self.git(workspace_dir, None);
-        let kinds = snapshot_entry_kinds(&git, manifest)?;
+        let location = locate_worktree(&git)?.ok_or_else(|| {
+            CoreError::InvalidConfig(format!(
+                "checkpoint workspace is no longer a git work tree: {}",
+                workspace_dir.display()
+            ))
+        })?;
+        // Checkout runs smudge filters, so a rewind holds the repository to the same rules a
+        // capture does.
+        let bound = bind_repository(&self.root_dir, &git, &location, "rewind refused")?;
+        let bound_git = git.bound_to(&bound);
+        let kinds = snapshot_entry_kinds(&bound_git, &location, manifest)?;
         let kind_of = |rel: &str| kinds.get(rel).copied().unwrap_or(EntryKind::File);
         let untracked = list_paths(&git, &["ls-files", "-z", "--others", "--exclude-standard"])?;
         if !force {
@@ -476,8 +606,11 @@ impl CheckpointStore {
         let mut restored = 0usize;
         let snapshot_paths: BTreeSet<&String> = manifest.files.keys().collect();
         // Captures leave out tracked files the ignore rules match, so they are not part of
-        // the snapshot either and a rewind must not take them away.
-        let ignored: BTreeSet<String> = list_paths(
+        // the snapshot either and a rewind must not take them away. The capture lists the ones
+        // it left out, since the rules may have changed since; older manifests only have the
+        // rules in force now.
+        let mut kept: BTreeSet<String> = manifest.omitted.clone();
+        kept.extend(list_paths(
             &git,
             &[
                 "ls-files",
@@ -486,19 +619,17 @@ impl CheckpointStore {
                 "--ignored",
                 "--exclude-standard",
             ],
-        )?
-        .into_iter()
-        .collect();
+        )?);
         for rel in list_paths(&git, &["ls-files", "-z"])? {
-            if !snapshot_paths.contains(&rel) && !ignored.contains(&rel) {
-                restored = restored.saturating_add(remove_entry(&workspace_dir.join(&rel))?);
+            if !snapshot_paths.contains(&rel) && !kept.contains(&rel) {
+                restored = restored.saturating_add(remove_entry(workspace_dir, &rel)?);
             }
         }
 
         if force {
             for rel in &untracked {
                 if !snapshot_paths.contains(rel) {
-                    restored = restored.saturating_add(remove_entry(&workspace_dir.join(rel))?);
+                    restored = restored.saturating_add(remove_entry(workspace_dir, rel)?);
                 }
             }
         }
@@ -506,7 +637,8 @@ impl CheckpointStore {
         if !manifest.files.is_empty() {
             fs::create_dir_all(&self.root_dir)?;
             let tmp_index = self.root_dir.join(format!("index-{}.tmp", Uuid::new_v4()));
-            let checked_out = read_and_check_out(&git, &tmp_index, &manifest.info.snapshot_ref);
+            let checked_out =
+                read_and_check_out(&bound_git, &tmp_index, &manifest.info.snapshot_ref);
             let _ = fs::remove_file(&tmp_index);
             let _ = fs::remove_file(index_lock_path(&tmp_index));
             checked_out?;
@@ -534,6 +666,8 @@ impl CheckpointStore {
             if Instant::now() >= deadline {
                 return Err(capture_timed_out("copying workspace files"));
             }
+            #[cfg(test)]
+            self.reached(TestPoint::FileRead);
             let bytes = fs::read(&full_path)?;
             let hash = sha256_hex(&bytes);
             let blob_path = blobs_dir.join(&hash);
@@ -559,6 +693,7 @@ impl CheckpointStore {
             files,
             version: 0,
             links: BTreeMap::new(),
+            omitted: BTreeSet::new(),
         })
     }
 
@@ -601,6 +736,15 @@ impl CheckpointStore {
             }
         }
 
+        if !force {
+            // A directory replaced by a symlink would send the restored file elsewhere.
+            for rel in manifest.files.keys() {
+                if !parents_are_real_dirs(workspace_dir, rel)? {
+                    modified_files.push(rel.clone());
+                }
+            }
+        }
+
         if !force && (!extra_files.is_empty() || !modified_files.is_empty()) {
             let mut conflicts = extra_files;
             conflicts.extend(modified_files);
@@ -612,11 +756,7 @@ impl CheckpointStore {
         let mut restored = 0usize;
         if force {
             for rel in &extra_files {
-                let path = workspace_dir.join(rel);
-                if path.is_file() {
-                    fs::remove_file(&path)?;
-                    restored = restored.saturating_add(1);
-                }
+                restored = restored.saturating_add(remove_entry(workspace_dir, rel)?);
             }
         }
 
@@ -624,11 +764,7 @@ impl CheckpointStore {
         for (rel, hash) in &manifest.files {
             let blob_path = blobs_dir.join(hash);
             let bytes = fs::read(&blob_path)?;
-            let target = workspace_dir.join(rel);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&target, bytes)?;
+            write_confined(workspace_dir, rel, &bytes)?;
             restored = restored.saturating_add(1);
         }
 
@@ -664,52 +800,101 @@ fn safe_thread_segment(thread_id: &ThreadId) -> String {
 }
 
 /// Finds the repository the workspace is in. `None` when it is not inside a git work tree,
-/// or git cannot run at all.
+/// or git cannot run at all. Each path comes from its own call, so a newline inside a path
+/// is kept rather than read as the end of it.
 fn locate_worktree(git: &Git<'_>) -> Result<Option<RepoLocation>, CoreError> {
-    let output = match git.run(
-        None,
-        &[
-            "rev-parse",
-            "--is-inside-work-tree",
-            "--show-toplevel",
-            "--show-prefix",
-        ],
-        None,
-    ) {
-        Ok(output) => output,
-        Err(err) if git.past_deadline() => return Err(err),
-        Err(_) => return Ok(None),
+    if git
+        .line(&["rev-parse", "--is-inside-work-tree"])?
+        .as_deref()
+        != Some("true")
+    {
+        return Ok(None);
+    }
+    let Some(toplevel) = git
+        .line(&["rev-parse", "--show-toplevel"])?
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(None);
     };
-    if !output.status.success() {
+    let Some(prefix) = git.line(&["rev-parse", "--show-prefix"])? else {
         return Ok(None);
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut lines = text.lines();
-    if lines.next() != Some("true") {
+    };
+    let Some(git_dir) = git.line(&["rev-parse", "--absolute-git-dir"])? else {
         return Ok(None);
-    }
-    let Some(toplevel) = lines.next().filter(|line| !line.is_empty()) else {
+    };
+    let Some(common_dir) =
+        git.line(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    else {
+        return Ok(None);
+    };
+    let Some(objects_dir) = git.line(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "objects",
+    ])?
+    else {
         return Ok(None);
     };
     Ok(Some(RepoLocation {
         toplevel: PathBuf::from(toplevel),
-        prefix: lines.next().unwrap_or_default().to_owned(),
+        prefix,
+        git_dir: PathBuf::from(git_dir),
+        common_dir: PathBuf::from(common_dir),
+        objects_dir: PathBuf::from(objects_dir),
     }))
 }
 
-/// Checkpoints run git on their own before every turn, in whatever workspace the thread
-/// names. A clean filter set up in the repository's own config is a program that repository
-/// chose, so the capture is skipped rather than run it. Filters in the user's global or
-/// system config (git-lfs installs itself there) are the user's own and still run.
-fn refuse_repository_filters(git: &Git<'_>) -> Result<(), CoreError> {
-    let output = git.run(
+/// Copies the repository's own config and rule files into a private git directory under
+/// `root`, and refuses the repository when that config sets up a filter or includes other
+/// files. Checkpoints run git on their own, in whatever workspace a thread names, so a
+/// program the repository chose is never run. Filters in the user's global or system config
+/// (git-lfs installs itself there) are the user's own and still run.
+fn bind_repository(
+    root: &Path,
+    git: &Git<'_>,
+    location: &RepoLocation,
+    action: &str,
+) -> Result<BoundRepo, CoreError> {
+    let dir = root.join("repos").join(Uuid::new_v4().to_string());
+    fs::create_dir_all(dir.join("refs"))?;
+    fs::create_dir_all(dir.join("info"))?;
+    let mut bound = BoundRepo {
+        dir,
+        work_tree: location.toplevel.clone(),
+        objects_dir: location.objects_dir.clone(),
+        info_attributes: None,
+    };
+    let mut config = fs::read(location.common_dir.join("config"))?;
+    if let Some(worktree_config) = read_if_present(&location.git_dir.join("config.worktree"))? {
+        config.push(b'\n');
+        config.extend_from_slice(&worktree_config);
+    }
+    fs::write(bound.dir.join("config"), config)?;
+    fs::write(bound.dir.join("HEAD"), "ref: refs/heads/checkpoint\n")?;
+    let info = location.common_dir.join("info");
+    if let Some(exclude) = read_if_present(&info.join("exclude"))? {
+        fs::write(bound.dir.join("info").join("exclude"), exclude)?;
+    }
+    if let Some(attributes) = read_if_present(&info.join("attributes"))? {
+        fs::write(bound.dir.join("info").join("attributes"), &attributes)?;
+        bound.info_attributes = Some(attributes);
+    }
+
+    // The copy is checked, and it is the only repository config git reads from here on.
+    let copy = Git {
+        workspace_dir: &bound.dir,
+        ..git.clone()
+    };
+    let output = copy.run(
         None,
         &[
             "config",
+            "--file",
+            "config",
             "-z",
-            "--show-scope",
             "--get-regexp",
-            r"^filter\..*\.(clean|process)$",
+            REFUSED_REPOSITORY_CONFIG,
         ],
         None,
     )?;
@@ -717,22 +902,44 @@ fn refuse_repository_filters(git: &Git<'_>) -> Result<(), CoreError> {
     if !output.status.success() && output.status.code() != Some(1) {
         return Err(git_failed("config", &output));
     }
-    let fields: Vec<&[u8]> = output.stdout.split(|&b| b == 0).collect();
-    for pair in fields.chunks(2) {
-        if let [scope, entry] = pair
-            && (*scope == b"local" || *scope == b"worktree")
-        {
-            let key = entry.split(|&b| b == b'\n').next().unwrap_or_default();
-            return Err(CoreError::InvalidConfig(format!(
-                "workspace checkpoint skipped: the repository at {} sets up its own git filter \
-                 ({}), and checkpoints do not run programs a repository configures for itself; \
-                 move the filter to your global git config to checkpoint this workspace",
-                git.workspace_dir.display(),
-                String::from_utf8_lossy(key)
-            )));
-        }
+    if let Some(entry) = output
+        .stdout
+        .split(|&b| b == 0)
+        .find(|entry| !entry.is_empty())
+    {
+        let key = entry.split(|&b| b == b'\n').next().unwrap_or_default();
+        return Err(CoreError::InvalidConfig(format!(
+            "{action}: the repository at {} sets {} in its own config. Checkpoints do not run \
+             a git filter a repository sets up for itself or follow its config includes; move \
+             that setting to your global git config to checkpoint this workspace",
+            git.workspace_dir.display(),
+            String::from_utf8_lossy(key)
+        )));
     }
-    Ok(())
+    // The private directory keeps its refs as plain files. Status 5 means none was set.
+    let output = copy.run(
+        None,
+        &[
+            "config",
+            "--file",
+            "config",
+            "--unset-all",
+            "extensions.refstorage",
+        ],
+        None,
+    )?;
+    if !output.status.success() && output.status.code() != Some(5) {
+        return Err(git_failed("config", &output));
+    }
+    Ok(bound)
+}
+
+fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Writes a tree object holding the workspace's current non-ignored files, the same tree
@@ -757,58 +964,78 @@ fn snapshot_with_cached_index(
     cache: &Path,
     work: &Path,
 ) -> Result<String, CoreError> {
-    let reused = load_cached_index(git, location, cache, work)?;
+    let loaded = load_cached_index(git, location, cache, work)?;
+    #[cfg(test)]
+    git.reached(TestPoint::CacheLoaded);
     let config_before = conversion_config(git)?;
     let started = SystemTime::now();
-    let tree_oid = match stage_and_write_tree(git, work, reused) {
+    let mut reused = loaded.is_some();
+    let mut tree_oid = match stage_and_write_tree(git, work, cache, reused) {
         Ok(tree_oid) => tree_oid,
         // The cached entries can name objects `git gc` has since pruned. An empty index
         // rehashes every file, so it never depends on them.
         Err(_) if reused && !git.past_deadline() => {
+            reused = false;
             remove_if_present(work)?;
-            stage_and_write_tree(git, work, false)?
+            stage_and_write_tree(git, work, cache, false)?
         }
         Err(err) => return Err(err),
     };
+    let mut rules = rules_fingerprint(git, location, work, Some(started))?;
+    // A rule that changed after the cache was checked may have left cached entries in the
+    // tree that an empty index would convert differently, so the tree is built again.
+    if reused && rules.as_ref().map(|rules| &rules.digest) != loaded.as_ref() {
+        remove_if_present(work)?;
+        tree_oid = stage_and_write_tree(git, work, cache, false)?;
+        rules = rules_fingerprint(git, location, work, Some(started))?;
+    }
     // Only rules that held for the whole run, and were not edited moments before it, describe
     // the entries this run cached. Otherwise the next run starts from an empty index.
     if conversion_config(git)? == config_before
-        && let Some(fingerprint) = rules_fingerprint(git, location, work, Some(started))?
+        && let Some(rules) = rules
+        && rules.settled
     {
-        save_index_cache(cache, &fingerprint, work);
+        save_index_cache(cache, &rules.digest, work);
     }
     Ok(tree_oid)
 }
 
-/// Copies the cached index to `work` when it was written under the rules in force now.
+/// Copies the cached index to `work` when it was written under the rules in force now, and
+/// returns their fingerprint.
 fn load_cached_index(
     git: &Git<'_>,
     location: &RepoLocation,
     cache: &Path,
     work: &Path,
-) -> Result<bool, CoreError> {
+) -> Result<Option<String>, CoreError> {
     let Some((fingerprint, index)) = read_index_cache(cache) else {
-        return Ok(false);
+        return Ok(None);
     };
     if fs::write(work, index).is_err() {
         remove_if_present(work)?;
-        return Ok(false);
+        return Ok(None);
     }
     // A damaged cache fails here as well, and is then simply not used.
     match rules_fingerprint(git, location, work, None) {
-        Ok(current) if current.as_deref() == Some(fingerprint.as_str()) => return Ok(true),
+        Ok(Some(current)) if current.digest == fingerprint => return Ok(Some(fingerprint)),
         Err(err) if git.past_deadline() => return Err(err),
         _ => {}
     }
     // Normalization rules changed, so matching stat data no longer proves a cached blob is
     // what `git add` would store today.
     remove_if_present(work)?;
-    Ok(false)
+    Ok(None)
 }
 
-fn stage_and_write_tree(git: &Git<'_>, work: &Path, reused: bool) -> Result<String, CoreError> {
+fn stage_and_write_tree(
+    git: &Git<'_>,
+    work: &Path,
+    cache: &Path,
+    reused: bool,
+) -> Result<String, CoreError> {
     if reused {
         drop_ignored_entries(git, work)?;
+        drop_unvouched_entries(git, work, cache)?;
     }
     stage_all(git, work)?;
     write_tree(git, work)
@@ -902,6 +1129,57 @@ fn drop_ignored_entries(git: &Git<'_>, index_path: &Path) -> Result<(), CoreErro
     Ok(())
 }
 
+/// Removes cached entries for files the last capture did not hash after they settled, or
+/// whose stat data has changed since. Git's own check can miss an edit made within the same
+/// second as the cached entry, or one the repository's stat settings overlook; with the entry
+/// gone, `git add` hashes the file again, so the tree holds what the manifest hashes.
+fn drop_unvouched_entries(git: &Git<'_>, index_path: &Path, cache: &Path) -> Result<(), CoreError> {
+    let hashed = read_hash_cache(cache);
+    let listed = git.run(Some(index_path), &["ls-files", "-z"], None)?;
+    if !listed.status.success() {
+        return Err(git_failed("ls-files", &listed));
+    }
+    let mut unvouched = Vec::new();
+    for raw in listed
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|raw| !raw.is_empty())
+    {
+        git.check_deadline("checking cached entries")?;
+        let rel = String::from_utf8_lossy(raw);
+        let vouched = hashed.get(rel.as_ref()).is_some_and(|entry| {
+            fs::symlink_metadata(git.workspace_dir.join(rel.as_ref()))
+                .ok()
+                .and_then(|meta| file_stamp(&meta))
+                == Some(entry.stamp)
+        });
+        if !vouched {
+            unvouched.extend_from_slice(raw);
+            unvouched.push(0);
+        }
+    }
+    if unvouched.is_empty() {
+        return Ok(());
+    }
+    let output = git.run(
+        Some(index_path),
+        &["update-index", "--force-remove", "-z", "--stdin"],
+        Some(&unvouched),
+    )?;
+    if !output.status.success() {
+        return Err(git_failed("update-index", &output));
+    }
+    Ok(())
+}
+
+/// The hashes the last capture of a workspace cached, keyed relative to the workspace.
+fn read_hash_cache(cache: &Path) -> BTreeMap<String, CachedHash> {
+    fs::read(cache.with_extension("hashes"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
 /// The config that decides how `git add` converts content. Status 1 means none is set.
 fn conversion_config(git: &Git<'_>) -> Result<Vec<u8>, CoreError> {
     let output = git.run(
@@ -925,17 +1203,18 @@ fn conversion_config(git: &Git<'_>) -> Result<Vec<u8>, CoreError> {
 
 /// Identifies the rules that decide how `git add` normalizes the files in `index_path`: the
 /// `.gitattributes` in every directory that holds them or sits above the workspace, whether
-/// tracked, ignored or untracked, the repository and global attribute files, and the config
-/// that affects conversion. A change means cached blobs may no longer match.
+/// tracked, ignored or untracked, the repository, global and system attribute files, and the
+/// config that affects conversion. A change means cached blobs may no longer match. `None`
+/// when git cannot say where its global or system attributes are, so no cache is trusted.
 ///
-/// With `settled_since`, returns `None` when a rule file changed shortly before that time or
-/// after it, since entries staged then may have been converted under the earlier rules.
+/// With `started`, [`Rules::settled`] is false when a rule file changed shortly before that
+/// time or after it, since entries staged then may have been converted under earlier rules.
 fn rules_fingerprint(
     git: &Git<'_>,
     location: &RepoLocation,
     index_path: &Path,
-    settled_since: Option<SystemTime>,
-) -> Result<Option<String>, CoreError> {
+    started: Option<SystemTime>,
+) -> Result<Option<Rules>, CoreError> {
     let mut hasher = Sha256::new();
     hasher.update(CACHE_POLICY.as_bytes());
     hasher.update([0]);
@@ -979,30 +1258,31 @@ fn rules_fingerprint(
         .iter()
         .map(|dir| location.toplevel.join(dir).join(".gitattributes"))
         .collect();
-    if let Some(path) = git.stdout(&[
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "info/attributes",
-    ])? {
-        rule_files.push(PathBuf::from(path));
-    }
-    match git.stdout(&["config", "--path", "--get", "core.attributesFile"])? {
-        Some(path) if !path.is_empty() => rule_files.push(PathBuf::from(path)),
-        _ => {
-            let config_home = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME")
-                        .or_else(|| std::env::var_os("USERPROFILE"))
-                        .map(|home| PathBuf::from(home).join(".config"))
-                });
-            if let Some(config_home) = config_home {
-                rule_files.push(config_home.join("git").join("attributes"));
+    // Git reads the repository's own attributes from the copy the capture made.
+    match git.bound.map(|bound| bound.info_attributes.as_deref()) {
+        Some(copied) => {
+            hasher.update(b"info/attributes\0");
+            hasher.update(copied.unwrap_or_default());
+            hasher.update([0]);
+        }
+        None => {
+            if let Some(path) = git.line(&[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "info/attributes",
+            ])? {
+                rule_files.push(PathBuf::from(path));
             }
         }
     }
-    let settled_before = settled_since.map(settle_cutoff);
+    let Some(user_files) = user_attribute_files(git, location)? else {
+        return Ok(None);
+    };
+    rule_files.extend(user_files);
+
+    let settled_before = started.map(settle_cutoff);
+    let mut settled = true;
     for path in rule_files {
         git.check_deadline("reading attribute files")?;
         let Ok(meta) = fs::metadata(&path) else {
@@ -1011,7 +1291,7 @@ fn rules_fingerprint(
         if let Some(settled_before) = settled_before
             && !file_stamp(&meta).is_some_and(|stamp| stamp_is_settled(stamp, settled_before))
         {
-            return Ok(None);
+            settled = false;
         }
         hasher.update(path.to_string_lossy().as_bytes());
         hasher.update([0]);
@@ -1019,7 +1299,27 @@ fn rules_fingerprint(
         hasher.update([0]);
     }
     hasher.update(conversion_config(git)?);
-    Ok(Some(sha256_digest_hex(hasher)))
+    Ok(Some(Rules {
+        digest: sha256_digest_hex(hasher),
+        settled,
+    }))
+}
+
+/// The global and system attribute files git reads, or `None` when git cannot say where
+/// they are.
+fn user_attribute_files(
+    git: &Git<'_>,
+    location: &RepoLocation,
+) -> Result<Option<Vec<PathBuf>>, CoreError> {
+    let mut files = Vec::new();
+    for source in ["GIT_ATTR_GLOBAL", "GIT_ATTR_SYSTEM"] {
+        let Some(path) = git.line(&["var", source])?.filter(|path| !path.is_empty()) else {
+            return Ok(None);
+        };
+        // Git opens a relative path from the top of the work tree.
+        files.push(location.toplevel.join(path));
+    }
+    Ok(Some(files))
 }
 
 /// SHA-256 of every entry in `tree_oid` as it is on disk, keyed relative to the workspace.
@@ -1035,10 +1335,7 @@ fn hash_tree_entries(
 ) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>), CoreError> {
     let entries = list_tree(git, tree_oid, true)?;
     let hashes_path = cache.with_extension("hashes");
-    let previous: BTreeMap<String, CachedHash> = fs::read(&hashes_path)
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default();
+    let previous = read_hash_cache(cache);
     let settled_before = settle_cutoff(SystemTime::now());
 
     let mut files = BTreeMap::new();
@@ -1071,6 +1368,12 @@ fn hash_tree_entries(
             None if link => link_digest(&full_path).unwrap_or_default(),
             None => sha256_file(&full_path).unwrap_or_default(),
         };
+        let (referent, referent_cache) = if link {
+            let previous = previous.get(&rel).and_then(|entry| entry.referent.as_ref());
+            referent_digest(&full_path, previous, settled_before)
+        } else {
+            (String::new(), None)
+        };
         if let Some(stamp) = stamp
             && !hash.is_empty()
             && stamp_is_settled(stamp, settled_before)
@@ -1082,11 +1385,12 @@ fn hash_tree_entries(
                     oid,
                     link,
                     sha256: hash.clone(),
+                    referent: referent_cache,
                 },
             );
         }
         if link {
-            files.insert(rel.clone(), referent_digest(&full_path));
+            files.insert(rel.clone(), referent);
             links.insert(rel, hash);
         } else {
             files.insert(rel, hash);
@@ -1141,6 +1445,7 @@ fn list_tree(
 /// Kind of every snapshot entry, keyed the way the manifest keys them.
 fn snapshot_entry_kinds(
     git: &Git<'_>,
+    location: &RepoLocation,
     manifest: &CheckpointManifest,
 ) -> Result<BTreeMap<String, EntryKind>, CoreError> {
     let tree_oid = &manifest.info.snapshot_ref;
@@ -1150,12 +1455,6 @@ fn snapshot_entry_kinds(
             .map(|(path, kind, _)| (path, kind))
             .collect());
     }
-    let location = locate_worktree(git)?.ok_or_else(|| {
-        CoreError::InvalidConfig(format!(
-            "checkpoint workspace is no longer a git work tree: {}",
-            git.workspace_dir.display()
-        ))
-    })?;
     Ok(list_tree(git, tree_oid, true)?
         .into_iter()
         .filter_map(|(path, kind, _)| {
@@ -1180,8 +1479,9 @@ fn entry_unchanged(
             .is_some_and(|expected| sha256_file(full_path).is_ok_and(|actual| &actual == expected))
     };
     match kind {
-        // A nested repository is restored by its own git, never by a rewind.
-        EntryKind::Gitlink => true,
+        // A nested repository is restored by its own git, never by a rewind, but something
+        // other than a directory in its place is a change checkout would overwrite.
+        EntryKind::Gitlink => meta.is_dir(),
         EntryKind::Symlink if manifest.version >= MANIFEST_VERSION => {
             meta.file_type().is_symlink()
                 && manifest.links.get(rel).is_some_and(|expected| {
@@ -1198,15 +1498,82 @@ fn entry_unchanged(
     }
 }
 
-/// Removes a file or symlink, never a directory. Returns how many entries it removed.
-fn remove_entry(path: &Path) -> Result<usize, CoreError> {
-    match fs::symlink_metadata(path) {
+/// Removes the file or symlink at `rel` under `root`, never a directory, and never through a
+/// symlink in a parent: that entry would be outside `root`. Returns how many it removed.
+fn remove_entry(root: &Path, rel: &str) -> Result<usize, CoreError> {
+    if !parents_are_real_dirs(root, rel)? {
+        return Ok(0);
+    }
+    let path = root.join(rel);
+    match fs::symlink_metadata(&path) {
         Ok(meta) if !meta.is_dir() => {
-            fs::remove_file(path)?;
+            fs::remove_file(&path)?;
             Ok(1)
         }
         _ => Ok(0),
     }
+}
+
+/// The parts of a workspace-relative path, refusing any that would leave the workspace.
+fn relative_parts(rel: &str) -> Result<Vec<&std::ffi::OsStr>, CoreError> {
+    Path::new(rel)
+        .components()
+        .map(|part| match part {
+            Component::Normal(part) => Ok(part),
+            _ => Err(CoreError::InvalidConfig(format!(
+                "checkpoint path {rel:?} is not inside the workspace"
+            ))),
+        })
+        .collect()
+}
+
+/// Whether every directory between `root` and `rel` is a real directory, not a symlink or
+/// missing, so `root.join(rel)` names a place inside `root`.
+fn parents_are_real_dirs(root: &Path, rel: &str) -> Result<bool, CoreError> {
+    let parts = relative_parts(rel)?;
+    let mut dir = root.to_path_buf();
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        dir.push(part);
+        if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Writes `bytes` to `rel` under `root` without following a symlink: a symlink or file where
+/// a directory belongs, or a symlink where the file belongs, is removed and replaced, so the
+/// write cannot land outside `root`.
+fn write_confined(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), CoreError> {
+    let parts = relative_parts(rel)?;
+    let Some((leaf, parents)) = parts.split_last() else {
+        return Err(CoreError::InvalidConfig(
+            "checkpoint path is empty".to_owned(),
+        ));
+    };
+    let mut path = root.to_path_buf();
+    for part in parents {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(_) => fs::remove_file(&path)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        fs::create_dir(&path)?;
+    }
+    path.push(leaf);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_dir() => fs::remove_file(&path)?,
+        _ => {}
+    }
+    // `create_new` fails rather than follow a symlink that appears at the path meanwhile.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    file.write_all(bytes)?;
+    Ok(())
 }
 
 fn read_and_check_out(git: &Git<'_>, tmp_index: &Path, tree_oid: &str) -> Result<(), CoreError> {
@@ -1280,15 +1647,37 @@ fn stamp_is_settled(stamp: FileStamp, settled_before: Duration) -> bool {
 /// Runs git for checkpoints in one workspace, with [`GIT_SETTINGS`], hooks turned off and,
 /// for captures, a deadline every call shares. A call still running when it passes is killed
 /// together with any program it started.
+#[derive(Clone)]
 struct Git<'a> {
     workspace_dir: &'a Path,
     deadline: Option<Instant>,
     /// A directory that does not exist, so git finds no hooks to run.
     hooks_dir: PathBuf,
     env: &'a [(OsString, OsString)],
+    /// The private git directory to run against instead of the repository's own.
+    bound: Option<&'a BoundRepo>,
+    #[cfg(test)]
+    hook: Option<&'a TestHook>,
 }
 
-impl Git<'_> {
+impl<'a> Git<'a> {
+    fn bound_to<'b>(&'b self, bound: &'b BoundRepo) -> Git<'b>
+    where
+        'a: 'b,
+    {
+        Git {
+            bound: Some(bound),
+            ..self.clone()
+        }
+    }
+
+    #[cfg(test)]
+    fn reached(&self, point: TestPoint) {
+        if let Some(hook) = self.hook {
+            (hook.0)(point);
+        }
+    }
+
     fn past_deadline(&self) -> bool {
         self.deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
@@ -1324,6 +1713,12 @@ impl Git<'_> {
         cmd.args(args);
         if let Some(index_path) = index_path {
             cmd.env("GIT_INDEX_FILE", index_path);
+        }
+        if let Some(bound) = self.bound {
+            cmd.env("GIT_DIR", &bound.dir)
+                .env("GIT_WORK_TREE", &bound.work_tree)
+                .env("GIT_OBJECT_DIRECTORY", &bound.objects_dir)
+                .env_remove("GIT_COMMON_DIR");
         }
         cmd.envs(self.env.iter().map(|(key, value)| (key, value)));
         cmd.stdin(if input.is_some() {
@@ -1391,18 +1786,26 @@ impl Git<'_> {
         })
     }
 
-    /// Trimmed stdout of a git command, or `None` when it fails. Running out of time is still
-    /// an error.
-    fn stdout(&self, args: &[&str]) -> Result<Option<String>, CoreError> {
+    /// Stdout of a git command that prints one value, without the newline that ends it, or
+    /// `None` when it fails. Only that one newline is removed: a path can hold others. Running
+    /// out of time is still an error.
+    fn line(&self, args: &[&str]) -> Result<Option<String>, CoreError> {
         let output = match self.run(None, args, None) {
             Ok(output) => output,
             Err(err) if self.past_deadline() => return Err(err),
             Err(_) => return Ok(None),
         };
-        Ok(output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()))
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let mut value = output.stdout;
+        if value.last() == Some(&b'\n') {
+            value.pop();
+            if value.last() == Some(&b'\r') {
+                value.pop();
+            }
+        }
+        Ok(Some(String::from_utf8_lossy(&value).into_owned()))
     }
 }
 
@@ -1483,8 +1886,14 @@ fn collect_workspace_files(
             {
                 continue;
             }
+            // A symlink is neither followed nor backed up: a restore writes only inside the
+            // workspace, so it could not put back what lies behind one.
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                continue;
+            }
             let meta = entry.metadata()?;
-            if meta.is_dir() {
+            if file_type.is_dir() {
                 stack.push(path);
             } else if meta.is_file() {
                 if meta.len() > MAX_CHECKPOINT_FILE_BYTES {
@@ -1525,19 +1934,52 @@ fn link_digest(path: &Path) -> Result<String, CoreError> {
 }
 
 /// SHA-256 of the regular file a symlink points to, as older builds hash a symlink, or ""
-/// when it points to anything else or to a file too large to read on every capture.
-fn referent_digest(path: &Path) -> String {
-    match fs::metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_CHECKPOINT_FILE_BYTES => {
-            sha256_file(path).unwrap_or_default()
-        }
-        _ => String::new(),
+/// when it points to anything else. The digest is reused while the file's stamp is unchanged,
+/// and returned with that stamp when it has settled, so a large file is not read every time.
+fn referent_digest(
+    path: &Path,
+    previous: Option<&CachedReferent>,
+    settled_before: Duration,
+) -> (String, Option<CachedReferent>) {
+    let Ok(meta) = fs::metadata(path) else {
+        return (String::new(), None);
+    };
+    if !meta.is_file() {
+        return (String::new(), None);
     }
+    let stamp = file_stamp(&meta);
+    if let (Some(stamp), Some(previous)) = (stamp, previous)
+        && previous.stamp == stamp
+    {
+        return (previous.sha256.clone(), Some(previous.clone()));
+    }
+    let Ok(sha256) = sha256_file(path) else {
+        return (String::new(), None);
+    };
+    let cached = stamp
+        .filter(|stamp| stamp_is_settled(*stamp, settled_before))
+        .map(|stamp| CachedReferent {
+            stamp,
+            sha256: sha256.clone(),
+        });
+    (sha256, cached)
 }
 
+/// SHA-256 of a file's bytes, read in pieces so a large file does not fill memory.
 fn sha256_file(path: &Path) -> Result<String, CoreError> {
-    let bytes = fs::read(path)?;
-    Ok(sha256_hex(&bytes))
+    struct HashWriter(Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(Sha256::new());
+    std::io::copy(&mut fs::File::open(path)?, &mut writer)?;
+    Ok(sha256_digest_hex(writer.0))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1794,6 +2236,12 @@ mod tests {
     }
 
     /// Backdates a file so git trusts its stat data instead of treating it as racily clean.
+    /// Waits until files written so far count as settled, so a capture caches their hashes
+    /// and the next one reuses their index entries.
+    fn let_files_settle() {
+        thread::sleep(SETTLE_MARGIN + Duration::from_millis(200));
+    }
+
     fn backdate(path: &Path) {
         let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         fs::File::options()
@@ -2037,6 +2485,7 @@ mod tests {
                 oid: git(&ws, &["hash-object", "same.rs"]),
                 link: false,
                 sha256: "cached".to_owned(),
+                referent: None,
             },
         );
         fs::write(&cache_path, serde_json::to_vec(&cache).expect("encode")).expect("write");
@@ -2513,6 +2962,7 @@ mod tests {
                 oid: "0".repeat(40),
                 link: false,
                 sha256: "cached".to_owned(),
+                referent: None,
             },
         );
         fs::write(&cache_path, serde_json::to_vec(&cache).expect("encode")).expect("write");
@@ -2561,6 +3011,7 @@ mod tests {
         init_repo(&ws);
         fs::write(ws.join("app.rs"), "kept\n").expect("write app");
         backdate(&ws.join("app.rs"));
+        let_files_settle();
 
         let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
         let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
@@ -2588,6 +3039,7 @@ mod tests {
         git(&ws, &["config", "core.ignoreStat", "true"]);
         fs::write(ws.join("app.rs"), "v1\n").expect("write app");
         backdate(&ws.join("app.rs"));
+        let_files_settle();
 
         let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
         let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
@@ -2609,6 +3061,7 @@ mod tests {
         fs::write(ws.join("notes.txt"), "one\r\ntwo\r\n").expect("write crlf");
         backdate(&ws.join("notes.txt"));
         backdate(&ws.join(".gitignore"));
+        let_files_settle();
 
         let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
         let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
@@ -2704,7 +3157,7 @@ mod tests {
         let err = checkpoints
             .record(&tid, 0, &ws)
             .expect_err("a repository's own filter is not run");
-        assert!(err.to_string().contains("own git filter"), "{err}");
+        assert!(err.to_string().contains("in its own config"), "{err}");
         assert!(!marker.exists(), "the repository's filter ran");
     }
 
@@ -2717,8 +3170,15 @@ mod tests {
         let ws = dir.path().join("repo");
         init_repo(&ws);
         let marker = dir.path().join("hook-ran");
-        let hook = ws.join(".git/hooks/post-index-change");
-        fs::create_dir_all(hook.parent().expect("hooks dir")).expect("hooks dir");
+        // The repository's config names its hooks directory, so the copy a checkpoint binds
+        // to still points at it.
+        let hooks_dir = dir.path().join("hooks");
+        git(
+            &ws,
+            &["config", "core.hooksPath", &hooks_dir.to_string_lossy()],
+        );
+        let hook = hooks_dir.join("post-index-change");
+        fs::create_dir_all(&hooks_dir).expect("hooks dir");
         fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).expect("hook");
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod");
         fs::write(ws.join("app.rs"), "v1\n").expect("write app");
@@ -2895,5 +3355,401 @@ mod tests {
             started.elapsed()
         );
         assert!(err.to_string().contains("capture deadline"), "{err}");
+    }
+
+    fn commit_all(ws: &Path) {
+        git(ws, &["add", "-A"]);
+        git(
+            ws,
+            &[
+                "-c",
+                "user.name=checkpoint",
+                "-c",
+                "user.email=checkpoint@example.com",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_capture_does_not_run_a_filter_added_after_the_check() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("notes.txt"), "hi\n").expect("write notes");
+        let marker = dir.path().join("filter-ran");
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let hook_ws = ws.clone();
+        let hook_marker = marker.clone();
+        let checkpoints =
+            CheckpointStore::from_sessions_dir(sessions.root_dir()).with_hook(move |point| {
+                if point == TestPoint::RepositoryBound {
+                    git(
+                        &hook_ws,
+                        &[
+                            "config",
+                            "filter.probe.clean",
+                            &format!("touch '{}'; cat", hook_marker.display()),
+                        ],
+                    );
+                    fs::write(hook_ws.join(".gitattributes"), "*.txt filter=probe\n")
+                        .expect("attributes");
+                }
+            });
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+        assert!(!marker.exists(), "a filter added after the check ran");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_rewind_does_not_run_a_smudge_filter_the_repository_configures() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("notes.txt"), "hi\n").expect("write notes");
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        let marker = dir.path().join("smudge-ran");
+        git(
+            &ws,
+            &[
+                "config",
+                "filter.probe.smudge",
+                &format!("touch '{}'; cat", marker.display()),
+            ],
+        );
+        fs::write(ws.join(".git/info/attributes"), "*.txt filter=probe\n").expect("attributes");
+        sessions
+            .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+            .expect("append");
+        let err = checkpoints
+            .rewind(&sessions, &tid, 0, false)
+            .expect_err("a repository's own smudge filter is not run");
+        assert!(err.to_string().contains("rewind refused"), "{err}");
+        assert!(!marker.exists(), "the repository's smudge filter ran");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_backup_rewind_does_not_write_through_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("workspace");
+        fs::create_dir_all(ws.join("sub")).expect("create ws");
+        fs::write(ws.join("sub/a.txt"), "a1").expect("write a");
+        fs::write(ws.join("b.txt"), "b1").expect("write b");
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        let info = checkpoints.record(&tid, 0, &ws).expect("capture");
+        assert_eq!(info.storage_kind, CheckpointStorageKind::FileBackup);
+
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).expect("outside dir");
+        fs::write(outside.join("a.txt"), "outside a").expect("outside a");
+        fs::write(outside.join("b.txt"), "outside b").expect("outside b");
+        fs::remove_dir_all(ws.join("sub")).expect("remove sub");
+        symlink(&outside, ws.join("sub")).expect("link sub");
+        fs::remove_file(ws.join("b.txt")).expect("remove b");
+        symlink(outside.join("b.txt"), ws.join("b.txt")).expect("link b");
+        sessions
+            .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+            .expect("append");
+
+        let err = checkpoints
+            .rewind(&sessions, &tid, 0, false)
+            .expect_err("links in place of captured paths are changes");
+        assert!(matches!(err, CoreError::DirtyWorkspaceConflict { .. }));
+        checkpoints
+            .rewind(&sessions, &tid, 0, true)
+            .expect("force rewind");
+        assert_eq!(
+            fs::read_to_string(outside.join("a.txt")).expect("a"),
+            "outside a"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("b.txt")).expect("b"),
+            "outside b"
+        );
+        assert!(
+            !fs::symlink_metadata(ws.join("sub"))
+                .expect("sub")
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(ws.join("sub/a.txt")).expect("a"), "a1");
+        assert!(
+            !fs::symlink_metadata(ws.join("b.txt"))
+                .expect("b")
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(ws.join("b.txt")).expect("b"), "b1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_rewind_does_not_delete_through_a_symlinked_directory() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::create_dir_all(ws.join("sub")).expect("create sub");
+        fs::write(ws.join("sub/gone.txt"), "tracked\n").expect("write gone");
+        fs::write(ws.join("top.txt"), "top\n").expect("write top");
+        git(&ws, &["add", "-A"]);
+        fs::remove_dir_all(ws.join("sub")).expect("remove sub");
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).expect("outside dir");
+        fs::write(outside.join("gone.txt"), "not the workspace's\n").expect("outside file");
+        std::os::unix::fs::symlink(&outside, ws.join("sub")).expect("link sub");
+        sessions
+            .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+            .expect("append");
+        checkpoints
+            .rewind(&sessions, &tid, 0, true)
+            .expect("force rewind");
+        assert!(
+            outside.join("gone.txt").exists(),
+            "the rewind deleted a file outside the workspace"
+        );
+    }
+
+    #[test]
+    fn git_rewind_keeps_a_tracked_file_the_capture_left_out_as_ignored() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        let exclude = ws.join(".git/info/exclude");
+        fs::create_dir_all(exclude.parent().expect("info dir")).expect("info dir");
+        fs::write(&exclude, "local.env\n").expect("exclude");
+        fs::write(ws.join("local.env"), "SECRET=1\n").expect("write env");
+        fs::write(ws.join("app.rs"), "v1\n").expect("write app");
+        git(&ws, &["add", "-f", "local.env"]);
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        // The rule goes away and the file is edited.
+        fs::write(&exclude, "").expect("clear exclude");
+        fs::write(ws.join("local.env"), "SECRET=2\n").expect("edit env");
+        sessions
+            .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+            .expect("append");
+        let _ = checkpoints.rewind(&sessions, &tid, 0, false);
+        assert_eq!(
+            fs::read_to_string(ws.join("local.env")).expect("local.env survives"),
+            "SECRET=2\n"
+        );
+    }
+
+    #[test]
+    fn git_rewind_flags_a_file_in_place_of_a_nested_repository() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        let nested = ws.join("vendor");
+        init_repo(&nested);
+        fs::write(nested.join("lib.rs"), "lib\n").expect("write lib");
+        commit_all(&nested);
+        fs::write(ws.join("app.rs"), "v1\n").expect("write app");
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        fs::remove_dir_all(&nested).expect("remove nested repo");
+        fs::write(&nested, "my notes\n").expect("file in its place");
+        sessions
+            .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+            .expect("append");
+        let err = checkpoints
+            .rewind(&sessions, &tid, 0, false)
+            .expect_err("a file in place of the nested repository is a change");
+        expect_conflict(err, &["vendor"]);
+        assert_eq!(
+            fs::read_to_string(&nested).expect("file kept"),
+            "my notes\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_manifest_hashes_a_large_symlink_target_for_older_builds() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        let len = usize::try_from(MAX_CHECKPOINT_FILE_BYTES).expect("size") + 1;
+        let big = vec![b'x'; len];
+        fs::write(ws.join("big.bin"), &big).expect("write big");
+        std::os::unix::fs::symlink("big.bin", ws.join("link")).expect("symlink");
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+        let manifest = read_manifest(&checkpoints, &tid, 0);
+        assert_eq!(manifest.files["link"], sha256_hex(&big));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_checkpoint_sees_an_edit_the_repository_stat_settings_would_hide() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        git(&ws, &["config", "core.trustctime", "false"]);
+        git(&ws, &["config", "core.checkStat", "minimal"]);
+        let file = ws.join("notes.txt");
+        fs::write(&file, "v1\n").expect("write v1");
+        backdate(&file);
+        let mtime = fs::metadata(&file)
+            .expect("stat")
+            .modified()
+            .expect("mtime");
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("first capture");
+
+        // Same size and the same modification time: only the change time moves.
+        fs::write(&file, "v2\n").expect("write v2");
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .expect("open")
+            .set_modified(mtime)
+            .expect("restore mtime");
+        let second = checkpoints.record(&tid, 1, &ws).expect("second capture");
+        assert_eq!(second.snapshot_ref, fresh_index_tree(&ws, dir.path()));
+    }
+
+    #[test]
+    fn git_checkpoint_reads_a_relative_attributes_file_from_the_repository_root() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        git(&ws, &["config", "core.attributesFile", "rules.attr"]);
+        fs::write(ws.join("notes.txt"), "one\r\ntwo\r\n").expect("write crlf");
+        backdate(&ws.join("notes.txt"));
+        let_files_settle();
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("first capture");
+
+        fs::write(ws.join("rules.attr"), "*.txt text\n").expect("write rules");
+        let second = checkpoints.record(&tid, 1, &ws).expect("second capture");
+        assert_eq!(second.snapshot_ref, fresh_index_tree(&ws, dir.path()));
+    }
+
+    #[test]
+    fn rules_fingerprint_covers_the_system_attributes_file() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        let checkpoints = CheckpointStore::from_sessions_dir(&dir.path().join("sessions"));
+        let git_runner = checkpoints.git(&ws, None);
+        let location = locate_worktree(&git_runner)
+            .expect("locate")
+            .expect("work tree");
+        let system = git(&ws, &["var", "GIT_ATTR_SYSTEM"]);
+        let files = user_attribute_files(&git_runner, &location)
+            .expect("lookup")
+            .expect("git reports its attribute files");
+        assert!(
+            files.contains(&PathBuf::from(&system)),
+            "{files:?} leaves out {system}"
+        );
+    }
+
+    #[test]
+    fn git_checkpoint_rebuilds_when_attributes_change_after_the_cache_is_checked() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("notes.txt"), "one\r\ntwo\r\n").expect("write crlf");
+        backdate(&ws.join("notes.txt"));
+        let_files_settle();
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let armed = Arc::new(AtomicBool::new(false));
+        let hook_armed = Arc::clone(&armed);
+        let hook_ws = ws.clone();
+        let checkpoints =
+            CheckpointStore::from_sessions_dir(sessions.root_dir()).with_hook(move |point| {
+                if point == TestPoint::CacheLoaded && hook_armed.swap(false, Ordering::SeqCst) {
+                    fs::write(hook_ws.join(".gitattributes"), "*.txt text\n")
+                        .expect("write attributes");
+                }
+            });
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("first capture");
+
+        armed.store(true, Ordering::SeqCst);
+        let second = checkpoints.record(&tid, 1, &ws).expect("second capture");
+        assert!(!armed.load(Ordering::SeqCst), "the hook did not run");
+        assert_eq!(second.snapshot_ref, fresh_index_tree(&ws, dir.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_checkpoint_keeps_newlines_in_the_workspace_path() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path().join("repo");
+        init_repo(&root);
+        let ws = root.join("line\nbreak");
+        fs::create_dir_all(&ws).expect("create ws");
+        fs::write(ws.join("a.txt"), "a\n").expect("write a");
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+        let manifest = read_manifest(&checkpoints, &tid, 0);
+        assert_eq!(manifest.files.keys().collect::<Vec<_>>(), ["a.txt"]);
+        sessions
+            .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+            .expect("append");
+        checkpoints
+            .rewind(&sessions, &tid, 0, false)
+            .expect("unchanged workspace must rewind without force");
+    }
+
+    #[test]
+    fn capture_that_finishes_after_the_deadline_is_not_kept() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("workspace");
+        fs::create_dir_all(&ws).expect("create ws");
+        fs::write(ws.join("main.txt"), "v1").expect("write");
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir())
+            .with_capture_timeout(Duration::from_millis(300))
+            .with_hook(|point| {
+                if point == TestPoint::FileRead {
+                    thread::sleep(Duration::from_secs(1));
+                }
+            });
+        let tid = seed_thread(&sessions, &ws);
+        let err = checkpoints
+            .record(&tid, 0, &ws)
+            .expect_err("a capture that ends after the deadline is late");
+        assert!(err.to_string().contains("capture deadline"), "{err}");
+        assert!(checkpoints.get(&tid, 0).expect("get").is_none());
+        let err = checkpoints
+            .record(&tid, 1, &ws)
+            .expect_err("the workspace is skipped from then on");
+        assert!(err.to_string().contains("until restart"), "{err}");
     }
 }
