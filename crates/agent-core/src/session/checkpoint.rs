@@ -5,6 +5,7 @@ use std::io::Write as _;
 use std::os::windows::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[allow(unused_mut)]
 fn git_command() -> Command {
@@ -26,23 +27,28 @@ use crate::session::JsonlSessionStore;
 pub const MAX_CHECKPOINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_CHECKPOINT_FILES: usize = 10_000;
 
-/// How the per-file hashes in a manifest were computed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ManifestHashKind {
-    /// SHA-256 of the raw file bytes (file backups and pre-`git_blob` git manifests).
-    #[default]
-    Sha256,
-    /// Git blob object ids, taken from the snapshot tree itself.
-    GitBlob,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CheckpointManifest {
     info: CheckpointInfo,
+    /// SHA-256 of each file's raw bytes. Older builds read the same format.
     files: BTreeMap<String, String>,
-    #[serde(default)]
-    hash_kind: ManifestHashKind,
+}
+
+/// Stat data for a file. While it is unchanged, a cached SHA-256 of the file is reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct FileStamp {
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    ctime_secs: i64,
+    ctime_nanos: i64,
+    inode: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedHash {
+    stamp: FileStamp,
+    sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,7 +211,7 @@ impl CheckpointStore {
         workspace_dir: &Path,
     ) -> Result<CheckpointManifest, CoreError> {
         let tree_oid = self.snapshot_git_tree(workspace_dir)?;
-        let files = list_git_tree_files(workspace_dir, &tree_oid)?;
+        let files = self.hash_tree_files(workspace_dir, &tree_oid)?;
 
         let info = CheckpointInfo {
             thread_id: thread_id.clone(),
@@ -217,11 +223,7 @@ impl CheckpointStore {
             created_at: Utc::now(),
         };
 
-        Ok(CheckpointManifest {
-            info,
-            files,
-            hash_kind: ManifestHashKind::GitBlob,
-        })
+        Ok(CheckpointManifest { info, files })
     }
 
     /// Writes a tree object holding the workspace's current non-ignored files, the same tree
@@ -235,6 +237,68 @@ impl CheckpointStore {
         let _ = fs::remove_file(&work);
         let _ = fs::remove_file(index_lock_path(&work));
         result
+    }
+
+    /// SHA-256 of the raw bytes of every file in `tree_oid`. A per-workspace cache keyed by
+    /// stat data means only files changed since the last capture are read again.
+    fn hash_tree_files(
+        &self,
+        workspace_dir: &Path,
+        tree_oid: &str,
+    ) -> Result<BTreeMap<String, String>, CoreError> {
+        let paths = list_git_tree_paths(workspace_dir, tree_oid)?;
+        let cache_path = self
+            .persistent_index_path(workspace_dir)?
+            .with_extension("hashes");
+        let previous: BTreeMap<String, CachedHash> = fs::read(&cache_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
+        // A file changed again within the clock's resolution can keep the same stat data, so
+        // only stamps older than this cutoff are trusted next time.
+        let settled_before = SystemTime::now()
+            .checked_sub(Duration::from_secs(2))
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .unwrap_or_default();
+
+        let mut files = BTreeMap::new();
+        let mut next = BTreeMap::new();
+        for rel in paths {
+            let full_path = workspace_dir.join(&rel);
+            let stamp = fs::metadata(&full_path).ok().and_then(|m| file_stamp(&m));
+            let cached = stamp.and_then(|stamp| {
+                previous
+                    .get(&rel)
+                    .filter(|entry| entry.stamp == stamp)
+                    .map(|entry| entry.sha256.clone())
+            });
+            let hash = match cached {
+                Some(hash) => hash,
+                None => sha256_file(&full_path).unwrap_or_default(),
+            };
+            if let Some(stamp) = stamp
+                && !hash.is_empty()
+                && stamp_is_settled(stamp, settled_before)
+            {
+                next.insert(
+                    rel.clone(),
+                    CachedHash {
+                        stamp,
+                        sha256: hash.clone(),
+                    },
+                );
+            }
+            files.insert(rel, hash);
+        }
+
+        // The cache only speeds up the next capture, so failing to save it is not an error.
+        if let Ok(serialized) = serde_json::to_vec(&next) {
+            let tmp = cache_path.with_file_name(format!("hashes-{}.tmp", Uuid::new_v4()));
+            if fs::write(&tmp, serialized).is_err() || fs::rename(&tmp, &cache_path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+        Ok(files)
     }
 
     /// Index file reused across checkpoints of one workspace.
@@ -256,39 +320,25 @@ impl CheckpointStore {
         let untracked = list_git_untracked_files(workspace_dir)?;
         if !force {
             let mut conflicts = Vec::new();
-            let current = match manifest.hash_kind {
-                ManifestHashKind::Sha256 => {
-                    let mut candidates: Vec<&String> = untracked
-                        .iter()
-                        .filter(|rel| manifest.files.contains_key(*rel))
-                        .collect();
-                    for rel in manifest.files.keys() {
-                        if workspace_dir.join(rel).is_file() {
-                            candidates.push(rel);
-                        }
-                    }
-                    candidates.sort();
-                    candidates.dedup();
-                    sha256_file_hashes(workspace_dir, &candidates)
-                }
-                // Snapshot the workspace the way capture did and compare blob ids, so symlinks,
-                // unusual file names and normalization all match what was recorded.
-                ManifestHashKind::GitBlob => {
-                    let tree_oid = self.snapshot_git_tree(workspace_dir)?;
-                    list_git_tree_files(workspace_dir, &tree_oid)?
-                }
-            };
             for rel in &untracked {
-                let unchanged_snapshot_file = manifest
-                    .files
-                    .get(rel)
-                    .is_some_and(|expected| current.get(rel) == Some(expected));
+                let full_path = workspace_dir.join(rel);
+                let unchanged_snapshot_file =
+                    manifest.files.get(rel).is_some_and(|expected_hash| {
+                        sha256_file(&full_path).is_ok_and(|actual| &actual == expected_hash)
+                    });
                 if !unchanged_snapshot_file {
                     conflicts.push(rel.clone());
                 }
             }
             for (rel, expected_hash) in &manifest.files {
-                if current.get(rel) != Some(expected_hash) {
+                let full_path = workspace_dir.join(rel);
+                if !full_path.is_file() {
+                    conflicts.push(rel.clone());
+                    continue;
+                }
+                let unchanged =
+                    sha256_file(&full_path).is_ok_and(|actual| &actual == expected_hash);
+                if !unchanged {
                     conflicts.push(rel.clone());
                 }
             }
@@ -396,11 +446,7 @@ impl CheckpointStore {
             created_at: Utc::now(),
         };
 
-        Ok(CheckpointManifest {
-            info,
-            files,
-            hash_kind: ManifestHashKind::Sha256,
-        })
+        Ok(CheckpointManifest { info, files })
     }
 
     fn restore_file_backup(
@@ -515,16 +561,11 @@ fn is_git_worktree(workspace_dir: &Path) -> bool {
         })
 }
 
-/// Lists the blob id of every file in `tree_oid`. The ids come from the tree itself, so this
-/// never re-reads the working tree.
-fn list_git_tree_files(
-    workspace_dir: &Path,
-    tree_oid: &str,
-) -> Result<BTreeMap<String, String>, CoreError> {
+fn list_git_tree_paths(workspace_dir: &Path, tree_oid: &str) -> Result<Vec<String>, CoreError> {
     let output = git_command()
         .arg("-C")
         .arg(workspace_dir)
-        .args(["ls-tree", "-r", "-z", tree_oid])
+        .args(["ls-tree", "-r", "-z", "--name-only", tree_oid])
         .output()?;
     if !output.status.success() {
         return Err(CoreError::InvalidConfig(format!(
@@ -532,26 +573,46 @@ fn list_git_tree_files(
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
+    Ok(output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect())
+}
 
-    let mut files = BTreeMap::new();
-    for raw_entry in output.stdout.split(|&b| b == 0) {
-        if raw_entry.is_empty() {
-            continue;
-        }
-        let entry = String::from_utf8_lossy(raw_entry);
-        let Some((meta, rel)) = entry.split_once('\t') else {
-            return Err(CoreError::InvalidConfig(format!(
-                "unexpected git ls-tree entry: {entry}"
-            )));
-        };
-        let Some(oid) = meta.split(' ').nth(2) else {
-            return Err(CoreError::InvalidConfig(format!(
-                "unexpected git ls-tree entry: {entry}"
-            )));
-        };
-        files.insert(rel.to_owned(), oid.to_owned());
+fn file_stamp(meta: &fs::Metadata) -> Option<FileStamp> {
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    let mut stamp = FileStamp {
+        len: meta.len(),
+        mtime_secs: i64::try_from(modified.as_secs()).ok()?,
+        mtime_nanos: modified.subsec_nanos(),
+        ctime_secs: 0,
+        ctime_nanos: 0,
+        inode: 0,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        stamp.ctime_secs = meta.ctime();
+        stamp.ctime_nanos = meta.ctime_nsec();
+        stamp.inode = meta.ino();
     }
-    Ok(files)
+    Some(stamp)
+}
+
+fn stamp_is_settled(stamp: FileStamp, settled_before: Duration) -> bool {
+    let before = |secs: i64, nanos: u64| {
+        u64::try_from(secs).is_ok_and(|secs| {
+            Duration::from_secs(secs).saturating_add(Duration::from_nanos(nanos)) < settled_before
+        })
+    };
+    before(stamp.mtime_secs, u64::from(stamp.mtime_nanos))
+        && (stamp.ctime_secs == 0
+            || before(
+                stamp.ctime_secs,
+                u64::try_from(stamp.ctime_nanos).unwrap_or(u64::MAX),
+            ))
 }
 
 fn snapshot_with_cached_index(
@@ -749,17 +810,6 @@ fn git_stdout(workspace_dir: &Path, args: &[&str]) -> Option<String> {
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-/// SHA-256 of the raw bytes of each existing file in `paths`.
-fn sha256_file_hashes(workspace_dir: &Path, paths: &[&String]) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for rel in paths {
-        if let Ok(hash) = sha256_file(&workspace_dir.join(rel)) {
-            out.insert((*rel).clone(), hash);
-        }
-    }
-    out
 }
 
 fn list_git_tracked_files(workspace_dir: &Path) -> Result<Vec<String>, CoreError> {
@@ -1078,14 +1128,9 @@ mod tests {
         assert_ne!(second.snapshot_ref, first.snapshot_ref);
         assert_eq!(second.file_count, 3);
 
-        // Manifest hashes are the snapshot's blob ids, not a second read of the tree.
         let raw = fs::read_to_string(checkpoints.manifest_path(&tid, 1)).expect("manifest");
         let manifest: CheckpointManifest = serde_json::from_str(&raw).expect("parse manifest");
-        assert_eq!(manifest.hash_kind, ManifestHashKind::GitBlob);
-        assert_eq!(
-            manifest.files.get("tracked.rs").map(String::as_str),
-            Some(git(&ws, &["hash-object", "tracked.rs"]).as_str())
-        );
+        assert_eq!(manifest.files.get("tracked.rs"), Some(&sha256_hex(b"v2\n")));
         assert!(!manifest.files.contains_key("gone.rs"));
     }
 
@@ -1149,7 +1194,7 @@ mod tests {
         assert_eq!(info.snapshot_ref, fresh_index_tree(&ws, dir.path()));
         let raw = fs::read_to_string(checkpoints.manifest_path(&tid, 0)).expect("manifest");
         let manifest: CheckpointManifest = serde_json::from_str(&raw).expect("parse manifest");
-        let v2 = git(&ws, &["hash-object", "skip.rs"]);
+        let v2 = sha256_hex(b"v2\n");
         assert_eq!(manifest.files.get("skip.rs"), Some(&v2));
         assert_eq!(manifest.files.get("assume.rs"), Some(&v2));
     }
@@ -1197,17 +1242,10 @@ mod tests {
         let fresh = fresh_index_tree(&ws, dir.path());
         assert_eq!(second.snapshot_ref, fresh);
 
-        let raw = fs::read_to_string(checkpoints.manifest_path(&tid, 1)).expect("manifest");
-        let manifest: CheckpointManifest = serde_json::from_str(&raw).expect("parse manifest");
-        let first_raw = fs::read_to_string(checkpoints.manifest_path(&tid, 0)).expect("manifest");
-        let first_manifest: CheckpointManifest =
-            serde_json::from_str(&first_raw).expect("parse manifest");
         assert_ne!(
-            manifest.files.get("notes.txt"),
-            first_manifest.files.get("notes.txt"),
+            first.snapshot_ref, second.snapshot_ref,
             "the new text attribute must renormalize the cached blob"
         );
-        assert_ne!(first.snapshot_ref, second.snapshot_ref);
 
         sessions
             .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
@@ -1278,8 +1316,17 @@ mod tests {
         assert_eq!(info.snapshot_ref, fresh_index_tree(&ws, dir.path()));
     }
 
+    /// The manifest layout older builds deserialize.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OlderBuildManifest {
+        #[allow(dead_code)]
+        info: CheckpointInfo,
+        files: BTreeMap<String, String>,
+    }
+
     #[test]
-    fn legacy_sha256_git_manifest_still_rewinds() {
+    fn git_manifest_keeps_the_format_older_builds_read() {
         let dir = tempdir().expect("tempdir");
         let ws = dir.path().join("repo");
         init_repo(&ws);
@@ -1291,29 +1338,113 @@ mod tests {
         let tid = seed_thread(&sessions, &ws);
         checkpoints.record(&tid, 0, &ws).expect("capture");
 
-        // Rewrite the manifest the way older builds stored it: sha256 hashes, no hash_kind.
-        let path = checkpoints.manifest_path(&tid, 0);
-        let mut value: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("parse");
-        let legacy = serde_json::json!({ "app.rs": sha256_hex(b"v1\n") });
-        value["files"] = legacy;
-        value.as_object_mut().expect("object").remove("hash_kind");
-        fs::write(&path, serde_json::to_string(&value).expect("encode")).expect("write");
+        let raw = fs::read_to_string(checkpoints.manifest_path(&tid, 0)).expect("manifest");
+        let older: OlderBuildManifest =
+            serde_json::from_str(&raw).expect("older builds must parse the manifest");
+        // Older builds compare these values with SHA-256 of the current file bytes.
+        assert_eq!(older.files.get("app.rs"), Some(&sha256_hex(b"v1\n")));
+    }
 
+    #[test]
+    fn git_rewind_flags_a_line_ending_only_edit() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join(".gitattributes"), "*.txt text\n").expect("write attributes");
+        fs::write(ws.join("notes.txt"), "one\ntwo\n").expect("write lf");
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        // Git normalizes CRLF back to the same blob, but these are still the user's bytes.
+        fs::write(ws.join("notes.txt"), "one\r\ntwo\r\n").expect("write crlf");
         sessions
             .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
             .expect("append");
-        checkpoints
-            .rewind(&sessions, &tid, 0, false)
-            .expect("legacy manifest must still compare by sha256");
-
-        fs::write(ws.join("app.rs"), "v2\n").expect("write v2");
-        sessions
-            .append(&tid, &SessionRecord::Message(ChatMessage::user("again")))
-            .expect("append");
         let err = checkpoints
             .rewind(&sessions, &tid, 0, false)
-            .expect_err("changed file must conflict");
-        assert!(matches!(err, CoreError::DirtyWorkspaceConflict { .. }));
+            .expect_err("a line-ending edit must still need force");
+        match err {
+            CoreError::DirtyWorkspaceConflict {
+                conflicting_files, ..
+            } => {
+                assert_eq!(conflicting_files, vec!["notes.txt".to_owned()]);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn git_checkpoint_rehashes_only_changed_files() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("same.rs"), "same\n").expect("write same");
+        fs::write(ws.join("edit.rs"), "v1\n").expect("write edit");
+        backdate(&ws.join("same.rs"));
+        backdate(&ws.join("edit.rs"));
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("first capture");
+
+        // Plant a cache entry for the unchanged file with a marker hash. A reused entry shows
+        // up as-is in the manifest; a re-read file would not.
+        let cache_path = checkpoints
+            .persistent_index_path(&ws)
+            .expect("index path")
+            .with_extension("hashes");
+        let stamp = file_stamp(&fs::metadata(ws.join("same.rs")).expect("stat")).expect("stamp");
+        let mut cache = BTreeMap::new();
+        cache.insert(
+            "same.rs".to_owned(),
+            CachedHash {
+                stamp,
+                sha256: "cached".to_owned(),
+            },
+        );
+        fs::write(&cache_path, serde_json::to_vec(&cache).expect("encode")).expect("write");
+
+        fs::write(ws.join("edit.rs"), "v2\n").expect("modify");
+        checkpoints.record(&tid, 1, &ws).expect("second capture");
+        let raw = fs::read_to_string(checkpoints.manifest_path(&tid, 1)).expect("manifest");
+        let manifest: CheckpointManifest = serde_json::from_str(&raw).expect("parse manifest");
+        assert_eq!(
+            manifest.files.get("same.rs").map(String::as_str),
+            Some("cached")
+        );
+        assert_eq!(manifest.files.get("edit.rs"), Some(&sha256_hex(b"v2\n")));
+    }
+
+    #[test]
+    fn git_checkpoint_does_not_trust_stamps_from_the_last_moments() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("app.rs"), "aaaa\n").expect("write");
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("first capture");
+
+        // Same size, and mtime forced back to the captured value: only a fresh read can tell.
+        let meta = fs::metadata(ws.join("app.rs")).expect("stat");
+        let mtime = meta.modified().expect("mtime");
+        fs::write(ws.join("app.rs"), "bbbb\n").expect("rewrite");
+        fs::File::options()
+            .write(true)
+            .open(ws.join("app.rs"))
+            .expect("open")
+            .set_modified(mtime)
+            .expect("restore mtime");
+
+        checkpoints.record(&tid, 1, &ws).expect("second capture");
+        let raw = fs::read_to_string(checkpoints.manifest_path(&tid, 1)).expect("manifest");
+        let manifest: CheckpointManifest = serde_json::from_str(&raw).expect("parse manifest");
+        assert_eq!(manifest.files.get("app.rs"), Some(&sha256_hex(b"bbbb\n")));
     }
 }
