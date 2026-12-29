@@ -8,7 +8,7 @@ use agent_control::{
 };
 use agent_harness::HarnessRuntime;
 use agent_protocol::{
-    ApprovalDecision, HarnessEvent, Project, ProjectId, SessionId, TaskDag, ThreadInfo,
+    ApprovalDecision, HarnessEvent, Project, ProjectId, SessionId, TaskDag, ThreadId, ThreadInfo,
 };
 use agent_swarm::SwarmCoordinator;
 use anyhow::Result;
@@ -275,7 +275,11 @@ fn controller_from(
         model.clone(),
     )
     .with_budget_store(Arc::clone(runtime.budgets()))
-    .with_hook_gate(runtime.hook_gate());
+    .with_hook_gate(runtime.hook_gate())
+    .with_context_window_provider({
+        let rt_window = Arc::clone(runtime);
+        Arc::new(move |thread_id: &ThreadId| rt_window.context_window_override(thread_id))
+    });
 
     let mut config = ControlConfig::new(model, &workspace);
     if args.skip_gate {

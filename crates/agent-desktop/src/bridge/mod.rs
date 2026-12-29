@@ -385,6 +385,10 @@ impl DesktopApp {
         .with_access_mode_provider({
             let rt_access = Arc::clone(&runtime);
             Arc::new(move || rt_access.access_mode())
+        })
+        .with_context_window_provider({
+            let rt_window = Arc::clone(&runtime);
+            Arc::new(move |thread_id: &ThreadId| rt_window.context_window_override(thread_id))
         });
         let auto_controller = Arc::new(MasterController::new(
             hierarchy_store,
@@ -615,6 +619,10 @@ impl DesktopApp {
         .with_access_mode_provider({
             let rt_access = Arc::clone(runtime);
             Arc::new(move || rt_access.access_mode())
+        })
+        .with_context_window_provider({
+            let rt_window = Arc::clone(runtime);
+            Arc::new(move |thread_id: &ThreadId| rt_window.context_window_override(thread_id))
         });
         let coordinator = base_coordinator
             .with_workspace_root(workspace_dir.clone())

@@ -1,6 +1,6 @@
 //! Sub-agent context windows: discovery, trimming and overflow notices, shared with the lead loop.
 
-use agent_core::{ChatMessage, LlmProvider};
+use agent_core::ChatMessage;
 use agent_harness::HarnessError;
 use agent_harness::runtime::{compact_for_request, context_overflowed};
 use agent_protocol::ThreadId;

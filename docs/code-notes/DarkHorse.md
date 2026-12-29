@@ -181,8 +181,8 @@
 
 ## Sub-agent context windows (issues 59 and 60)
 
-- `crates/agent-swarm/src/coordinator/context.rs:SwarmCoordinator::step_window`: a sub-agent step uses the lead thread's window (`with_context_window_provider`, wired for the Studio team coordinator), else asks the provider each step, as the lead loop does.
+- `crates/agent-swarm/src/coordinator/context.rs:SwarmCoordinator::step_window`: a sub-agent step uses the lead thread's window (`with_context_window_provider`), else asks the provider each step, as the lead loop does.
 - `crates/agent-swarm/src/coordinator/context.rs:fit_step`: calls `agent_harness::runtime::compact_for_request`, the lead loop's own function, so thresholds, the reply reserve and the refusal above the whole window match. It keeps the 12 most recent messages, the desktop's lead setting.
 - `crates/agent-swarm/src/coordinator/context.rs:overflow_notice`: calls `context_overflowed` on each step's usage. The warning is a `SwarmProgress` message, not a `ContextCompacted` event, because that event would be recorded against the lead thread.
-- Coordinators built by the CLI, `control` and auto-queue have no thread override, so they use provider discovery only.
+- Every coordinator built in `crates/agent-desktop/src/bridge/mod.rs` (team, auto-queue, `swarm/run`) and `crates/agent-cli/src/commands/control.rs` passes `HarnessRuntime::context_window_override`, so Studio per-thread overrides and `--context-window` reach sub-agents. `crates/agent-cli/src/commands/swarm.rs` has no runtime, so it passes `--context-window` directly. Without the flag, the provider is asked.
 - `crates/agent-harness/src/runtime/mod.rs`: the three context helpers are re-exported so `agent-swarm` (which already depends on `agent-harness`) reuses them without a new crate edge.
