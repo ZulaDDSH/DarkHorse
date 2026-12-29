@@ -12,7 +12,8 @@ use agent_core::{
 };
 use agent_harness::{ApprovalBroker, PolicyEngine, SandboxPolicy};
 use agent_protocol::{
-    AccessMode, ApprovalKind, SessionStatus, TaskNodeId, TaskStatus, ToolOutputEnvelope,
+    AccessMode, ApprovalKind, SessionStatus, TaskDag, TaskNode, TaskNodeId, TaskStatus,
+    ToolOutputEnvelope, WorkerRole,
 };
 use agent_swarm::SwarmCoordinator;
 use async_trait::async_trait;
@@ -575,4 +576,121 @@ async fn detached_head_integration_moves_head_to_merged_work() {
     );
     assert_eq!(git(&repo, &["branch", "--list", "darkhorse/gate/*"]), "");
     assert_eq!(worktree_count(&repo), 1);
+}
+
+#[tokio::test]
+async fn interrupted_coder_node_is_redispatched_over_its_stale_worktree() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let config = worktree_config(
+        &repo,
+        GateCommand::new("verify head", "git", &["rev-parse", "--verify", "HEAD"]),
+    );
+    let manager = WorktreeManager::new(repo.clone(), config.worktree_root.clone());
+    let controller = build(&temp, &repo, config);
+    let project = controller
+        .ensure_project("fixture", &repo)
+        .expect("project");
+    let mut session = controller
+        .create_session(&project.id, "crashed run")
+        .expect("session");
+
+    let node = TaskNode::new("implement", "implement", WorkerRole::Coder);
+    let node_id = node.id.clone();
+    session.apply_plan(TaskDag::new(vec![node])).expect("plan");
+    session.task_dag.set_status(&node_id, TaskStatus::Running);
+    let mapping = manager.create(&node_id).await.expect("stale worktree");
+    fs::write(PathBuf::from(&mapping.path).join("partial.txt"), "half\n").expect("partial");
+    session.add_worker_mapping(mapping).expect("mapping");
+    controller
+        .store()
+        .create_session(&session)
+        .expect("persist");
+
+    let outcome = controller
+        .run(session.clone(), None, None)
+        .await
+        .expect("resume");
+
+    assert_eq!(outcome.status, SessionStatus::Completed);
+    let reloaded = controller.find_session(&session.id).expect("reload");
+    assert_eq!(reloaded.worktrees.len(), 1, "no duplicate mapping");
+    assert_eq!(worktree_count(&repo), 1);
+    assert!(!repo.join("partial.txt").exists());
+}
+
+#[tokio::test]
+async fn integration_refuses_to_start_from_its_own_leftover_branch() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let manager = WorktreeManager::new(repo.clone(), repo.join(".darkhorse").join("worktrees"));
+
+    manager.begin_integration("s1").await.expect("first");
+    assert!(manager.begin_integration("s1").await.is_err());
+
+    git(&repo, &["checkout", "main"]);
+    manager
+        .begin_integration("s1")
+        .await
+        .expect("after checkout");
+}
+
+#[tokio::test]
+async fn read_only_project_baseline_blocks_worker_writes() {
+    let temp = TempDir::new().expect("tempdir");
+    let main = temp.path().join("main");
+    fs::create_dir_all(&main).expect("main dir");
+
+    let provider: Arc<dyn LlmProvider> = Arc::new(MockProvider::new(vec![
+        text_turn("scouted"),
+        vec![
+            Ok(StreamEvent::ToolCall(ToolCallRequest {
+                id: "w1".to_owned(),
+                name: "write_file".to_owned(),
+                arguments: json!({"path": "blocked.txt"}),
+            })),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("tool_use".to_owned()),
+            }),
+        ],
+        text_turn("implemented"),
+    ]));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(WriteStub));
+    let store = HierarchyStore::new(temp.path().join("data").join("projects"));
+    let policy = Arc::new(
+        PolicyEngine::new(SandboxPolicy::workspace_default(main.clone())).expect("policy"),
+    );
+    let (event_tx, _events) = broadcast::channel(256);
+    let coordinator = SwarmCoordinator::new(
+        provider,
+        Arc::new(tools),
+        policy,
+        Arc::new(ApprovalBroker::default()),
+        event_tx.clone(),
+        "mock-v1".to_owned(),
+    )
+    .with_access_mode_provider(Arc::new(|| AccessMode::FullAccess));
+    let mut config = ControlConfig::new("mock-v1", &main).without_gate();
+    config.max_tasks = 2;
+    let controller = MasterController::new(store, coordinator, event_tx, main.clone(), config);
+    let mut project = controller.ensure_project("locked", &main).expect("project");
+    project.sandbox.read_only = true;
+    controller
+        .store()
+        .create_project(&project)
+        .expect("update project");
+    let session = controller
+        .create_session(&project.id, "read only")
+        .expect("session");
+
+    let outcome = controller
+        .run(session, Some("implement the change"), None)
+        .await
+        .expect("run");
+
+    assert_eq!(outcome.task_dag.nodes.len(), 2);
+    assert!(!main.join("blocked.txt").exists());
 }

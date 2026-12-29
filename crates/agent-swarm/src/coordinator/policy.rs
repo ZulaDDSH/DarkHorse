@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use agent_harness::{PolicyDecision, PolicyEngine, SandboxPolicy};
-use agent_protocol::{AccessMode, ApprovalKind};
+use agent_protocol::{AccessMode, ApprovalKind, BaselineSandbox};
 use serde_json::{Value, json};
 
 use crate::error::SwarmError;
@@ -113,6 +113,22 @@ pub fn derive_child_policy(
     }
 
     Ok(child)
+}
+
+// Only narrows. An empty baseline allow-list adds no restriction.
+pub(crate) fn narrow_to_baseline(policy: &mut SandboxPolicy, baseline: &BaselineSandbox) {
+    policy.read_only |= baseline.read_only;
+    policy.allow_network &= baseline.allow_network;
+    if !baseline.allowed_commands.is_empty() {
+        policy
+            .allowed_commands
+            .retain(|command| baseline.allowed_commands.contains(command));
+    }
+    for command in &baseline.denied_commands {
+        if !policy.denied_commands.contains(command) {
+            policy.denied_commands.push(command.clone());
+        }
+    }
 }
 
 fn within_parent_slice(parent: &SandboxPolicy, path: &Path) -> bool {
@@ -291,6 +307,32 @@ mod tests {
 
     fn is_deny(decision: &PolicyDecision) -> bool {
         matches!(decision, PolicyDecision::Deny { .. })
+    }
+
+    #[test]
+    fn project_baseline_only_narrows() {
+        let mut policy = SandboxPolicy::workspace_default(PathBuf::from("."));
+        policy.allow_network = true;
+        policy.allowed_commands = vec!["git".to_owned(), "ls".to_owned()];
+        let mut baseline = BaselineSandbox::new(".");
+        baseline.read_only = true;
+        baseline.allowed_commands = vec!["ls".to_owned(), "curl".to_owned()];
+        baseline.denied_commands = vec!["git push".to_owned()];
+
+        narrow_to_baseline(&mut policy, &baseline);
+
+        assert!(policy.read_only);
+        assert!(!policy.allow_network);
+        assert_eq!(policy.allowed_commands, vec!["ls".to_owned()]);
+        assert!(policy.denied_commands.contains(&"git push".to_owned()));
+        assert!(policy.denied_commands.contains(&"mkfs".to_owned()));
+
+        let mut open = BaselineSandbox::new(".");
+        open.allow_network = true;
+        narrow_to_baseline(&mut policy, &open);
+        assert!(policy.read_only);
+        assert!(!policy.allow_network);
+        assert_eq!(policy.allowed_commands, vec!["ls".to_owned()]);
     }
 
     #[test]

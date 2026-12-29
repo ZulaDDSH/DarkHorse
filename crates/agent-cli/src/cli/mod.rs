@@ -553,6 +553,7 @@ pub enum ControlCommands {
     Plan(ControlPlanArgs),
     Run(ControlRunArgs),
     Status { session_id: String },
+    Cancel { session_id: String },
 }
 
 #[derive(Debug, Clone, Args)]
