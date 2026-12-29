@@ -1,7 +1,10 @@
 pub mod auto_queue;
+mod lifecycle;
+mod run_lock;
 pub mod scheduler;
 
 pub use auto_queue::{AutoQueueConfig, AutoQueueWorker};
+pub use lifecycle::cancel_stored_session;
 pub use scheduler::ScheduleRunner;
 
 use std::path::{Path, PathBuf};
@@ -19,6 +22,7 @@ use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 use tracing::warn;
 
+use crate::control::run_lock::RunLock;
 use crate::error::ControlError;
 use crate::plan::{HeuristicPlanner, TaskPlanner};
 use crate::verification::{GateReport, VerificationGate};
@@ -86,6 +90,7 @@ pub struct MasterController {
     planner: Box<dyn TaskPlanner>,
     workspace_root: PathBuf,
     event_tx: broadcast::Sender<HarnessEvent>,
+    scoped: bool,
 }
 
 impl std::fmt::Debug for MasterController {
@@ -113,6 +118,7 @@ impl MasterController {
             planner: Box::new(HeuristicPlanner::new()),
             workspace_root,
             event_tx,
+            scoped: false,
         }
     }
 
@@ -152,6 +158,7 @@ impl MasterController {
             planner: Box::new(HeuristicPlanner::new()),
             workspace_root: exec_dir,
             event_tx: self.event_tx.clone(),
+            scoped: true,
         })
     }
 
@@ -192,14 +199,7 @@ impl MasterController {
     }
 
     pub fn find_session(&self, session_id: &SessionId) -> Result<Session, ControlError> {
-        for project in self.store.list_projects(None)? {
-            match self.store.load_session(&project.id, session_id) {
-                Ok(session) => return Ok(session),
-                Err(agent_core::CoreError::HierarchySessionNotFound(_)) => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
-        Err(ControlError::SessionNotFound(session_id.clone()))
+        lifecycle::find_session_in(&self.store, session_id)
     }
 
     pub fn list_threads(&self, session: &Session) -> Result<Vec<ThreadInfo>, ControlError> {
@@ -227,7 +227,29 @@ impl MasterController {
         prompt: Option<&str>,
         plan: Option<TaskDag>,
     ) -> Result<ControlOutcome, ControlError> {
-        let mut session = session;
+        let project = self.session_project(&session)?;
+        let _lock = RunLock::acquire(&self.store, &session)?;
+        // A copy loaded while another run held the lock is out of date.
+        let mut session = self
+            .stored_session(&session)?
+            .filter(|stored| {
+                stored.status == SessionStatus::Cancelled || stored.updated_at > session.updated_at
+            })
+            .unwrap_or(session);
+        if session.status == SessionStatus::Cancelled {
+            return Ok(ControlOutcome {
+                session_id: session.id.clone(),
+                status: session.status,
+                task_dag: session.task_dag.clone(),
+                gate: None,
+                tokens_used: session.budget.tokens_used,
+                threads: Vec::new(),
+            });
+        }
+        let coordinator = self.coordinator.with_baseline_sandbox(&project.sandbox)?;
+        // Worktrees tracked by an unfinished run still have to be merged.
+        let merge_tracked = self.config.use_worktrees || session.status != SessionStatus::Completed;
+        session.task_dag.reset_interrupted();
 
         if let Some(dag) = plan {
             session.apply_plan(dag)?;
@@ -242,6 +264,14 @@ impl MasterController {
             return Err(ControlError::EmptyPlan(session.id.clone()));
         }
 
+        // Only a node of this plan that has already run has work to merge.
+        session.worktrees.retain(|mapping| {
+            session
+                .task_dag
+                .node(&mapping.task_id)
+                .is_some_and(|node| node.status != TaskStatus::Pending)
+        });
+
         let master = self.ensure_master_thread(&session)?;
         let turn_id = TurnId::new_v4();
         let mut threads = vec![master.clone()];
@@ -250,18 +280,18 @@ impl MasterController {
         self.store.create_session(&session)?;
         self.emit_session(&session);
 
-        self.execute_dag(&mut session, &master, &turn_id, &mut threads)
+        self.execute_dag(&mut session, &coordinator, &master, &turn_id, &mut threads)
             .await?;
 
         let mut gate = None;
-        let mut dispatch_ok = session.task_dag.all_succeeded();
+        let mut dispatch_ok = session.task_dag.all_succeeded() && !self.is_cancelled(&session)?;
         let manager = WorktreeManager::new(
             self.workspace_root.clone(),
             self.config.worktree_root.clone(),
         );
 
         let mut integration: Option<(String, String)> = None;
-        if dispatch_ok && self.config.use_worktrees && !session.worktrees.is_empty() {
+        if dispatch_ok && merge_tracked && !session.worktrees.is_empty() {
             match manager.begin_integration(session.id.as_ref()).await {
                 Ok((original, branch)) => {
                     let mut merge_error = None;
@@ -299,7 +329,8 @@ impl MasterController {
             gate = Some(report);
         }
 
-        let verified = gate.as_ref().is_none_or(|report| report.passed);
+        let verified =
+            gate.as_ref().is_none_or(|report| report.passed) && !self.is_cancelled(&session)?;
         if let Some((original, branch)) = integration {
             let back_on_original = manager.checkout_branch(&original).await.is_ok();
             let mut integrated = false;
@@ -322,7 +353,9 @@ impl MasterController {
             }
         }
 
-        if dispatch_ok {
+        if self.is_cancelled(&session)? {
+            session.set_status(SessionStatus::Cancelled);
+        } else if dispatch_ok {
             session.set_status(SessionStatus::Completed);
         } else {
             session.set_status(SessionStatus::Failed);
@@ -344,6 +377,7 @@ impl MasterController {
     async fn execute_dag(
         &self,
         session: &mut Session,
+        coordinator: &SwarmCoordinator,
         master: &ThreadInfo,
         turn_id: &TurnId,
         threads: &mut Vec<ThreadInfo>,
@@ -352,6 +386,11 @@ impl MasterController {
         let max_iterations = MAX_TASK_NODES.saturating_mul(2);
 
         while !session.task_dag.is_complete() {
+            if self.is_cancelled(session)? {
+                session.set_status(SessionStatus::Cancelled);
+                session.task_dag.skip_pending();
+                break;
+            }
             iterations += 1;
             if iterations > max_iterations {
                 session.task_dag.skip_pending();
@@ -369,10 +408,19 @@ impl MasterController {
             }
 
             let concurrency = session.budget.max_concurrency.max(1);
-            let batch: Vec<TaskNodeId> = ready.into_iter().take(concurrency).collect();
+            let steps_left =
+                usize::try_from(session.budget.remaining_steps()).unwrap_or(usize::MAX);
+            let batch: Vec<TaskNodeId> = ready
+                .into_iter()
+                .take(concurrency.min(steps_left))
+                .collect();
+            let mut tokens_left = session.budget.remaining_tokens();
             let mut dispatched = Vec::with_capacity(batch.len());
 
             for id in batch {
+                if tokens_left == 0 {
+                    break;
+                }
                 let Some(mut node) = session.task_dag.node(&id).cloned() else {
                     continue;
                 };
@@ -423,10 +471,12 @@ impl MasterController {
                 threads.push(worker);
 
                 session.task_dag.set_status(&node.id, TaskStatus::Running);
+                node.token_budget = node.token_budget.max(1).min(tokens_left);
+                tokens_left -= node.token_budget;
                 dispatched.push(node);
             }
 
-            if dispatched.is_empty() {
+            if dispatched.is_empty() || self.save_progress(session)? {
                 session.task_dag.skip_pending();
                 break;
             }
@@ -435,7 +485,7 @@ impl MasterController {
             let mut join: JoinSet<(TaskNodeId, Result<WorkerOutcome, String>, u64)> =
                 JoinSet::new();
             for node in dispatched {
-                let coordinator = self.coordinator.clone();
+                let coordinator = coordinator.clone();
                 let master_id = master.id.clone();
                 let turn = turn_id.clone();
                 let model = self.config.default_model.clone();
@@ -444,9 +494,12 @@ impl MasterController {
                 let retries = self.config.max_retries;
 
                 join.spawn(async move {
+                    let mut node = node;
+                    let allowance = node.token_budget;
                     let mut attempt = 0usize;
                     let mut spent = 0u64;
                     loop {
+                        node.token_budget = allowance.saturating_sub(spent);
                         let attempt_tokens = Arc::new(AtomicU64::new(0));
                         let outcome = dispatch_node(
                             &coordinator,
@@ -462,7 +515,7 @@ impl MasterController {
                         spent = spent.saturating_add(attempt_tokens.load(Ordering::Relaxed));
                         match outcome {
                             Ok(ok) => return (node.id.clone(), Ok(ok), spent),
-                            Err(err) if attempt < retries => {
+                            Err(err) if attempt < retries && spent < allowance => {
                                 attempt += 1;
                                 warn!(task = %node.id, error = %err, "retrying worker task");
                             }
@@ -512,6 +565,7 @@ impl MasterController {
                         session.task_dag.skip_pending();
                     }
                 }
+                self.save_progress(session)?;
                 self.emit_session(session);
             }
         }

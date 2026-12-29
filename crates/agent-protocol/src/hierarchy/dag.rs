@@ -198,6 +198,18 @@ impl TaskDag {
                 .all(|node| node.status == TaskStatus::Succeeded)
     }
 
+    /// Returns nodes left `Running` by an interrupted run to `Pending`.
+    pub fn reset_interrupted(&mut self) -> Vec<TaskNodeId> {
+        let mut reset = Vec::new();
+        for node in &mut self.nodes {
+            if node.status == TaskStatus::Running {
+                node.status = TaskStatus::Pending;
+                reset.push(node.id.clone());
+            }
+        }
+        reset
+    }
+
     pub fn skip_pending(&mut self) {
         for node in &mut self.nodes {
             if !node.status.is_terminal() {
@@ -288,6 +300,23 @@ mod tests {
             dag.validate(),
             Err(HierarchyError::TooManyNodes { .. })
         ));
+    }
+
+    #[test]
+    fn reset_interrupted_requeues_only_running_nodes() {
+        let done = node("done");
+        let interrupted = node("interrupted");
+        let (done_id, interrupted_id) = (done.id.clone(), interrupted.id.clone());
+        let mut dag = TaskDag::new(vec![done, interrupted]);
+        dag.set_status(&done_id, TaskStatus::Succeeded);
+        dag.set_status(&interrupted_id, TaskStatus::Running);
+
+        assert_eq!(dag.reset_interrupted(), vec![interrupted_id.clone()]);
+        assert_eq!(dag.ready_ids(), vec![interrupted_id]);
+        assert_eq!(
+            dag.node(&done_id).map(|n| n.status),
+            Some(TaskStatus::Succeeded)
+        );
     }
 
     #[test]
