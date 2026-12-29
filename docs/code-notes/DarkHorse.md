@@ -180,6 +180,10 @@
 - Known limits of the repository lock: it does not cover runs without worker worktrees (their workers and gate still use whatever is checked out) or board approve-and-merge in `agent-harness`.
 - `crates/agent-control/src/control/auto_queue.rs:execute_auto_card`: A cancelled run returns the card to `Pending` before any gate, commit or review submission.
 
+## End-to-end test (issue 8)
+
+- `crates/agent-cli/tests/cli/end_to_end.rs`: Wires the library crates the way the CLI and desktop do (`mcp add` config, `McpManager`, `HarnessRuntime`, deferred swarm tools, `MasterController`) against a scripted `MockProvider` and a loopback HTTP MCP server. It does not drive the `darkhorse` binary, because `--provider mock` cannot script tool calls.
+
 ## Minimum Rust version
 
 - `Cargo.toml:workspace.package.rust-version`: 1.92, up from 1.85, which did not hold. Locked dependencies declare up to 1.92 (the Tauri 2.13 stack, `wry`, `tao`, the Linux gtk-rs 0.22 bindings, `rfd`), `rusqlite` 0.44 declares 1.89, and the workspace itself uses let chains (1.88). Keeping 1.85 would have meant rewriting those and pinning old dependencies.
