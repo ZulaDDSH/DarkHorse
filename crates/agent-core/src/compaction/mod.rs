@@ -6,6 +6,7 @@ const DEFAULT_COMPACT_RATIO_NUM: u64 = 4;
 const DEFAULT_COMPACT_RATIO_DEN: u64 = 5;
 const SUMMARY_PREFIX: &str = "Compacted ";
 const SUMMARY_SUFFIX: &str = " earlier messages:";
+const MIN_SUMMARY_BYTES: usize = 256;
 
 pub fn model_max_context_tokens(model: &str) -> u64 {
     let lower = model.trim().to_ascii_lowercase();
@@ -194,7 +195,9 @@ impl ContextCompactor {
         }
 
         let summary_text = summary_lines.join("\n");
-        let summary_budget_bytes = (self.max_tokens / 4).saturating_mul(4).max(256);
+        let summary_budget_bytes = (self.max_tokens / 4)
+            .saturating_mul(4)
+            .max(MIN_SUMMARY_BYTES);
         let bounded_summary = truncate_head_tail(&summary_text, summary_budget_bytes, 40).content;
 
         let mut compacted_messages = Vec::with_capacity(system_messages.len() + 2 + recent.len());
@@ -214,6 +217,39 @@ impl ContextCompactor {
             summary: Some(bounded_summary),
         }
     }
+
+    /// Shrinks the compaction summary of an over-budget request, or drops it
+    /// when too little room is left. `summary` still reports the full text.
+    pub fn fit_summary(&self, system: Option<&str>, result: &mut CompactionResult) {
+        let total = Self::estimate_total_tokens(system, &result.messages);
+        let summaries: usize = result
+            .messages
+            .iter()
+            .filter(|msg| is_summary(msg))
+            .map(Self::estimate_message_tokens)
+            .sum();
+        if total <= self.max_tokens || summaries == 0 {
+            return;
+        }
+        let room = self.max_tokens.saturating_sub(total - summaries);
+        let bytes = room.saturating_sub(4).saturating_mul(4);
+        if bytes < MIN_SUMMARY_BYTES {
+            result.messages.retain(|msg| !is_summary(msg));
+        } else {
+            for msg in result.messages.iter_mut().filter(|msg| is_summary(msg)) {
+                // The header is what marks a summary, so only the body is cut.
+                if let Some((header, body)) = msg.content.split_once('\n') {
+                    let body_bytes = bytes.saturating_sub(header.len() + 1);
+                    // A line limit equal to the line count keeps the newest lines too.
+                    let body = truncate_head_tail(body, body_bytes, body.lines().count()).content;
+                    msg.content = format!("{header}\n{body}");
+                }
+            }
+        }
+        let after = Self::estimate_total_tokens(system, &result.messages);
+        result.after_tokens = u64::try_from(after).unwrap_or(u64::MAX);
+        result.compacted = true;
+    }
 }
 
 fn unchanged(messages: &[ChatMessage], tokens: u64) -> CompactionResult {
@@ -224,6 +260,10 @@ fn unchanged(messages: &[ChatMessage], tokens: u64) -> CompactionResult {
         after_tokens: tokens,
         summary: None,
     }
+}
+
+fn is_summary(message: &ChatMessage) -> bool {
+    message.role == MessageRole::System && summary_body(&message.content).is_some()
 }
 
 fn summary_body(content: &str) -> Option<&str> {
@@ -299,6 +339,26 @@ mod tests {
             .compact(None, &messages);
         assert!(!result.compacted);
         assert_eq!(result.messages, messages);
+    }
+
+    #[test]
+    fn fitting_shrinks_the_summary_and_then_drops_it() {
+        let mut messages: Vec<ChatMessage> = (0..20)
+            .map(|_| ChatMessage::user("x".repeat(200)))
+            .collect();
+        messages.push(ChatMessage::user("task"));
+        let mut result = ContextCompactor::new(1_000, 1).compact(None, &messages);
+        assert!(result.after_tokens > 200);
+
+        ContextCompactor::new(200, 1).fit_summary(None, &mut result);
+        assert!(result.after_tokens <= 200, "{}", result.after_tokens);
+        assert_eq!(result.messages.len(), 2);
+        assert!(is_summary(&result.messages[0]));
+        let newest = result.messages[0].content.lines().last();
+        assert!(newest.is_some_and(|line| line.starts_with("- [user] ")));
+
+        ContextCompactor::new(20, 1).fit_summary(None, &mut result);
+        assert_eq!(result.messages, [ChatMessage::user("task")]);
     }
 
     #[test]

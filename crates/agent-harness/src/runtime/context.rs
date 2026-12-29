@@ -69,6 +69,8 @@ pub(super) fn compact_for_request(
     };
     let mut best = compact(preserve);
     if let Some(window) = window {
+        // Above this the reply has too little room left.
+        let reply_limit = window.saturating_mul(9) / 10;
         // The current turn: its prompt and everything after it.
         let turn_len = messages
             .iter()
@@ -77,9 +79,9 @@ pub(super) fn compact_for_request(
             .map_or(1, |index| index + 1);
         let mut keep = preserve;
         while best.after_tokens > threshold {
-            // Only a request that does not fit may cost the current turn its own steps.
-            let over_window = best.after_tokens.saturating_add(tool_tokens) > window;
-            let floor = if over_window { 1 } else { turn_len };
+            // The current turn keeps its own steps while the reply still has room.
+            let over_limit = best.after_tokens.saturating_add(tool_tokens) > reply_limit;
+            let floor = if over_limit { 1 } else { turn_len };
             if keep <= floor {
                 break;
             }
@@ -88,6 +90,11 @@ pub(super) fn compact_for_request(
             if tighter.compacted && tighter.after_tokens < best.after_tokens {
                 best = tighter;
             }
+        }
+        if best.after_tokens.saturating_add(tool_tokens) > reply_limit {
+            let room = reply_limit.saturating_sub(tool_tokens);
+            ContextCompactor::new(usize::try_from(room).unwrap_or(usize::MAX), preserve)
+                .fit_summary(system, &mut best);
         }
         let estimated = best.after_tokens.saturating_add(tool_tokens);
         if estimated > window {

@@ -73,10 +73,10 @@ fn reply(text: &str) -> Script {
     vec![Ok(StreamEvent::TextDelta(text.to_owned()))]
 }
 
-fn finished(reason: &str) -> Result<StreamEvent, CoreError> {
-    Ok(StreamEvent::Finished {
+fn finished(reason: &str) -> StreamEvent {
+    StreamEvent::Finished {
         stop_reason: Some(reason.to_owned()),
-    })
+    }
 }
 
 async fn run(
@@ -124,7 +124,7 @@ async fn cut_off_turn_fails_keeps_its_text_and_runs_no_tools() -> TestResult {
             name: "write_file".to_owned(),
             arguments: json!({}),
         })),
-        finished("length"),
+        Ok(finished("length")),
         Ok(StreamEvent::Finished { stop_reason: None }),
     ]]);
     let rt = runtime(dir.path(), Arc::new(mock.clone()))?;
@@ -140,8 +140,8 @@ async fn cut_off_turn_fails_keeps_its_text_and_runs_no_tools() -> TestResult {
     let assistant = messages_with(&records, MessageRole::Assistant);
     assert_eq!(assistant.len(), 1);
     assert_eq!(assistant[0].content, "partial");
-    assert!(assistant[0].tool_calls.is_empty());
-    assert!(messages_with(&records, MessageRole::Tool).is_empty());
+    assert_eq!(assistant[0].tool_calls.len(), 0);
+    assert_eq!(messages_with(&records, MessageRole::Tool).len(), 0);
     assert_turn_failed(&records);
     assert_eq!(mock.recorded_requests().await.len(), 1);
     Ok(())
@@ -152,7 +152,7 @@ async fn empty_reply_fails_the_turn() -> TestResult {
     let dir = tempdir()?;
     let mock = MockProvider::new(vec![vec![
         Ok(StreamEvent::TextDelta(" \n".to_owned())),
-        finished("stop"),
+        Ok(finished("stop")),
     ]]);
     let rt = runtime(dir.path(), Arc::new(mock))?;
     let thread = rt.create_thread(ThreadCreateParams::default())?;
@@ -161,7 +161,7 @@ async fn empty_reply_fails_the_turn() -> TestResult {
 
     assert!(matches!(result, Err(HarnessError::EmptyResponse)));
     let records = journal(dir.path(), &thread.thread_id)?;
-    assert!(messages_with(&records, MessageRole::Assistant).is_empty());
+    assert_eq!(messages_with(&records, MessageRole::Assistant).len(), 0);
     assert_turn_failed(&records);
     Ok(())
 }
@@ -295,6 +295,64 @@ async fn over_window_turn_drops_old_steps_but_not_its_prompt() -> TestResult {
 }
 
 #[tokio::test]
+async fn nearly_full_turn_keeps_room_for_the_reply() -> TestResult {
+    let dir = tempdir()?;
+    let big = json!({ "note": "y".repeat(34_000) });
+    let mock = MockProvider::new(vec![
+        tool_step("call_1", big.clone()),
+        tool_step("call_2", big),
+        reply("done"),
+    ]);
+    let rt = runtime(dir.path(), scripted(&mock, 40_000))?;
+    let thread = rt.create_thread(ThreadCreateParams::default())?;
+    let prompt = "x".repeat(80_000);
+
+    assert_eq!(run(&rt, &thread.thread_id, prompt.clone()).await?, "done");
+
+    let requests = mock.recorded_requests().await;
+    let third = requests.get(2).ok_or("no third request")?;
+    let sent = ContextCompactor::estimate_total_tokens(third.system.as_deref(), &third.messages);
+    assert!(sent <= 36_000, "sent about {sent} tokens");
+    assert!(third.messages.iter().any(|m| m.content == prompt));
+    Ok(())
+}
+
+#[tokio::test]
+async fn older_turns_summary_gives_way_to_the_prompt() -> TestResult {
+    for (prompt_len, summaries, limit) in [(140_000, 1, 36_000), (157_000, 0, 40_000)] {
+        let dir = tempdir()?;
+        let mock = MockProvider::new(vec![reply("done")]);
+        let rt = runtime(dir.path(), scripted(&mock, 40_000))?;
+        let thread = rt.create_thread(ThreadCreateParams::default())?;
+        let store = JsonlSessionStore::new(dir.path().join("sessions"));
+        for _ in 0..40 {
+            let message = ChatMessage::user("y".repeat(200));
+            store.append(&thread.thread_id, &SessionRecord::Message(message))?;
+        }
+        let prompt = "x".repeat(prompt_len);
+
+        assert_eq!(run(&rt, &thread.thread_id, prompt.clone()).await?, "done");
+
+        let requests = mock.recorded_requests().await;
+        let request = requests.first().ok_or("no provider request")?;
+        let sent =
+            ContextCompactor::estimate_total_tokens(request.system.as_deref(), &request.messages);
+        assert!(sent <= limit, "sent about {sent} tokens");
+        let system_messages = request
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::System)
+            .count();
+        assert_eq!(system_messages, summaries);
+        assert_eq!(
+            request.messages.last().map(|m| m.content.as_str()),
+            Some(prompt.as_str())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn oversized_request_is_never_sent() -> TestResult {
     let dir = tempdir()?;
     let mock = MockProvider::new(vec![reply("unused")]);
@@ -307,7 +365,7 @@ async fn oversized_request_is_never_sent() -> TestResult {
         result,
         Err(HarnessError::ContextWindowExceeded { window: 100, .. })
     ));
-    assert!(mock.recorded_requests().await.is_empty());
+    assert_eq!(mock.recorded_requests().await.len(), 0);
     assert_turn_failed(&journal(dir.path(), &thread.thread_id)?);
     Ok(())
 }
@@ -370,7 +428,7 @@ async fn rpc_context_window_reaches_turns_and_goals() -> TestResult {
 async fn cut_off_prompt_enhancement_keeps_the_draft() -> TestResult {
     let dir = tempdir()?;
     let mut script = reply("half a prom");
-    script.push(finished("length"));
+    script.push(Ok(finished("length")));
     let rt = runtime(dir.path(), Arc::new(MockProvider::new(vec![script])))?;
 
     assert_eq!(rt.enhance_prompt("draft", None).await?, "draft");
