@@ -933,6 +933,9 @@ fn start_turn(
     if let Some(models) = params.available_models {
         runtime.set_thread_available_models(&params.thread_id, models);
     }
+    if let Some(window) = params.context_window {
+        runtime.set_thread_context_window(&params.thread_id, Some(window));
+    }
     let rt = Arc::clone(runtime);
     let tid = params.thread_id.clone();
     let turn_clone = turn_id.clone();

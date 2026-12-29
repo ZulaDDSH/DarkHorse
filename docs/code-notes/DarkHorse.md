@@ -141,6 +141,17 @@
 - `crates/agent-core/src/session/mod.rs:repair_torn_tail`: a complete record missing its newline is terminated through the append itself.
 - `crates/agent-desktop/src/mobile_relay/client.rs:RpcGate`: phone RPCs running or waiting are capped, and pairing is checked again when a queued one starts.
 
+## Context windows and cut-off replies (issues 59 and 60)
+
+- `crates/agent-core/src/provider/ollama.rs:probe_context_window`: Ollama's `/v1` API has no `num_ctx` field and cannot switch off truncation or context shift, so the served window is read from the native API. `/api/ps` lists loaded models only; `/api/show` covers `serving_context_length` or a Modelfile `num_ctx`. The `model_info` context length is the model maximum, not the served window, so it is never used.
+- `crates/agent-harness/src/runtime/context.rs:HarnessRuntime::context_window_override`: order is thread value (RPC), then config (`--context-window`, then profile), then the provider, then the model-name guess. The provider is asked every step because Ollama reports nothing until the model is loaded.
+- `crates/agent-harness/src/runtime/context.rs:compact_for_request`: the window is enforced only when the server or the user reported it. A guess from the model name never refuses a request.
+- `crates/agent-harness/src/runtime/context.rs:compact_for_request`: above the threshold (80% of the window, less tool specs) the kept tail is halved only as far as the current turn's prompt, so only earlier turns are summarised. The current turn's steps are summarised past that point only when the estimate is above 90% of the window, which reserves room for the reply. If it is still above that, the summary is shrunk, or dropped when under 256 bytes would be left. The request is refused only when it exceeds the whole window, so a turn that fits is still sent even with less than the reserve. Tool specs alone can push the threshold to zero, so the threshold must not govern the current turn.
+- `crates/agent-core/src/compaction/mod.rs:ContextCompactor::keeping_last_prompt`: per-request compaction carries the latest user message verbatim after the summary, because the compacted list replaces the turn's history and a 160-byte snippet would lose the task. A turn that cannot fit even so fails with `ContextWindowExceeded`. Manual `/compact` does not opt in.
+- `crates/agent-harness/src/runtime/context.rs:context_overflowed`: over `/v1` a dropped or shifted context can only be inferred, from usage reaching the window or the prompt shrinking between steps with no compaction. It is a warning, not an error.
+- `crates/agent-harness/src/runtime/mod.rs:run_turn_inner`: a cut-off, failed or empty reply fails the turn. Its text is journaled so it is not lost; its tool calls are neither run nor journaled.
+- `crates/agent-core/src/compaction/mod.rs:ContextCompactor::compact`: earlier compaction summaries are folded into the new one under a token budget, otherwise they pile up in small windows.
+
 ## Sub-agent policy, hooks and budgets (issues 5 and 6)
 
 - `crates/agent-harness/src/policy/tool.rs:evaluate_tool_policy`: the lead loop and sub-agents share this one rule set. Unknown and MCP tools cannot be confined to paths, so a `read_only` or write-sliced sandbox denies them even in full access.
@@ -179,3 +190,7 @@
 - `crates/agent-control/src/control/run_lock.rs:RunLock`: One `run` per session, held in `run.lock` in the session directory. It is an OS lock (`flock` on Unix, a no-share open on Windows), so a dead process releases it and there is no pid or staleness guessing. `std::fs::File::try_lock` needs Rust 1.89, above the workspace MSRV. The file is never deleted, because unlinking a `flock` file lets two holders lock different inodes.
 - `crates/agent-control/src/control/mod.rs:MasterController::run`: Interrupted nodes are reset only under the lock, and a stored session newer than the caller's copy wins. Mappings are kept only for nodes of the current DAG that are not `Pending`, so a re-planned session never merges the discarded plan's branches. Their worktrees and branches stay on disk.
 - `crates/agent-control/src/control/auto_queue.rs:execute_auto_card`: A cancelled run returns the card to `Pending` before any gate, commit or review submission.
+
+## Desktop helper hooks (`fix/desktop-helper-hooks`)
+
+- `crates/agent-desktop/src/bridge/mod.rs`: the three swarm coordinators (team mode, auto-queue, `swarm/run`) take `runtime.hook_gate()`, so Studio sub-agents share the lead's project-hook consent instead of asking again, as `commands/control.rs` already does. They already ran the hooks.

@@ -9,7 +9,7 @@ use agent_core::{
     CompletionRequest, CoreError, LlmProvider, MockProvider, ProviderEventStream, StreamEvent,
     TokenUsage, Tool, ToolCallRequest, ToolContext, ToolRegistry,
 };
-use agent_harness::{ApprovalBroker, PolicyEngine, SandboxPolicy};
+use agent_harness::{ApprovalBroker, HarnessError, PolicyEngine, SandboxPolicy};
 use agent_protocol::{
     AccessMode, ApprovalDecision, ApprovalKind, HarnessEvent, ProviderKind, ThreadId,
     ToolOutputEnvelope, TurnId,
@@ -650,5 +650,54 @@ async fn implementers_sharing_a_workspace_never_overlap() -> TestResult {
 
     assert_eq!(results.len(), 2);
     assert_eq!(peak.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cut_off_subagent_reply_fails_the_step() -> TestResult {
+    let dir = tempdir()?;
+    let policy = Arc::new(PolicyEngine::new(SandboxPolicy::workspace_default(
+        dir.path().to_path_buf(),
+    ))?);
+    let (event_tx, _rx) = broadcast::channel(64);
+    let provider = Arc::new(MockProvider::new(vec![vec![
+        Ok(StreamEvent::TextDelta("half a finding".to_owned())),
+        Ok(StreamEvent::Finished {
+            stop_reason: Some("length".to_owned()),
+        }),
+    ]]));
+    let coordinator = SwarmCoordinator::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        policy,
+        Arc::new(ApprovalBroker::default()),
+        event_tx,
+        "mock",
+    );
+    let plan = SwarmPlan {
+        objective: "Scan".to_owned(),
+        explorers: vec![SubAgentTask::new(
+            AgentRole::Explorer,
+            "Scan".to_owned(),
+            AgentScope::ReadOnlySlice {
+                allowed_paths: Vec::new(),
+            },
+        )],
+        implementer: None,
+        verifier: None,
+        budget: SwarmBudget {
+            max_concurrency: 1,
+            max_steps_per_agent: 2,
+            max_total_tokens: 100_000,
+            timeout_ms: 5_000,
+        },
+    };
+    let result = coordinator
+        .run_plan(&ThreadId::new_v4(), &TurnId::new_v4(), plan)
+        .await;
+    assert!(matches!(
+        result,
+        Err(SwarmError::Harness(HarnessError::ResponseTruncated { .. }))
+    ));
     Ok(())
 }

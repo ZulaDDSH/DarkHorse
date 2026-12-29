@@ -120,6 +120,9 @@ impl HarnessRuntime {
         if let Some(enabled) = params.team_mode {
             self.set_thread_team_mode(&params.thread_id, enabled);
         }
+        if let Some(window) = params.context_window {
+            self.set_thread_context_window(&params.thread_id, Some(window));
+        }
 
         let max_iterations = params
             .max_iterations
@@ -600,10 +603,19 @@ impl HarnessRuntime {
 
         let mut stream = self.provider.stream_completion(req).await?;
         let mut out = String::new();
+        let mut cut_off = false;
         while let Some(item) = stream.next().await {
-            if let StreamEvent::TextDelta(delta) = item? {
-                out.push_str(&delta);
+            match item? {
+                StreamEvent::TextDelta(delta) => out.push_str(&delta),
+                StreamEvent::Finished {
+                    stop_reason: Some(reason),
+                } => cut_off |= agent_core::is_truncated_stop(&reason),
+                _ => {}
             }
+        }
+        // A half-rewritten prompt is worse than the draft.
+        if cut_off {
+            return Ok(trimmed.to_owned());
         }
 
         let enhanced = out
@@ -693,6 +705,7 @@ mod tests {
             access_mode: None,
             max_iterations: Some(5),
             team_mode: None,
+            context_window: None,
         })?;
 
         let mut saw_started = false;
