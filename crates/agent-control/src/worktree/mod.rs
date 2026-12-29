@@ -292,6 +292,15 @@ impl WorktreeManager {
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
         let branch = format!("{BRANCH_PREFIX}/gate/{safe}");
+        if original == branch {
+            return Err(ControlError::Git {
+                operation: "checkout -B".to_owned(),
+                cwd: self.repo_root.display().to_string(),
+                message: format!(
+                    "`{branch}` is still checked out from an interrupted run; check out your own branch and run again"
+                ),
+            });
+        }
         self.run_git(
             &self.repo_root,
             "checkout -B",

@@ -75,6 +75,7 @@ dependencies = [
  "agent-swarm",
  "async-trait",
  "chrono",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
