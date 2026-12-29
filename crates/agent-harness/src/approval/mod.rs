@@ -463,7 +463,7 @@ mod tests {
             }
         }
 
-        assert!(broker.pending_ids().is_empty());
+        assert_eq!(broker.pending_ids().len(), 0);
         assert!(matches!(
             received.try_recv()?,
             HarnessEvent::ApprovalRequested { .. }

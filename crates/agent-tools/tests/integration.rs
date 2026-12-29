@@ -550,7 +550,7 @@ async fn mcp_http_session_expiry_starts_a_new_session() {
     });
     client.initialize().await.unwrap();
     assert!(client.list_tools().await.is_err());
-    assert!(client.list_tools().await.unwrap().is_empty());
+    assert_eq!(client.list_tools().await.unwrap().len(), 0);
 
     let seen = tokio::time::timeout(Duration::from_secs(5), server)
         .await
