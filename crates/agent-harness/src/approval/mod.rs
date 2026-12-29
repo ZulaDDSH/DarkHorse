@@ -108,7 +108,7 @@ impl Drop for AbandonedApproval<'_> {
 
 impl Default for ApprovalBroker {
     fn default() -> Self {
-        Self::new(Duration::from_secs(120))
+        Self::new(Duration::from_mins(2))
     }
 }
 

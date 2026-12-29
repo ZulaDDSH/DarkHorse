@@ -307,10 +307,10 @@ fn push_segment(segments: &mut Vec<String>, current: &mut String) {
 /// Deny-rule form: the program's directory is stripped so a path cannot dodge a rule.
 fn normalize_command(command: &str) -> String {
     let mut tokens = merged_tokens(command);
-    if let Some(first) = tokens.first_mut() {
-        if let Some(base) = Path::new(first.as_str()).file_name() {
-            *first = base.to_string_lossy().into_owned();
-        }
+    if let Some(first) = tokens.first_mut()
+        && let Some(base) = Path::new(first.as_str()).file_name()
+    {
+        *first = base.to_string_lossy().into_owned();
     }
     tokens.join(" ")
 }

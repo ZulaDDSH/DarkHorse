@@ -53,10 +53,10 @@ impl HarnessRuntime {
         job: &ScheduledJob,
     ) -> Result<(PathBuf, Option<ProjectId>), HarnessError> {
         if job.project_id.as_str() == "default" {
-            if let Some(hierarchy) = &self.hierarchy {
-                if let Ok(project) = hierarchy.store().load_project(&job.project_id) {
-                    return Ok((PathBuf::from(project.workspace_root), Some(project.id)));
-                }
+            if let Some(hierarchy) = &self.hierarchy
+                && let Ok(project) = hierarchy.store().load_project(&job.project_id)
+            {
+                return Ok((PathBuf::from(project.workspace_root), Some(project.id)));
             }
             return Ok((self.config.workspace_dir.clone(), None));
         }

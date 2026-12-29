@@ -951,7 +951,7 @@ impl HarnessRuntime {
             ToolContext::new(thread_workspace.clone(), thread_id.clone(), turn_id.clone());
         ctx.model = Some(self.resolve_thread_model(thread_id));
         if matches!(tool_name, SPAWN_SUBAGENT_TOOL_NAME | SPAWN_TEAM_TOOL_NAME) {
-            ctx.timeout = std::time::Duration::from_secs(600);
+            ctx.timeout = std::time::Duration::from_mins(10);
         }
 
         let execution = tokio::select! {

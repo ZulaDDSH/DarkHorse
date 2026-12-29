@@ -47,7 +47,7 @@ impl Tool for SlowTool {
         _input: Value,
         _ctx: &ToolContext,
     ) -> Result<ToolOutputEnvelope, CoreError> {
-        tokio::time::sleep(Duration::from_secs(120)).await;
+        tokio::time::sleep(Duration::from_mins(2)).await;
         Ok(ToolOutputEnvelope::from_output(
             Some(0),
             0,
