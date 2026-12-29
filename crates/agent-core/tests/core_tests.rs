@@ -59,6 +59,30 @@ async fn spawn_one_shot_http_server(
 }
 
 #[tokio::test]
+async fn oauth_loopback_drops_an_oversized_request_line() -> TestResult {
+    let state = OAuthFlow::generate_state();
+    let (cb_port, cb_handle) =
+        OAuthFlow::listen_loopback_callback(state.clone(), Duration::from_secs(30)).await?;
+
+    let mut flood = tokio::net::TcpStream::connect(("127.0.0.1", cb_port)).await?;
+    let _ = flood.write_all(&vec![b'a'; 64 * 1024]).await;
+    let mut reply = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(3), flood.read_to_end(&mut reply)).await;
+    assert!(
+        closed.is_ok(),
+        "listener kept buffering an endless request line"
+    );
+
+    let resp = reqwest::get(format!(
+        "http://127.0.0.1:{cb_port}/callback?code=real_code&state={state}"
+    ))
+    .await?;
+    assert!(resp.status().is_success());
+    assert_eq!(cb_handle.await??, "real_code");
+    Ok(())
+}
+
+#[tokio::test]
 async fn oauth_loopback_ignores_stray_connections() -> TestResult {
     let state = OAuthFlow::generate_state();
     let (cb_port, cb_handle) =

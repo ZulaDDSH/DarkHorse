@@ -110,7 +110,7 @@
 
 - `crates/agent-core/src/session/checkpoint.rs:write_user_config`: git runs against a private git directory, so an `includeIf "gitdir:..."` in global or system config would not match there. The settings are resolved once against the real repository and written to a private stand-in for both scopes. `lfs.storage` is pointed at the repository's `lfs` directory first, because git-lfs would otherwise store captured objects in the private directory that is deleted after the run.
 - `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::capture_git_tree`: `omitted` is every tracked path that is on disk but not in the tree. Asking the ignore rules again could disagree with the rules the tree was staged under.
-- `crates/agent-core/src/session/checkpoint.rs:unstaged_edits`: a non-force rewind removes tracked files added since the capture only when the index still holds their exact bytes.
+- `crates/agent-core/src/session/checkpoint.rs:unstaged_edits`: a non-force rewind removes tracked files added since the capture only when the index still holds their exact bytes. An LFS file also counts when the staged blob is a pointer to those bytes and the repository's LFS store holds the object. Files are hashed in batches (`raw_hashes`) to avoid one git process each.
 - `crates/agent-core/src/session/confined.rs`: rewind deletes and writes resolve names against a parent directory that is held open (`openat` family on unix; on Windows a handle that denies delete sharing), so a parent swapped for a symlink or junction cannot redirect them. Replaced files keep their unix permission bits; identical files are not rewritten.
 - `crates/agent-core/src/session/checkpoint.rs:ignore_store`: the CLI and desktop keep the store under `<workspace>/.darkhorse/sessions`, and it holds copies of the repository, global and system config, which can carry tokens. A `*` `.gitignore` in the store keeps it out of every snapshot and listing. It also drops such entries from an already cached index.
 - `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::rewind`: snapshots taken before the store was ignored can list it, so its entries are dropped from the manifest and the temporary index before checkout.
@@ -121,3 +121,19 @@
 - `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::restore_file_backup`: PR 58's `ensure_restore_target_inside` is gone. `confined::write_confined` already keeps every write inside the workspace and also holds when a parent is swapped mid-rewind. The behaviour changes with it: a forced rewind replaces a symlink in the way with a real directory or file instead of refusing. PR 58's test for the refusal is replaced by `file_backup_rewind_does_not_write_through_symlinks`.
 - `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::restore_file_backup`: the parent check now runs with `force` too, so a manifest path that leaves the workspace fails before any file is removed.
 - `crates/agent-core/src/session/checkpoint.rs:verify_git_snapshot_objects`: runs through the rewind's private git directory, so it gets the same hook and config isolation as the other git calls.
+
+## Minor review findings (`fix/review-minor-findings`)
+
+- `crates/agent-harness/src/approval/mod.rs:ApprovalBroker::await_pending`: not an `async fn`, so the abandon guard exists before the first poll. A cancelled turn drops the future, which removes the pending approval and broadcasts its denial; `abandon_pending_approval` only journals it.
+- `crates/agent-harness/src/runtime/mod.rs:reserve_turn`: `turn/start` reserves the thread before replying, so a second start is refused in its reply. A goal turn waits for a user turn instead of failing the goal (`runtime/goal.rs:reserve_goal_turn`).
+- `crates/agent-harness/src/hooks/mod.rs`: hook processes are held by `agent_tools::ProcessTreeGuard`, so shutdown signals kill their trees too.
+- `crates/agent-harness/src/policy/mod.rs:describe_env`: environment overrides are part of the approval summary, bounded and with control characters escaped.
+- `crates/agent-tools/src/git/mod.rs:run_inspection`: `git_status` and `git_diff` run without hooks, fsmonitor, optional locks, filter programs named by the repository's own config (stock `git lfs` ones excepted) or a dirtiness check inside submodules.
+- `crates/agent-tools/src/shell/backend/local.rs:build_local_command`: `NoDefaultCurrentDirectoryInExePath` stops `cmd` from preferring a program in the workspace over `PATH`. Scripts in the current directory need `.\name`.
+- `crates/agent-tools/src/mcp/client.rs:McpClient::send_stdio_request`: a new session is stored only after its handshake, so a cancelled caller kills it instead of leaving it half started.
+- `crates/agent-tools/src/mcp/client.rs:McpClient::renew_http_session`: a 404 for a request that carried a session id starts a new session and retries once. The old id stays stored until an initialize succeeds.
+- `crates/agent-control/src/worktree/mod.rs:clear_path`: a leftover worktree with uncommitted files is detached and moved to `<name>.kept-N` instead of being deleted.
+- `crates/agent-cli/src/main.rs`: the runtime is shut down with a time limit so a stuck blocking task cannot keep the process alive.
+- `crates/agent-core/src/auth/oauth.rs`: the loopback callback reads a bounded request line.
+- `crates/agent-core/src/session/mod.rs:repair_torn_tail`: a complete record missing its newline is terminated through the append itself.
+- `crates/agent-desktop/src/mobile_relay/client.rs:RpcGate`: phone RPCs running or waiting are capped, and pairing is checked again when a queued one starts.

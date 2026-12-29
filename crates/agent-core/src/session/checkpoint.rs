@@ -39,6 +39,8 @@ pub const GIT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
 /// process and clean up after itself.
 const CAPTURE_GRACE: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
+const MAX_HASH_ARG_BYTES: usize = 8 * 1024;
+const MAX_LFS_POINTER_BYTES: u64 = 1024;
 /// Stat data newer than this is not trusted: a file changed again within the clock's
 /// resolution can keep the same stamp.
 const SETTLE_MARGIN: Duration = Duration::from_secs(2);
@@ -1700,37 +1702,127 @@ fn unstaged_edits(
             (stage == "0").then(|| (path.to_owned(), oid.to_owned()))
         })
         .collect();
+    let mut present = Vec::new();
     for rel in rels {
         if !parents_are_real_dirs(workspace_dir, rel)? {
             continue;
         }
-        let path = workspace_dir.join(rel);
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let Ok(meta) = fs::symlink_metadata(workspace_dir.join(rel)) else {
             continue;
         };
-        if meta.is_dir() {
-            continue;
+        if !meta.is_dir() {
+            present.push((rel, meta.file_type().is_symlink()));
         }
-        // `--no-filters`: a line-ending change is still the user's bytes.
-        let hashed = if meta.file_type().is_symlink() {
+    }
+    let files: Vec<&str> = present
+        .iter()
+        .filter(|(_, is_link)| !is_link)
+        .map(|(rel, _)| rel.as_str())
+        .collect();
+    let hashes = raw_hashes(git, &files)?;
+    for (rel, is_link) in present {
+        let path = workspace_dir.join(rel);
+        let oid = if is_link {
             let target = fs::read_link(&path)?;
-            git.run(
+            let hashed = git.run(
                 None,
                 &["hash-object", "--no-filters", "--stdin"],
                 Some(target.as_os_str().as_encoded_bytes()),
-            )?
+            )?;
+            if !hashed.status.success() {
+                return Err(git_failed("hash-object", &hashed));
+            }
+            Some(String::from_utf8_lossy(&hashed.stdout).trim().to_owned())
         } else {
-            git.run(None, &["hash-object", "--no-filters", "--", rel], None)?
+            hashes.get(rel.as_str()).cloned()
         };
-        if !hashed.status.success() {
-            return Err(git_failed("hash-object", &hashed));
-        }
-        let oid = String::from_utf8_lossy(&hashed.stdout);
-        if staged.get(rel).map(String::as_str) != Some(oid.trim()) {
+        let unedited = match (staged.get(rel), oid) {
+            (Some(blob), Some(oid)) => {
+                *blob == oid || (!is_link && matches_lfs_pointer(git, workspace_dir, &path, blob)?)
+            }
+            _ => false,
+        };
+        if !unedited {
             edited.push(rel.clone());
         }
     }
     Ok(edited)
+}
+
+/// `--no-filters` blob ids for regular files, many to a process: a line-ending change is
+/// still the user's bytes.
+fn raw_hashes<'r>(git: &Git<'_>, rels: &[&'r str]) -> Result<BTreeMap<&'r str, String>, CoreError> {
+    let mut hashes = BTreeMap::new();
+    let mut rest = rels;
+    while !rest.is_empty() {
+        let mut bytes = 0;
+        let count = rest
+            .iter()
+            .take_while(|rel| {
+                bytes += rel.len() + 1;
+                bytes <= MAX_HASH_ARG_BYTES
+            })
+            .count()
+            .max(1);
+        let (batch, tail) = rest.split_at(count);
+        let mut args = vec!["hash-object", "--no-filters", "--"];
+        args.extend_from_slice(batch);
+        let hashed = git.run(None, &args, None)?;
+        if !hashed.status.success() {
+            return Err(git_failed("hash-object", &hashed));
+        }
+        let oids = String::from_utf8_lossy(&hashed.stdout);
+        hashes.extend(
+            batch
+                .iter()
+                .copied()
+                .zip(oids.lines().map(|oid| oid.trim().to_owned())),
+        );
+        rest = tail;
+    }
+    Ok(hashes)
+}
+
+/// Whether `blob` is a git-lfs pointer to exactly the bytes at `path` and the repository's
+/// LFS store still holds them.
+fn matches_lfs_pointer(
+    git: &Git<'_>,
+    workspace_dir: &Path,
+    path: &Path,
+    blob: &str,
+) -> Result<bool, CoreError> {
+    let size = git.line(&["cat-file", "-s", blob])?;
+    if !size
+        .and_then(|size| size.parse::<u64>().ok())
+        .is_some_and(|size| size < MAX_LFS_POINTER_BYTES)
+    {
+        return Ok(false);
+    }
+    let content = git.run(None, &["cat-file", "blob", blob], None)?;
+    let pointer = String::from_utf8_lossy(&content.stdout);
+    if !content.status.success()
+        || !pointer.starts_with("version https://git-lfs.github.com/spec/v1\n")
+    {
+        return Ok(false);
+    }
+    let Some(oid) = pointer
+        .lines()
+        .find_map(|line| line.strip_prefix("oid sha256:"))
+        .filter(|oid| oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return Ok(false);
+    };
+    let Some(objects) = git.line(&["rev-parse", "--git-path", "objects"])? else {
+        return Ok(false);
+    };
+    let stored = workspace_dir
+        .join(objects)
+        .with_file_name("lfs")
+        .join("objects")
+        .join(&oid[..2])
+        .join(&oid[2..4])
+        .join(oid);
+    Ok(stored.is_file() && sha256_file(path)? == oid)
 }
 
 fn read_and_check_out(
@@ -2679,6 +2771,85 @@ mod tests {
             serde_json::from_str(&raw).expect("older builds must parse the manifest");
         // Older builds compare these values with SHA-256 of the current file bytes.
         assert_eq!(older.files.get("app.rs"), Some(&sha256_hex(b"v1\n")));
+    }
+
+    #[test]
+    fn git_rewind_accepts_a_staged_lfs_file_the_store_holds() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        let content = b"layered image bytes";
+        let oid = sha256_hex(content);
+        fs::write(ws.join("big.psd"), content).expect("write big");
+        let pointer = dir.path().join("pointer");
+        fs::write(
+            &pointer,
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {}\n",
+                content.len()
+            ),
+        )
+        .expect("write pointer");
+        let blob = git(
+            &ws,
+            &[
+                "hash-object",
+                "-w",
+                "--no-filters",
+                pointer.to_str().expect("utf-8 path"),
+            ],
+        );
+        let entry = format!("100644,{blob},big.psd");
+        git(&ws, &["update-index", "--add", "--cacheinfo", &entry]);
+        sessions
+            .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+            .expect("append");
+
+        checkpoints
+            .rewind(&sessions, &tid, 0, false)
+            .expect_err("without the stored object the bytes are unrecoverable");
+
+        let stored = ws.join(".git/lfs/objects").join(&oid[..2]).join(&oid[2..4]);
+        fs::create_dir_all(&stored).expect("create lfs store");
+        fs::write(stored.join(&oid), content).expect("write lfs object");
+        checkpoints
+            .rewind(&sessions, &tid, 0, false)
+            .expect("a clean lfs file needs no force");
+        assert!(!ws.join("big.psd").exists());
+    }
+
+    #[test]
+    fn git_rewind_checks_staged_files_across_hash_batches() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        let names: Vec<String> = (0..300)
+            .map(|n| format!("added-file-with-a-long-name-{n:04}.txt"))
+            .collect();
+        for name in &names {
+            fs::write(ws.join(name), name).expect("write");
+        }
+        git(&ws, &["add", "-A", "--", "added-file-with-a-long-name-*"]);
+        sessions
+            .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+            .expect("append");
+
+        checkpoints
+            .rewind(&sessions, &tid, 0, false)
+            .expect("staged files need no force");
+        assert!(names.iter().all(|name| !ws.join(name).exists()));
     }
 
     #[test]

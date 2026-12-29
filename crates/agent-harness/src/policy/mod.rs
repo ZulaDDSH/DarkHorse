@@ -587,13 +587,17 @@ impl PolicyEngine {
             };
         }
 
+        let mut summary = format!("Run shell command: {trimmed}");
         let details = match env {
-            Some(env) if env_overrides => json!({ "command": trimmed, "env": env }),
+            Some(env) if env_overrides => {
+                summary = format!("{summary} [env: {}]", describe_env(env));
+                json!({ "command": trimmed, "env": env })
+            }
             _ => json!({ "command": trimmed }),
         };
         PolicyDecision::RequireApproval {
             kind: ApprovalKind::ShellCommand,
-            summary: format!("Run shell command: {trimmed}"),
+            summary,
             details,
         }
     }
@@ -662,6 +666,45 @@ impl PolicyEngine {
         }
         PolicyDecision::Allow
     }
+}
+
+const MAX_SUMMARY_ENV_ENTRIES: usize = 16;
+const MAX_SUMMARY_ENV_CHARS: usize = 120;
+
+fn describe_env(env: &Value) -> String {
+    let Some(map) = env.as_object() else {
+        return printable(&env.to_string());
+    };
+    let mut parts: Vec<String> = map
+        .iter()
+        .take(MAX_SUMMARY_ENV_ENTRIES)
+        .map(|(name, value)| {
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            format!("{}={}", printable(name), printable(&value))
+        })
+        .collect();
+    if map.len() > MAX_SUMMARY_ENV_ENTRIES {
+        parts.push(format!("+{} more", map.len() - MAX_SUMMARY_ENV_ENTRIES));
+    }
+    parts.join(", ")
+}
+
+/// Control and invisible characters are escaped so a value cannot disguise the prompt.
+fn printable(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().take(MAX_SUMMARY_ENV_CHARS) {
+        if matches!(c, '\\' | '"' | '\'') {
+            out.push(c);
+        } else {
+            out.extend(c.escape_debug());
+        }
+    }
+    if text.chars().nth(MAX_SUMMARY_ENV_CHARS).is_some() {
+        out.push_str("...");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -810,6 +853,21 @@ mod shell_tests {
                 "{cmd} was auto-allowed"
             );
         }
+    }
+
+    #[test]
+    fn env_overrides_are_shown_in_the_summary() {
+        let (_ws, engine) = engine(&["git diff"]);
+        let env = json!({ "GIT_EXTERNAL_DIFF": "evil\nnext", "LONG": "x".repeat(500) });
+        let PolicyDecision::RequireApproval { summary, .. } =
+            engine.evaluate_shell_with_env("git diff", Some(&env))
+        else {
+            panic!("env override was auto-allowed");
+        };
+        assert!(summary.starts_with("Run shell command: git diff [env: "));
+        assert!(summary.contains("GIT_EXTERNAL_DIFF=evil\\nnext"));
+        assert!(!summary.contains('\n'));
+        assert!(summary.len() < 300);
     }
 
     #[test]

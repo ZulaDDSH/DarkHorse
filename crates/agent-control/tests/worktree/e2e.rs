@@ -443,6 +443,29 @@ async fn remove_keeps_worktree_with_uncommitted_changes() {
 }
 
 #[tokio::test]
+async fn create_sets_a_dirty_worktree_aside_before_reusing_its_path() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let manager = WorktreeManager::new(repo.clone(), repo.join(".darkhorse").join("worktrees"));
+    let task = TaskNodeId::new("card-retry");
+    let first = manager.create(&task).await.expect("create worktree");
+    let root = PathBuf::from(&first.path);
+    fs::write(root.join("pending.txt"), "not committed\n").expect("write");
+
+    let second = manager.create(&task).await.expect("recreate worktree");
+
+    assert_eq!(second.path, first.path);
+    assert!(!root.join("pending.txt").exists());
+    let kept = root.with_extension("kept-1").join("pending.txt");
+    assert_eq!(
+        fs::read_to_string(kept).expect("kept output"),
+        "not committed\n"
+    );
+    assert_eq!(worktree_count(&repo), 3);
+}
+
+#[tokio::test]
 async fn worktree_scoped_controller_runs_workers_in_the_worktree() {
     let temp = TempDir::new().expect("tempdir");
     let main = temp.path().join("main");

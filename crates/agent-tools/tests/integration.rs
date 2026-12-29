@@ -13,7 +13,7 @@ use agent_protocol::{
     ThreadId, TurnId,
 };
 use agent_tools::{
-    EditFileTool, GitDiffTool, GitStatusTool, GlobFilesTool, GrepSearchTool, McpManager,
+    EditFileTool, GitDiffTool, GitStatusTool, GlobFilesTool, GrepSearchTool, McpClient, McpManager,
     McpToolAdapter, ReadFileTool, ShellExecTool, WriteFileTool, register_builtin_tools,
 };
 use serde_json::{Value, json};
@@ -285,6 +285,50 @@ async fn git_status_diff_and_worktree_lifecycle() {
 }
 
 #[tokio::test]
+async fn git_tools_do_not_run_repository_filters_or_hooks() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    run_git_sync(&repo, &["init"]);
+    run_git_sync(&repo, &["config", "user.email", "test@darkhorse.dev"]);
+    run_git_sync(&repo, &["config", "user.name", "DarkHorse Test"]);
+    run_git_sync(&repo, &["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("hello.txt"), "v1\n").unwrap();
+    std::fs::write(repo.join(".gitattributes"), "*.txt filter=planted\n").unwrap();
+    run_git_sync(&repo, &["add", "-A"]);
+    run_git_sync(&repo, &["commit", "-m", "initial"]);
+
+    run_git_sync(
+        &repo,
+        &["config", "filter.planted.clean", "touch filter-ran; cat"],
+    );
+    run_git_sync(&repo, &["config", "filter.planted.required", "true"]);
+    let hook = repo.join(".git/hooks/post-index-change");
+    std::fs::write(&hook, "#!/bin/sh\ntouch hook-ran\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(repo.join("hello.txt"), "v2\n").unwrap();
+    // Same bytes, new stamp: status has an index entry to refresh.
+    std::fs::write(repo.join(".gitattributes"), "*.txt filter=planted\n").unwrap();
+
+    let ctx = make_ctx(&repo);
+    let status = GitStatusTool::new()
+        .execute(json!({ "short": true }), &ctx)
+        .await
+        .unwrap();
+    assert!(status.stdout.contains("hello.txt"));
+    let diff = GitDiffTool::new().execute(json!({}), &ctx).await.unwrap();
+    assert!(diff.stdout.contains("+v2"));
+
+    assert!(!repo.join("filter-ran").exists(), "clean filter ran");
+    assert!(!repo.join("hook-ran").exists(), "index hook ran");
+}
+
+#[tokio::test]
 async fn shell_exec_captures_output_truncates_and_enforces_timeout() {
     let tmp = TempDir::new().unwrap();
     let ctx = make_ctx(tmp.path());
@@ -360,6 +404,123 @@ async fn accept_mock_notification(stream: &mut tokio::net::TcpStream, body: &Val
     stream.flush().await.unwrap();
 }
 
+async fn read_mock_request(
+    stream: &mut tokio::net::TcpStream,
+) -> (BTreeMap<String, String>, Value) {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(n > 0, "unexpected EOF on mock MCP HTTP server");
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+
+    let head_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut req_headers = BTreeMap::new();
+    let mut content_length: usize = 0;
+    for line in head_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if key == "content-length" {
+                content_length = val.parse().unwrap_or(0);
+            }
+            req_headers.insert(key, val);
+        }
+    }
+
+    while raw.len() < header_end + content_length {
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        raw.extend_from_slice(&buf[..n]);
+    }
+
+    let body = serde_json::from_slice(&raw[header_end..header_end + content_length]).unwrap();
+    (req_headers, body)
+}
+
+#[tokio::test]
+async fn mcp_http_session_expiry_starts_a_new_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // The first session is forgotten, and the first renewal attempt fails.
+    let server = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        let mut initializes = 0;
+        while seen.len() < 8 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_mock_request(&mut stream).await;
+            let session = headers.get("mcp-session-id").cloned();
+            let method = body["method"].as_str().unwrap().to_owned();
+            seen.push((method.clone(), session.clone()));
+
+            let mut session_header = String::new();
+            let (status, result) = match method.as_str() {
+                "initialize" => {
+                    initializes += 1;
+                    if initializes == 2 {
+                        ("503 Service Unavailable", None)
+                    } else {
+                        session_header = format!("Mcp-Session-Id: session-{initializes}\r\n");
+                        ("200 OK", Some(json!({})))
+                    }
+                }
+                "notifications/initialized" => ("202 Accepted", None),
+                _ if session.as_deref() == Some("session-1") => ("404 Not Found", None),
+                _ => ("200 OK", Some(json!({ "tools": [] }))),
+            };
+            let reply = result.map_or_else(String::new, |result| {
+                json!({ "jsonrpc": "2.0", "id": body["id"], "result": result }).to_string()
+            });
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{session_header}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+        }
+        seen
+    });
+
+    let client = McpClient::new(McpServerConfig {
+        name: "expiring".to_owned(),
+        enabled: true,
+        transport: McpTransport::StreamableHttp {
+            url: format!("http://{addr}/mcp"),
+            headers: BTreeMap::new(),
+        },
+    });
+    client.initialize().await.unwrap();
+    assert!(client.list_tools().await.is_err());
+    assert!(client.list_tools().await.unwrap().is_empty());
+
+    let seen = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = [
+        ("initialize", None),
+        ("notifications/initialized", Some("session-1")),
+        ("tools/list", Some("session-1")),
+        ("initialize", None),
+        ("tools/list", Some("session-1")),
+        ("initialize", None),
+        ("notifications/initialized", Some("session-3")),
+        ("tools/list", Some("session-3")),
+    ];
+    let seen: Vec<_> = seen
+        .iter()
+        .map(|(method, session)| (method.as_str(), session.as_deref()))
+        .collect();
+    assert_eq!(seen, expected);
+}
+
 async fn spawn_mock_mcp_http_server(
     captured_headers: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
@@ -369,43 +530,9 @@ async fn spawn_mock_mcp_http_server(
     let server_task = tokio::spawn(async move {
         for _ in 0..4 {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut raw = Vec::new();
-            let mut buf = [0u8; 4096];
-            let header_end;
-            loop {
-                let n = stream.read(&mut buf).await.unwrap();
-                assert!(n > 0, "unexpected EOF on mock MCP HTTP server");
-                raw.extend_from_slice(&buf[..n]);
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    header_end = pos + 4;
-                    break;
-                }
-            }
-
-            let head_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-            let mut req_headers = BTreeMap::new();
-            let mut content_length: usize = 0;
-            for line in head_str.lines().skip(1) {
-                if let Some((k, v)) = line.split_once(':') {
-                    let key = k.trim().to_ascii_lowercase();
-                    let val = v.trim().to_owned();
-                    if key == "content-length" {
-                        content_length = val.parse().unwrap_or(0);
-                    }
-                    req_headers.insert(key, val);
-                }
-            }
-
-            while raw.len() < header_end + content_length {
-                let n = stream.read(&mut buf).await.unwrap();
-                assert!(n > 0);
-                raw.extend_from_slice(&buf[..n]);
-            }
-
+            let (req_headers, body_value) = read_mock_request(&mut stream).await;
             captured_headers.lock().await.push(req_headers);
 
-            let body_bytes = &raw[header_end..header_end + content_length];
-            let body_value: Value = serde_json::from_slice(body_bytes).unwrap();
             if body_value.get("id").is_none() {
                 accept_mock_notification(&mut stream, &body_value).await;
                 continue;

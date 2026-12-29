@@ -81,7 +81,7 @@ impl WorktreeManager {
         }
 
         if path.exists() {
-            self.remove_stale(&path).await;
+            self.clear_path(&path).await?;
         }
         let _ = self
             .run_git(
@@ -151,6 +151,55 @@ impl WorktreeManager {
                 "-m".to_owned(),
                 format!("merge worker branch {}", mapping.branch),
                 mapping.branch.clone(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Frees `path` for a new worktree, moving aside one that holds uncommitted work.
+    async fn clear_path(&self, path: &Path) -> Result<(), ControlError> {
+        if path.join(".git").exists() {
+            let status = self
+                .run_git(
+                    path,
+                    "status",
+                    &[
+                        "status".to_owned(),
+                        "--porcelain".to_owned(),
+                        "--untracked-files=normal".to_owned(),
+                    ],
+                )
+                .await?;
+            if !status.trim().is_empty() {
+                return self.set_aside(path).await;
+            }
+        }
+        self.remove_stale(path).await;
+        Ok(())
+    }
+
+    async fn set_aside(&self, path: &Path) -> Result<(), ControlError> {
+        let mut index = 1_u32;
+        while path.with_extension(format!("kept-{index}")).exists() {
+            index += 1;
+        }
+        let kept = path.with_extension(format!("kept-{index}"));
+        // Detached so the task branch can be recreated while this tree keeps its commits.
+        self.run_git(
+            path,
+            "checkout --detach",
+            &["checkout".to_owned(), "--detach".to_owned()],
+        )
+        .await?;
+        self.run_git(
+            &self.repo_root,
+            "worktree move",
+            &[
+                "worktree".to_owned(),
+                "move".to_owned(),
+                path.to_string_lossy().into_owned(),
+                kept.to_string_lossy().into_owned(),
             ],
         )
         .await?;
