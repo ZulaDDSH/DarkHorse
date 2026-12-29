@@ -177,10 +177,7 @@ impl SwarmCoordinator {
     }
 
     /// Applies the lead thread's window override to sub-agents; `None` falls back to the provider.
-    pub fn with_context_window_provider(
-        mut self,
-        provider: Arc<dyn Fn(&ThreadId) -> Option<u64> + Send + Sync>,
-    ) -> Self {
+    pub fn with_context_window_provider(mut self, provider: ContextWindowProvider) -> Self {
         self.context_windows = Some(provider);
         self
     }
