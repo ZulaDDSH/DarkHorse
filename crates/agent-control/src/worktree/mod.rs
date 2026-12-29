@@ -9,7 +9,7 @@ use tokio::process::Command;
 use crate::error::ControlError;
 use crate::lock::{DEFAULT_REPO_LOCK_WAIT, wait_exclusive};
 
-const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_mins(1);
 const BRANCH_PREFIX: &str = "darkhorse";
 const GATE_PREFIX: &str = "darkhorse/gate/";
 const REPO_LOCK_FILE: &str = "darkhorse-repo.lock";

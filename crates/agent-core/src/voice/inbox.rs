@@ -113,7 +113,6 @@ impl InboxFileLock {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        #[allow(clippy::incompatible_msrv)]
         file.lock()?;
         Ok(Self { _file: file })
     }

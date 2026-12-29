@@ -34,7 +34,7 @@ pub const MAX_CHECKPOINT_FILES: usize = 10_000;
 /// Longest a workspace capture may take before it is abandoned. Captures run before every
 /// turn, so a capture that stalls (a slow clean filter, a hung file system) must not hold the
 /// turn indefinitely.
-pub const GIT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const GIT_CAPTURE_TIMEOUT: Duration = Duration::from_mins(1);
 /// How long past the deadline the caller still waits for the capture worker to stop its git
 /// process and clean up after itself.
 const CAPTURE_GRACE: Duration = Duration::from_secs(2);
@@ -2447,7 +2447,7 @@ mod tests {
     }
 
     fn backdate(path: &Path) {
-        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let past = std::time::SystemTime::now() - std::time::Duration::from_hours(1);
         fs::File::options()
             .write(true)
             .open(path)

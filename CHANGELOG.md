@@ -33,6 +33,7 @@ so `darkhorse --version` does not match them.
 ### Changed
 
 - Workspace checkpoints are incremental and use the thread's workspace (#57).
+- Building from source now needs Rust 1.92 or newer; the declared minimum of 1.85 did not build.
 - Frontend tests run on pull requests (#65).
 - Dependency updates (#63, #64).
 

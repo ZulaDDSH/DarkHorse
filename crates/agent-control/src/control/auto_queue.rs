@@ -415,17 +415,17 @@ fn build_card_prompt(card: &BoardCard) -> String {
         prompt.push_str("\n\nDescription:\n");
         prompt.push_str(card.description.trim());
     }
-    if let Some(plan) = &card.plan {
-        if !plan.trim().is_empty() {
-            prompt.push_str("\n\nPlan:\n");
-            prompt.push_str(plan.trim());
-        }
+    if let Some(plan) = &card.plan
+        && !plan.trim().is_empty()
+    {
+        prompt.push_str("\n\nPlan:\n");
+        prompt.push_str(plan.trim());
     }
-    if let Some(reason) = &card.rejection_reason {
-        if !reason.trim().is_empty() {
-            prompt.push_str("\n\nRequested Changes (from previous review):\n");
-            prompt.push_str(reason.trim());
-        }
+    if let Some(reason) = &card.rejection_reason
+        && !reason.trim().is_empty()
+    {
+        prompt.push_str("\n\nRequested Changes (from previous review):\n");
+        prompt.push_str(reason.trim());
     }
     prompt
 }

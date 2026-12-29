@@ -37,7 +37,7 @@ pub const MCP_REGISTRY_URL: &str = "https://registry.modelcontextprotocol.io/v0/
 pub const MCP_REGISTRY_OFFLINE_ENV: &str = "DARKHORSE_OFFLINE_REGISTRY";
 const LIVE_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_BODY_CAP: usize = 512 * 1024;
-const LIVE_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const LIVE_CACHE_TTL: Duration = Duration::from_mins(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitRegistry {
@@ -1055,10 +1055,11 @@ pub fn remember_search_plugins(plugins: &[DiscoveredPlugin]) {
         return;
     };
     for plugin in plugins {
-        if guard.len() >= 250 && !guard.contains_key(&plugin.manifest.id) {
-            if let Some(first_key) = guard.keys().next().cloned() {
-                guard.remove(&first_key);
-            }
+        if guard.len() >= 250
+            && !guard.contains_key(&plugin.manifest.id)
+            && let Some(first_key) = guard.keys().next().cloned()
+        {
+            guard.remove(&first_key);
         }
         guard.insert(plugin.manifest.id.clone(), plugin.clone());
     }

@@ -331,13 +331,11 @@ pub fn reflect_and_learn_at(
             project: msg.project.clone(),
         };
         if let Ok(saved) = apply_learning_entry_at(sparky_dir, memory_dir, entry, sync_second_brain)
-        {
-            if !added
+            && !added
                 .iter()
                 .any(|item: &SparkyLearningEntry| item.id == saved.id)
-            {
-                added.push(saved);
-            }
+        {
+            added.push(saved);
         }
         if added.len() >= 6 {
             break;
