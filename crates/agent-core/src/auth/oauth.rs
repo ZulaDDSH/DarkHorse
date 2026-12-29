@@ -230,13 +230,63 @@ impl OAuthFlow {
         Ok(parsed)
     }
 
-    pub async fn exchange_device_code(&self, device_code: &str) -> Result<StoredToken, CoreError> {
+    /// Polls the token endpoint until the user approves, denies, or the device code expires.
+    pub async fn poll_device_token(
+        &self,
+        device: &DeviceCodeResponse,
+    ) -> Result<StoredToken, CoreError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(device.expires_in);
+        let mut interval = device_poll_interval(device.interval);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(device_code_expired());
+            }
+            tokio::time::sleep(interval.min(remaining)).await;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(device_code_expired());
+            }
+            match self.poll_device_token_once(&device.device_code).await? {
+                DevicePoll::Authorized(token) => return Ok(token),
+                DevicePoll::Pending => {}
+                DevicePoll::SlowDown => interval += DEVICE_POLL_SLOW_DOWN_STEP,
+            }
+        }
+    }
+
+    async fn poll_device_token_once(&self, device_code: &str) -> Result<DevicePoll, CoreError> {
         let form = [
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
             ("client_id", self.config.client_id.as_str()),
             ("device_code", device_code),
         ];
-        self.post_token_form(&form).await
+        let target = parse_endpoint_url(&self.config.token_url)?;
+        let resp = self.http.post(target).form(&form[..]).send().await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        if status.is_success() {
+            let parsed: TokenEndpointResponse = serde_json::from_str(&body).map_err(|err| {
+                CoreError::OAuth(format!(
+                    "token endpoint returned an unreadable token: {err}"
+                ))
+            })?;
+            return Ok(DevicePoll::Authorized(stored_token_from_response(parsed)));
+        }
+        let code = serde_json::from_str::<DeviceTokenError>(&body)
+            .map(|err| err.error)
+            .unwrap_or_default();
+        match code.as_str() {
+            "authorization_pending" => Ok(DevicePoll::Pending),
+            "slow_down" => Ok(DevicePoll::SlowDown),
+            "expired_token" => Err(device_code_expired()),
+            "access_denied" => Err(CoreError::OAuth(
+                "the device authorization was denied".to_owned(),
+            )),
+            _ => Err(CoreError::OAuth(format!(
+                "token endpoint returned HTTP {}: {body}",
+                status.as_u16()
+            ))),
+        }
     }
 
     async fn post_token_form(&self, form: &[(&str, &str)]) -> Result<StoredToken, CoreError> {
@@ -252,20 +302,51 @@ impl OAuthFlow {
         }
 
         let parsed: TokenEndpointResponse = resp.json().await?;
-        let expires_at = parsed
-            .expires_in
-            .map(|secs| Utc::now() + chrono::Duration::seconds(secs));
-
-        Ok(StoredToken {
-            access_token: parsed.access_token,
-            refresh_token: parsed.refresh_token,
-            expires_at,
-            token_type: parsed.token_type.unwrap_or_else(default_token_type),
-            scope: parsed.scope,
-            account_label: None,
-            model: None,
-        })
+        Ok(stored_token_from_response(parsed))
     }
+}
+
+fn stored_token_from_response(parsed: TokenEndpointResponse) -> StoredToken {
+    let expires_at = parsed
+        .expires_in
+        .map(|secs| Utc::now() + chrono::Duration::seconds(secs));
+    StoredToken {
+        access_token: parsed.access_token,
+        refresh_token: parsed.refresh_token,
+        expires_at,
+        token_type: parsed.token_type.unwrap_or_else(default_token_type),
+        scope: parsed.scope,
+        account_label: None,
+        model: None,
+    }
+}
+
+/// Interval used when the device authorization response omits one (RFC 8628 section 3.2).
+const DEVICE_POLL_DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Added to the polling interval after each `slow_down` answer (RFC 8628 section 3.5).
+const DEVICE_POLL_SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Deserialize)]
+struct DeviceTokenError {
+    error: String,
+}
+
+#[derive(Debug)]
+enum DevicePoll {
+    Authorized(StoredToken),
+    Pending,
+    SlowDown,
+}
+
+fn device_poll_interval(server: Option<u64>) -> Duration {
+    server.map_or(DEVICE_POLL_DEFAULT_INTERVAL, |secs| {
+        Duration::from_secs(secs.max(1))
+    })
+}
+
+fn device_code_expired() -> CoreError {
+    CoreError::Timeout("the device code expired before it was approved".to_owned())
 }
 
 /// Upper bound on how long a single loopback connection may take to send its
@@ -384,7 +465,16 @@ fn is_loopback_host(host: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_endpoint_url;
+    use std::time::Duration;
+
+    use super::{device_poll_interval, parse_endpoint_url};
+
+    #[test]
+    fn device_poll_interval_defaults_and_never_drops_below_one_second() {
+        assert_eq!(device_poll_interval(None), Duration::from_secs(5));
+        assert_eq!(device_poll_interval(Some(0)), Duration::from_secs(1));
+        assert_eq!(device_poll_interval(Some(10)), Duration::from_secs(10));
+    }
 
     #[test]
     fn oauth_endpoint_requires_https_for_remote_hosts() {

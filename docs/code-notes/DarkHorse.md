@@ -178,3 +178,12 @@
 ## Desktop helper hooks (`fix/desktop-helper-hooks`)
 
 - `crates/agent-desktop/src/bridge/mod.rs`: the three swarm coordinators (team mode, auto-queue, `swarm/run`) take `runtime.hook_gate()`, so Studio sub-agents share the lead's project-hook consent instead of asking again, as `commands/control.rs` already does. They already ran the hooks.
+
+## CLI gaps (`feat/cli-gaps`, issues 7 and 59)
+
+- `crates/agent-core/src/auth/oauth.rs:OAuthFlow::poll_device_token`: RFC 8628 polling. It sleeps the server's `interval` (default 5 s, floor 1 s) before each poll, adds 5 s on `slow_down`, keeps going on `authorization_pending`, and stops on the local `expires_in` deadline, `expired_token` or `access_denied`. `exchange_device_code` is gone; it made one request and treated pending as fatal.
+- `crates/agent-cli/src/lib.rs:run_cli_with_exit_code`: with `--output-format json` or `stream-json`, any command error becomes one `{status, exit_code, error}` object on stdout (`commands/error_report.rs`). `serve --stdio` is excluded because stdout carries JSON-RPC. `--output-format` is now global, so it works after the subcommand too. Clap usage errors still exit 2 without the object.
+- `crates/agent-cli/src/commands/runtime.rs:OverflowWarning`: the context-overflow warning is emitted once per run from a single helper. Chat and `run` print it on their line stream; headless `-p` prints it to stderr in text mode and lists it in `warnings` in json mode.
+- `crates/agent-cli/src/commands/runtime.rs:execute_chat`: a failed `/resume` prints `error:` and keeps the session open, as a failed turn already does.
+- `crates/agent-cli/src/lib.rs`: the global `--profile` now reaches `run`, `chat` and `serve`. `control` and `memory` still use the default profile.
+- Not covered: chat is still a line REPL, not a TUI (issue 7). Exit codes for usage errors are unchanged.

@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod control;
+pub mod error_report;
 pub mod headless;
 pub mod mcp;
 pub mod memory;

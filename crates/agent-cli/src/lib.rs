@@ -37,6 +37,26 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
 }
 
 pub async fn run_cli_with_exit_code(cli: Cli) -> Result<i32> {
+    let format = cli.output_format;
+    let structured = matches!(format, OutputFormatArg::Json | OutputFormatArg::StreamJson);
+    // `serve --stdio` owns stdout for JSON-RPC, so it never receives an error object.
+    let stdio_serve = matches!(&cli.command, Some(Commands::Serve(args)) if args.stdio);
+    match Box::pin(dispatch_cli(cli)).await {
+        Ok(code) => Ok(code),
+        Err(err) if structured && !stdio_serve => {
+            commands::error_report::write_structured_error(
+                &mut io::stdout(),
+                &err,
+                EXIT_RUNTIME_ERROR,
+                format,
+            )?;
+            Ok(EXIT_RUNTIME_ERROR)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn dispatch_cli(cli: Cli) -> Result<i32> {
     let paths = CliPaths::resolve(cli.config_dir)?;
     if let Some(prompt) = cli.prompt {
         let opts = HeadlessOptions {
@@ -60,10 +80,15 @@ pub async fn run_cli_with_exit_code(cli: Cli) -> Result<i32> {
 
     match command {
         Commands::Run(args) => {
-            let _ = commands::execute_run(&args, &paths, &mut stdout).await?;
+            let _ =
+                commands::execute_run(&args, &paths, cli.profile.as_deref(), &mut stdout).await?;
         }
-        Commands::Chat(args) => commands::execute_chat(&args, &paths).await?,
-        Commands::Serve(args) => commands::execute_serve(&args, &paths).await?,
+        Commands::Chat(args) => {
+            commands::execute_chat(&args, &paths, cli.profile.as_deref()).await?;
+        }
+        Commands::Serve(args) => {
+            commands::execute_serve(&args, &paths, cli.profile.as_deref()).await?;
+        }
         Commands::Auth { command } => commands::execute_auth(&command, &paths, &mut stdout).await?,
         Commands::Mcp { command } => commands::execute_mcp(&command, &paths, &mut stdout).await?,
         Commands::Swarm { command } => {

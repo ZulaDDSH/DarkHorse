@@ -9,7 +9,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::cli::{ApprovalModeArg, OutputFormatArg, ProviderArg, ProviderFlags};
-use crate::commands::runtime::{RuntimeProfileOptions, build_runtime_for_profile};
+use crate::commands::runtime::{OverflowWarning, RuntimeProfileOptions, build_runtime_for_profile};
 use crate::config::{CliPaths, env_var_for_provider_arg, parse_provider_arg};
 
 pub const EXIT_SUCCESS: i32 = 0;
@@ -33,6 +33,7 @@ pub struct HeadlessJsonResult {
     pub usage: HeadlessUsage,
     pub cache_hit_rate: f64,
     pub files_touched: Vec<String>,
+    pub warnings: Vec<String>,
     pub exit_reason: String,
 }
 
@@ -117,9 +118,14 @@ pub async fn execute_headless<W: Write + Send + 'static>(
     let approval_blocked_clone = Arc::clone(&approval_blocked);
 
     let listener = tokio::spawn(async move {
+        let mut overflow = OverflowWarning::default();
+        let mut warnings = Vec::new();
         loop {
             match rx.recv().await {
                 Ok(event) => {
+                    if let Some(warning) = overflow.observe(&event) {
+                        warnings.push(warning);
+                    }
                     if stream_ndjson {
                         if let Ok(line) = serde_json::to_string(&event) {
                             if let Ok(mut guard) = stream_out.lock() {
@@ -178,6 +184,7 @@ pub async fn execute_headless<W: Write + Send + 'static>(
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
+        warnings
     });
 
     let access_override = if opts.approval_mode == ApprovalModeArg::AutoReadOnly {
@@ -197,7 +204,7 @@ pub async fn execute_headless<W: Write + Send + 'static>(
         )
         .await;
 
-    let _ = listener.await;
+    let warnings = listener.await.unwrap_or_default();
 
     let was_approval_blocked = approval_blocked.load(std::sync::atomic::Ordering::SeqCst);
     let usage = usage_acc.lock().map(|g| g.clone()).unwrap_or_default();
@@ -246,6 +253,9 @@ pub async fn execute_headless<W: Write + Send + 'static>(
 
     match opts.output_format {
         OutputFormatArg::Text => {
+            for warning in &warnings {
+                let _ = writeln!(std::io::stderr(), "{warning}");
+            }
             if let Ok(mut guard) = out.lock() {
                 if !response.is_empty() {
                     writeln!(guard, "{response}")?;
@@ -260,6 +270,7 @@ pub async fn execute_headless<W: Write + Send + 'static>(
                 usage,
                 cache_hit_rate,
                 files_touched,
+                warnings,
                 exit_reason,
             };
             if let Ok(mut guard) = out.lock() {

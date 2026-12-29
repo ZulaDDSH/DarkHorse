@@ -140,6 +140,31 @@ pub(crate) fn spawn_event_listener(
     })
 }
 
+/// Turns the first overflowing usage event of a run into one warning, shared by chat, run and headless.
+#[derive(Debug, Default)]
+pub(crate) struct OverflowWarning {
+    reported: bool,
+}
+
+impl OverflowWarning {
+    pub(crate) fn observe(&mut self, event: &HarnessEvent) -> Option<String> {
+        let HarnessEvent::UsageUpdated {
+            context_window: Some(window),
+            context_overflowed: true,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        if std::mem::replace(&mut self.reported, true) {
+            return None;
+        }
+        Some(format!(
+            "warning: the server trimmed or shifted context to fit its {window}-token window"
+        ))
+    }
+}
+
 /// Answers approval requests and yields progress lines as the events arrive.
 pub(crate) fn spawn_event_stream(
     mut rx: broadcast::Receiver<HarnessEvent>,
@@ -148,58 +173,48 @@ pub(crate) fn spawn_event_stream(
 ) -> mpsc::Receiver<String> {
     let (line_tx, line_rx) = mpsc::channel(256);
     tokio::spawn(async move {
-        let mut overflow_reported = false;
+        let mut overflow = OverflowWarning::default();
         loop {
             let line = match rx.recv().await {
-                Ok(event) => match event {
-                    HarnessEvent::ApprovalRequested { request, .. } => {
-                        let decision = if auto_approve {
-                            ApprovalDecision::ApproveForSession
-                        } else {
-                            prompt_approval_interactive(&request.summary).await
-                        };
-                        let _ = approvals.resolve(&request.id, decision);
-                        None
+                Ok(event) => {
+                    let warning = overflow.observe(&event);
+                    match event {
+                        HarnessEvent::ApprovalRequested { request, .. } => {
+                            let decision = if auto_approve {
+                                ApprovalDecision::ApproveForSession
+                            } else {
+                                prompt_approval_interactive(&request.summary).await
+                            };
+                            let _ = approvals.resolve(&request.id, decision);
+                            None
+                        }
+                        HarnessEvent::ToolCallCompleted {
+                            tool_name,
+                            output,
+                            is_error,
+                            ..
+                        } => {
+                            let status = if is_error { "error" } else { "ok" };
+                            Some(format!(
+                                "[tool:{tool_name} {status} {}ms {}B]",
+                                output.duration_ms, output.total_bytes
+                            ))
+                        }
+                        HarnessEvent::SwarmProgress {
+                            role,
+                            status,
+                            message,
+                            ..
+                        } => {
+                            let msg = message.unwrap_or_default();
+                            Some(format!("[swarm:{role}] {status}: {msg}"))
+                        }
+                        HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. } => {
+                            break;
+                        }
+                        _ => warning,
                     }
-                    HarnessEvent::ToolCallCompleted {
-                        tool_name,
-                        output,
-                        is_error,
-                        ..
-                    } => {
-                        let status = if is_error { "error" } else { "ok" };
-                        Some(format!(
-                            "[tool:{tool_name} {status} {}ms {}B]",
-                            output.duration_ms, output.total_bytes
-                        ))
-                    }
-                    HarnessEvent::SwarmProgress {
-                        role,
-                        status,
-                        message,
-                        ..
-                    } => {
-                        let msg = message.unwrap_or_default();
-                        Some(format!("[swarm:{role}] {status}: {msg}"))
-                    }
-                    HarnessEvent::UsageUpdated {
-                        context_window: Some(window),
-                        context_overflowed: true,
-                        ..
-                    } => {
-                        let first = !overflow_reported;
-                        overflow_reported = true;
-                        first.then(|| {
-                            format!(
-                                "warning: the server trimmed or shifted context to fit its {window}-token window"
-                            )
-                        })
-                    }
-                    HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. } => {
-                        break;
-                    }
-                    _ => None,
-                },
+                }
                 Err(broadcast::error::RecvError::Lagged(_)) => None,
                 Err(broadcast::error::RecvError::Closed) => break,
             };
@@ -247,9 +262,19 @@ async fn prompt_approval_interactive(summary: &str) -> ApprovalDecision {
 pub async fn execute_run<W: Write>(
     args: &RunArgs,
     paths: &CliPaths,
+    profile: Option<&str>,
     out: &mut W,
 ) -> Result<String> {
-    let runtime = build_runtime(&args.common, paths, 1).await?;
+    let runtime = build_runtime_for_profile(
+        &args.common,
+        paths,
+        1,
+        RuntimeProfileOptions {
+            profile,
+            max_tool_steps: None,
+        },
+    )
+    .await?;
     let thread_id = if let Some(ref existing) = args.thread {
         let tid = ThreadId::new(existing.clone());
         let _ = runtime.resume_thread(&tid)?;
@@ -295,8 +320,17 @@ pub async fn execute_run<W: Write>(
 }
 
 #[allow(clippy::too_many_lines)]
-pub async fn execute_chat(args: &ChatArgs, paths: &CliPaths) -> Result<()> {
-    let runtime = build_runtime(&args.common, paths, 64).await?;
+pub async fn execute_chat(args: &ChatArgs, paths: &CliPaths, profile: Option<&str>) -> Result<()> {
+    let runtime = build_runtime_for_profile(
+        &args.common,
+        paths,
+        64,
+        RuntimeProfileOptions {
+            profile,
+            max_tool_steps: None,
+        },
+    )
+    .await?;
     let mut current_thread = if let Some(ref existing) = args.thread {
         let tid = ThreadId::new(existing.clone());
         let _ = runtime.resume_thread(&tid)?;
@@ -365,9 +399,13 @@ pub async fn execute_chat(args: &ChatArgs, paths: &CliPaths) -> Result<()> {
         }
         if let Some(id_str) = trimmed.strip_prefix("/resume ") {
             let tid = ThreadId::new(id_str.trim().to_owned());
-            let (summary, _) = runtime.resume_thread(&tid)?;
-            current_thread = summary.thread_id;
-            writeln!(stdout, "Resumed thread {current_thread}")?;
+            match runtime.resume_thread(&tid) {
+                Ok((summary, _)) => {
+                    current_thread = summary.thread_id;
+                    writeln!(stdout, "Resumed thread {current_thread}")?;
+                }
+                Err(err) => writeln!(stdout, "error: {err}")?,
+            }
             continue;
         }
         if trimmed == "/status" {
@@ -407,8 +445,21 @@ pub async fn execute_chat(args: &ChatArgs, paths: &CliPaths) -> Result<()> {
     Ok(())
 }
 
-pub async fn execute_serve(args: &ServeArgs, paths: &CliPaths) -> Result<()> {
-    let runtime = build_runtime(&args.common, paths, 128).await?;
+pub async fn execute_serve(
+    args: &ServeArgs,
+    paths: &CliPaths,
+    profile: Option<&str>,
+) -> Result<()> {
+    let runtime = build_runtime_for_profile(
+        &args.common,
+        paths,
+        128,
+        RuntimeProfileOptions {
+            profile,
+            max_tool_steps: None,
+        },
+    )
+    .await?;
     let (sched_cancel, sched_handle) = runtime.spawn_schedule_loop(30_000);
 
     let run_result = if args.stdio {
@@ -450,4 +501,39 @@ pub async fn execute_serve(args: &ServeArgs, paths: &CliPaths) -> Result<()> {
     let _ = sched_cancel.send(true);
     let _ = sched_handle.await;
     run_result
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_protocol::{HarnessEvent, ThreadId, TurnId};
+
+    use super::OverflowWarning;
+
+    fn usage(window: Option<u64>, overflowed: bool) -> HarnessEvent {
+        HarnessEvent::UsageUpdated {
+            thread_id: ThreadId::new("thread-1"),
+            turn_id: TurnId::new_v4(),
+            model: "mock-v1".to_owned(),
+            input_tokens: 12,
+            output_tokens: 8,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cost_micro_usd: None,
+            context_window: window,
+            context_overflowed: overflowed,
+        }
+    }
+
+    #[test]
+    fn overflow_warning_is_reported_once_per_run() {
+        let mut warning = OverflowWarning::default();
+        assert_eq!(warning.observe(&usage(Some(4096), false)), None);
+        assert_eq!(warning.observe(&usage(None, true)), None);
+        let first = warning.observe(&usage(Some(4096), true));
+        assert_eq!(
+            first.as_deref(),
+            Some("warning: the server trimmed or shifted context to fit its 4096-token window")
+        );
+        assert_eq!(warning.observe(&usage(Some(4096), true)), None);
+    }
 }
