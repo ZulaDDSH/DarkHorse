@@ -394,3 +394,36 @@ async fn end_to_end_swarm_run_mock() {
     assert!(text.contains("Swarm Report — objective: refactor parser"));
     assert!(text.contains("succeeded=true"));
 }
+
+#[tokio::test]
+async fn failed_swarm_run_still_prints_its_progress() {
+    let tmp = TempDir::new().unwrap();
+    let ws_dir = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let paths = CliPaths::resolve(Some(tmp.path().join("cfg"))).unwrap();
+
+    let cli = Cli::try_parse_from([
+        "darkhorse",
+        "swarm",
+        "run",
+        "refactor parser",
+        "--workspace",
+        ws_dir.to_str().unwrap(),
+        "--provider",
+        "mock",
+        "--max-total-steps",
+        "2",
+        "--auto-approve",
+    ])
+    .unwrap();
+    let Some(Commands::Swarm { command }) = cli.command else {
+        panic!("expected Swarm command");
+    };
+
+    let mut out = Vec::new();
+    let err = execute_swarm(&command, &paths, &mut out).await.unwrap_err();
+    let text = String::from_utf8(out).unwrap();
+    assert!(err.to_string().contains("total_steps"), "{err}");
+    assert!(text.contains("[swarm:implementer] completed"), "{text}");
+    assert!(!text.contains("Swarm Report"));
+}

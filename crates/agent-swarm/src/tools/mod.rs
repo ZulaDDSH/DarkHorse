@@ -47,13 +47,7 @@ fn build_scope(
 ) -> AgentScope {
     match role {
         AgentRole::Explorer => {
-            let paths: Vec<PathBuf> = allowed_paths
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.trim().to_owned())
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .collect();
+            let paths = slice_paths(allowed_paths);
             AgentScope::ReadOnlySlice {
                 allowed_paths: if paths.is_empty() {
                     vec![workspace_dir.to_path_buf()]
@@ -62,10 +56,29 @@ fn build_scope(
                 },
             }
         }
-        AgentRole::Implementer | AgentRole::Verifier => AgentScope::WorkspaceScoped {
-            root: workspace_dir.to_path_buf(),
-        },
+        AgentRole::Implementer | AgentRole::Verifier => {
+            let root = workspace_dir.to_path_buf();
+            let allowed_paths = slice_paths(allowed_paths);
+            if allowed_paths.is_empty() {
+                AgentScope::WorkspaceScoped { root }
+            } else {
+                AgentScope::WriteSlice {
+                    root,
+                    allowed_paths,
+                }
+            }
+        }
     }
+}
+
+fn slice_paths(allowed_paths: Option<Vec<String>>) -> Vec<PathBuf> {
+    allowed_paths
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 fn resolve_worker_model(explicit: Option<&str>, inherited: Option<&str>) -> Option<String> {
@@ -192,7 +205,7 @@ impl Tool for SpawnSubagentTool {
                 "allowed_paths": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Optional workspace-relative or absolute paths to scope an explorer subagent."
+                    "description": "Workspace-relative or absolute paths. An explorer reads only these; an implementer or verifier writes only these, with shell and MCP tools disabled."
                 },
                 "context": {
                     "type": "string",
@@ -321,7 +334,8 @@ impl Tool for SpawnTeamTool {
                             },
                             "allowed_paths": {
                                 "type": "array",
-                                "items": { "type": "string" }
+                                "items": { "type": "string" },
+                                "description": "Workspace-relative or absolute paths. An explorer reads only these; an implementer or verifier writes only these, with shell and MCP tools disabled."
                             }
                         },
                         "required": ["objective"]
@@ -458,6 +472,7 @@ mod tests {
     use serde_json::json;
     use tokio::sync::broadcast;
 
+    use crate::types::{AgentRole, AgentScope};
     use crate::{SwarmCoordinator, register_swarm_tools};
 
     struct CapturingProvider {
@@ -573,5 +588,24 @@ mod tests {
                 .any(|t| t == SPAWN_SUBAGENT_TOOL_NAME || t == SPAWN_TEAM_TOOL_NAME)
         );
         Ok(())
+    }
+
+    #[test]
+    fn allowed_paths_become_a_write_slice_for_writing_roles() {
+        let root = std::path::Path::new("/ws");
+        let sliced = super::build_scope(
+            AgentRole::Implementer,
+            root,
+            Some(vec![" src ".to_owned(), String::new()]),
+        );
+        assert_eq!(
+            sliced,
+            AgentScope::WriteSlice {
+                root: root.to_path_buf(),
+                allowed_paths: vec!["src".into()],
+            }
+        );
+        let open = super::build_scope(AgentRole::Verifier, root, None);
+        assert!(matches!(open, AgentScope::WorkspaceScoped { .. }));
     }
 }

@@ -121,3 +121,15 @@
 - `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::restore_file_backup`: PR 58's `ensure_restore_target_inside` is gone. `confined::write_confined` already keeps every write inside the workspace and also holds when a parent is swapped mid-rewind. The behaviour changes with it: a forced rewind replaces a symlink in the way with a real directory or file instead of refusing. PR 58's test for the refusal is replaced by `file_backup_rewind_does_not_write_through_symlinks`.
 - `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::restore_file_backup`: the parent check now runs with `force` too, so a manifest path that leaves the workspace fails before any file is removed.
 - `crates/agent-core/src/session/checkpoint.rs:verify_git_snapshot_objects`: runs through the rewind's private git directory, so it gets the same hook and config isolation as the other git calls.
+
+## Sub-agent policy, hooks and budgets (issues 5 and 6)
+
+- `crates/agent-harness/src/policy/tool.rs:evaluate_tool_policy`: the lead loop and sub-agents share this one rule set. Unknown and MCP tools cannot be confined to paths, so a `read_only` or write-sliced sandbox denies them even in full access.
+- `crates/agent-swarm/src/coordinator/execute.rs:SwarmCoordinator::execute_sub_agent_tool`: full access is clamped to workspace-write for the rule check, so it only skips the prompt and never a scope check.
+- `crates/agent-harness/src/hooks/gate.rs:HookGate`: sub-agents run the same lifecycle hooks. Project hooks come from `hooks_root` (the project), not from a worker worktree an agent can edit. Hooks run in the agent's own workspace. Hook events from sub-agents are broadcast but not written to the thread log.
+- `crates/agent-swarm/src/coordinator/run_state.rs:TurnLedger`: tokens and steps add up across spawn calls in one turn (last 128 turns). `run_plan` counts per call, because control reuses one turn id for every task node.
+- `crates/agent-swarm/src/types/mod.rs:SwarmLimits`: kept on the coordinator, apart from `SwarmBudget`. Defaults: no per-agent token cap, 512 steps.
+- `crates/agent-swarm/src/coordinator/run_state.rs:WriterLocks`: implementers and verifiers take turns per workspace root, so separate worktrees still run in parallel. Waiting counts against the run's timeout.
+- `crates/agent-swarm/src/types/mod.rs:AgentScope::WriteSlice`: shell and MCP tools are disabled, because their writes cannot be confined.
+- `crates/agent-swarm/src/coordinator/verdict.rs:passed`: a verifier reply with no `VERDICT:` line passes, so a model that ignores the instruction does not fail every run.
+- Not covered: sub-agent usage is still not counted in the profile daily budget, and Studio still drops `SwarmProgress` outside `swarm/run`.

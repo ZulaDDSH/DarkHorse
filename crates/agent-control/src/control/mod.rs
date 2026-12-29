@@ -133,6 +133,12 @@ impl MasterController {
         &self.workspace_root
     }
 
+    /// Keep reading project hooks from `root` when the workspace is a worker worktree.
+    pub fn with_hooks_root(mut self, root: PathBuf) -> Self {
+        self.coordinator = self.coordinator.with_hooks_root(root);
+        self
+    }
+
     pub fn scoped_for_worktree(
         &self,
         exec_dir: PathBuf,

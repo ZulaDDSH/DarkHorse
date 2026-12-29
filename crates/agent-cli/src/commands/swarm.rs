@@ -2,15 +2,18 @@ use std::io::Write;
 use std::sync::Arc;
 
 use agent_core::ToolRegistry;
-use agent_harness::{ApprovalBroker, PolicyEngine, SandboxPolicy};
+use agent_harness::{ApprovalBroker, HookGate, PolicyEngine, SandboxPolicy};
 use agent_protocol::{ThreadId, TurnId};
-use agent_swarm::{AgentRole, AgentScope, SubAgentTask, SwarmBudget, SwarmCoordinator, SwarmPlan};
+use agent_swarm::{
+    AgentRole, AgentScope, SubAgentTask, SwarmBudget, SwarmCoordinator, SwarmLimits, SwarmPlan,
+    SwarmReport,
+};
 use agent_tools::register_builtin_tools;
 use anyhow::Result;
 use tokio::sync::broadcast;
 
 use crate::cli::{SwarmCommands, SwarmRunArgs, ThreadsCommands};
-use crate::commands::runtime::spawn_event_listener;
+use crate::commands::runtime::spawn_event_stream;
 use crate::config::{CliPaths, build_provider, default_model_for};
 
 pub async fn execute_swarm<W: Write>(
@@ -58,7 +61,19 @@ async fn execute_swarm_run<W: Write>(
         event_tx.clone(),
         model,
     )
-    .with_budget_store(Arc::new(agent_core::ProviderBudgetStore::default_home()));
+    .with_budget_store(Arc::new(agent_core::ProviderBudgetStore::default_home()))
+    .with_hook_gate(HookGate::new(
+        paths.config_dir().to_path_buf(),
+        Arc::clone(&approvals),
+        event_tx.clone(),
+    ))
+    .with_limits(SwarmLimits {
+        max_tokens_per_agent: args.max_tokens_per_agent,
+        max_total_steps: args
+            .max_total_steps
+            .or(SwarmLimits::default().max_total_steps),
+    });
+    drop(event_tx);
 
     let plan = SwarmPlan {
         objective: args.goal.clone(),
@@ -91,18 +106,35 @@ async fn execute_swarm_run<W: Write>(
         },
     };
 
-    let listener = spawn_event_listener(event_rx, approvals, args.auto_approve);
+    let mut lines = spawn_event_stream(event_rx, approvals, args.auto_approve);
     let thread_id = ThreadId::new_v4();
     let turn_id = TurnId::new_v4();
-    let report = coordinator.run_plan(&thread_id, &turn_id, plan).await?;
-    drop(coordinator);
-    drop(event_tx);
-
-    let event_lines = listener.await.unwrap_or_default();
-    for line in event_lines {
+    // Dropping the coordinator closes the event channel, which ends the line stream.
+    let run = async move {
+        let report = coordinator.run_plan(&thread_id, &turn_id, plan).await;
+        drop(coordinator);
+        report
+    };
+    tokio::pin!(run);
+    let report = loop {
+        tokio::select! {
+            Some(line) = lines.recv() => writeln!(out, "{line}")?,
+            report = &mut run => break report,
+        }
+    };
+    while let Some(line) = lines.recv().await {
         writeln!(out, "{line}")?;
     }
 
+    let report = report?;
+    write_report(&report, out)?;
+    if !report.succeeded {
+        anyhow::bail!("swarm run failed: a sub-agent reported failure");
+    }
+    Ok(())
+}
+
+fn write_report<W: Write>(report: &SwarmReport, out: &mut W) -> Result<()> {
     writeln!(out, "\nSwarm Report — objective: {}", report.objective)?;
     writeln!(
         out,

@@ -1,31 +1,34 @@
+mod execute;
 mod policy;
+mod run_state;
+mod verdict;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agent_core::{
     ChatMessage, CompletionRequest, ContextCompactor, CoreError, LlmProvider, ProviderBudgetStore,
-    StreamEvent, ToolCallRequest, ToolContext, ToolRegistry, estimate_model_cost_micro_usd,
-    infer_provider_budget_key, truncate_head_tail,
+    StreamEvent, ToolCallRequest, ToolRegistry, default_darkhorse_dir,
+    estimate_model_cost_micro_usd, infer_provider_budget_key, truncate_head_tail,
 };
 use agent_harness::{
-    ApprovalBroker, HarnessError, PolicyDecision, PolicyEngine, SPAWN_SUBAGENT_TOOL_NAME,
+    ApprovalBroker, HarnessError, HookGate, PolicyEngine, SPAWN_SUBAGENT_TOOL_NAME,
     SPAWN_TEAM_TOOL_NAME,
 };
-use agent_protocol::{
-    AccessMode, ApprovalDecision, ApprovalId, HarnessEvent, ItemId, ProviderQuotaSnapshot,
-    ThreadId, ToolOutputEnvelope, TurnId,
-};
+use agent_protocol::{AccessMode, HarnessEvent, ProviderQuotaSnapshot, ThreadId, TurnId};
 use chrono::Utc;
 use futures_util::StreamExt as _;
-use serde_json::Value;
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{OwnedMutexGuard, Semaphore, broadcast};
 use tokio::task::JoinSet;
 
-use crate::coordinator::policy::{evaluate_tool_decision, synthesize_explorer_findings};
+use crate::coordinator::policy::synthesize_explorer_findings;
+use crate::coordinator::run_state::{RunCounters, TurnLedger, WriterLocks};
 use crate::error::SwarmError;
-use crate::types::{AgentRole, SubAgentResult, SubAgentTask, SwarmBudget, SwarmPlan, SwarmReport};
+use crate::types::{
+    AgentRole, SubAgentResult, SubAgentTask, SwarmBudget, SwarmLimits, SwarmPlan, SwarmReport,
+};
 
 pub use policy::derive_child_policy;
 
@@ -60,6 +63,12 @@ pub struct SwarmCoordinator {
     default_model: String,
     max_output_bytes: usize,
     max_output_lines: usize,
+    gate: HookGate,
+    hooks_root: Option<PathBuf>,
+    hook_load: Arc<tokio::sync::Mutex<()>>,
+    limits: SwarmLimits,
+    ledger: TurnLedger,
+    writers: WriterLocks,
 }
 
 impl std::fmt::Debug for SwarmCoordinator {
@@ -80,6 +89,11 @@ impl SwarmCoordinator {
         event_tx: broadcast::Sender<HarnessEvent>,
         default_model: impl Into<String>,
     ) -> Self {
+        let gate = HookGate::new(
+            default_darkhorse_dir(),
+            Arc::clone(&approvals),
+            event_tx.clone(),
+        );
         Self {
             provider,
             tools,
@@ -92,7 +106,30 @@ impl SwarmCoordinator {
             default_model: default_model.into(),
             max_output_bytes: 32 * 1024,
             max_output_lines: 400,
+            gate,
+            hooks_root: None,
+            hook_load: Arc::default(),
+            limits: SwarmLimits::default(),
+            ledger: TurnLedger::default(),
+            writers: WriterLocks::default(),
         }
+    }
+
+    /// Use the lead runtime's hook gate, so both share its hooks directory and consent.
+    pub fn with_hook_gate(mut self, gate: HookGate) -> Self {
+        self.gate = gate;
+        self
+    }
+
+    /// Read project hooks from `root` instead of the parent policy's workspace.
+    pub fn with_hooks_root(mut self, root: PathBuf) -> Self {
+        self.hooks_root = Some(root);
+        self
+    }
+
+    pub fn with_limits(mut self, limits: SwarmLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     pub fn with_budget_store(mut self, budgets: Arc<ProviderBudgetStore>) -> Self {
@@ -122,10 +159,7 @@ impl SwarmCoordinator {
             .map_or_else(SwarmBudget::default, |f| f())
     }
 
-    pub fn with_workspace_root(
-        &self,
-        workspace_root: std::path::PathBuf,
-    ) -> Result<Self, SwarmError> {
+    pub fn with_workspace_root(&self, workspace_root: PathBuf) -> Result<Self, SwarmError> {
         let mut policy_cfg = self.parent_policy.policy().clone();
         policy_cfg.workspace_root = workspace_root;
         let engine = PolicyEngine::new(policy_cfg)?;
@@ -147,18 +181,12 @@ impl SwarmCoordinator {
         budget: SwarmBudget,
     ) -> Result<SubAgentResult, SwarmError> {
         budget.validate()?;
+        self.limits.validate()?;
         let timeout_ms = budget.timeout_ms;
-        let total_tokens = Arc::new(AtomicU64::new(0));
+        let counters = self.ledger.counters(thread_id, turn_id);
         tokio::time::timeout(
             Duration::from_millis(timeout_ms),
-            self.run_single_agent(
-                thread_id,
-                turn_id,
-                task,
-                context_prefix,
-                budget,
-                total_tokens,
-            ),
+            self.run_exclusive(thread_id, turn_id, task, context_prefix, budget, counters),
         )
         .await
         .map_err(|_| SwarmError::Timeout { timeout_ms })?
@@ -173,11 +201,12 @@ impl SwarmCoordinator {
         budget: SwarmBudget,
     ) -> Result<Vec<SubAgentResult>, SwarmError> {
         budget.validate()?;
+        self.limits.validate()?;
         if tasks.is_empty() {
             return Ok(Vec::new());
         }
         let timeout_ms = budget.timeout_ms;
-        let total_tokens = Arc::new(AtomicU64::new(0));
+        let counters = self.ledger.counters(thread_id, turn_id);
         tokio::time::timeout(Duration::from_millis(timeout_ms), async {
             let semaphore = Arc::new(Semaphore::new(budget.max_concurrency));
             let mut join_set: JoinSet<Result<(usize, SubAgentResult), SwarmError>> = JoinSet::new();
@@ -188,9 +217,10 @@ impl SwarmCoordinator {
                 let tid = thread_id.clone();
                 let turn = turn_id.clone();
                 let ctx = context_prefix.clone();
-                let tokens = Arc::clone(&total_tokens);
+                let counters = counters.clone();
 
                 join_set.spawn(async move {
+                    let _writer = coordinator.writer_guard(&task).await?;
                     let _permit =
                         sem.acquire_owned()
                             .await
@@ -198,7 +228,7 @@ impl SwarmCoordinator {
                                 max_concurrency: budget.max_concurrency,
                             })?;
                     let res = coordinator
-                        .run_single_agent(&tid, &turn, task, ctx, budget, tokens)
+                        .run_single_agent(&tid, &turn, task, ctx, budget, counters)
                         .await?;
                     Ok((idx, res))
                 });
@@ -246,6 +276,7 @@ impl SwarmCoordinator {
         total_tokens: Arc<AtomicU64>,
     ) -> Result<SwarmReport, SwarmError> {
         plan.budget.validate()?;
+        self.limits.validate()?;
         let timeout_ms = plan.budget.timeout_ms;
 
         tokio::time::timeout(
@@ -264,6 +295,10 @@ impl SwarmCoordinator {
         total_tokens: Arc<AtomicU64>,
     ) -> Result<SwarmReport, SwarmError> {
         let budget = plan.budget;
+        let counters = RunCounters {
+            tokens: total_tokens,
+            ..RunCounters::default()
+        };
 
         let explorer_results = self
             .run_explorers(
@@ -272,7 +307,7 @@ impl SwarmCoordinator {
                 &plan.objective,
                 plan.explorers,
                 budget,
-                Arc::clone(&total_tokens),
+                counters.clone(),
             )
             .await?;
 
@@ -280,13 +315,13 @@ impl SwarmCoordinator {
 
         let implementer_result = if let Some(task) = plan.implementer {
             let res = self
-                .run_single_agent(
+                .run_exclusive(
                     thread_id,
                     turn_id,
                     task,
                     synthesis.clone(),
                     budget,
-                    Arc::clone(&total_tokens),
+                    counters.clone(),
                 )
                 .await?;
             Some(res)
@@ -301,13 +336,13 @@ impl SwarmCoordinator {
                 verify_ctx.push_str(&imp.summary);
             }
             let res = self
-                .run_single_agent(
+                .run_exclusive(
                     thread_id,
                     turn_id,
                     task,
                     verify_ctx,
                     budget,
-                    Arc::clone(&total_tokens),
+                    counters.clone(),
                 )
                 .await?;
             Some(res)
@@ -324,7 +359,7 @@ impl SwarmCoordinator {
             explorer_results,
             implementer_result,
             verifier_result,
-            total_tokens: total_tokens.load(Ordering::Relaxed),
+            total_tokens: counters.tokens.load(Ordering::Relaxed),
             succeeded,
         })
     }
@@ -336,7 +371,7 @@ impl SwarmCoordinator {
         objective: &str,
         tasks: Vec<SubAgentTask>,
         budget: SwarmBudget,
-        total_tokens: Arc<AtomicU64>,
+        counters: RunCounters,
     ) -> Result<Vec<SubAgentResult>, SwarmError> {
         if tasks.is_empty() {
             return Ok(Vec::new());
@@ -352,7 +387,7 @@ impl SwarmCoordinator {
             let tid = thread_id.clone();
             let turn = turn_id.clone();
             let shared_ctx = format!("Swarm objective: {objective}");
-            let tokens = Arc::clone(&total_tokens);
+            let counters = counters.clone();
 
             join_set.spawn(async move {
                 let _permit =
@@ -362,7 +397,7 @@ impl SwarmCoordinator {
                             max_concurrency: budget.max_concurrency,
                         })?;
                 let res = coordinator
-                    .run_single_agent(&tid, &turn, task, shared_ctx, budget, tokens)
+                    .run_single_agent(&tid, &turn, task, shared_ctx, budget, counters)
                     .await?;
                 Ok((idx, res))
             });
@@ -387,6 +422,55 @@ impl SwarmCoordinator {
         Ok(indexed.into_iter().map(|(_, res)| res).collect())
     }
 
+    /// Writing roles hold their workspace's writer lock for the whole run.
+    async fn writer_guard(
+        &self,
+        task: &SubAgentTask,
+    ) -> Result<Option<OwnedMutexGuard<()>>, SwarmError> {
+        if task.role == AgentRole::Explorer {
+            return Ok(None);
+        }
+        let child = derive_child_policy(self.parent_policy.policy(), task.role, &task.scope)?;
+        Ok(Some(self.writers.acquire(&child.workspace_root).await))
+    }
+
+    async fn run_exclusive(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        task: SubAgentTask,
+        context_prefix: String,
+        budget: SwarmBudget,
+        counters: RunCounters,
+    ) -> Result<SubAgentResult, SwarmError> {
+        let _writer = self.writer_guard(&task).await?;
+        self.run_single_agent(thread_id, turn_id, task, context_prefix, budget, counters)
+            .await
+    }
+
+    fn budget_exceeded(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        task: &SubAgentTask,
+        kind: &str,
+        limit: u64,
+        observed: u64,
+    ) -> SwarmError {
+        self.emit_progress(
+            thread_id,
+            turn_id,
+            task,
+            "failed",
+            Some(format!("{kind} budget exceeded")),
+        );
+        SwarmError::BudgetExceeded {
+            kind: kind.to_owned(),
+            limit,
+            observed,
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn run_single_agent(
         &self,
@@ -395,7 +479,7 @@ impl SwarmCoordinator {
         task: SubAgentTask,
         context_prefix: String,
         budget: SwarmBudget,
-        total_tokens: Arc<AtomicU64>,
+        counters: RunCounters,
     ) -> Result<SubAgentResult, SwarmError> {
         let child_policy_cfg =
             derive_child_policy(self.parent_policy.policy(), task.role, &task.scope)?;
@@ -409,8 +493,13 @@ impl SwarmCoordinator {
             Some(task.objective.clone()),
         );
 
+        let verdict_rule = if task.role == AgentRole::Verifier {
+            verdict::INSTRUCTION
+        } else {
+            ""
+        };
         let system_prompt = format!(
-            "You are a {} sub-agent in DarkHorse.\n{}\nStay strictly within your assigned scope.",
+            "You are a {} sub-agent in DarkHorse.\n{}\nStay strictly within your assigned scope.{verdict_rule}",
             task.role.as_str(),
             context_prefix
         );
@@ -433,6 +522,30 @@ impl SwarmCoordinator {
         let mut agent_tokens = 0u64;
 
         for _ in 0..budget.max_steps_per_agent {
+            let spent = counters.tokens.load(Ordering::Relaxed);
+            if spent >= budget.max_total_tokens {
+                return Err(self.budget_exceeded(
+                    thread_id,
+                    turn_id,
+                    &task,
+                    "tokens",
+                    budget.max_total_tokens,
+                    spent,
+                ));
+            }
+            let taken = counters.steps.fetch_add(1, Ordering::Relaxed);
+            if let Some(cap) = self.limits.max_total_steps
+                && taken >= cap
+            {
+                return Err(self.budget_exceeded(
+                    thread_id,
+                    turn_id,
+                    &task,
+                    "total_steps",
+                    u64::try_from(cap).unwrap_or(u64::MAX),
+                    u64::try_from(taken.saturating_add(1)).unwrap_or(u64::MAX),
+                ));
+            }
             steps_used += 1;
 
             let req = CompletionRequest {
@@ -545,22 +658,31 @@ impl SwarmCoordinator {
             };
 
             agent_tokens = agent_tokens.saturating_add(step_tokens);
-            let new_total = total_tokens
+            let new_total = counters
+                .tokens
                 .fetch_add(step_tokens, Ordering::Relaxed)
                 .saturating_add(step_tokens);
             if new_total > budget.max_total_tokens {
-                self.emit_progress(
+                return Err(self.budget_exceeded(
                     thread_id,
                     turn_id,
                     &task,
-                    "failed",
-                    Some("token budget exceeded".to_owned()),
-                );
-                return Err(SwarmError::BudgetExceeded {
-                    kind: "tokens".to_owned(),
-                    limit: budget.max_total_tokens,
-                    observed: new_total,
-                });
+                    "tokens",
+                    budget.max_total_tokens,
+                    new_total,
+                ));
+            }
+            if let Some(cap) = self.limits.max_tokens_per_agent
+                && agent_tokens > cap
+            {
+                return Err(self.budget_exceeded(
+                    thread_id,
+                    turn_id,
+                    &task,
+                    "tokens_per_agent",
+                    cap,
+                    agent_tokens,
+                ));
             }
 
             let mut assistant_msg = ChatMessage::assistant(text_buf.clone());
@@ -568,11 +690,12 @@ impl SwarmCoordinator {
             messages.push(assistant_msg);
 
             if tool_calls.is_empty() {
+                let succeeded = task.role != AgentRole::Verifier || verdict::passed(&text_buf);
                 self.emit_progress(
                     thread_id,
                     turn_id,
                     &task,
-                    "completed",
+                    if succeeded { "completed" } else { "failed" },
                     Some(truncate_head_tail(&text_buf, 160, 2).content),
                 );
                 return Ok(SubAgentResult {
@@ -581,7 +704,7 @@ impl SwarmCoordinator {
                     summary: text_buf,
                     steps_used,
                     tokens_used: agent_tokens,
-                    succeeded: true,
+                    succeeded,
                 });
             }
 
@@ -621,167 +744,6 @@ impl SwarmCoordinator {
             limit: u64::try_from(budget.max_steps_per_agent).unwrap_or(u64::MAX),
             observed: u64::try_from(steps_used).unwrap_or(u64::MAX),
         })
-    }
-
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    async fn execute_sub_agent_tool(
-        &self,
-        thread_id: &ThreadId,
-        turn_id: &TurnId,
-        task: &SubAgentTask,
-        child_policy: &PolicyEngine,
-        call_id: &str,
-        tool_name: &str,
-        arguments: Value,
-    ) -> Result<ToolOutputEnvelope, SwarmError> {
-        if matches!(tool_name, SPAWN_SUBAGENT_TOOL_NAME | SPAWN_TEAM_TOOL_NAME) {
-            return Err(SwarmError::PolicyViolation {
-                role: task.role.as_str().to_owned(),
-                reason: "subagents cannot recursively spawn nested subagents".to_owned(),
-            });
-        }
-
-        let tool = self
-            .tools
-            .get(tool_name)
-            .ok_or_else(|| CoreError::ToolNotFound(tool_name.to_owned()))?;
-
-        let access_mode = self.live_access_mode().unwrap_or_default();
-        let decision = evaluate_tool_decision(
-            child_policy,
-            tool.approval_kind(),
-            tool_name,
-            &arguments,
-            access_mode,
-        );
-        let auto_approve =
-            task.role != AgentRole::Explorer && access_mode == AccessMode::FullAccess;
-
-        match decision {
-            PolicyDecision::Allow => {}
-            PolicyDecision::Deny { reason } => {
-                return Err(SwarmError::PolicyViolation {
-                    role: task.role.as_str().to_owned(),
-                    reason,
-                });
-            }
-            PolicyDecision::RequireApproval {
-                kind,
-                summary,
-                details,
-            } => {
-                if !auto_approve {
-                    let approval_decision = self
-                        .approvals
-                        .request_approval(
-                            thread_id,
-                            turn_id,
-                            kind,
-                            format!("[{}] {summary}", task.role.as_str()),
-                            details,
-                            &self.event_tx,
-                        )
-                        .await?;
-                    if let ApprovalDecision::Deny { reason } = approval_decision {
-                        return Err(SwarmError::Harness(HarnessError::ApprovalDenied {
-                            approval_id: ApprovalId::new_v4(),
-                            reason,
-                        }));
-                    }
-                }
-            }
-            _ => {
-                return Err(SwarmError::PolicyViolation {
-                    role: task.role.as_str().to_owned(),
-                    reason: "unrecognized policy decision".to_owned(),
-                });
-            }
-        }
-
-        self.emit_progress(
-            thread_id,
-            turn_id,
-            task,
-            "running",
-            Some(format!("Running {tool_name}")),
-        );
-
-        let item_id = ItemId::new(call_id);
-        let _ = self.event_tx.send(HarnessEvent::ToolCallStarted {
-            thread_id: thread_id.clone(),
-            turn_id: turn_id.clone(),
-            item_id: item_id.clone(),
-            tool_name: tool_name.to_owned(),
-            arguments: arguments.clone(),
-        });
-
-        let ctx = ToolContext::new(
-            child_policy.canonical_root().to_path_buf(),
-            thread_id.clone(),
-            turn_id.clone(),
-        );
-
-        let (mut envelope, is_error) = match tool.execute(arguments, &ctx).await {
-            Ok(out) => (out, false),
-            Err(err) => (
-                ToolOutputEnvelope::from_output(Some(1), 0, String::new(), err.to_string()),
-                true,
-            ),
-        };
-
-        let out_t = truncate_head_tail(
-            &envelope.stdout,
-            self.max_output_bytes,
-            self.max_output_lines,
-        );
-        let err_t = truncate_head_tail(
-            &envelope.stderr,
-            self.max_output_bytes,
-            self.max_output_lines,
-        );
-        envelope.truncated = envelope.truncated || out_t.truncated || err_t.truncated;
-        envelope.total_bytes = out_t.total_bytes.saturating_add(err_t.total_bytes);
-        envelope.total_lines = out_t.total_lines.saturating_add(err_t.total_lines);
-        envelope.stdout = out_t.content;
-        envelope.stderr = err_t.content;
-
-        let _ = self.event_tx.send(HarnessEvent::ToolCallCompleted {
-            thread_id: thread_id.clone(),
-            turn_id: turn_id.clone(),
-            item_id,
-            tool_name: tool_name.to_owned(),
-            output: envelope.clone(),
-            is_error,
-        });
-
-        Ok(envelope)
-    }
-
-    fn rejected_tool_envelope(
-        &self,
-        thread_id: &ThreadId,
-        turn_id: &TurnId,
-        call_id: &str,
-        tool_name: &str,
-        err: &SwarmError,
-    ) -> ToolOutputEnvelope {
-        let stderr = truncate_head_tail(
-            &format!("tool `{tool_name}` was not run: {err}"),
-            self.max_output_bytes,
-            self.max_output_lines,
-        );
-        let mut envelope =
-            ToolOutputEnvelope::from_output(Some(1), 0, String::new(), stderr.content);
-        envelope.truncated = envelope.truncated || stderr.truncated;
-        let _ = self.event_tx.send(HarnessEvent::ToolCallCompleted {
-            thread_id: thread_id.clone(),
-            turn_id: turn_id.clone(),
-            item_id: ItemId::new(call_id),
-            tool_name: tool_name.to_owned(),
-            output: envelope.clone(),
-            is_error: true,
-        });
-        envelope
     }
 
     fn emit_budget_warning(&self, snap: ProviderQuotaSnapshot) {
