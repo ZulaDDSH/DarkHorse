@@ -2549,9 +2549,10 @@ mod tests {
         fs::write(ws.join("later.rs"), "added after checkpoint\n").expect("write later");
         git(&ws, &["add", "later.rs"]);
 
-        let oid = &info.snapshot_ref;
+        // A blob, not the tree: listing the tree still works, so only verification sees it.
+        let oid = git(&ws, &["hash-object", "app.rs"]);
         let object = ws.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
-        fs::remove_file(&object).expect("remove snapshot tree object");
+        fs::remove_file(&object).expect("remove snapshot blob");
 
         let err = checkpoints
             .rewind(&sessions, &tid, 0, true)
