@@ -149,3 +149,7 @@
 - `crates/agent-control/src/control/run_lock.rs:RunLock`: One `run` per session, held in `run.lock` in the session directory. It is an OS lock (`flock` on Unix, a no-share open on Windows), so a dead process releases it and there is no pid or staleness guessing. `std::fs::File::try_lock` needs Rust 1.89, above the workspace MSRV. The file is never deleted, because unlinking a `flock` file lets two holders lock different inodes.
 - `crates/agent-control/src/control/mod.rs:MasterController::run`: Interrupted nodes are reset only under the lock, and a stored session newer than the caller's copy wins. Mappings are kept only for nodes of the current DAG that are not `Pending`, so a re-planned session never merges the discarded plan's branches. Their worktrees and branches stay on disk.
 - `crates/agent-control/src/control/auto_queue.rs:execute_auto_card`: A cancelled run returns the card to `Pending` before any gate, commit or review submission.
+
+## End-to-end test (issue 8)
+
+- `crates/agent-cli/tests/cli/end_to_end.rs`: Wires the library crates the way the CLI and desktop do (`mcp add` config, `McpManager`, `HarnessRuntime`, deferred swarm tools, `MasterController`) against a scripted `MockProvider` and a loopback HTTP MCP server. It does not drive the `darkhorse` binary, because `--provider mock` cannot script tool calls.
