@@ -5,7 +5,9 @@ use std::time::Instant;
 use agent_core::auth::CredentialStore;
 use agent_core::truncation::truncate_head_tail;
 use agent_core::{CoreError, Tool, ToolContext, ToolRegistry};
-use agent_protocol::{ApprovalKind, McpServerConfig, ToolOutputEnvelope};
+use agent_protocol::{
+    ApprovalKind, McpServerConfig, McpTransport, ProviderKind, ToolOutputEnvelope,
+};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::Value;
@@ -13,6 +15,22 @@ use serde_json::Value;
 use crate::error::ToolsError;
 use crate::fs::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
 use crate::mcp::client::{McpClient, McpToolInfo};
+
+/// Configured header naming whose OAuth token a server uses; never sent.
+pub const MCP_OAUTH_PROVIDER_HEADER: &str = "X-DarkHorse-OAuth-Provider";
+
+fn take_oauth_provider(transport: &mut McpTransport) -> Option<ProviderKind> {
+    let McpTransport::StreamableHttp { headers, .. } = transport else {
+        return None;
+    };
+    let key = headers
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(MCP_OAUTH_PROVIDER_HEADER))?
+        .clone();
+    headers
+        .remove(&key)
+        .map(|name| ProviderKind::from_name(&name))
+}
 
 #[derive(Debug, Clone)]
 pub struct McpToolAdapter {
@@ -166,16 +184,20 @@ impl McpManager {
     }
 
     pub fn client_for(&self, name: &str) -> Result<McpClient, ToolsError> {
-        let config = self
+        let mut config = self
             .servers
             .get(name)
             .cloned()
             .ok_or_else(|| ToolsError::McpNotFound(name.to_owned()))?;
+        let oauth_provider = take_oauth_provider(&mut config.transport);
         let mut client = McpClient::new(config)
             .with_http_client(self.http.clone())
             .with_cli_headers(self.cli_headers.clone());
         if let Some(ref store) = self.credential_store {
             client = client.with_credential_store(store.clone());
+        }
+        if let Some(provider) = oauth_provider {
+            client = client.with_oauth_provider(provider);
         }
         Ok(client)
     }

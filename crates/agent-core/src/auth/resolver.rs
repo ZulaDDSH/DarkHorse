@@ -5,7 +5,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::oauth::{OAuthConfig, OAuthFlow, no_redirect_http_client};
-use crate::auth::store::{CredentialStore, provider_key};
+use crate::auth::store::{CredentialStore, StoredToken, provider_key};
 use crate::error::CoreError;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +94,70 @@ impl AuthResolver {
         cfg
     }
 
+    // Explicit configuration wins over the client recorded at login.
+    fn refresh_config(
+        &self,
+        provider: &ProviderKind,
+        refresh_token: &str,
+    ) -> Result<Option<OAuthConfig>, CoreError> {
+        if let Some(config) = self.effective_oauth_config(provider) {
+            return Ok(Some(config));
+        }
+        let client = self.store.oauth_client(refresh_token)?;
+        Ok(client.map(|client| OAuthConfig {
+            client_id: client.client_id,
+            token_url: client.token_url,
+            auth_url: String::new(),
+            device_auth_url: None,
+            redirect_uri: String::new(),
+            scopes: Vec::new(),
+            extra_params: BTreeMap::new(),
+        }))
+    }
+
+    /// The stored token, refreshed first when it has expired. `None` when there
+    /// is no token or it cannot be renewed without signing in again.
+    pub async fn usable_token(
+        &self,
+        provider: &ProviderKind,
+    ) -> Result<Option<StoredToken>, CoreError> {
+        match self.store.get(provider)? {
+            Some(stored) => self.refresh_if_expired(provider, stored).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn refresh_if_expired(
+        &self,
+        provider: &ProviderKind,
+        stored: StoredToken,
+    ) -> Result<Option<StoredToken>, CoreError> {
+        if !stored.is_expired() {
+            return Ok(Some(stored));
+        }
+        let Some(refresh) = stored.refresh_token.as_deref() else {
+            return Ok(None);
+        };
+        let Some(config) = self.refresh_config(provider, refresh)? else {
+            return Ok(None);
+        };
+        let flow = OAuthFlow::with_client(config, self.http.clone());
+        let mut refreshed = flow.refresh_token(refresh).await?;
+        if refreshed.account_label.is_none() {
+            refreshed.account_label.clone_from(&stored.account_label);
+        }
+        if refreshed.model.is_none() {
+            refreshed.model.clone_from(&stored.model);
+        }
+        self.store
+            .set_refreshed(provider, refresh, refreshed.clone())?;
+        Ok(Some(refreshed))
+    }
+
+    fn can_refresh(&self, provider: &ProviderKind, token: &StoredToken) -> bool {
+        token.refresh_token.is_some() && self.effective_oauth_config(provider).is_some()
+    }
+
     fn custom_env_api_key(&self, name: &str) -> Option<String> {
         match name.trim().to_ascii_lowercase().as_str() {
             "deepseek" => self.read_env("DEEPSEEK_API_KEY"),
@@ -154,42 +218,27 @@ impl AuthResolver {
             });
         }
 
+        // A failed refresh still leaves the env key and CLI fallbacks.
+        let mut refresh_error = None;
         if self.overrides.auth_mode != Some(AuthMode::ApiKey)
             && let Some(stored) = self.store.get(provider)?
         {
-            let (stored_base_url, stored_account_label) =
-                split_stored_credential(provider, &stored);
-            if !stored.is_expired() {
-                return Ok(ResolvedCredential {
-                    provider: provider.clone(),
-                    auth_mode: stored_auth_mode(&stored.token_type),
-                    secret: stored.access_token,
-                    base_url: self.overrides.base_url.clone().or(stored_base_url),
-                    account_label: stored_account_label,
-                });
-            }
-
-            if let (Some(refresh), Some(cfg)) = (
-                stored.refresh_token.as_deref(),
-                self.effective_oauth_config(provider),
-            ) {
-                let flow = OAuthFlow::with_client(cfg, self.http.clone());
-                let mut refreshed = flow.refresh_token(refresh).await?;
-                if refreshed.account_label.is_none() {
-                    refreshed.account_label.clone_from(&stored.account_label);
+            let (stored_base_url, _) = split_stored_credential(provider, &stored);
+            match self.refresh_if_expired(provider, stored).await {
+                Ok(Some(token)) => {
+                    return Ok(ResolvedCredential {
+                        provider: provider.clone(),
+                        auth_mode: stored_auth_mode(&token.token_type),
+                        secret: token.access_token,
+                        base_url: self.overrides.base_url.clone().or(stored_base_url),
+                        account_label: token.account_label,
+                    });
                 }
-                if refreshed.model.is_none() {
-                    refreshed.model.clone_from(&stored.model);
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "OAuth token refresh failed");
+                    refresh_error = Some(err);
                 }
-                self.store
-                    .set_refreshed(provider, refresh, refreshed.clone())?;
-                return Ok(ResolvedCredential {
-                    provider: provider.clone(),
-                    auth_mode: stored_auth_mode(&refreshed.token_type),
-                    secret: refreshed.access_token,
-                    base_url: self.overrides.base_url.clone().or(stored_base_url),
-                    account_label: refreshed.account_label,
-                });
             }
         }
 
@@ -220,10 +269,10 @@ impl AuthResolver {
             });
         }
 
-        Err(CoreError::Unauthenticated {
+        Err(refresh_error.unwrap_or_else(|| CoreError::Unauthenticated {
             provider: provider_key(provider),
             hint: "sign in with OAuth, pass --api-key, set provider API key env var, or configure --cli-binary".to_owned(),
-        })
+        }))
     }
 
     pub fn connector_status(&self, provider: &ProviderKind) -> ConnectorStatus {
@@ -300,7 +349,9 @@ impl AuthResolver {
             };
         }
         match self.store.get(provider) {
-            Ok(Some(token)) if !token.is_expired() => {
+            Ok(Some(token))
+                if self.store.is_usable(&token) || self.can_refresh(provider, &token) =>
+            {
                 let auth_mode = stored_auth_mode(&token.token_type);
                 let (_, label) = split_stored_credential(provider, &token);
                 return ConnectorStatus {

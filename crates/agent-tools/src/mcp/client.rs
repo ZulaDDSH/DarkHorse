@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use agent_core::auth::CredentialStore;
+use agent_core::auth::{AuthOverrides, AuthResolver, CredentialStore, StoredToken};
 use agent_core::codec::{read_message_async, write_message_async};
 use agent_protocol::{
     JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpServerConfig, McpTransport,
@@ -537,7 +537,7 @@ impl McpClient {
         message: &T,
         method: &str,
     ) -> Result<(reqwest::StatusCode, String, String), ToolsError> {
-        let mut header_map = self.build_http_headers(transport_headers)?;
+        let mut header_map = self.build_http_headers(transport_headers).await?;
         if let Some(session_id) = self.http_session_id.lock().await.clone()
             && let Ok(value) = HeaderValue::from_str(&session_id)
         {
@@ -600,7 +600,7 @@ impl McpClient {
         ))
     }
 
-    fn build_http_headers(
+    async fn build_http_headers(
         &self,
         transport_headers: &BTreeMap<String, String>,
     ) -> Result<HeaderMap, ToolsError> {
@@ -628,11 +628,7 @@ impl McpClient {
             headers.insert(name, val);
         }
 
-        if !has_authorization
-            && let Some(ref store) = self.credential_store
-            && let Some(token) = store.get(&self.oauth_provider)?
-            && !token.is_expired()
-        {
+        if !has_authorization && let Some(token) = self.oauth_token().await {
             let scheme = if token.token_type.trim().is_empty() {
                 "Bearer"
             } else {
@@ -647,6 +643,17 @@ impl McpClient {
         }
 
         Ok(headers)
+    }
+
+    // Without a usable token the request goes unauthenticated, not failed.
+    async fn oauth_token(&self) -> Option<StoredToken> {
+        let store = self.credential_store.clone()?;
+        AuthResolver::new(store, AuthOverrides::default())
+            .usable_token(&self.oauth_provider)
+            .await
+            .inspect_err(|err| tracing::warn!(error = %err, "MCP OAuth token unavailable"))
+            .ok()
+            .flatten()
     }
 }
 

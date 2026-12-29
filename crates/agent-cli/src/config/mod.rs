@@ -97,12 +97,7 @@ impl CliPaths {
 }
 
 pub fn parse_provider_kind(raw: &str) -> ProviderKind {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "anthropic" | "claude" => ProviderKind::Anthropic,
-        "openai" | "codex" => ProviderKind::OpenAi,
-        "openai-compatible" | "openai_compatible" | "local" => ProviderKind::OpenAiCompatible,
-        other => ProviderKind::Custom(other.to_owned()),
-    }
+    ProviderKind::from_name(raw)
 }
 
 pub fn parse_provider_arg(raw: &str) -> Option<ProviderArg> {

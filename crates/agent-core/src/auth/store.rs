@@ -1,13 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use agent_protocol::ProviderKind;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
+use crate::auth::oauth::OAuthConfig;
 use crate::error::CoreError;
 
 pub fn provider_key(provider: &ProviderKind) -> String {
@@ -55,6 +59,18 @@ pub struct StoredAccount {
     pub token: StoredToken,
 }
 
+/// The client that issued a refresh token, kept so it can be refreshed later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredOAuthClient {
+    pub client_id: String,
+    pub token_url: String,
+}
+
+// Keyed per token, so one account's token never reaches another's server.
+fn oauth_client_key(refresh_token: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(refresh_token.as_bytes()))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialFile {
     #[serde(default)]
@@ -63,6 +79,8 @@ pub struct CredentialFile {
     pub accounts: BTreeMap<String, Vec<StoredAccount>>,
     #[serde(default)]
     pub active_accounts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub oauth_clients: BTreeMap<String, StoredOAuthClient>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +131,7 @@ impl CredentialStore {
             tokens: legacy.tokens,
             accounts: BTreeMap::new(),
             active_accounts: BTreeMap::new(),
+            oauth_clients: BTreeMap::new(),
         })
     }
 
@@ -266,9 +285,76 @@ impl CredentialStore {
                 account.token = updated;
             }
         }
+        if let Some(client) = file
+            .oauth_clients
+            .remove(&oauth_client_key(old_refresh_token))
+        {
+            let current = token.refresh_token.as_deref();
+            let binding = oauth_client_key(current.unwrap_or(old_refresh_token));
+            file.oauth_clients.insert(binding, client);
+        }
         Self::remove_token(&mut file, &key);
         file.tokens.insert(key, token);
         self.write_file(&file)
+    }
+
+    pub fn oauth_client(
+        &self,
+        refresh_token: &str,
+    ) -> Result<Option<StoredOAuthClient>, CoreError> {
+        let mut file = self.load_file()?;
+        Ok(file.oauth_clients.remove(&oauth_client_key(refresh_token)))
+    }
+
+    /// Records the client that issued `refresh_token` and drops the records of
+    /// tokens that are no longer stored.
+    pub fn set_oauth_client(
+        &self,
+        refresh_token: &str,
+        config: &OAuthConfig,
+    ) -> Result<(), CoreError> {
+        let mut file = self.load_file()?;
+        let accounts = file.accounts.values().flatten().map(|a| &a.token);
+        let live: BTreeSet<String> = file
+            .tokens
+            .values()
+            .chain(accounts)
+            .filter_map(|token| token.refresh_token.as_deref())
+            .map(oauth_client_key)
+            .collect();
+        file.oauth_clients.retain(|key, _| live.contains(key));
+        file.oauth_clients.insert(
+            oauth_client_key(refresh_token),
+            StoredOAuthClient {
+                client_id: config.client_id.clone(),
+                token_url: config.token_url.clone(),
+            },
+        );
+        self.write_file(&file)
+    }
+
+    /// Stores the token from an OAuth login together with its client.
+    pub fn set_oauth_login(
+        &self,
+        provider: &ProviderKind,
+        token: StoredToken,
+        config: &OAuthConfig,
+    ) -> Result<(), CoreError> {
+        let refresh = token.refresh_token.clone();
+        self.set(provider, token)?;
+        match refresh {
+            Some(refresh) => self.set_oauth_client(&refresh, config),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the token works now or can be renewed with a recorded client.
+    pub fn is_usable(&self, token: &StoredToken) -> bool {
+        !token.is_expired()
+            || token
+                .refresh_token
+                .as_deref()
+                .is_some_and(|refresh| matches!(self.oauth_client(refresh), Ok(Some(_))))
     }
 
     pub fn remove(&self, provider: &ProviderKind) -> Result<bool, CoreError> {

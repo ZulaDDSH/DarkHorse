@@ -141,6 +141,15 @@
 - `crates/agent-core/src/session/mod.rs:repair_torn_tail`: a complete record missing its newline is terminated through the append itself.
 - `crates/agent-desktop/src/mobile_relay/client.rs:RpcGate`: phone RPCs running or waiting are capped, and pairing is checked again when a queued one starts.
 
+## OAuth refresh, OAuth start and server bounds (`fix/oauth-mcp-server-bounds`)
+
+- `crates/agent-core/src/auth/store.rs:CredentialStore::set_oauth_client`: a generic PKCE or device login records its `client_id` and `token_url` so it can be refreshed later. The record is keyed by a hash of the refresh token, not by provider, so one account's refresh token is never sent to the server another account signed in with. `set_refreshed` moves the record when the token rotates.
+- `crates/agent-core/src/auth/resolver.rs:AuthResolver::resolve`: a failed refresh is only returned when no env key or CLI login can answer instead.
+- `crates/agent-harness/src/runtime/connectors.rs:HarnessRuntime::start_connector_oauth`: it must answer well inside the desktop's 30 s request limit, so every CLI probe on this path is async, bounded and killed on drop. `connector/configure` and logout still run their CLI commands without a timeout.
+- `crates/agent-harness/src/server/mod.rs:MAX_WS_MESSAGE_BYTES`: 16 MiB rather than the 4 MiB stdio line limit, because `memory/voice_ingest` carries up to 10 MiB of audio as base64.
+- `crates/agent-harness/src/server/mod.rs:start_request`: `approval/respond`, `turn/cancel` and `goal/stop` skip the in-flight limit, since refusing them could leave every running request stuck.
+- `crates/agent-tools/src/git/worktree.rs:GitWorktreeAddTool`: classified as a file write so the write policy is evaluated against the new worktree path. Repository hooks are disabled for the command.
+
 ## Session control lifecycle (issue 9)
 
 - `crates/agent-control/src/control/mod.rs:MasterController::run`: A node persisted `Running` means the previous process died. It goes back to `Pending` and its worktree mapping is dropped; `WorktreeManager::create` then moves a dirty stale worktree aside (`clear_path`), so partial uncommitted edits of that node are kept out of the run and it starts clean. Without `--use-worktrees` the stale worktree stays on disk, unmerged. Succeeded nodes are not re-run. Worktrees tracked by a session that did not complete are merged even when the resuming run omits `--use-worktrees`.
