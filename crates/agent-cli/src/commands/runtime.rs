@@ -17,7 +17,7 @@ use agent_tools::{
 };
 use anyhow::Result;
 use tokio::io::BufReader;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tracing::warn;
 
 use crate::cli::{ChatArgs, ProviderFlags, RunArgs, ServeArgs};
@@ -98,6 +98,10 @@ pub(crate) async fn build_runtime_for_profile(
     if let Some(max_steps) = opts.max_tool_steps {
         config.max_tool_steps = max_steps.max(1);
     }
+    config.context_window = flags
+        .context_window
+        .or(profile_cfg.context_window)
+        .filter(|window| *window > 0);
     let auth_resolver = Arc::new(build_auth_resolver(flags, paths));
 
     let runtime = HarnessRuntime::new(
@@ -122,14 +126,31 @@ pub(crate) async fn build_runtime_for_profile(
 }
 
 pub(crate) fn spawn_event_listener(
-    mut rx: broadcast::Receiver<HarnessEvent>,
+    rx: broadcast::Receiver<HarnessEvent>,
     approvals: Arc<ApprovalBroker>,
     auto_approve: bool,
 ) -> tokio::task::JoinHandle<Vec<String>> {
+    let mut lines = spawn_event_stream(rx, approvals, auto_approve);
     tokio::spawn(async move {
         let mut log_lines = Vec::new();
+        while let Some(line) = lines.recv().await {
+            log_lines.push(line);
+        }
+        log_lines
+    })
+}
+
+/// Answers approval requests and yields progress lines as the events arrive.
+pub(crate) fn spawn_event_stream(
+    mut rx: broadcast::Receiver<HarnessEvent>,
+    approvals: Arc<ApprovalBroker>,
+    auto_approve: bool,
+) -> mpsc::Receiver<String> {
+    let (line_tx, line_rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        let mut overflow_reported = false;
         loop {
-            match rx.recv().await {
+            let line = match rx.recv().await {
                 Ok(event) => match event {
                     HarnessEvent::ApprovalRequested { request, .. } => {
                         let decision = if auto_approve {
@@ -138,6 +159,7 @@ pub(crate) fn spawn_event_listener(
                             prompt_approval_interactive(&request.summary).await
                         };
                         let _ = approvals.resolve(&request.id, decision);
+                        None
                     }
                     HarnessEvent::ToolCallCompleted {
                         tool_name,
@@ -146,10 +168,10 @@ pub(crate) fn spawn_event_listener(
                         ..
                     } => {
                         let status = if is_error { "error" } else { "ok" };
-                        log_lines.push(format!(
+                        Some(format!(
                             "[tool:{tool_name} {status} {}ms {}B]",
                             output.duration_ms, output.total_bytes
-                        ));
+                        ))
                     }
                     HarnessEvent::SwarmProgress {
                         role,
@@ -158,19 +180,37 @@ pub(crate) fn spawn_event_listener(
                         ..
                     } => {
                         let msg = message.unwrap_or_default();
-                        log_lines.push(format!("[swarm:{role}] {status}: {msg}"));
+                        Some(format!("[swarm:{role}] {status}: {msg}"))
+                    }
+                    HarnessEvent::UsageUpdated {
+                        context_window: Some(window),
+                        context_overflowed: true,
+                        ..
+                    } => {
+                        let first = !overflow_reported;
+                        overflow_reported = true;
+                        first.then(|| {
+                            format!(
+                                "warning: the server trimmed or shifted context to fit its {window}-token window"
+                            )
+                        })
                     }
                     HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. } => {
                         break;
                     }
-                    _ => {}
+                    _ => None,
                 },
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => None,
                 Err(broadcast::error::RecvError::Closed) => break,
+            };
+            if let Some(line) = line
+                && line_tx.send(line).await.is_err()
+            {
+                break;
             }
         }
-        log_lines
-    })
+    });
+    line_rx
 }
 
 async fn prompt_approval_interactive(summary: &str) -> ApprovalDecision {
@@ -346,19 +386,22 @@ pub async fn execute_chat(args: &ChatArgs, paths: &CliPaths) -> Result<()> {
             args.auto_approve,
         );
         let turn_id = TurnId::new_v4();
-        let reply = runtime
+        let result = runtime
             .run_turn(
                 &current_thread,
                 &turn_id,
                 trimmed.to_owned(),
                 args.common.model.clone(),
             )
-            .await?;
+            .await;
         let event_lines = listener.await.unwrap_or_default();
         for ev in event_lines {
             writeln!(stdout, "{ev}")?;
         }
-        writeln!(stdout, "{reply}")?;
+        match result {
+            Ok(reply) => writeln!(stdout, "{reply}")?,
+            Err(err) => writeln!(stdout, "error: {err}")?,
+        }
     }
 
     Ok(())

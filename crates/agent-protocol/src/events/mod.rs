@@ -83,6 +83,11 @@ pub enum HarnessEvent {
         cache_creation_input_tokens: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_micro_usd: Option<u64>,
+        /// Window the server reports or the user set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_window: Option<u64>,
+        #[serde(default)]
+        context_overflowed: bool,
     },
 
     TextDelta {

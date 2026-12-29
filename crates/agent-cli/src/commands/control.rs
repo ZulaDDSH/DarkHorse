@@ -274,7 +274,8 @@ fn controller_from(
         runtime.event_sender().clone(),
         model.clone(),
     )
-    .with_budget_store(Arc::clone(runtime.budgets()));
+    .with_budget_store(Arc::clone(runtime.budgets()))
+    .with_hook_gate(runtime.hook_gate());
 
     let mut config = ControlConfig::new(model, &workspace);
     if args.skip_gate {

@@ -11,8 +11,11 @@ pub mod server;
 pub use approval::ApprovalBroker;
 pub use error::HarnessError;
 pub use hierarchy::HierarchyService;
-pub use hooks::{HookInputContext, HookRunOutcome, run_lifecycle_hooks};
-pub use policy::{PolicyDecision, PolicyEngine, SandboxPolicy};
+pub use hooks::{
+    HookCall, HookGate, HookInputContext, HookJournal, HookRunOutcome, ProjectHookApprovals,
+    run_lifecycle_hooks,
+};
+pub use policy::{PolicyDecision, PolicyEngine, SandboxPolicy, evaluate_tool_policy};
 pub use runtime::{
     HarnessConfig, HarnessRuntime, SPAWN_SUBAGENT_TOOL_NAME, SPAWN_TEAM_TOOL_NAME, SttConfig,
 };

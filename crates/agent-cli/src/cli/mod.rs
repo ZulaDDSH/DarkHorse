@@ -343,6 +343,10 @@ pub struct ProviderFlags {
 
     #[arg(long, default_value_t = false)]
     pub allow_network: bool,
+
+    /// Context window of the model, when the server's cannot be discovered.
+    #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u64).range(1..))]
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -485,6 +489,12 @@ pub struct SwarmRunArgs {
 
     #[arg(long, default_value_t = 120_000)]
     pub max_tokens: u64,
+
+    #[arg(long)]
+    pub max_tokens_per_agent: Option<u64>,
+
+    #[arg(long)]
+    pub max_total_steps: Option<usize>,
 
     #[arg(long, default_value_t = 120_000)]
     pub timeout_ms: u64,

@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::{
-    CompletionRequest, ContextCompactor, CoreError, DEFAULT_MAX_CONTENT_BYTES,
-    DEFAULT_MAX_SNIPPET_BYTES, JsonlSessionStore, LlmProvider, MemoryStore, MockProvider,
-    PluginStore, ProviderEventStream, SaveMemoryRequest, StreamEvent, Tool, ToolCallRequest,
-    ToolContext, ToolRegistry,
+    ChatMessage, CompletionRequest, ContextCompactor, CoreError, DEFAULT_MAX_CONTENT_BYTES,
+    DEFAULT_MAX_SNIPPET_BYTES, JsonlSessionStore, LlmProvider, MemoryStore, MessageRole,
+    MockProvider, PluginStore, ProviderEventStream, SaveMemoryRequest, SessionRecord, StreamEvent,
+    Tool, ToolCallRequest, ToolContext, ToolRegistry,
 };
 use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessError, HarnessRuntime, PolicyDecision, PolicyEngine,
@@ -443,6 +443,7 @@ async fn websocket_and_stdio_servers_round_trip_jsonrpc() -> TestResult {
             reasoning_effort: None,
             team_mode: None,
             available_models: None,
+            context_window: None,
         },
     )?;
     ws.send(WsMessage::Text(
@@ -1246,6 +1247,130 @@ async fn stdio_server_keeps_long_requests_intact_while_events_stream() -> TestRe
     assert_eq!(resp.id, Some(RequestId::new("big")));
     assert!(!resp.is_error(), "long request was garbled: {resp:?}");
     let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    Ok(())
+}
+
+struct BigOutputTool;
+
+#[async_trait]
+impl Tool for BigOutputTool {
+    fn name(&self) -> &'static str {
+        "big_output"
+    }
+
+    fn description(&self) -> &'static str {
+        "Returns a large result"
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn approval_kind(&self) -> Option<ApprovalKind> {
+        None
+    }
+
+    async fn execute(
+        &self,
+        _input: Value,
+        _ctx: &ToolContext,
+    ) -> Result<ToolOutputEnvelope, CoreError> {
+        Ok(ToolOutputEnvelope::from_output(
+            Some(0),
+            1,
+            "x".repeat(30_000),
+            String::new(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn tool_output_that_overflows_the_window_is_compacted_inside_the_loop() -> TestResult {
+    let dir = tempdir()?;
+    let workspace = dir.path().join("ws");
+    let sessions_dir = dir.path().join("sessions");
+    fs::create_dir_all(&workspace)?;
+
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            Ok(StreamEvent::ToolCall(ToolCallRequest {
+                id: "big_1".to_owned(),
+                name: "big_output".to_owned(),
+                arguments: json!({}),
+            })),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("tool_use".to_owned()),
+            }),
+        ],
+        vec![
+            Ok(StreamEvent::TextDelta("summarised".to_owned())),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("stop".to_owned()),
+            }),
+        ],
+    ]));
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(BigOutputTool));
+    let runtime = HarnessRuntime::new(
+        provider.clone(),
+        Arc::new(registry),
+        Arc::new(PolicyEngine::new(SandboxPolicy::workspace_default(
+            workspace.clone(),
+        ))?),
+        Arc::new(ApprovalBroker::new(Duration::from_secs(5))),
+        JsonlSessionStore::new(sessions_dir.clone()),
+        ContextCompactor::new(100_000, 1),
+        HarnessConfig::new(workspace, "mock-model"),
+    )
+    .with_global_dir(dir.path().join("global"));
+
+    let thread = runtime.create_thread(ThreadCreateParams {
+        title: Some("Compaction".to_owned()),
+        workspace_dir: None,
+        model: None,
+        session_id: None,
+    })?;
+    let seed = JsonlSessionStore::new(sessions_dir);
+    for message in [
+        ChatMessage::user("a".repeat(4_000)),
+        ChatMessage::assistant("b".repeat(4_000)),
+    ] {
+        seed.append(&thread.thread_id, &SessionRecord::Message(message))?;
+    }
+
+    let mut events = runtime.subscribe();
+    let output = runtime
+        .run_turn_with_options(
+            &thread.thread_id,
+            &TurnId::new_v4(),
+            "go".to_owned(),
+            None,
+            Some(8_000),
+        )
+        .await?;
+    assert_eq!(output, "summarised");
+
+    let recorded = provider.recorded_requests().await;
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].messages.len(), 3);
+    let compacted: Vec<MessageRole> = recorded[1].messages.iter().map(|m| m.role).collect();
+    assert_eq!(
+        compacted,
+        vec![
+            MessageRole::System,
+            MessageRole::User,
+            MessageRole::Assistant,
+            MessageRole::Tool
+        ]
+    );
+
+    let mut compactions = 0usize;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, HarnessEvent::ContextCompacted { .. }) {
+            compactions += 1;
+        }
+    }
+    assert_eq!(compactions, 1);
     Ok(())
 }
 

@@ -1,3 +1,7 @@
+mod tool;
+
+pub use tool::evaluate_tool_policy;
+
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -18,6 +22,8 @@ pub struct SandboxPolicy {
     pub read_only: bool,
     #[serde(default)]
     pub allowed_read_paths: Option<Vec<PathBuf>>,
+    #[serde(default)]
+    pub allowed_write_paths: Option<Vec<PathBuf>>,
 }
 
 impl SandboxPolicy {
@@ -36,6 +42,7 @@ impl SandboxPolicy {
             ],
             read_only: false,
             allowed_read_paths: None,
+            allowed_write_paths: None,
         }
     }
 }
@@ -382,6 +389,7 @@ pub struct PolicyEngine {
     policy: SandboxPolicy,
     canonical_root: PathBuf,
     canonical_read_paths: Vec<PathBuf>,
+    canonical_write_paths: Vec<PathBuf>,
 }
 
 impl PolicyEngine {
@@ -400,10 +408,16 @@ impl PolicyEngine {
                 canonical_read_paths.push(fs::canonicalize(p)?);
             }
         }
+        // A write slice may name files that do not exist yet.
+        let mut canonical_write_paths = Vec::new();
+        for p in policy.allowed_write_paths.iter().flatten() {
+            canonical_write_paths.push(resolve_allowing_missing_tail(&canonical_root.join(p), p)?);
+        }
         Ok(Self {
             policy,
             canonical_root,
             canonical_read_paths,
+            canonical_write_paths,
         })
     }
 
@@ -451,6 +465,20 @@ impl PolicyEngine {
                     "write target `{}` escapes workspace root `{}`",
                     resolved.display(),
                     self.canonical_root.display()
+                ),
+            };
+        }
+
+        if self.policy.allowed_write_paths.is_some()
+            && !self
+                .canonical_write_paths
+                .iter()
+                .any(|allowed| resolved.starts_with(allowed))
+        {
+            return PolicyDecision::Deny {
+                reason: format!(
+                    "write target `{}` is outside the assigned write slice",
+                    resolved.display()
                 ),
             };
         }
@@ -524,6 +552,12 @@ impl PolicyEngine {
         if trimmed.is_empty() {
             return PolicyDecision::Deny {
                 reason: "empty shell command".to_owned(),
+            };
+        }
+        if self.policy.allowed_write_paths.is_some() {
+            return PolicyDecision::Deny {
+                reason: "shell commands are disabled: they cannot be confined to the write slice"
+                    .to_owned(),
             };
         }
 

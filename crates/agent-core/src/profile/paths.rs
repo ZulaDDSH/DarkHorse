@@ -24,6 +24,8 @@ pub struct ProfileConfig {
     pub daily_max_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_max_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     #[serde(default)]
     pub execution_backend: ExecutionBackendConfig,
 }

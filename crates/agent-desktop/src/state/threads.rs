@@ -402,6 +402,32 @@ impl StudioStore {
         }
     }
 
+    pub(crate) fn record_context_window(
+        &mut self,
+        thread_id: &ThreadId,
+        window: Option<u64>,
+        overflowed: bool,
+        ts: DateTime<Utc>,
+    ) {
+        let thread = self.ensure_thread(thread_id, ts);
+        thread.telemetry.context_window = window;
+        if let Some(window) = window {
+            thread.telemetry.max_context_tokens = window;
+        }
+        let first_overflow = overflowed && !thread.telemetry.context_overflowed;
+        thread.telemetry.context_overflowed |= overflowed;
+        if first_overflow {
+            let size = window.map_or_else(String::new, |w| format!(" of {w} tokens"));
+            self.push_system_note(
+                thread_id,
+                format!(
+                    "The server trimmed or shifted context to fit its window{size}; older messages may be ignored. Compact the thread or raise OLLAMA_CONTEXT_LENGTH / num_ctx."
+                ),
+                ts,
+            );
+        }
+    }
+
     pub(crate) fn append_text_delta(
         &mut self,
         thread_id: &ThreadId,
