@@ -18,9 +18,9 @@ pub fn is_git_commit_user_only() -> bool {
 }
 
 use agent_core::{
-    AnthropicProvider, CompletionRequest, CoreError, CredentialStore, LlmProvider, MessageRole,
-    OpenAiCompatibleProvider, OpenAiProvider, ProviderEventStream, StoredToken, StreamEvent,
-    TokenUsage,
+    AnthropicProvider, AuthOverrides, AuthResolver, CompletionRequest, CoreError, CredentialStore,
+    LlmProvider, MessageRole, OpenAiCompatibleProvider, OpenAiProvider, ProviderEventStream,
+    StoredToken, StreamEvent, TokenUsage,
 };
 use agent_protocol::{AccessMode, AuthMode, ProviderKind};
 use async_trait::async_trait;
@@ -306,9 +306,18 @@ impl DynamicEmbeddedProvider {
             || val.starts_with("cli:")
     }
 
-    fn stored_api_secret(&self, provider: &ProviderKind) -> Option<(String, String)> {
-        let token = self.cred_store.get(provider).ok().flatten()?;
-        if token.is_expired() || Self::is_cli_placeholder(&token) {
+    async fn stored_api_secret(&self, provider: &ProviderKind) -> Option<(String, String)> {
+        let mut token = self.cred_store.get(provider).ok().flatten()?;
+        if token.is_expired() {
+            // A failed refresh leaves the CLI fallback to the caller.
+            token = AuthResolver::new(self.cred_store.clone(), AuthOverrides::default())
+                .usable_token(provider)
+                .await
+                .inspect_err(|err| tracing::warn!(error = %err, "OAuth token refresh failed"))
+                .ok()
+                .flatten()?;
+        }
+        if Self::is_cli_placeholder(&token) {
             return None;
         }
         Some((token.access_token.trim().to_owned(), token.token_type))
@@ -1142,7 +1151,8 @@ impl LlmProvider for DynamicEmbeddedProvider {
                         .stream_completion(request)
                         .await;
                 }
-                if let Some((secret, token_type)) = self.stored_api_secret(&ProviderKind::Anthropic)
+                if let Some((secret, token_type)) =
+                    self.stored_api_secret(&ProviderKind::Anthropic).await
                 {
                     let mode = if token_type.eq_ignore_ascii_case("bearer")
                         && !secret.starts_with("sk-ant-api")
@@ -1184,7 +1194,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 {
                     return OpenAiProvider::new(key).stream_completion(request).await;
                 }
-                if let Some((secret, _)) = self.stored_api_secret(&ProviderKind::OpenAi) {
+                if let Some((secret, _)) = self.stored_api_secret(&ProviderKind::OpenAi).await {
                     return OpenAiProvider::new(secret).stream_completion(request).await;
                 }
                 ensure_safe_cli_identifier("model id", &model)?;

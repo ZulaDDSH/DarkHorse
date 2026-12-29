@@ -613,3 +613,86 @@ fn head_tail_truncation_and_context_compaction() {
     assert!(result.messages[2].content.starts_with("Turn 8:"));
     assert!(result.messages[3].content.starts_with("Turn 9:"));
 }
+
+fn expired_token(refresh: &str) -> StoredToken {
+    StoredToken {
+        access_token: dummy_val("stale"),
+        refresh_token: Some(refresh.to_owned()),
+        expires_at: Some(Utc::now() - ChronoDuration::minutes(5)),
+        token_type: "Bearer".to_owned(),
+        scope: None,
+        account_label: None,
+        model: None,
+    }
+}
+
+fn oauth_client_config(token_url: String) -> OAuthConfig {
+    OAuthConfig {
+        client_id: "dh-generic".to_owned(),
+        auth_url: "https://example.com/auth".to_owned(),
+        token_url,
+        device_auth_url: None,
+        redirect_uri: "http://127.0.0.1/callback".to_owned(),
+        scopes: Vec::new(),
+        extra_params: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn expired_oauth_login_refreshes_with_its_recorded_client() -> TestResult {
+    let dir = tempdir()?;
+    let store = CredentialStore::new(dir.path().join("credentials.json"));
+    let renewed = dummy_val("renewed");
+    let rotated = dummy_val("rotated");
+    let body = json!({
+        "access_token": renewed,
+        "refresh_token": rotated,
+        "expires_in": 3600
+    })
+    .to_string();
+    let (port, server) = spawn_one_shot_http_server(body, "application/json").await?;
+    let provider = ProviderKind::Custom("generic".to_owned());
+    let config = oauth_client_config(format!("http://127.0.0.1:{port}/token"));
+    let first = dummy_val("first");
+    store.set_oauth_login(&provider, expired_token(&first), &config)?;
+    let resolver = AuthResolver::new(store.clone(), AuthOverrides::default())
+        .with_http_client(reqwest::Client::new())
+        .with_env_override(BTreeMap::new());
+
+    assert!(resolver.status_for_provider(&provider).connected);
+    let credential = resolver.resolve(&provider).await?;
+    assert_eq!(credential.secret, renewed);
+    assert!(server.await?.contains("client_id=dh-generic"));
+    let client = store
+        .oauth_client(&rotated)?
+        .ok_or("client follows rotation")?;
+    assert_eq!(client.token_url, config.token_url);
+    assert_eq!(store.oauth_client(&first)?, None);
+
+    // A token from a different login never reaches this client's server.
+    let other = ProviderKind::Custom("other".to_owned());
+    store.set(&other, expired_token(&dummy_val("unbound")))?;
+    assert_eq!(resolver.usable_token(&other).await?, None);
+    assert!(!resolver.status_for_provider(&other).connected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_oauth_refresh_keeps_the_env_key_fallback() -> TestResult {
+    let dir = tempdir()?;
+    let store = CredentialStore::new(dir.path().join("credentials.json"));
+    let provider = ProviderKind::Custom("generic".to_owned());
+    let config = oauth_client_config("http://127.0.0.1:1/token".to_owned());
+    store.set_oauth_login(&provider, expired_token(&dummy_val("dead")), &config)?;
+    let resolver = |env: BTreeMap<String, String>| {
+        AuthResolver::new(store.clone(), AuthOverrides::default())
+            .with_http_client(reqwest::Client::new())
+            .with_env_override(env)
+    };
+
+    let env = BTreeMap::from([("DARKHORSE_API_KEY".to_owned(), dummy_val("env-key"))]);
+    let credential = resolver(env).resolve(&provider).await?;
+    assert_eq!(credential.secret, dummy_val("env-key"));
+    assert!(resolver(BTreeMap::new()).resolve(&provider).await.is_err());
+    Ok(())
+}

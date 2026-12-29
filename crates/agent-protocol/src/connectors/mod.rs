@@ -21,6 +21,18 @@ pub enum ProviderKind {
     Custom(String),
 }
 
+impl ProviderKind {
+    /// Parses a provider name or alias; unknown names are custom providers.
+    pub fn from_name(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "anthropic" | "claude" => Self::Anthropic,
+            "openai" | "codex" => Self::OpenAi,
+            "openai-compatible" | "openai_compatible" | "local" => Self::OpenAiCompatible,
+            other => Self::Custom(other.to_owned()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectorAccountSummary {
     pub id: String,

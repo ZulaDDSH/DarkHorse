@@ -41,6 +41,19 @@ fn cli_command_async(bin: &str, args: &[&str]) -> tokio::process::Command {
     }
 }
 
+/// Longest an account probe may delay a `connector/oauth_start` reply.
+const CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
+async fn bounded_output(
+    mut cmd: tokio::process::Command,
+    limit: Duration,
+) -> std::io::Result<std::process::Output> {
+    cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+    tokio::time::timeout(limit, cmd.output())
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
 use agent_core::{CredentialStore, OAuthConfig, OAuthFlow, StoredToken};
 use agent_protocol::{
     AuthMode, ConnectorAccountSummary, ConnectorCliPackageStatus, ConnectorConfigureParams,
@@ -264,7 +277,7 @@ impl HarnessRuntime {
                 model: account.token.model.clone(),
             })
             .collect();
-        let connected = active.is_some_and(|account| !account.token.is_expired());
+        let connected = active.is_some_and(|account| store.is_usable(&account.token));
         let account_label = active.map(|account| account.label.clone());
         let default_models = if connected {
             default_models_for_provider(provider)
@@ -657,7 +670,7 @@ impl HarnessRuntime {
     }
 
     #[allow(clippy::too_many_lines)]
-    pub fn start_connector_oauth(
+    pub async fn start_connector_oauth(
         &self,
         params: ConnectorOAuthStartParams,
     ) -> Result<ConnectorOAuthStartResult, HarnessError> {
@@ -674,22 +687,22 @@ impl HarnessRuntime {
             if matches!(params.provider, ProviderKind::Anthropic)
                 || matches!(&params.provider, ProviderKind::Custom(n) if n.eq_ignore_ascii_case("claude") || n.eq_ignore_ascii_case("anthropic"))
             {
-                return self.start_claude_browser_auth(&params.provider);
+                return self.start_claude_browser_auth(&params.provider).await;
             }
             if matches!(&params.provider, ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case("github") || n.trim().eq_ignore_ascii_case("github-mcp"))
             {
                 let normalized = ProviderKind::Custom("github".to_owned());
-                return self.start_github_browser_auth(&normalized);
+                return self.start_github_browser_auth(&normalized).await;
             }
             if matches!(&params.provider, ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case("freebuff"))
             {
                 let normalized = ProviderKind::Custom("freebuff".to_owned());
-                return self.start_freebuff_browser_auth(&normalized);
+                return self.start_freebuff_browser_auth(&normalized).await;
             }
             if matches!(&params.provider, ProviderKind::Custom(n) if n.trim().eq_ignore_ascii_case("opencode"))
             {
                 let normalized = ProviderKind::Custom("opencode".to_owned());
-                return self.start_opencode_browser_auth(&normalized);
+                return self.start_opencode_browser_auth(&normalized).await;
             }
             if matches!(params.provider, ProviderKind::OpenAiCompatible) {
                 return Err(HarnessError::InvalidState(
@@ -787,6 +800,7 @@ impl HarnessRuntime {
                     Ok(code) => match flow.exchange_code(&code, &pkce.verifier).await {
                         Ok(token) => {
                             let label = token.account_label.clone();
+                            let refresh = token.refresh_token.clone();
                             if let Err(err) = store.add_or_update_account(
                                 &provider,
                                 None,
@@ -796,6 +810,12 @@ impl HarnessRuntime {
                                 warn!(error = %err, "failed to persist OAuth token");
                             } else {
                                 info!(?provider, "OAuth token stored via loopback callback");
+                                if let Some(refresh) = refresh
+                                    && let Err(err) =
+                                        store.set_oauth_client(&refresh, flow.config())
+                                {
+                                    warn!(error = %err, "failed to persist OAuth client");
+                                }
                             }
                         }
                         Err(err) => warn!(error = %err, "OAuth token exchange failed"),
@@ -871,13 +891,13 @@ struct OAuthDefaults {
 }
 
 impl HarnessRuntime {
-    fn start_claude_browser_auth(
+    async fn start_claude_browser_auth(
         &self,
         provider: &ProviderKind,
     ) -> Result<ConnectorOAuthStartResult, HarnessError> {
         let store = self.credential_store()?;
         let already_connected = store.get(provider)?.is_some_and(|t| !t.is_expired());
-        if !already_connected && let Ok(label) = probe_claude_cli_account() {
+        if !already_connected && let Ok(label) = probe_claude_cli_account_async().await {
             let saved_id = store.add_or_update_account(
                 provider,
                 None,
@@ -908,7 +928,7 @@ impl HarnessRuntime {
                 .status()
                 .await;
             if matches!(status, Ok(s) if s.success())
-                && let Ok(label) = probe_claude_cli_account()
+                && let Ok(label) = probe_claude_cli_account_async().await
                 && let Ok(new_id) = store.add_or_update_account(
                     &provider_owned,
                     None,
@@ -934,13 +954,13 @@ impl HarnessRuntime {
         })
     }
 
-    fn start_github_browser_auth(
+    async fn start_github_browser_auth(
         &self,
         provider: &ProviderKind,
     ) -> Result<ConnectorOAuthStartResult, HarnessError> {
         let store = self.credential_store()?;
         let already_connected = store.get(provider)?.is_some_and(|t| !t.is_expired());
-        if !already_connected && let Ok(label) = probe_gh_cli_account() {
+        if !already_connected && let Ok(label) = probe_gh_cli_account_async().await {
             store.add_or_update_account(
                 provider,
                 None,
@@ -983,7 +1003,7 @@ impl HarnessRuntime {
                 .status()
                 .await;
             if matches!(status, Ok(s) if s.success())
-                && let Ok(label) = probe_gh_cli_account()
+                && let Ok(label) = probe_gh_cli_account_async().await
             {
                 let _ = store.add_or_update_account(
                     &provider_owned,
@@ -1007,13 +1027,13 @@ impl HarnessRuntime {
         })
     }
 
-    fn start_freebuff_browser_auth(
+    async fn start_freebuff_browser_auth(
         &self,
         provider: &ProviderKind,
     ) -> Result<ConnectorOAuthStartResult, HarnessError> {
         let store = self.credential_store()?;
         let already_connected = store.get(provider)?.is_some_and(|t| !t.is_expired());
-        if !already_connected && let Ok(label) = probe_freebuff_cli_account() {
+        if !already_connected && let Ok(label) = probe_freebuff_cli_account_async().await {
             store.add_or_update_account(
                 provider,
                 None,
@@ -1050,7 +1070,7 @@ impl HarnessRuntime {
             #[cfg(not(windows))]
             let status = cli_command_async("freebuff", &["login"]).status().await;
             if matches!(status, Ok(s) if s.success())
-                && let Ok(label) = probe_freebuff_cli_account()
+                && let Ok(label) = probe_freebuff_cli_account_async().await
             {
                 let _ = store.add_or_update_account(
                     &provider_owned,
@@ -1074,13 +1094,13 @@ impl HarnessRuntime {
         })
     }
 
-    fn start_opencode_browser_auth(
+    async fn start_opencode_browser_auth(
         &self,
         provider: &ProviderKind,
     ) -> Result<ConnectorOAuthStartResult, HarnessError> {
         let store = self.credential_store()?;
         let already_connected = store.get(provider)?.is_some_and(|t| !t.is_expired());
-        if !already_connected && let Ok(label) = probe_opencode_cli_account() {
+        if !already_connected && let Ok(label) = probe_opencode_cli_account_async().await {
             store.add_or_update_account(
                 provider,
                 None,
@@ -1120,7 +1140,7 @@ impl HarnessRuntime {
                 .status()
                 .await;
             if matches!(status, Ok(s) if s.success())
-                && let Ok(label) = probe_opencode_cli_account()
+                && let Ok(label) = probe_opencode_cli_account_async().await
             {
                 let _ = store.add_or_update_account(
                     &provider_owned,
@@ -1223,14 +1243,25 @@ fn verify_cli_connector(bin: &str) -> Result<String, HarnessError> {
     })
 }
 
+const CLAUDE_STATUS_ARGS: &[&str] = &["auth", "status"];
+
 fn probe_claude_cli_account() -> Result<String, HarnessError> {
-    let output = cli_command_sync("claude", &["auth", "status"])
-        .output()
-        .map_err(|err| {
-            HarnessError::InvalidState(format!(
-                "Claude CLI (`claude`) not found or failed to run: {err}"
-            ))
-        })?;
+    parse_claude_account(cli_command_sync("claude", CLAUDE_STATUS_ARGS).output())
+}
+
+async fn probe_claude_cli_account_async() -> Result<String, HarnessError> {
+    let cmd = cli_command_async("claude", CLAUDE_STATUS_ARGS);
+    parse_claude_account(bounded_output(cmd, CLI_PROBE_TIMEOUT).await)
+}
+
+fn parse_claude_account(
+    output: std::io::Result<std::process::Output>,
+) -> Result<String, HarnessError> {
+    let output = output.map_err(|err| {
+        HarnessError::InvalidState(format!(
+            "Claude CLI (`claude`) not found or failed to run: {err}"
+        ))
+    })?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let parsed: serde_json::Value = serde_json::from_str(&stdout).map_err(|_| {
         HarnessError::InvalidState(
@@ -1264,14 +1295,23 @@ fn probe_claude_cli_account() -> Result<String, HarnessError> {
     })
 }
 
+const GH_STATUS_ARGS: &[&str] = &["auth", "status", "--hostname", "github.com"];
+
 fn probe_gh_cli_account() -> Result<String, HarnessError> {
-    let output = cli_command_sync("gh", &["auth", "status", "--hostname", "github.com"])
-        .output()
-        .map_err(|err| {
-            HarnessError::InvalidState(format!(
-                "GitHub CLI (`gh`) not found or failed to run: {err}"
-            ))
-        })?;
+    parse_gh_account(cli_command_sync("gh", GH_STATUS_ARGS).output())
+}
+
+async fn probe_gh_cli_account_async() -> Result<String, HarnessError> {
+    let cmd = cli_command_async("gh", GH_STATUS_ARGS);
+    parse_gh_account(bounded_output(cmd, CLI_PROBE_TIMEOUT).await)
+}
+
+fn parse_gh_account(output: std::io::Result<std::process::Output>) -> Result<String, HarnessError> {
+    let output = output.map_err(|err| {
+        HarnessError::InvalidState(format!(
+            "GitHub CLI (`gh`) not found or failed to run: {err}"
+        ))
+    })?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
@@ -1460,13 +1500,22 @@ fn decode_keyring_bytes(bytes: &[u8]) -> Option<String> {
 }
 
 fn probe_freebuff_cli_account() -> Result<String, HarnessError> {
-    let version_output = cli_command_sync("freebuff", &["--version"])
-        .output()
-        .map_err(|err| {
-            HarnessError::InvalidState(format!(
-                "Freebuff CLI (`freebuff`) not found or failed to run: {err}"
-            ))
-        })?;
+    parse_freebuff_account(cli_command_sync("freebuff", &["--version"]).output())
+}
+
+async fn probe_freebuff_cli_account_async() -> Result<String, HarnessError> {
+    let cmd = cli_command_async("freebuff", &["--version"]);
+    parse_freebuff_account(bounded_output(cmd, CLI_PROBE_TIMEOUT).await)
+}
+
+fn parse_freebuff_account(
+    version_output: std::io::Result<std::process::Output>,
+) -> Result<String, HarnessError> {
+    let version_output = version_output.map_err(|err| {
+        HarnessError::InvalidState(format!(
+            "Freebuff CLI (`freebuff`) not found or failed to run: {err}"
+        ))
+    })?;
     if !version_output.status.success() {
         return Err(HarnessError::InvalidState(
             "Freebuff CLI (`freebuff`) is not available on PATH".to_owned(),
@@ -2043,13 +2092,22 @@ fn is_opaque_model_digest(id: &str) -> bool {
 }
 
 fn probe_opencode_cli_account() -> Result<String, HarnessError> {
-    let output = cli_command_sync("opencode", &["--version"])
-        .output()
-        .map_err(|err| {
-            HarnessError::InvalidState(format!(
-                "OpenCode CLI (`opencode`) not found or failed to run: {err}"
-            ))
-        })?;
+    parse_opencode_account(cli_command_sync("opencode", &["--version"]).output())
+}
+
+async fn probe_opencode_cli_account_async() -> Result<String, HarnessError> {
+    let cmd = cli_command_async("opencode", &["--version"]);
+    parse_opencode_account(bounded_output(cmd, CLI_PROBE_TIMEOUT).await)
+}
+
+fn parse_opencode_account(
+    output: std::io::Result<std::process::Output>,
+) -> Result<String, HarnessError> {
+    let output = output.map_err(|err| {
+        HarnessError::InvalidState(format!(
+            "OpenCode CLI (`opencode`) not found or failed to run: {err}"
+        ))
+    })?;
     if !output.status.success() {
         return Err(HarnessError::InvalidState(
             "OpenCode CLI (`opencode`) is not available on PATH".to_owned(),
@@ -3049,6 +3107,17 @@ mod tests {
     use agent_protocol::ProviderKind;
 
     use super::default_oauth_for;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_probe_output_is_bounded() {
+        use super::{bounded_output, cli_command_async};
+        use std::time::Duration;
+
+        let slow = cli_command_async("sleep", &["30"]);
+        let result = bounded_output(slow, Duration::from_millis(100)).await;
+        assert!(matches!(result, Err(err) if err.kind() == std::io::ErrorKind::TimedOut));
+    }
 
     #[test]
     fn loopback_callback_decodes_params_and_ignores_other_paths() {
