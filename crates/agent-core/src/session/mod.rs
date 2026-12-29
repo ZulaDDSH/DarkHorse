@@ -158,6 +158,14 @@ impl JsonlSessionStore {
         Self::load_from_path(&path)
     }
 
+    /// True when the log holds a compaction record, so frame ids no longer match raw line positions.
+    pub fn has_compaction(&self, thread_id: &ThreadId) -> Result<bool, CoreError> {
+        Ok(self
+            .load_full_history(thread_id)?
+            .iter()
+            .any(|rec| matches!(rec, SessionRecord::Compaction(_))))
+    }
+
     pub fn resume_thread(
         &self,
         thread_id: &ThreadId,

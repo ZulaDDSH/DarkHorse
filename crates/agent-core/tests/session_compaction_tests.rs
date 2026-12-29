@@ -3,7 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 
-use agent_core::session::CompactionRecord;
+use agent_core::session::{CheckpointStore, CompactionRecord};
 use agent_core::{ChatMessage, CoreError, JsonlSessionStore, SessionRecord};
 use agent_protocol::{HarnessEvent, ThreadId, ThreadSummary, TurnId};
 use chrono::Utc;
@@ -259,5 +259,71 @@ fn resume_and_fork_see_the_compacted_view_with_full_history_on_disk() -> TestRes
     let child_full = store.load_full_history(&child)?;
     let parent_full = store.load_full_history(&parent)?;
     assert_eq!(child_full.len(), parent_full.len());
+    Ok(())
+}
+
+#[test]
+fn fork_from_a_frame_is_refused_once_the_log_is_compacted() -> TestResult {
+    let dir = tempdir()?;
+    let store = JsonlSessionStore::new(dir.path().to_path_buf());
+    let parent = ThreadId::new_v4();
+    seed_thread(&store, &parent, 2)?;
+    store.append_compaction(&parent, &[ChatMessage::user("summary")], None)?;
+
+    let child = ThreadId::new_v4();
+    let refused = store.fork_thread(&parent, child.clone(), Some("1"), None);
+    assert!(matches!(refused, Err(CoreError::InvalidConfig(_))));
+    assert!(!store.thread_path(&child).exists());
+
+    let whole = ThreadId::new_v4();
+    store.fork_thread(&parent, whole.clone(), None, None)?;
+    let view = store.load(&whole)?;
+    assert_eq!(texts(&view), ["summary"]);
+    Ok(())
+}
+
+#[test]
+fn rewind_is_refused_once_the_log_is_compacted_and_touches_nothing() -> TestResult {
+    let dir = tempdir()?;
+    let store = JsonlSessionStore::new(dir.path().join("sessions"));
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("notes.txt"), "before")?;
+    let checkpoints = CheckpointStore::new(dir.path().join("checkpoints"));
+    let thread_id = ThreadId::new_v4();
+    seed_thread(&store, &thread_id, 1)?;
+    checkpoints.record(&thread_id, 0, &workspace)?;
+    store.append_compaction(&thread_id, &[ChatMessage::user("summary")], None)?;
+    fs::write(workspace.join("notes.txt"), "after")?;
+    let history_before = store.load_full_history(&thread_id)?;
+
+    let refused = checkpoints.rewind(&store, &thread_id, 0, false);
+    assert!(matches!(refused, Err(CoreError::InvalidConfig(_))));
+    assert_eq!(fs::read_to_string(workspace.join("notes.txt"))?, "after");
+    assert_eq!(store.load_full_history(&thread_id)?, history_before);
+    Ok(())
+}
+
+#[test]
+fn torn_tail_is_not_copied_into_a_fork() -> TestResult {
+    let dir = tempdir()?;
+    let store = JsonlSessionStore::new(dir.path().to_path_buf());
+    let parent = ThreadId::new_v4();
+    seed_thread(&store, &parent, 1)?;
+    let line = serde_json::to_string(&SessionRecord::Message(ChatMessage::user("cut short")))?;
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(store.thread_path(&parent))?;
+    file.write_all(&line.as_bytes()[..line.len() / 2])?;
+    drop(file);
+
+    let child = ThreadId::new_v4();
+    store.fork_thread(&parent, child.clone(), None, None)?;
+    store.append(
+        &child,
+        &SessionRecord::Message(ChatMessage::user("after fork")),
+    )?;
+    let view = store.load(&child)?;
+    assert_eq!(texts(&view), ["question 0", "answer 0", "after fork"]);
     Ok(())
 }

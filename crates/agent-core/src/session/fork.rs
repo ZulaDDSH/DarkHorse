@@ -36,11 +36,17 @@ pub fn copy_jsonl_frames_byte_for_byte(
     let raw = fs::read(parent_path)?;
     if raw.len() > MAX_FORK_BYTES {
         return Err(CoreError::InvalidConfig(format!(
-            "parent JSONL log exceeds maximum fork size of {MAX_FORK_BYTES} bytes"
+            "this thread's log is {} bytes, over the {MAX_FORK_BYTES}-byte fork limit; compaction keeps replaced history on disk, so it counts toward the limit",
+            raw.len()
         )));
     }
-
-    let raw_lines: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
+    let complete = drop_torn_tail(&raw);
+    let raw_lines: Vec<&[u8]> = complete.split_inclusive(|&b| b == b'\n').collect();
+    if fork_from_frame_id.is_some() && log_has_compaction(&raw_lines) {
+        return Err(CoreError::InvalidConfig(
+            "forking from a message is not available on a compacted thread yet; fork the whole thread instead".to_owned(),
+        ));
+    }
 
     let cutoff_idx = match fork_from_frame_id {
         Some(target_id) => {
@@ -82,7 +88,7 @@ pub fn copy_jsonl_frames_byte_for_byte(
         fs::create_dir_all(parent_dir)?;
     }
 
-    let mut out = Vec::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(complete.len());
     let mut copied_frames = 0usize;
 
     if !raw_lines.is_empty() {
@@ -99,6 +105,34 @@ pub fn copy_jsonl_frames_byte_for_byte(
 
     fs::write(child_path, out)?;
     Ok(copied_frames)
+}
+
+/// Drops a final line with no newline that is not a whole record, as `repair_torn_tail` does on append.
+fn drop_torn_tail(raw: &[u8]) -> &[u8] {
+    if raw.is_empty() || raw.ends_with(b"\n") {
+        return raw;
+    }
+    let line_start = raw
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |pos| pos.saturating_add(1));
+    let tail_is_record = std::str::from_utf8(&raw[line_start..])
+        .is_ok_and(|text| serde_json::from_str::<SessionRecord>(text.trim()).is_ok());
+    if tail_is_record {
+        raw
+    } else {
+        &raw[..line_start]
+    }
+}
+
+/// True when any line is a `compaction` record, whose replaced frames shift later positions.
+fn log_has_compaction(raw_lines: &[&[u8]]) -> bool {
+    raw_lines.iter().any(|line| {
+        std::str::from_utf8(line)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(text.trim()).ok())
+            .is_some_and(|val| val.get("record").and_then(Value::as_str) == Some("compaction"))
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

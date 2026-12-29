@@ -189,3 +189,11 @@
 - Costs: a log keeps everything, so it grows and a fork of a log over `MAX_FORK_BYTES` (64 MiB) now fails. Compaction only flushes, so after a power loss the newest compaction can be missing; the history is never lost.
 - Downgrade: an older binary reads a mid-file `compaction` record as corruption and refuses the log.
 - Not changed: `thread/compact` still uses `ContextCompactor::new(0, preserve)`, which caps the summary at 256 bytes.
+
+## Review fixes for append-only compaction (PR 82)
+
+- `crates/agent-core/src/session/fork.rs:copy_jsonl_frames_byte_for_byte`: refuses a frame-id fork when the log holds a `compaction` record. Desktop frame ids are positions in the compacted view, but the copy cuts raw lines, so the cut could copy pre-compaction history. The hierarchy fork calls the same copy, so both paths refuse. A fork with no frame id still copies the whole raw log.
+- `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::rewind`: refuses a thread with a compaction record (`JsonlSessionStore::has_compaction`) before any workspace or log write. A rewind could otherwise restore another turn's snapshot and truncate the wrong region.
+- `crates/agent-core/src/session/fork.rs:drop_torn_tail`: a torn final line is dropped before the copy, as `repair_torn_tail` does on append. Before, the copy kept it, the next append landed after it, and the fork could not load.
+- Still open: `crates/agent-harness/src/runtime/checkpoint.rs:record_checkpoint_at_current_frame` records checkpoints at raw positions, and `crates/agent-desktop/src/state/threads.rs:hydrate_thread_records` numbers frames by position in the compacted view. Follow-up: replay with raw line indices (`(raw_index, record)` pairs), then lift both refusals and add the tests that compact, fork by frame and rewind.
+- Size: the 64 MiB fork limit still applies to the raw log, and the error now says that replaced history counts toward it.

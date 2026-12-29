@@ -352,6 +352,12 @@ impl CheckpointStore {
                 frame_id,
             });
         }
+        // Frame ids are raw line positions, which compaction leaves behind; refuse before any write.
+        if sessions.has_compaction(thread_id)? {
+            return Err(CoreError::InvalidConfig(
+                "rewinding is not available on a compacted thread yet".to_owned(),
+            ));
+        }
         sessions.validate_frame_range(thread_id, frame_id)?;
         let raw = fs::read_to_string(&manifest_path)?;
         let mut manifest: CheckpointManifest = serde_json::from_str(&raw)?;
