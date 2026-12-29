@@ -14,8 +14,8 @@ use agent_harness::{
     SPAWN_TEAM_TOOL_NAME,
 };
 use agent_protocol::{
-    AccessMode, ApprovalDecision, ApprovalId, HarnessEvent, ItemId, ProviderQuotaSnapshot,
-    ThreadId, ToolOutputEnvelope, TurnId,
+    AccessMode, ApprovalDecision, ApprovalId, BaselineSandbox, HarnessEvent, ItemId,
+    ProviderQuotaSnapshot, ThreadId, ToolOutputEnvelope, TurnId,
 };
 use chrono::Utc;
 use futures_util::StreamExt as _;
@@ -23,7 +23,9 @@ use serde_json::Value;
 use tokio::sync::{Semaphore, broadcast};
 use tokio::task::JoinSet;
 
-use crate::coordinator::policy::{evaluate_tool_decision, synthesize_explorer_findings};
+use crate::coordinator::policy::{
+    evaluate_tool_decision, narrow_to_baseline, synthesize_explorer_findings,
+};
 use crate::error::SwarmError;
 use crate::types::{AgentRole, SubAgentResult, SubAgentTask, SwarmBudget, SwarmPlan, SwarmReport};
 
@@ -143,6 +145,17 @@ impl SwarmCoordinator {
     ) -> Result<Self, SwarmError> {
         let mut policy_cfg = self.parent_policy.policy().clone();
         policy_cfg.workspace_root = workspace_root;
+        let engine = PolicyEngine::new(policy_cfg)?;
+        let mut cloned = self.clone();
+        cloned.parent_policy = Arc::new(engine);
+        Ok(cloned)
+    }
+
+    /// Clones the coordinator with its parent policy narrowed by a project's
+    /// baseline sandbox.
+    pub fn with_baseline_sandbox(&self, baseline: &BaselineSandbox) -> Result<Self, SwarmError> {
+        let mut policy_cfg = self.parent_policy.policy().clone();
+        narrow_to_baseline(&mut policy_cfg, baseline);
         let engine = PolicyEngine::new(policy_cfg)?;
         let mut cloned = self.clone();
         cloned.parent_policy = Arc::new(engine);

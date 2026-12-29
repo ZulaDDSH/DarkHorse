@@ -4,4 +4,6 @@ mod store;
 
 pub use oauth::{DeviceCodeResponse, OAuthConfig, OAuthFlow, PkceChallenge};
 pub use resolver::{AuthOverrides, AuthResolver, ResolvedCredential};
-pub use store::{CredentialFile, CredentialStore, StoredAccount, StoredToken, provider_key};
+pub use store::{
+    CredentialFile, CredentialStore, StoredAccount, StoredOAuthClient, StoredToken, provider_key,
+};

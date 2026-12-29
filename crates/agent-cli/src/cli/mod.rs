@@ -441,7 +441,7 @@ pub enum McpCommands {
     },
     Toggle {
         name: String,
-        #[arg(long)]
+        #[arg(long, action = clap::ArgAction::Set)]
         enabled: bool,
     },
     Test {
@@ -557,6 +557,7 @@ pub enum ControlCommands {
     Plan(ControlPlanArgs),
     Run(ControlRunArgs),
     Status { session_id: String },
+    Cancel { session_id: String },
 }
 
 #[derive(Debug, Clone, Args)]

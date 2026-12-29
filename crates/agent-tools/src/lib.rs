@@ -17,10 +17,12 @@ pub use fs::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, DEFAULT_MAX_RESULTS, EditFileTool, GlobFilesTool,
     GrepSearchTool, ReadFileTool, WriteFileTool, resolve_workspace_path,
 };
-pub use git::{GitDiffTool, GitStatusTool};
+pub use git::{
+    GitBranchListTool, GitDiffTool, GitStatusTool, GitWorktreeAddTool, GitWorktreeListTool,
+};
 pub use mcp::{
-    DEFAULT_MCP_IDLE_TIMEOUT, McpCallResult, McpClient, McpContentBlock, McpManager,
-    McpToolAdapter, McpToolInfo,
+    DEFAULT_MCP_IDLE_TIMEOUT, MCP_OAUTH_PROVIDER_HEADER, McpCallResult, McpClient, McpContentBlock,
+    McpManager, McpToolAdapter, McpToolInfo,
 };
 pub use memory::{
     DEFAULT_MEMORY_OUTPUT_BYTES, DEFAULT_MEMORY_OUTPUT_LINES, DEFAULT_MEMORY_SEARCH_LIMIT,

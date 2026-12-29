@@ -119,7 +119,7 @@ async fn execute_auth_login<W: Write>(
                 )?;
                 let mut token = flow.exchange_device_code(&device.device_code).await?;
                 token.account_label.clone_from(&args.account_label);
-                store.set(&kind, token)?;
+                store.set_oauth_login(&kind, token, flow.config())?;
                 writeln!(out, "OAuth device login complete for `{}`.", args.provider)?;
             } else {
                 let pkce = OAuthFlow::generate_pkce();
@@ -145,7 +145,7 @@ async fn execute_auth_login<W: Write>(
                 let code = callback_handle.await??;
                 let mut token = flow.exchange_code(&code, &pkce.verifier).await?;
                 token.account_label.clone_from(&args.account_label);
-                store.set(&kind, token)?;
+                store.set_oauth_login(&kind, token, flow.config())?;
                 writeln!(out, "OAuth login complete for `{}`.", args.provider)?;
             }
         }
@@ -190,7 +190,11 @@ fn execute_auth_status<W: Write>(paths: &CliPaths, out: &mut W) -> Result<()> {
                 "{:<20} {:<10} {:<14} {} ({})",
                 key,
                 token.token_type,
-                if token.is_expired() { "expired" } else { "yes" },
+                if store.is_usable(&token) {
+                    "yes"
+                } else {
+                    "expired"
+                },
                 token.account_label.unwrap_or_else(|| "-".to_owned()),
                 expiry
             )?;

@@ -54,3 +54,34 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace
+
+  windows:
+    name: Windows Build & Test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Build desktop frontend
+        working-directory: crates/agent-desktop/frontend
+        shell: bash
+        run: |
+          npm ci
+          npm run build
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build all targets
+        run: cargo test --workspace --no-run
+
+      - name: Run tests
+        run: cargo test --workspace --no-fail-fast

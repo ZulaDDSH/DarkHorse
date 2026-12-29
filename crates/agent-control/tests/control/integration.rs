@@ -1,19 +1,27 @@
 use std::fs;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use agent_control::{ControlConfig, GateCommand, MasterController, VerificationGate};
+use agent_control::{
+    ControlConfig, ControlError, GateCommand, MasterController, VerificationGate,
+    cancel_stored_session,
+};
 use agent_core::{
-    HierarchyStore, LlmProvider, MockProvider, StreamEvent, TokenUsage, ToolCallRequest,
-    ToolRegistry,
+    CompletionRequest, CoreError, HierarchyStore, LlmProvider, MockProvider, ProviderEventStream,
+    StreamEvent, TokenUsage, ToolCallRequest, ToolRegistry,
 };
 use agent_harness::{ApprovalBroker, PolicyEngine, SandboxPolicy};
-use agent_protocol::{SessionStatus, TaskStatus, ThreadRole};
+use agent_protocol::{
+    ProjectId, ProviderKind, Session, SessionId, SessionStatus, TaskDag, TaskNode, TaskStatus,
+    ThreadRole, WorkerRole,
+};
 use agent_swarm::SwarmCoordinator;
+use async_trait::async_trait;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 
-fn scripted_provider(turns: usize) -> Arc<dyn LlmProvider> {
-    let script = (0..turns)
+fn scripted_turns(turns: usize) -> Vec<Vec<Result<StreamEvent, CoreError>>> {
+    (0..turns)
         .map(|idx| {
             vec![
                 Ok(StreamEvent::TextDelta(format!("worker summary {idx}"))),
@@ -28,11 +36,20 @@ fn scripted_provider(turns: usize) -> Arc<dyn LlmProvider> {
                 }),
             ]
         })
-        .collect();
-    Arc::new(MockProvider::new(script))
+        .collect()
 }
 
 fn build(temp: &TempDir, workspace: &std::path::Path, config: ControlConfig) -> MasterController {
+    let provider = Arc::new(MockProvider::new(scripted_turns(24)));
+    build_with(temp, workspace, config, provider)
+}
+
+fn build_with(
+    temp: &TempDir,
+    workspace: &std::path::Path,
+    config: ControlConfig,
+    provider: Arc<dyn LlmProvider>,
+) -> MasterController {
     let store = HierarchyStore::new(temp.path().join("data").join("projects"));
     let policy = Arc::new(
         PolicyEngine::new(SandboxPolicy::workspace_default(workspace.to_path_buf()))
@@ -41,7 +58,7 @@ fn build(temp: &TempDir, workspace: &std::path::Path, config: ControlConfig) -> 
     let approvals = Arc::new(ApprovalBroker::default());
     let (event_tx, _events) = broadcast::channel(256);
     let coordinator = SwarmCoordinator::new(
-        scripted_provider(24),
+        provider,
         Arc::new(ToolRegistry::new()),
         policy,
         approvals,
@@ -309,4 +326,263 @@ async fn failed_and_retried_workers_are_charged_to_the_session() {
 
     assert_eq!(outcome.status, SessionStatus::Failed);
     assert_eq!(outcome.tokens_used, 24, "both failed attempts are charged");
+}
+
+fn scout(title: &str) -> TaskNode {
+    TaskNode::new(title, title, WorkerRole::Scout)
+}
+
+fn planned_session(controller: &MasterController, temp: &TempDir, nodes: Vec<TaskNode>) -> Session {
+    let project = controller
+        .ensure_project("demo", &temp.path().join("workspace"))
+        .expect("project");
+    let mut session = controller
+        .create_session(&project.id, "planned nodes")
+        .expect("session");
+    session.apply_plan(TaskDag::new(nodes)).expect("plan");
+    session
+}
+
+fn statuses(dag: &TaskDag) -> Vec<TaskStatus> {
+    dag.nodes.iter().map(|node| node.status).collect()
+}
+
+fn worker_count(outcome: &agent_control::ControlOutcome) -> usize {
+    outcome
+        .threads
+        .iter()
+        .filter(|thread| matches!(thread.role, ThreadRole::Worker))
+        .count()
+}
+
+#[tokio::test]
+async fn interrupted_session_redispatches_running_nodes_only() {
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = workspace_dir(&temp, false);
+    let config = ControlConfig::new("mock-v1", &workspace).without_gate();
+    let controller = build(&temp, &workspace, config);
+
+    let done = scout("done");
+    let interrupted = scout("interrupted").depends_on([done.id.clone()]);
+    let (done_id, interrupted_id) = (done.id.clone(), interrupted.id.clone());
+    let mut session = planned_session(&controller, &temp, vec![done, interrupted]);
+    session.task_dag.set_status(&done_id, TaskStatus::Succeeded);
+    session
+        .task_dag
+        .set_status(&interrupted_id, TaskStatus::Running);
+    controller
+        .store()
+        .create_session(&session)
+        .expect("persist");
+
+    let outcome = controller.run(session, None, None).await.expect("resume");
+
+    assert_eq!(outcome.status, SessionStatus::Completed);
+    assert!(outcome.task_dag.all_succeeded());
+    assert_eq!(worker_count(&outcome), 1);
+    assert_eq!(outcome.tokens_used, 12, "the succeeded node is not re-run");
+}
+
+#[tokio::test]
+async fn stale_session_copy_does_not_redispatch_finished_work() {
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = workspace_dir(&temp, false);
+    let config = ControlConfig::new("mock-v1", &workspace).without_gate();
+    let controller = build(&temp, &workspace, config);
+    let session = planned_session(&controller, &temp, vec![scout("a")]);
+
+    controller
+        .run(session.clone(), None, None)
+        .await
+        .expect("first run");
+    let outcome = controller
+        .run(session, None, None)
+        .await
+        .expect("second run");
+
+    assert_eq!(outcome.status, SessionStatus::Completed);
+    assert_eq!(worker_count(&outcome), 0);
+    assert_eq!(outcome.tokens_used, 12);
+}
+
+#[tokio::test]
+async fn token_budget_is_shared_across_a_batch() {
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = workspace_dir(&temp, false);
+    let config = ControlConfig::new("mock-v1", &workspace).without_gate();
+    let controller = build(&temp, &workspace, config);
+
+    let mut session = planned_session(&controller, &temp, vec![scout("a"), scout("b"), scout("c")]);
+    session.budget.max_total_tokens = 1;
+
+    let outcome = controller.run(session, None, None).await.expect("run");
+
+    assert_eq!(outcome.status, SessionStatus::Failed);
+    assert_eq!(outcome.tokens_used, 12, "only one call overshoots");
+    assert_eq!(worker_count(&outcome), 1);
+    assert_eq!(
+        statuses(&outcome.task_dag),
+        vec![TaskStatus::Failed, TaskStatus::Skipped, TaskStatus::Skipped]
+    );
+}
+
+#[tokio::test]
+async fn step_budget_caps_the_batch() {
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = workspace_dir(&temp, false);
+    let config = ControlConfig::new("mock-v1", &workspace).without_gate();
+    let controller = build(&temp, &workspace, config);
+
+    let mut session = planned_session(&controller, &temp, vec![scout("a"), scout("b")]);
+    session.budget.max_steps = 1;
+
+    let outcome = controller.run(session, None, None).await.expect("run");
+
+    assert_eq!(worker_count(&outcome), 1);
+    assert_eq!(
+        statuses(&outcome.task_dag),
+        vec![TaskStatus::Succeeded, TaskStatus::Skipped]
+    );
+}
+
+#[tokio::test]
+async fn cancelled_session_dispatches_nothing() {
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = workspace_dir(&temp, false);
+    let config = ControlConfig::new("mock-v1", &workspace).without_gate();
+    let controller = build(&temp, &workspace, config);
+
+    let session = planned_session(&controller, &temp, vec![scout("a")]);
+    controller
+        .store()
+        .create_session(&session)
+        .expect("persist");
+    let cancelled = controller.cancel_session(&session.id).expect("cancel");
+    assert_eq!(cancelled.status, SessionStatus::Cancelled);
+    controller.cancel_session(&session.id).expect("idempotent");
+
+    // The stale pre-cancel copy must not revive the session.
+    let outcome = controller
+        .run(session.clone(), None, None)
+        .await
+        .expect("run");
+
+    assert_eq!(outcome.status, SessionStatus::Cancelled);
+    assert_eq!(outcome.tokens_used, 0);
+    assert_eq!(outcome.threads.len(), 0);
+    assert_eq!(statuses(&outcome.task_dag), vec![TaskStatus::Skipped]);
+    let reloaded = controller.find_session(&session.id).expect("reload");
+    assert_eq!(reloaded.status, SessionStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn completed_session_cannot_be_cancelled() {
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = workspace_dir(&temp, false);
+    let config = ControlConfig::new("mock-v1", &workspace).without_gate();
+    let controller = build(&temp, &workspace, config);
+
+    let session = planned_session(&controller, &temp, vec![scout("a")]);
+    let id = session.id.clone();
+    controller.run(session, None, None).await.expect("run");
+
+    assert!(matches!(
+        controller.cancel_session(&id),
+        Err(ControlError::NotCancellable { .. })
+    ));
+}
+
+struct CancelOnFirstCall {
+    inner: MockProvider,
+    store_root: PathBuf,
+    target: Arc<OnceLock<(ProjectId, SessionId)>>,
+    persisted: Arc<Mutex<Vec<TaskStatus>>>,
+}
+
+#[async_trait]
+impl LlmProvider for CancelOnFirstCall {
+    fn provider_kind(&self) -> ProviderKind {
+        self.inner.provider_kind()
+    }
+
+    async fn stream_completion(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<ProviderEventStream, CoreError> {
+        {
+            let mut persisted = self.persisted.lock().expect("lock");
+            if persisted.is_empty() {
+                let (project_id, session_id) = self.target.get().expect("target");
+                let store = HierarchyStore::new(self.store_root.clone());
+                let stored = store.load_session(project_id, session_id)?;
+                persisted.extend(statuses(&stored.task_dag));
+                cancel_stored_session(&store, session_id).expect("cancel");
+            }
+        }
+        self.inner.stream_completion(request).await
+    }
+}
+
+#[tokio::test]
+async fn cancellation_mid_run_stops_before_the_next_batch() {
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = workspace_dir(&temp, false);
+    let target = Arc::new(OnceLock::new());
+    let persisted = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(CancelOnFirstCall {
+        inner: MockProvider::new(scripted_turns(2)),
+        store_root: temp.path().join("data").join("projects"),
+        target: Arc::clone(&target),
+        persisted: Arc::clone(&persisted),
+    });
+    let config = ControlConfig::new("mock-v1", &workspace).without_gate();
+    let controller = build_with(&temp, &workspace, config, provider);
+
+    let first = scout("first");
+    let second = scout("second").depends_on([first.id.clone()]);
+    let session = planned_session(&controller, &temp, vec![first, second]);
+    target
+        .set((session.project_id.clone(), session.id.clone()))
+        .expect("set target");
+    let id = session.id.clone();
+
+    let outcome = controller.run(session, None, None).await.expect("run");
+
+    assert_eq!(
+        *persisted.lock().expect("lock"),
+        vec![TaskStatus::Running, TaskStatus::Pending],
+        "progress must reach disk before workers run"
+    );
+    assert_eq!(outcome.status, SessionStatus::Cancelled);
+    assert_eq!(
+        statuses(&outcome.task_dag),
+        vec![TaskStatus::Succeeded, TaskStatus::Skipped]
+    );
+    assert_eq!(outcome.tokens_used, 12);
+    let reloaded = controller.find_session(&id).expect("reload");
+    assert_eq!(reloaded.status, SessionStatus::Cancelled);
+    assert_eq!(reloaded.task_dag, outcome.task_dag);
+}
+
+#[tokio::test]
+async fn session_of_another_project_root_is_refused() {
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = workspace_dir(&temp, false);
+    let other = temp.path().join("other");
+    fs::create_dir_all(&other).expect("other dir");
+    let config = ControlConfig::new("mock-v1", &workspace).without_gate();
+    let controller = build(&temp, &workspace, config);
+    let project = controller.ensure_project("other", &other).expect("project");
+    let session = controller
+        .create_session(&project.id, "foreign")
+        .expect("session");
+
+    let result = controller
+        .run(session, Some("apply the change"), None)
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(ControlError::WorkspaceMismatch { .. })
+    ));
 }

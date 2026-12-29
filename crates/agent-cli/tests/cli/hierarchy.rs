@@ -155,3 +155,66 @@ async fn project_session_thread_and_control_lifecycle() {
         .expect("threads");
     assert_eq!(threads.len(), 4);
 }
+
+fn seeded_session(temp: &TempDir) -> (CliPaths, std::path::PathBuf, String) {
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let paths = CliPaths::resolve(Some(temp.path().join("config"))).expect("paths");
+    let store = paths.hierarchy_store();
+    let canonical = workspace.canonicalize().expect("canonical");
+    let project = agent_protocol::Project::new("demo", canonical.to_string_lossy().into_owned());
+    store.create_project(&project).expect("project");
+    let session = agent_protocol::Session::new(project.id, "workstream");
+    store.create_session(&session).expect("session");
+    (paths, workspace, session.id.to_string())
+}
+
+fn run_command(session_id: &str, workspace: std::path::PathBuf) -> ControlCommands {
+    ControlCommands::Run(ControlRunArgs {
+        session_id: session_id.to_owned(),
+        prompt: Some("summarize the project".to_owned()),
+        auto_approve: true,
+        skip_gate: true,
+        use_worktrees: false,
+        common: provider_flags(workspace),
+    })
+}
+
+#[tokio::test]
+async fn control_run_targets_the_session_project_root() {
+    let temp = TempDir::new().expect("tempdir");
+    let (paths, _workspace, session_id) = seeded_session(&temp);
+    let elsewhere = temp.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).expect("elsewhere");
+    let mut out = Vec::new();
+
+    let mismatch = execute_control(&run_command(&session_id, elsewhere), &paths, &mut out).await;
+    let message = mismatch.expect_err("mismatch").to_string();
+    assert!(message.contains("does not match"), "{message}");
+
+    // The default `.` is not the project root; the run must still use the root.
+    execute_control(&run_command(&session_id, ".".into()), &paths, &mut out)
+        .await
+        .expect("run in project root");
+}
+
+#[tokio::test]
+async fn control_cancel_stops_a_later_run() {
+    let temp = TempDir::new().expect("tempdir");
+    let (paths, workspace, session_id) = seeded_session(&temp);
+    let mut out = Vec::new();
+
+    execute_control(
+        &ControlCommands::Cancel {
+            session_id: session_id.clone(),
+        },
+        &paths,
+        &mut out,
+    )
+    .await
+    .expect("cancel");
+    let result = execute_control(&run_command(&session_id, workspace), &paths, &mut out).await;
+
+    let message = result.expect_err("cancelled run").to_string();
+    assert!(message.contains("cancelled"), "{message}");
+}

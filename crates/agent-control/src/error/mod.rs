@@ -34,6 +34,25 @@ pub enum ControlError {
     #[error("session `{0}` has no executable plan")]
     EmptyPlan(SessionId),
 
+    #[error("session `{0}` is already being run")]
+    SessionBusy(SessionId),
+
+    #[error("session `{0}` was cancelled")]
+    SessionCancelled(SessionId),
+
+    #[error("session `{session}` belongs to project root `{expected}`, not workspace `{actual}`")]
+    WorkspaceMismatch {
+        session: SessionId,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("session `{session}` is already {status} and cannot be cancelled")]
+    NotCancellable {
+        session: SessionId,
+        status: &'static str,
+    },
+
     #[error("git operation `{operation}` failed in `{cwd}`: {message}")]
     Git {
         operation: String,

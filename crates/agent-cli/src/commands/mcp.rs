@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 use agent_protocol::{McpServerConfig, McpTransport};
-use agent_tools::McpManager;
+use agent_tools::{MCP_OAUTH_PROVIDER_HEADER, McpManager};
 use anyhow::{Context, Result, bail};
 
 use crate::cli::{McpAddArgs, McpCommands};
@@ -84,10 +84,7 @@ fn execute_mcp_add<W: Write>(args: &McpAddArgs, paths: &CliPaths, out: &mut W) -
     } else if let Some(ref url) = args.http {
         let mut headers = parse_headers(&args.headers)?;
         if let Some(ref oauth_provider) = args.oauth_provider {
-            headers.insert(
-                "X-DarkHorse-OAuth-Provider".to_owned(),
-                oauth_provider.clone(),
-            );
+            headers.insert(MCP_OAUTH_PROVIDER_HEADER.to_owned(), oauth_provider.clone());
         }
         McpTransport::StreamableHttp {
             url: url.clone(),

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use agent_protocol::{AccessMode, error_codes, methods::names};
+use agent_protocol::{AccessMode, ProtocolError, error_codes, methods::names};
 use agent_protocol::{
     ApprovalRespondParams, ApprovalRespondResult, BoardCardApproveMergeParams,
     BoardCardCreateParams, BoardCardCreateResult, BoardCardMoveParams, BoardCardMoveResult,
@@ -47,6 +47,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -162,6 +163,18 @@ pub async fn dispatch_request_async(
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
+        names::CONNECTOR_OAUTH_START => {
+            match parse_params::<ConnectorOAuthStartParams>(params_val) {
+                Ok(params) => match runtime.start_connector_oauth(params).await {
+                    Ok(result) => ok_response(id, &result),
+                    Err(err) => JsonRpcResponse::err(
+                        Some(id),
+                        JsonRpcError::invalid_params(err.to_string()),
+                    ),
+                },
+                Err(err) => JsonRpcResponse::err(Some(id), err),
+            }
+        }
         _ => dispatch_request(runtime, req),
     }
 }
@@ -421,18 +434,6 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                 Err(err) => JsonRpcResponse::err(Some(id), err),
             }
         }
-        names::CONNECTOR_OAUTH_START => {
-            match parse_params::<ConnectorOAuthStartParams>(params_val) {
-                Ok(params) => match runtime.start_connector_oauth(params) {
-                    Ok(result) => ok_response(id, &result),
-                    Err(err) => JsonRpcResponse::err(
-                        Some(id),
-                        JsonRpcError::invalid_params(err.to_string()),
-                    ),
-                },
-                Err(err) => JsonRpcResponse::err(Some(id), err),
-            }
-        }
         names::MCP_LIST => match parse_params::<McpListParams>(params_val) {
             Ok(params) => {
                 let servers = runtime.list_mcp_servers(params.include_disabled);
@@ -641,15 +642,16 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             },
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
-        names::MEMORY_ASK | names::MEMORY_ORGANIZE | names::MEMORY_VOICE_INGEST => {
-            JsonRpcResponse::err(
-                Some(id),
-                JsonRpcError::internal_error(format!(
-                    "method `{}` requires async dispatch",
-                    req.method
-                )),
-            )
-        }
+        names::CONNECTOR_OAUTH_START
+        | names::MEMORY_ASK
+        | names::MEMORY_ORGANIZE
+        | names::MEMORY_VOICE_INGEST => JsonRpcResponse::err(
+            Some(id),
+            JsonRpcError::internal_error(format!(
+                "method `{}` requires async dispatch",
+                req.method
+            )),
+        ),
         names::MEMORY_COMMITMENTS_LIST => {
             match parse_params::<MemoryCommitmentsListParams>(params_val) {
                 Ok(params) => match runtime.memory_commitments_list(&params) {
@@ -964,6 +966,67 @@ fn ok_response<T: serde::Serialize>(id: agent_protocol::RequestId, payload: &T) 
     }
 }
 
+/// Requests one connection may have running at once.
+const MAX_IN_FLIGHT_REQUESTS: usize = 64;
+/// Largest inbound WebSocket message; voice ingest sends base64 audio.
+const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Runs a request on its own task, or returns the reply to send straight away.
+fn start_request(
+    runtime: &Arc<HarnessRuntime>,
+    req: JsonRpcRequest,
+    in_flight: &Arc<Semaphore>,
+    responses: &mpsc::Sender<JsonRpcResponse>,
+) -> Option<JsonRpcResponse> {
+    // These release running requests, so a full connection must not refuse them.
+    if matches!(
+        req.method.as_str(),
+        names::APPROVAL_RESPOND | names::TURN_CANCEL | names::GOAL_STOP
+    ) {
+        return Some(dispatch_request(runtime, req));
+    }
+    let Ok(permit) = Arc::clone(in_flight).try_acquire_owned() else {
+        let busy = format!("server busy: {MAX_IN_FLIGHT_REQUESTS} requests already in flight");
+        return Some(JsonRpcResponse::err(
+            Some(req.id),
+            JsonRpcError::internal_error(busy),
+        ));
+    };
+    let runtime = Arc::clone(runtime);
+    let responses = responses.clone();
+    tokio::spawn(async move {
+        let resp = dispatch_request_async(&runtime, req).await;
+        let _ = responses.send(resp).await;
+        drop(permit);
+    });
+    None
+}
+
+// An oversized message must not take the connection down with it.
+async fn write_bounded<W: AsyncWrite + Unpin>(
+    codec: &StdioCodec,
+    writer: &mut W,
+    message: RpcMessage,
+) -> Result<(), HarnessError> {
+    let Err(err) = agent_core::codec::write_message_async(codec, writer, &message).await else {
+        return Ok(());
+    };
+    if !matches!(err, ProtocolError::LineTooLong { .. }) {
+        return Err(err.into());
+    }
+    warn!(error = %err, "outbound message exceeds the line limit");
+    // Events are dropped; a request still has to be answered.
+    let RpcMessage::Response(resp) = message else {
+        return Ok(());
+    };
+    let reply = JsonRpcResponse::err(resp.id, JsonRpcError::internal_error(err.to_string()));
+    let reply = RpcMessage::Response(reply);
+    match agent_core::codec::write_message_async(codec, writer, &reply).await {
+        Err(ProtocolError::LineTooLong { .. }) => Ok(()),
+        other => Ok(other?),
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct StdioServer {
     codec: StdioCodec,
@@ -990,9 +1053,7 @@ impl StdioServer {
         }
 
         // The line reader is not cancel-safe, so it runs on its own future and never sits in select!.
-        let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<
-            Result<Option<RpcMessage>, agent_protocol::ProtocolError>,
-        >(16);
+        let (in_tx, mut in_rx) = mpsc::channel::<Result<Option<RpcMessage>, ProtocolError>>(16);
         let codec = &self.codec;
         let reader_loop = async move {
             loop {
@@ -1008,8 +1069,9 @@ impl StdioServer {
         };
 
         let main_loop = async {
-            let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<JsonRpcResponse>(64);
+            let (resp_tx, mut resp_rx) = mpsc::channel::<JsonRpcResponse>(64);
             let mut resp_tx = Some(resp_tx);
+            let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
             let mut eof = false;
 
             loop {
@@ -1017,24 +1079,17 @@ impl StdioServer {
                     let Some(resp) = resp_rx.recv().await else {
                         break;
                     };
-                    agent_core::codec::write_message_async(
-                        &self.codec,
-                        &mut writer,
-                        &RpcMessage::Response(resp),
-                    )
-                    .await?;
+                    write_bounded(&self.codec, &mut writer, RpcMessage::Response(resp)).await?;
                     continue;
                 }
                 tokio::select! {
                     incoming = in_rx.recv() => {
                         match incoming {
                             Some(Ok(Some(RpcMessage::Request(req)))) => {
-                                if let Some(tx) = resp_tx.clone() {
-                                    let rt = Arc::clone(&runtime);
-                                    tokio::spawn(async move {
-                                        let resp = dispatch_request_async(&rt, req).await;
-                                        let _ = tx.send(resp).await;
-                                    });
+                                if let Some(tx) = &resp_tx
+                                    && let Some(resp) = start_request(&runtime, req, &in_flight, tx)
+                                {
+                                    write_bounded(&self.codec, &mut writer, RpcMessage::Response(resp)).await?;
                                 }
                             }
                             Some(Ok(Some(_))) => {}
@@ -1044,18 +1099,18 @@ impl StdioServer {
                             }
                             Some(Err(err)) => {
                                 let resp = JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string()));
-                                agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
+                                write_bounded(&self.codec, &mut writer, RpcMessage::Response(resp)).await?;
                             }
                         }
                     }
                     Some(resp) = resp_rx.recv() => {
-                        agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
+                        write_bounded(&self.codec, &mut writer, RpcMessage::Response(resp)).await?;
                     }
                     event = events.recv() => {
                         match event {
                             Ok(ev) => {
                                 if let Ok(notif) = JsonRpcNotification::typed(names::HARNESS_EVENT, &ev) {
-                                    agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Notification(notif)).await?;
+                                    write_bounded(&self.codec, &mut writer, RpcMessage::Notification(notif)).await?;
                                 }
                             }
                             Err(RecvError::Lagged(_)) => {}
@@ -1228,14 +1283,17 @@ async fn ws_upgrade_handler(
         return (StatusCode::UNAUTHORIZED, "missing or invalid harness token").into_response();
     }
     let runtime = state.runtime;
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, runtime))
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_ws_connection(socket, runtime))
         .into_response()
 }
 
 async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
     let (mut sink, mut stream) = socket.split();
     let mut events = runtime.subscribe();
-    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<JsonRpcResponse>(64);
+    let (resp_tx, mut resp_rx) = mpsc::channel::<JsonRpcResponse>(64);
+    let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
 
     // Approvals rehydrated at startup were broadcast before any client connected.
     for event in runtime.approvals().pending_replay_events() {
@@ -1254,12 +1312,12 @@ async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str::<RpcMessage>(text.as_str()) {
                             Ok(RpcMessage::Request(req)) => {
-                                let rt = Arc::clone(&runtime);
-                                let tx = resp_tx.clone();
-                                tokio::spawn(async move {
-                                    let resp = dispatch_request_async(&rt, req).await;
-                                    let _ = tx.send(resp).await;
-                                });
+                                if let Some(resp) = start_request(&runtime, req, &in_flight, &resp_tx)
+                                    && let Ok(serialized) = serde_json::to_string(&RpcMessage::Response(resp))
+                                    && sink.send(Message::Text(serialized.into())).await.is_err()
+                                {
+                                    break;
+                                }
                             }
                             Ok(_) => {}
                             Err(err) => {

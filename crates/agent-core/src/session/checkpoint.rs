@@ -275,7 +275,12 @@ impl CheckpointStore {
     }
 
     pub fn from_sessions_dir(sessions_root: &Path) -> Self {
-        Self::new(sessions_root.join("checkpoints"))
+        let root = sessions_root.join("checkpoints");
+        // An older build's store may not be ignored yet; captures retry and report failures.
+        if root.is_dir() {
+            let _ = ignore_store(&root);
+        }
+        Self::new(root)
     }
 
     pub fn root_dir(&self) -> &Path {
@@ -660,6 +665,8 @@ impl CheckpointStore {
         workspace_dir: &Path,
         deadline: Instant,
     ) -> Result<CheckpointManifest, CoreError> {
+        // Blobs are copies of workspace files, ignored ones included.
+        ignore_store(&self.root_dir)?;
         let blobs_dir = self.blobs_dir();
         fs::create_dir_all(&blobs_dir)?;
 
@@ -4208,6 +4215,37 @@ mod tests {
             .record(&tid, 1, &ws)
             .expect_err("the workspace is skipped from then on");
         assert!(err.to_string().contains("until restart"), "{err}");
+    }
+
+    #[test]
+    fn file_backup_store_stays_out_of_a_later_git_repository() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("plain");
+        fs::create_dir_all(&ws).expect("create workspace");
+        fs::write(ws.join(".gitignore"), ".env\n").expect("write ignore rules");
+        fs::write(ws.join(".env"), "TOKEN=secret-token\n").expect("write env");
+
+        let sessions = JsonlSessionStore::new(ws.join(".darkhorse").join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        git(&ws, &["init", "-q"]);
+        git(&ws, &["add", "-A"]);
+        let staged = git(&ws, &["ls-files"]);
+        assert!(!staged.contains("checkpoints/"), "{staged}");
+    }
+
+    #[test]
+    fn opening_an_existing_store_ignores_it() {
+        let dir = tempdir().expect("tempdir");
+        let sessions = dir.path().join("sessions");
+        fs::create_dir_all(sessions.join("checkpoints")).expect("create old store");
+
+        let checkpoints = CheckpointStore::from_sessions_dir(&sessions);
+
+        let rules = fs::read(checkpoints.root_dir().join(".gitignore")).expect("ignore file");
+        assert_eq!(rules, STORE_IGNORE);
     }
 
     #[test]
