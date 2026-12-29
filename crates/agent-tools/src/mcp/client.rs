@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use crate::error::ToolsError;
+use crate::mcp::auth_header::authorization_value;
 use crate::process::ProcessTreeGuard;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -92,7 +93,6 @@ pub struct McpClient {
     timeout: Duration,
     credential_store: Option<CredentialStore>,
     oauth_provider: ProviderKind,
-    cli_headers: BTreeMap<String, String>,
     stdio_session: Mutex<Option<StdioSession>>,
     http_session_id: Mutex<Option<String>>,
 }
@@ -107,7 +107,6 @@ impl McpClient {
             timeout: DEFAULT_MCP_TIMEOUT,
             credential_store: None,
             oauth_provider,
-            cli_headers: BTreeMap::new(),
             stdio_session: Mutex::new(None),
             http_session_id: Mutex::new(None),
         }
@@ -125,11 +124,6 @@ impl McpClient {
 
     pub fn with_oauth_provider(mut self, provider: ProviderKind) -> Self {
         self.oauth_provider = provider;
-        self
-    }
-
-    pub fn with_cli_headers(mut self, headers: BTreeMap<String, String>) -> Self {
-        self.cli_headers = headers;
         self
     }
 
@@ -539,7 +533,7 @@ impl McpClient {
 
         let mut has_authorization = false;
 
-        for (key, value) in transport_headers.iter().chain(self.cli_headers.iter()) {
+        for (key, value) in transport_headers {
             let name = HeaderName::from_bytes(key.as_bytes()).map_err(|err| ToolsError::Mcp {
                 server: self.config.name.clone(),
                 message: format!("invalid header name `{key}`: {err}"),
@@ -555,17 +549,20 @@ impl McpClient {
         }
 
         if !has_authorization && let Some(token) = self.oauth_token().await {
-            let scheme = if token.token_type.trim().is_empty() {
-                "Bearer"
-            } else {
-                token.token_type.as_str()
-            };
-            let auth_value = format!("{scheme} {}", token.access_token);
-            let header_val = HeaderValue::from_str(&auth_value).map_err(|err| ToolsError::Mcp {
-                server: self.config.name.clone(),
-                message: format!("invalid OAuth token header: {err}"),
-            })?;
-            headers.insert(AUTHORIZATION, header_val);
+            match authorization_value(&token) {
+                Some(auth_value) => {
+                    let header_val =
+                        HeaderValue::from_str(&auth_value).map_err(|err| ToolsError::Mcp {
+                            server: self.config.name.clone(),
+                            message: format!("invalid OAuth token header: {err}"),
+                        })?;
+                    headers.insert(AUTHORIZATION, header_val);
+                }
+                None => tracing::warn!(
+                    server = %self.config.name,
+                    "MCP credential is a CLI connector; request sent without Authorization"
+                ),
+            }
         }
 
         Ok(headers)
