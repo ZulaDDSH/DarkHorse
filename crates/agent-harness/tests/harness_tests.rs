@@ -443,6 +443,7 @@ async fn websocket_and_stdio_servers_round_trip_jsonrpc() -> TestResult {
             reasoning_effort: None,
             team_mode: None,
             available_models: None,
+            context_window: None,
         },
     )?;
     ws.send(WsMessage::Text(
@@ -1357,6 +1358,7 @@ async fn tool_output_that_overflows_the_window_is_compacted_inside_the_loop() ->
         compacted,
         vec![
             MessageRole::System,
+            MessageRole::User,
             MessageRole::Assistant,
             MessageRole::Tool
         ]

@@ -339,6 +339,7 @@ impl DesktopApp {
             auto_model.clone(),
         )
         .with_budget_store(Arc::clone(runtime.budgets()))
+        .with_hook_gate(runtime.hook_gate())
         .with_access_mode_provider({
             let rt_access = Arc::clone(&runtime);
             Arc::new(move || rt_access.access_mode())
@@ -376,6 +377,7 @@ impl DesktopApp {
             auto_model.clone(),
         )
         .with_budget_store(Arc::clone(runtime.budgets()))
+        .with_hook_gate(runtime.hook_gate())
         .with_access_mode_provider({
             let rt_access = Arc::clone(&runtime);
             Arc::new(move || rt_access.access_mode())
@@ -605,6 +607,7 @@ impl DesktopApp {
             resolved_model.clone(),
         )
         .with_budget_store(Arc::clone(runtime.budgets()))
+        .with_hook_gate(runtime.hook_gate())
         .with_access_mode_provider({
             let rt_access = Arc::clone(runtime);
             Arc::new(move || rt_access.access_mode())

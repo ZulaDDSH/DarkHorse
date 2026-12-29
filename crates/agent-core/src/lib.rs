@@ -30,8 +30,8 @@ pub use budget::{
 };
 pub use codec::{read_message_async, write_message_async};
 pub use compaction::{
-    CompactionResult, ContextCompactor, clamp_compact_tokens, default_compact_tokens,
-    model_max_context_tokens,
+    CompactionResult, ContextCompactor, clamp_compact_to_window, clamp_compact_tokens,
+    default_compact_tokens, model_max_context_tokens,
 };
 pub use error::CoreError;
 pub use hierarchy::{HierarchyStore, MAX_LIST_LIMIT, ThreadRecord};
@@ -57,7 +57,7 @@ pub use profile::{
 pub use provider::{
     AnthropicProvider, ChatMessage, CompletionRequest, LlmProvider, MessageRole, MockProvider,
     OpenAiCompatibleProvider, OpenAiProvider, ProviderEventStream, StreamEvent, TokenUsage,
-    ToolCallRequest, ToolSpec,
+    ToolCallRequest, ToolSpec, is_truncated_stop,
 };
 pub use scheduler::{CronSchedule, ScheduleStore};
 pub use session::{CheckpointStore, JsonlSessionStore, RewindOutcome, SessionRecord};

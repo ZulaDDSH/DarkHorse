@@ -125,6 +125,17 @@
 - `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::restore_file_backup`: the parent check now runs with `force` too, so a manifest path that leaves the workspace fails before any file is removed.
 - `crates/agent-core/src/session/checkpoint.rs:verify_git_snapshot_objects`: runs through the rewind's private git directory, so it gets the same hook and config isolation as the other git calls.
 
+## Context windows and cut-off replies (issues 59 and 60)
+
+- `crates/agent-core/src/provider/ollama.rs:probe_context_window`: Ollama's `/v1` API has no `num_ctx` field and cannot switch off truncation or context shift, so the served window is read from the native API. `/api/ps` lists loaded models only; `/api/show` covers `serving_context_length` or a Modelfile `num_ctx`. The `model_info` context length is the model maximum, not the served window, so it is never used.
+- `crates/agent-harness/src/runtime/context.rs:HarnessRuntime::context_window_override`: order is thread value (RPC), then config (`--context-window`, then profile), then the provider, then the model-name guess. The provider is asked every step because Ollama reports nothing until the model is loaded.
+- `crates/agent-harness/src/runtime/context.rs:compact_for_request`: the window is enforced only when the server or the user reported it. A guess from the model name never refuses a request.
+- `crates/agent-harness/src/runtime/context.rs:compact_for_request`: above the threshold (80% of the window, less tool specs) the kept tail is halved only as far as the current turn's prompt, so only earlier turns are summarised. The current turn's steps are summarised past that point only when the estimate is above 90% of the window, which reserves room for the reply. If it is still above that, the summary is shrunk, or dropped when under 256 bytes would be left. The request is refused only when it exceeds the whole window, so a turn that fits is still sent even with less than the reserve. Tool specs alone can push the threshold to zero, so the threshold must not govern the current turn.
+- `crates/agent-core/src/compaction/mod.rs:ContextCompactor::keeping_last_prompt`: per-request compaction carries the latest user message verbatim after the summary, because the compacted list replaces the turn's history and a 160-byte snippet would lose the task. A turn that cannot fit even so fails with `ContextWindowExceeded`. Manual `/compact` does not opt in.
+- `crates/agent-harness/src/runtime/context.rs:context_overflowed`: over `/v1` a dropped or shifted context can only be inferred, from usage reaching the window or the prompt shrinking between steps with no compaction. It is a warning, not an error.
+- `crates/agent-harness/src/runtime/mod.rs:run_turn_inner`: a cut-off, failed or empty reply fails the turn. Its text is journaled so it is not lost; its tool calls are neither run nor journaled.
+- `crates/agent-core/src/compaction/mod.rs:ContextCompactor::compact`: earlier compaction summaries are folded into the new one under a token budget, otherwise they pile up in small windows.
+
 ## Sub-agent policy, hooks and budgets (issues 5 and 6)
 
 - `crates/agent-harness/src/policy/tool.rs:evaluate_tool_policy`: the lead loop and sub-agents share this one rule set. Unknown and MCP tools cannot be confined to paths, so a `read_only` or write-sliced sandbox denies them even in full access.
@@ -169,3 +180,7 @@
 - `Cargo.toml:workspace.package.rust-version`: 1.92, up from 1.85, which did not hold. Locked dependencies declare up to 1.92 (the Tauri 2.13 stack, `wry`, `tao`, the Linux gtk-rs 0.22 bindings, `rfd`), `rusqlite` 0.44 declares 1.89, and the workspace itself uses let chains (1.88). Keeping 1.85 would have meant rewriting those and pinning old dependencies.
 - `.github/workflows/ci.yml:msrv`: Checks the workspace with exactly the declared toolchain, on Linux only, so `cfg(windows)` code is not covered. A dependency update that needs a newer compiler fails here; raise `rust-version`, the job's `toolchain`, `AGENTS.md` and `README.md` together.
 - Clippy reads `rust-version`, so raising it turns on version-gated lints (`collapsible_if` over let chains, `duration_suboptimal_units`, `manual_is_multiple_of`). Expect source changes with the next bump.
+
+## Desktop helper hooks (`fix/desktop-helper-hooks`)
+
+- `crates/agent-desktop/src/bridge/mod.rs`: the three swarm coordinators (team mode, auto-queue, `swarm/run`) take `runtime.hook_gate()`, so Studio sub-agents share the lead's project-hook consent instead of asking again, as `commands/control.rs` already does. They already ran the hooks.

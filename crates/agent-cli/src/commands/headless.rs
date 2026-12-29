@@ -80,6 +80,7 @@ pub async fn execute_headless<W: Write + Send + 'static>(
         api_key: profile_api_key,
         base_url: profile_cfg.custom_base_url,
         allow_network: false,
+        context_window: None,
     };
 
     let runtime = build_runtime_for_profile(

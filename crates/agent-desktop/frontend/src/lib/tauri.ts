@@ -21,6 +21,7 @@ import {
   type UpdateProgressEvent,
   type UpdateStateSnapshot,
 } from "./updater";
+import { loadContextWindowPrefs, withContextWindow } from "./contextWindow";
 import type {
   BrowserTab,
   BrowserTabList,
@@ -229,7 +230,7 @@ export async function sendRpc(
   }
   const response = await invoke<JsonRpcResponse>("send_rpc", {
     method,
-    params: params ?? null,
+    params: withContextWindow(method, params ?? null, loadContextWindowPrefs()),
   });
   if (response.error) {
     throw new Error(response.error.message || `RPC error (${response.error.code})`);

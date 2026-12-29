@@ -442,6 +442,7 @@ fn rpc_method_payloads_round_trip() -> TestResult {
             "claude-opus-4-6".to_owned(),
             "claude-haiku-4-5".to_owned(),
         ]),
+        context_window: Some(32_768),
     })?;
     round_trip(&agent_protocol::PolicySetAccessModeParams {
         mode: agent_protocol::AccessMode::ReadOnly,

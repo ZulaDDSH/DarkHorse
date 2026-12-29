@@ -267,6 +267,7 @@ async fn goal_stop_lets_the_running_turn_finish_its_cleanup() -> TestResult {
         access_mode: None,
         max_iterations: Some(1),
         team_mode: None,
+        context_window: None,
     })?;
 
     let started = wait_for_event(&mut events, |ev| {

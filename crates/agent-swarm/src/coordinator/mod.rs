@@ -11,7 +11,8 @@ use std::time::Duration;
 use agent_core::{
     ChatMessage, CompletionRequest, ContextCompactor, CoreError, LlmProvider, ProviderBudgetStore,
     StreamEvent, ToolCallRequest, ToolRegistry, default_darkhorse_dir,
-    estimate_model_cost_micro_usd, infer_provider_budget_key, truncate_head_tail,
+    estimate_model_cost_micro_usd, infer_provider_budget_key, is_truncated_stop,
+    truncate_head_tail,
 };
 use agent_harness::{
     ApprovalBroker, HarnessError, HookGate, PolicyEngine, SPAWN_SUBAGENT_TOOL_NAME,
@@ -33,6 +34,21 @@ use crate::types::{
 };
 
 pub use policy::derive_child_policy;
+
+/// A cut-off or empty reply fails the step before any of its tools run.
+fn incomplete_reply(
+    stop_reason: Option<String>,
+    text: &str,
+    tool_calls: &[ToolCallRequest],
+) -> Option<HarnessError> {
+    if let Some(stop_reason) = stop_reason.filter(|reason| is_truncated_stop(reason)) {
+        return Some(HarnessError::ResponseTruncated {
+            stop_reason,
+            detail: "the sub-agent's reply is incomplete".to_owned(),
+        });
+    }
+    (tool_calls.is_empty() && text.trim().is_empty()).then_some(HarnessError::EmptyResponse)
+}
 
 fn is_recoverable_tool_error(err: &SwarmError) -> bool {
     matches!(
@@ -600,6 +616,7 @@ impl SwarmCoordinator {
             let mut text_buf = String::new();
             let mut tool_calls: Vec<ToolCallRequest> = Vec::new();
             let mut reported_usage = 0u64;
+            let mut stop_reason: Option<String> = None;
 
             while let Some(item) = stream.next().await {
                 let ev = match item {
@@ -651,7 +668,10 @@ impl SwarmCoordinator {
                             self.emit_budget_warning(outcome.snapshot);
                         }
                     }
-                    StreamEvent::Finished { .. } | _ => {}
+                    StreamEvent::Finished {
+                        stop_reason: reason,
+                    } => stop_reason = reason.or(stop_reason),
+                    _ => {}
                 }
             }
             if let Some((store, res)) = budget_reservation.take() {
@@ -696,6 +716,12 @@ impl SwarmCoordinator {
                     cap,
                     agent_tokens,
                 ));
+            }
+
+            if let Some(err) = incomplete_reply(stop_reason, &text_buf, &tool_calls) {
+                let err = SwarmError::from(err);
+                self.emit_progress(thread_id, turn_id, &task, "failed", Some(err.to_string()));
+                return Err(err);
             }
 
             let mut assistant_msg = ChatMessage::assistant(text_buf.clone());
