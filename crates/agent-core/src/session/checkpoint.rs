@@ -660,6 +660,8 @@ impl CheckpointStore {
         workspace_dir: &Path,
         deadline: Instant,
     ) -> Result<CheckpointManifest, CoreError> {
+        // Blobs are copies of workspace files, ignored ones included.
+        ignore_store(&self.root_dir)?;
         let blobs_dir = self.blobs_dir();
         fs::create_dir_all(&blobs_dir)?;
 
@@ -4208,6 +4210,25 @@ mod tests {
             .record(&tid, 1, &ws)
             .expect_err("the workspace is skipped from then on");
         assert!(err.to_string().contains("until restart"), "{err}");
+    }
+
+    #[test]
+    fn file_backup_store_stays_out_of_a_later_git_repository() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("plain");
+        fs::create_dir_all(&ws).expect("create workspace");
+        fs::write(ws.join(".gitignore"), ".env\n").expect("write ignore rules");
+        fs::write(ws.join(".env"), "TOKEN=secret-token\n").expect("write env");
+
+        let sessions = JsonlSessionStore::new(ws.join(".darkhorse").join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        git(&ws, &["init", "-q"]);
+        git(&ws, &["add", "-A"]);
+        let staged = git(&ws, &["ls-files"]);
+        assert!(!staged.contains("checkpoints/"), "{staged}");
     }
 
     #[test]
