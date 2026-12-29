@@ -96,7 +96,7 @@ async fn studio_smoke_boots_the_embedded_harness_and_answers_rpc() {
     assert!(ready.last_error.is_none(), "{:?}", ready.last_error);
 
     // Browser sign-in right after startup must not wait out the desktop's request limit.
-    let oauth_response = tokio::time::timeout(
+    let sign_in_reply = tokio::time::timeout(
         Duration::from_secs(10),
         desktop.forward_request(request(
             "smoke-oauth",
@@ -113,10 +113,10 @@ async fn studio_smoke_boots_the_embedded_harness_and_answers_rpc() {
     .await
     .expect("connector/oauth_start answered in time")
     .expect("connector/oauth_start");
-    let oauth: ConnectorOAuthStartResult =
-        serde_json::from_value(result_value(oauth_response, names::CONNECTOR_OAUTH_START))
-            .expect("oauth json");
-    assert!(oauth.auth_url.contains("code_challenge_method=S256"));
+    let sign_in: ConnectorOAuthStartResult =
+        serde_json::from_value(result_value(sign_in_reply, names::CONNECTOR_OAUTH_START))
+            .expect("sign-in json");
+    assert!(sign_in.auth_url.contains("code_challenge_method=S256"));
 
     let project_response = desktop
         .forward_request(request(

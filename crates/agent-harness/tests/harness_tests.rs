@@ -1318,11 +1318,14 @@ async fn oversized_stdio_response_is_reported_and_the_server_keeps_serving() -> 
         let req = JsonRpcRequest::new(RequestId::new(id), method, Some(params));
         let line = StdioCodec::default().encode_line(&RpcMessage::Request(req))?;
         client_in.write_all(line.as_bytes()).await?;
-        let reply = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
-            .await??
-            .ok_or("stdio server closed the stream")?;
-        let RpcMessage::Response(resp) = serde_json::from_str(&reply)? else {
-            return Err("expected a response".into());
+        // Startup recovery publishes an event, which can arrive ahead of a reply.
+        let resp = loop {
+            let reply = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+                .await??
+                .ok_or("stdio server closed the stream")?;
+            if let RpcMessage::Response(resp) = serde_json::from_str(&reply)? {
+                break resp;
+            }
         };
         assert_eq!(resp.id, Some(RequestId::new(id)));
         assert_eq!(resp.is_error(), too_large, "{resp:?}");
