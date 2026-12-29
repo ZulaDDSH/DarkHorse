@@ -163,3 +163,7 @@
 - `crates/agent-control/src/control/run_lock.rs:RunLock`: One `run` per session, held in `run.lock` in the session directory. It is an OS lock (`flock` on Unix, a no-share open on Windows), so a dead process releases it and there is no pid or staleness guessing. `std::fs::File::try_lock` needs Rust 1.89, above the workspace MSRV. The file is never deleted, because unlinking a `flock` file lets two holders lock different inodes.
 - `crates/agent-control/src/control/mod.rs:MasterController::run`: Interrupted nodes are reset only under the lock, and a stored session newer than the caller's copy wins. Mappings are kept only for nodes of the current DAG that are not `Pending`, so a re-planned session never merges the discarded plan's branches. Their worktrees and branches stay on disk.
 - `crates/agent-control/src/control/auto_queue.rs:execute_auto_card`: A cancelled run returns the card to `Pending` before any gate, commit or review submission.
+
+## Desktop helper hooks (`fix/desktop-helper-hooks`)
+
+- `crates/agent-desktop/src/bridge/mod.rs`: the three swarm coordinators (team mode, auto-queue, `swarm/run`) take `runtime.hook_gate()`, so Studio sub-agents share the lead's project-hook consent instead of asking again, as `commands/control.rs` already does. They already ran the hooks.
