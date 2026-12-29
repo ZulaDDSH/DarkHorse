@@ -505,6 +505,7 @@ async fn goal_waits_for_a_user_turn_instead_of_failing() -> TestResult {
         access_mode: None,
         max_iterations: Some(1),
         team_mode: None,
+        context_window: None,
     })?;
     let early = tokio::time::timeout(
         Duration::from_millis(400),
