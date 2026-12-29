@@ -209,13 +209,13 @@ impl ProviderBudgetStore {
             return;
         }
         reservation.active = false;
-        if let Ok(mut res_guard) = self.reservations.lock() {
-            if let Some(entry) = res_guard.get_mut(&reservation.provider) {
-                entry.0 = entry.0.saturating_sub(reservation.reserved_tokens);
-                entry.1 = entry.1.saturating_sub(reservation.reserved_micro_usd);
-                if entry.0 == 0 && entry.1 == 0 {
-                    res_guard.remove(&reservation.provider);
-                }
+        if let Ok(mut res_guard) = self.reservations.lock()
+            && let Some(entry) = res_guard.get_mut(&reservation.provider)
+        {
+            entry.0 = entry.0.saturating_sub(reservation.reserved_tokens);
+            entry.1 = entry.1.saturating_sub(reservation.reserved_micro_usd);
+            if entry.0 == 0 && entry.1 == 0 {
+                res_guard.remove(&reservation.provider);
             }
         }
     }

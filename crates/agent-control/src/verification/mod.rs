@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use agent_core::truncate_head_tail;
 use tokio::process::Command;
 
-pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(300);
+pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_mins(5);
 
 pub const MAX_GATE_OUTPUT_BYTES: usize = 16 * 1024;
 

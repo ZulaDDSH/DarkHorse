@@ -160,6 +160,12 @@
 
 ## Control lifecycle review fixes
 
-- `crates/agent-control/src/control/run_lock.rs:RunLock`: One `run` per session, held in `run.lock` in the session directory. It is an OS lock (`flock` on Unix, a no-share open on Windows), so a dead process releases it and there is no pid or staleness guessing. `std::fs::File::try_lock` needs Rust 1.89, above the workspace MSRV. The file is never deleted, because unlinking a `flock` file lets two holders lock different inodes.
+- `crates/agent-control/src/control/run_lock.rs:RunLock`: One `run` per session, held in `run.lock` in the session directory. It is an OS lock (`flock` on Unix, a no-share open on Windows), so a dead process releases it and there is no pid or staleness guessing. It predates the 1.92 MSRV, when `std::fs::File::try_lock` (Rust 1.89) was not available. The file is never deleted, because unlinking a `flock` file lets two holders lock different inodes.
 - `crates/agent-control/src/control/mod.rs:MasterController::run`: Interrupted nodes are reset only under the lock, and a stored session newer than the caller's copy wins. Mappings are kept only for nodes of the current DAG that are not `Pending`, so a re-planned session never merges the discarded plan's branches. Their worktrees and branches stay on disk.
 - `crates/agent-control/src/control/auto_queue.rs:execute_auto_card`: A cancelled run returns the card to `Pending` before any gate, commit or review submission.
+
+## Minimum Rust version
+
+- `Cargo.toml:workspace.package.rust-version`: 1.92, up from 1.85, which did not hold. Locked dependencies declare up to 1.92 (the Tauri 2.13 stack, `wry`, `tao`, the Linux gtk-rs 0.22 bindings, `rfd`), `rusqlite` 0.44 declares 1.89, and the workspace itself uses let chains (1.88). Keeping 1.85 would have meant rewriting those and pinning old dependencies.
+- `.github/workflows/ci.yml:msrv`: Checks the workspace with exactly the declared toolchain, on Linux only, so `cfg(windows)` code is not covered. A dependency update that needs a newer compiler fails here; raise `rust-version`, the job's `toolchain`, `AGENTS.md` and `README.md` together.
+- Clippy reads `rust-version`, so raising it turns on version-gated lints (`collapsible_if` over let chains, `duration_suboptimal_units`, `manual_is_multiple_of`). Expect source changes with the next bump.

@@ -7,7 +7,7 @@ use tokio::process::Command;
 
 use crate::error::ControlError;
 
-const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_mins(1);
 const BRANCH_PREFIX: &str = "darkhorse";
 
 /// Short stable digest (FNV-1a) of the raw task id, so ids that sanitize to

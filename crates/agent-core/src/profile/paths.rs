@@ -183,16 +183,16 @@ impl ProfileManager {
     }
 
     pub fn active_profile_name(&self) -> String {
-        if let Ok(env_name) = std::env::var("DARKHORSE_PROFILE") {
-            if let Ok(valid) = validate_profile_name(&env_name) {
-                return valid;
-            }
+        if let Ok(env_name) = std::env::var("DARKHORSE_PROFILE")
+            && let Ok(valid) = validate_profile_name(&env_name)
+        {
+            return valid;
         }
         let marker = self.base_dir.join("active_profile");
-        if let Ok(raw) = fs::read_to_string(&marker) {
-            if let Ok(valid) = validate_profile_name(raw.trim()) {
-                return valid;
-            }
+        if let Ok(raw) = fs::read_to_string(&marker)
+            && let Ok(valid) = validate_profile_name(raw.trim())
+        {
+            return valid;
         }
         DEFAULT_PROFILE_NAME.to_owned()
     }
@@ -211,10 +211,10 @@ impl ProfileManager {
         if profiles_dir.is_dir() {
             for entry in fs::read_dir(&profiles_dir)? {
                 let entry = entry?;
-                if entry.path().is_dir() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        names.push(name.to_owned());
-                    }
+                if entry.path().is_dir()
+                    && let Some(name) = entry.file_name().to_str()
+                {
+                    names.push(name.to_owned());
                 }
             }
         }

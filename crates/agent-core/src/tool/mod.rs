@@ -25,7 +25,7 @@ impl ToolContext {
             workspace_dir,
             thread_id,
             turn_id,
-            timeout: Duration::from_secs(60),
+            timeout: Duration::from_mins(1),
             model: None,
         }
     }
