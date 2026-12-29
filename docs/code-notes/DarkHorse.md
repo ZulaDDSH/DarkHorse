@@ -128,7 +128,7 @@
 ## Minor review findings (`fix/review-minor-findings`)
 
 - `crates/agent-harness/src/approval/mod.rs:ApprovalBroker::await_pending`: not an `async fn`, so the abandon guard exists before the first poll. A cancelled turn drops the future, which removes the pending approval and broadcasts its denial; `abandon_pending_approval` only journals it.
-- `crates/agent-harness/src/runtime/mod.rs:reserve_turn`: `turn/start` reserves the thread before replying, so a second start is refused in its reply. A goal turn waits for a user turn instead of failing the goal (`runtime/goal.rs:reserve_goal_turn`).
+- `crates/agent-harness/src/runtime/mod.rs:reserve_turn`: `turn/start` reserves the thread before replying, so a second start is refused in its reply. A goal turn waits for a user turn instead of failing the goal (`runtime/goal.rs:reserve_goal_turn`). `start_goal` calls `stop_goal` only when replacing a goal, because `stop_goal` cancels every turn on the thread.
 - `crates/agent-harness/src/hooks/mod.rs`: hook processes are held by `agent_tools::ProcessTreeGuard`, so shutdown signals kill their trees too.
 - `crates/agent-harness/src/policy/mod.rs:describe_env`: environment overrides are part of the approval summary, bounded and with control characters escaped.
 - `crates/agent-tools/src/git/mod.rs:run_inspection`: `git_status` and `git_diff` run without hooks, fsmonitor, optional locks, filter programs named by the repository's own config (stock `git lfs` ones excepted) or a dirtiness check inside submodules.

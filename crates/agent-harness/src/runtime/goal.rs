@@ -128,7 +128,14 @@ impl HarnessRuntime {
         let goal_id = format!("goal-{}", uuid::Uuid::new_v4());
         let (stop_tx, stop_rx) = watch::channel(false);
 
-        let _ = self.stop_goal(&params.thread_id);
+        // Only replace a running goal: stop_goal also cancels the thread's turns.
+        let replacing = self
+            .active_goals
+            .lock()
+            .is_ok_and(|guard| guard.contains_key(&params.thread_id));
+        if replacing {
+            let _ = self.stop_goal(&params.thread_id);
+        }
         {
             let mut guard = self
                 .active_goals
