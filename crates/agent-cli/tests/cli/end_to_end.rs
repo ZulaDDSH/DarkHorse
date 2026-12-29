@@ -31,17 +31,17 @@ const RUN_LIMIT: Duration = Duration::from_secs(60);
 type Script = Vec<Result<StreamEvent, CoreError>>;
 type Log = Arc<Mutex<Vec<String>>>;
 
-fn usage() -> Result<StreamEvent, CoreError> {
-    Ok(StreamEvent::Usage(TokenUsage {
+fn usage() -> StreamEvent {
+    StreamEvent::Usage(TokenUsage {
         input_tokens: 8,
         output_tokens: 4,
         total_tokens: 12,
         ..TokenUsage::default()
-    }))
+    })
 }
 
 fn text(reply: &str) -> Script {
-    vec![Ok(StreamEvent::TextDelta(reply.to_owned())), usage()]
+    vec![Ok(StreamEvent::TextDelta(reply.to_owned())), Ok(usage())]
 }
 
 fn calls(requested: &[(&str, &str, Value)]) -> Script {
@@ -55,7 +55,7 @@ fn calls(requested: &[(&str, &str, Value)]) -> Script {
             }))
         })
         .collect();
-    script.push(usage());
+    script.push(Ok(usage()));
     script
 }
 
