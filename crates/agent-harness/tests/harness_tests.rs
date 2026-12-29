@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::{
-    ChatMessage, ContextCompactor, CoreError, DEFAULT_MAX_CONTENT_BYTES, DEFAULT_MAX_SNIPPET_BYTES,
-    JsonlSessionStore, MemoryStore, MessageRole, MockProvider, PluginStore, SaveMemoryRequest,
-    SessionRecord, StreamEvent, Tool, ToolCallRequest, ToolContext, ToolRegistry,
+    ChatMessage, CompletionRequest, ContextCompactor, CoreError, DEFAULT_MAX_CONTENT_BYTES,
+    DEFAULT_MAX_SNIPPET_BYTES, JsonlSessionStore, LlmProvider, MemoryStore, MessageRole,
+    MockProvider, PluginStore, ProviderEventStream, SaveMemoryRequest, SessionRecord, StreamEvent,
+    Tool, ToolCallRequest, ToolContext, ToolRegistry,
 };
 use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessError, HarnessRuntime, PolicyDecision, PolicyEngine,
@@ -17,11 +18,11 @@ use agent_harness::{
 };
 use agent_protocol::methods::names;
 use agent_protocol::{
-    ApprovalDecision, ApprovalKind, HarnessEvent, ItemId, JsonRpcRequest, McpServerConfig,
-    McpTransport, MemoryDeleteResult, MemoryListResult, MemoryPinResult, MemorySaveResult,
-    MemoryScope, MemorySearchResult, RequestId, RpcMessage, StdioCodec, ThreadCreateParams,
-    ThreadCreateResult, ThreadId, ThreadListParams, ToolOutputEnvelope, TurnId, TurnStartParams,
-    TurnStartResult,
+    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRespondParams, HarnessEvent, ItemId,
+    JsonRpcRequest, McpServerConfig, McpTransport, MemoryDeleteResult, MemoryListResult,
+    MemoryPinResult, MemorySaveResult, MemoryScope, MemorySearchResult, ProviderKind, RequestId,
+    RpcMessage, StdioCodec, ThreadCreateParams, ThreadCreateResult, ThreadId, ThreadListParams,
+    ToolOutputEnvelope, TurnId, TurnStartParams, TurnStartResult,
 };
 use async_trait::async_trait;
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -718,7 +719,7 @@ async fn connector_and_mcp_management_rpcs_persist_and_validate() -> TestResult 
         names::CONNECTOR_OAUTH_START,
         Some(json!({ "provider": { "kind": "open_ai_compatible", "name": "custom-gw" } })),
     );
-    let oauth_err = agent_harness::dispatch_request(&runtime, oauth_missing);
+    let oauth_err = agent_harness::dispatch_request_async(&runtime, oauth_missing).await;
     assert!(oauth_err.is_error());
 
     let oauth_default = JsonRpcRequest::new(
@@ -726,7 +727,7 @@ async fn connector_and_mcp_management_rpcs_persist_and_validate() -> TestResult 
         names::CONNECTOR_OAUTH_START,
         Some(json!({ "provider": { "kind": "open_ai" } })),
     );
-    let oauth_default_resp = agent_harness::dispatch_request(&runtime, oauth_default);
+    let oauth_default_resp = agent_harness::dispatch_request_async(&runtime, oauth_default).await;
     assert!(!oauth_default_resp.is_error());
     let oauth_default_res: agent_protocol::ConnectorOAuthStartResult = serde_json::from_value(
         oauth_default_resp
@@ -751,7 +752,7 @@ async fn connector_and_mcp_management_rpcs_persist_and_validate() -> TestResult 
             "scopes": ["openid"]
         })),
     );
-    let oauth_resp = agent_harness::dispatch_request(&runtime, oauth_ok);
+    let oauth_resp = agent_harness::dispatch_request_async(&runtime, oauth_ok).await;
     assert!(!oauth_resp.is_error());
     let oauth_res: agent_protocol::ConnectorOAuthStartResult =
         serde_json::from_value(oauth_resp.result.ok_or("missing oauth result")?)?;
@@ -1368,5 +1369,169 @@ async fn tool_output_that_overflows_the_window_is_compacted_inside_the_loop() ->
         }
     }
     assert_eq!(compactions, 1);
+    Ok(())
+}
+
+struct StalledProvider;
+
+#[async_trait]
+impl LlmProvider for StalledProvider {
+    fn provider_kind(&self) -> ProviderKind {
+        ProviderKind::Custom("stalled".to_owned())
+    }
+
+    async fn stream_completion(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<ProviderEventStream, CoreError> {
+        std::future::pending().await
+    }
+}
+
+fn server_runtime(
+    dir: &Path,
+    provider: Arc<dyn LlmProvider>,
+) -> Result<HarnessRuntime, Box<dyn std::error::Error>> {
+    let workspace = dir.join("workspace");
+    fs::create_dir_all(&workspace)?;
+    Ok(HarnessRuntime::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        Arc::new(PolicyEngine::new(SandboxPolicy::workspace_default(
+            workspace.clone(),
+        ))?),
+        Arc::new(ApprovalBroker::default()),
+        JsonlSessionStore::new(dir.join("sessions")),
+        ContextCompactor::new(64_000, 4),
+        HarnessConfig::new(workspace, "mock-model"),
+    ))
+}
+
+#[tokio::test]
+async fn oversized_stdio_response_is_reported_and_the_server_keeps_serving() -> TestResult {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    let dir = tempdir()?;
+    let runtime = Arc::new(
+        server_runtime(dir.path(), Arc::new(MockProvider::new(Vec::new())))?.with_mcp_servers(
+            vec![McpServerConfig {
+                name: "docs".to_owned(),
+                enabled: true,
+                transport: McpTransport::StreamableHttp {
+                    url: format!("https://mcp.example.com/{}", "a".repeat(4096)),
+                    headers: BTreeMap::new(),
+                },
+            }],
+        ),
+    );
+
+    let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        StdioServer::new(StdioCodec::new(1024))
+            .run(runtime, tokio::io::BufReader::new(server_in), server_out)
+            .await
+    });
+    let mut lines = tokio::io::BufReader::new(client_out).lines();
+
+    for (id, method, params, too_large) in [
+        ("list", names::MCP_LIST, json!({}), true),
+        ("threads", names::THREAD_LIST, json!({}), false),
+    ] {
+        let req = JsonRpcRequest::new(RequestId::new(id), method, Some(params));
+        let line = StdioCodec::default().encode_line(&RpcMessage::Request(req))?;
+        client_in.write_all(line.as_bytes()).await?;
+        // Startup recovery publishes an event, which can arrive ahead of a reply.
+        let resp = loop {
+            let reply = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+                .await??
+                .ok_or("stdio server closed the stream")?;
+            if let RpcMessage::Response(resp) = serde_json::from_str(&reply)? {
+                break resp;
+            }
+        };
+        assert_eq!(resp.id, Some(RequestId::new(id)));
+        assert_eq!(resp.is_error(), too_large, "{resp:?}");
+    }
+
+    drop(client_in);
+    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_closes_on_an_oversized_fragmented_message() -> TestResult {
+    use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+
+    let dir = tempdir()?;
+    let runtime = Arc::new(server_runtime(
+        dir.path(),
+        Arc::new(MockProvider::new(Vec::new())),
+    )?);
+    let (addr, token, server) = WsServer::bind("127.0.0.1:0", runtime).await?;
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={token}")).await?;
+
+    // Each frame is within the frame limit; only the assembled message is too large.
+    let half = vec![b'x'; 9 * 1024 * 1024];
+    for (opcode, is_final) in [(Data::Text, false), (Data::Continue, true)] {
+        let frame = Frame::message(half.clone(), OpCode::Data(opcode), is_final);
+        // The server may hang up before the client has finished writing.
+        let _ = ws.send(WsMessage::Frame(frame)).await;
+    }
+
+    let reply = tokio::time::timeout(Duration::from_secs(30), ws.next()).await?;
+    assert!(
+        !matches!(reply, Some(Ok(WsMessage::Text(_)))),
+        "oversized message was accepted: {reply:?}"
+    );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_refuses_requests_beyond_the_in_flight_limit() -> TestResult {
+    let dir = tempdir()?;
+    let runtime = Arc::new(server_runtime(dir.path(), Arc::new(StalledProvider))?);
+    let (addr, token, server) = WsServer::bind("127.0.0.1:0", runtime).await?;
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={token}")).await?;
+
+    let mut requests = Vec::new();
+    for index in 0..=64 {
+        requests.push(JsonRpcRequest::new(
+            RequestId::new(index.to_string()),
+            names::PROMPT_ENHANCE,
+            Some(json!({ "prompt": "tidy this up" })),
+        ));
+    }
+    requests.push(JsonRpcRequest::typed(
+        RequestId::new("approve"),
+        names::APPROVAL_RESPOND,
+        &ApprovalRespondParams {
+            approval_id: ApprovalId::new_v4(),
+            decision: ApprovalDecision::ApproveOnce,
+        },
+    )?);
+    for req in requests {
+        ws.send(WsMessage::Text(
+            serde_json::to_string(&RpcMessage::Request(req))?.into(),
+        ))
+        .await?;
+    }
+
+    for (id, refused) in [("64", true), ("approve", false)] {
+        let reply = tokio::time::timeout(Duration::from_secs(10), ws.next()).await?;
+        let Some(Ok(WsMessage::Text(text))) = reply else {
+            return Err(format!("expected a text reply, got {reply:?}").into());
+        };
+        let RpcMessage::Response(resp) = serde_json::from_str(text.as_str())? else {
+            return Err("expected a response".into());
+        };
+        assert_eq!(resp.id, Some(RequestId::new(id)));
+        assert_eq!(resp.is_error(), refused, "{resp:?}");
+    }
+    server.abort();
     Ok(())
 }

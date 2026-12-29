@@ -6,7 +6,9 @@ use crate::board::{
     TaskClaimTool, TaskCreateSubtaskTool, TaskSetPlanTool, TaskSubmitForReviewTool,
 };
 use crate::fs::{EditFileTool, GlobFilesTool, GrepSearchTool, ReadFileTool, WriteFileTool};
-use crate::git::{GitDiffTool, GitStatusTool};
+use crate::git::{
+    GitBranchListTool, GitDiffTool, GitStatusTool, GitWorktreeAddTool, GitWorktreeListTool,
+};
 use crate::memory::{
     MemoryCommitmentsTool, MemoryDeleteTool, MemoryPinTool, MemoryReadTool, MemorySaveTool,
     MemorySearchTool,
@@ -29,6 +31,9 @@ pub fn register_builtin_tools_with_backend(
     registry.register(Arc::new(GrepSearchTool::new()));
     registry.register(Arc::new(GitStatusTool::new()));
     registry.register(Arc::new(GitDiffTool::new()));
+    registry.register(Arc::new(GitBranchListTool::new()));
+    registry.register(Arc::new(GitWorktreeListTool::new()));
+    registry.register(Arc::new(GitWorktreeAddTool::new()));
     let shell = match backend {
         Some(b) => ShellExecTool::new().with_backend(b),
         None => ShellExecTool::new(),

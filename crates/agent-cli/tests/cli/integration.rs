@@ -427,3 +427,18 @@ async fn failed_swarm_run_still_prints_its_progress() {
     assert!(text.contains("[swarm:implementer] completed"), "{text}");
     assert!(!text.contains("Swarm Report"));
 }
+
+#[test]
+fn mcp_toggle_parses_an_explicit_enabled_value() {
+    for (raw, expected) in [("true", true), ("false", false)] {
+        let cli = Cli::try_parse_from(["darkhorse", "mcp", "toggle", "linear", "--enabled", raw])
+            .unwrap();
+        let Some(Commands::Mcp { command }) = cli.command else {
+            panic!("expected Mcp command");
+        };
+        assert!(
+            matches!(command, McpCommands::Toggle { enabled, .. } if enabled == expected),
+            "--enabled {raw}"
+        );
+    }
+}
