@@ -355,6 +355,10 @@ impl DesktopApp {
                     timeout_ms: cfg.timeout_ms,
                 }
             })
+        })
+        .with_context_window_provider({
+            let rt_window = Arc::clone(&runtime);
+            Arc::new(move |thread_id: &ThreadId| rt_window.context_window_override(thread_id))
         });
         let _ = swarm_slot.set(team_coordinator);
         if let Err(err) = runtime.recover_incomplete_turns() {

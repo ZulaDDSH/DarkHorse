@@ -14,6 +14,7 @@ mod scheduler;
 mod skills;
 
 pub use coalescer::{DEFAULT_COALESCE_INTERVAL, DEFAULT_COALESCE_MAX_BYTES, DeltaCoalescer};
+pub use context::{compact_for_request, context_overflowed, tool_spec_tokens};
 pub use fork_model::ThreadModelState;
 pub use memory::SttConfig;
 

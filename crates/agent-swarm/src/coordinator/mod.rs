@@ -1,3 +1,4 @@
+mod context;
 mod execute;
 mod policy;
 mod run_state;
@@ -14,6 +15,7 @@ use agent_core::{
     estimate_model_cost_micro_usd, infer_provider_budget_key, is_truncated_stop,
     truncate_head_tail,
 };
+use agent_harness::runtime::tool_spec_tokens;
 use agent_harness::{
     ApprovalBroker, HarnessError, HookGate, PolicyEngine, SPAWN_SUBAGENT_TOOL_NAME,
     SPAWN_TEAM_TOOL_NAME,
@@ -67,6 +69,7 @@ fn is_recoverable_tool_error(err: &SwarmError) -> bool {
 
 type AccessModeProvider = Arc<dyn Fn() -> AccessMode + Send + Sync>;
 type BudgetProvider = Arc<dyn Fn() -> SwarmBudget + Send + Sync>;
+type ContextWindowProvider = Arc<dyn Fn(&ThreadId) -> Option<u64> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct SwarmCoordinator {
@@ -78,6 +81,7 @@ pub struct SwarmCoordinator {
     budgets: Option<Arc<ProviderBudgetStore>>,
     access_mode_provider: Option<AccessModeProvider>,
     budget_provider: Option<BudgetProvider>,
+    context_windows: Option<ContextWindowProvider>,
     default_model: String,
     max_output_bytes: usize,
     max_output_lines: usize,
@@ -121,6 +125,7 @@ impl SwarmCoordinator {
             budgets: None,
             access_mode_provider: None,
             budget_provider: None,
+            context_windows: None,
             default_model: default_model.into(),
             max_output_bytes: 32 * 1024,
             max_output_lines: 400,
@@ -168,6 +173,15 @@ impl SwarmCoordinator {
         provider: Arc<dyn Fn() -> SwarmBudget + Send + Sync>,
     ) -> Self {
         self.budget_provider = Some(provider);
+        self
+    }
+
+    /// Applies the lead thread's window override to sub-agents; `None` falls back to the provider.
+    pub fn with_context_window_provider(
+        mut self,
+        provider: Arc<dyn Fn(&ThreadId) -> Option<u64> + Send + Sync>,
+    ) -> Self {
+        self.context_windows = Some(provider);
         self
     }
 
@@ -543,12 +557,11 @@ impl SwarmCoordinator {
         tool_specs.retain(|spec| {
             spec.name != SPAWN_SUBAGENT_TOOL_NAME && spec.name != SPAWN_TEAM_TOOL_NAME
         });
-        let tool_spec_tokens = serde_json::to_string(&tool_specs)
-            .map(|raw| ContextCompactor::estimate_tokens(&raw))
-            .unwrap_or_default();
+        let tool_tokens = tool_spec_tokens(&tool_specs);
 
         let mut steps_used = 0usize;
         let mut agent_tokens = 0u64;
+        let mut previous_input: Option<u64> = None;
 
         for _ in 0..budget.max_steps_per_agent {
             let spent = counters.tokens.load(Ordering::Relaxed);
@@ -576,6 +589,20 @@ impl SwarmCoordinator {
                 ));
             }
             steps_used += 1;
+
+            let window = self.step_window(thread_id, &model).await;
+            match context::fit_step(&model, window, &system_prompt, tool_tokens, &mut messages) {
+                Ok(None) => {}
+                Ok(Some(notice)) => {
+                    previous_input = None;
+                    self.emit_progress(thread_id, turn_id, &task, "running", Some(notice));
+                }
+                Err(err) => {
+                    let err = SwarmError::from(err);
+                    self.emit_progress(thread_id, turn_id, &task, "failed", Some(err.to_string()));
+                    return Err(err);
+                }
+            }
 
             let req = CompletionRequest {
                 model: model.clone(),
@@ -617,6 +644,7 @@ impl SwarmCoordinator {
             let mut tool_calls: Vec<ToolCallRequest> = Vec::new();
             let mut reported_usage = 0u64;
             let mut stop_reason: Option<String> = None;
+            let mut step_usage: Option<(u64, u64)> = None;
 
             while let Some(item) = stream.next().await {
                 let ev = match item {
@@ -633,6 +661,7 @@ impl SwarmCoordinator {
                     StreamEvent::ToolCall(call) => tool_calls.push(call),
                     StreamEvent::Usage(usage) => {
                         reported_usage = reported_usage.max(usage.total_tokens);
+                        step_usage = Some((usage.input_tokens, usage.output_tokens));
                         let resolved_cost = usage
                             .cost_micro_usd
                             .or_else(|| {
@@ -683,7 +712,7 @@ impl SwarmCoordinator {
             } else {
                 let request_tokens =
                     ContextCompactor::estimate_total_tokens(Some(&system_prompt), &messages)
-                        .saturating_add(tool_spec_tokens);
+                        .saturating_add(usize::try_from(tool_tokens).unwrap_or(usize::MAX));
                 u64::try_from(
                     request_tokens.saturating_add(ContextCompactor::estimate_tokens(&text_buf)),
                 )
@@ -722,6 +751,14 @@ impl SwarmCoordinator {
                 let err = SwarmError::from(err);
                 self.emit_progress(thread_id, turn_id, &task, "failed", Some(err.to_string()));
                 return Err(err);
+            }
+            if let Some(usage) = step_usage {
+                if let Some(notice) = context::overflow_notice(window, usage, previous_input) {
+                    self.emit_progress(thread_id, turn_id, &task, "running", Some(notice));
+                }
+                if usage.0 > 0 {
+                    previous_input = Some(usage.0);
+                }
             }
 
             let mut assistant_msg = ChatMessage::assistant(text_buf.clone());
