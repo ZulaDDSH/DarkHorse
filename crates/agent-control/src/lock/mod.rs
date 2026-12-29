@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Longer than the default gate, which may hold the lock for its whole run.
-pub(crate) const DEFAULT_REPO_LOCK_WAIT: Duration = Duration::from_secs(1_800);
+pub(crate) const DEFAULT_REPO_LOCK_WAIT: Duration = Duration::from_mins(30);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 

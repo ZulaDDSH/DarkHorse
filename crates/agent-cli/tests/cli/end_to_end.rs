@@ -26,7 +26,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::task::JoinHandle;
 
 const PING: &str = "mcp__demo__ping";
-const RUN_LIMIT: Duration = Duration::from_secs(60);
+const RUN_LIMIT: Duration = Duration::from_mins(1);
 
 type Script = Vec<Result<StreamEvent, CoreError>>;
 type Log = Arc<Mutex<Vec<String>>>;
