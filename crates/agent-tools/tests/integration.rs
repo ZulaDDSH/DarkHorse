@@ -13,8 +13,9 @@ use agent_protocol::{
     ThreadId, TurnId,
 };
 use agent_tools::{
-    EditFileTool, GitDiffTool, GitStatusTool, GlobFilesTool, GrepSearchTool, McpManager,
-    McpToolAdapter, ReadFileTool, ShellExecTool, WriteFileTool, register_builtin_tools,
+    EditFileTool, GitBranchListTool, GitDiffTool, GitStatusTool, GitWorktreeAddTool,
+    GitWorktreeListTool, GlobFilesTool, GrepSearchTool, McpManager, McpToolAdapter, ReadFileTool,
+    ShellExecTool, WriteFileTool, register_builtin_tools,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -54,6 +55,9 @@ fn register_builtin_tools_populates_registry() {
         "grep_search",
         "git_status",
         "git_diff",
+        "git_branch_list",
+        "git_worktree_list",
+        "git_worktree_add",
         "shell_exec",
         "memory_search",
         "memory_read",
@@ -72,7 +76,7 @@ fn register_builtin_tools_populates_registry() {
             "missing built-in tool: {expected}"
         );
     }
-    assert_eq!(registry.len(), 19);
+    assert_eq!(registry.len(), 22);
 }
 
 #[tokio::test]
@@ -285,6 +289,54 @@ async fn git_status_diff_and_worktree_lifecycle() {
 }
 
 #[tokio::test]
+async fn git_branch_and_worktree_tools_list_and_create_inside_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git_sync(&repo, &["init"]);
+    run_git_sync(&repo, &["config", "user.email", "test@darkhorse.dev"]);
+    run_git_sync(&repo, &["config", "user.name", "DarkHorse Test"]);
+    std::fs::write(repo.join("hello.txt"), "v1\n").unwrap();
+    run_git_sync(&repo, &["add", "hello.txt"]);
+    run_git_sync(&repo, &["commit", "-m", "initial"]);
+    let ctx = make_ctx(&repo);
+
+    let add = GitWorktreeAddTool::new();
+    assert_eq!(add.approval_kind(), Some(ApprovalKind::FileWrite));
+    assert_eq!(GitBranchListTool::new().approval_kind(), None);
+    assert_eq!(GitWorktreeListTool::new().approval_kind(), None);
+
+    for input in [
+        json!({ "path": "../outside", "branch": "feature/escape" }),
+        json!({ "path": ".", "branch": "feature/root" }),
+        json!({ "path": "wt-flag", "branch": "--force" }),
+    ] {
+        assert!(add.execute(input.clone(), &ctx).await.is_err(), "{input}");
+    }
+    assert!(!tmp.path().join("outside").exists());
+
+    let added = add
+        .execute(json!({ "path": "wt", "branch": "feature/wt" }), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(added.exit_code, Some(0));
+    assert!(repo.join("wt").join("hello.txt").is_file());
+
+    let branches = GitBranchListTool::new()
+        .execute(json!({}), &ctx)
+        .await
+        .unwrap();
+    assert!(branches.stdout.contains("feature/wt"));
+    assert!(!branches.stdout.contains("feature/escape"));
+
+    let worktrees = GitWorktreeListTool::new()
+        .execute(json!({}), &ctx)
+        .await
+        .unwrap();
+    assert!(worktrees.stdout.contains("branch refs/heads/feature/wt"));
+}
+
+#[tokio::test]
 async fn shell_exec_captures_output_truncates_and_enforces_timeout() {
     let tmp = TempDir::new().unwrap();
     let ctx = make_ctx(tmp.path());
@@ -465,6 +517,55 @@ async fn spawn_mock_mcp_http_server(
     });
 
     (addr, server_task)
+}
+
+#[tokio::test]
+async fn mcp_oauth_provider_header_selects_the_token_and_is_not_sent() {
+    let tmp = TempDir::new().unwrap();
+    let cred_store = CredentialStore::new(tmp.path().join("credentials.json"));
+    let bearer = format!("fixture-openai-{}", 7);
+    cred_store
+        .set(
+            &ProviderKind::OpenAi,
+            StoredToken {
+                access_token: bearer.clone(),
+                refresh_token: None,
+                expires_at: None,
+                token_type: "Bearer".to_owned(),
+                scope: None,
+                account_label: None,
+                model: None,
+            },
+        )
+        .unwrap();
+    let captured: Arc<Mutex<Vec<BTreeMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let (addr, server_task) = spawn_mock_mcp_http_server(Arc::clone(&captured)).await;
+
+    let mut manager = McpManager::new().with_credential_store(cred_store);
+    manager.add_server(McpServerConfig {
+        name: "linear".to_owned(),
+        enabled: true,
+        transport: McpTransport::StreamableHttp {
+            url: format!("http://{addr}/mcp"),
+            headers: BTreeMap::from([(
+                "x-darkhorse-oauth-provider".to_owned(),
+                "openai".to_owned(),
+            )]),
+        },
+    });
+    let client = manager.client_for("linear").unwrap();
+    client.initialize().await.unwrap();
+
+    let requests = captured.lock().await;
+    assert!(!requests.is_empty());
+    for headers in requests.iter() {
+        assert_eq!(
+            headers.get("authorization"),
+            Some(&format!("Bearer {bearer}"))
+        );
+        assert!(!headers.contains_key("x-darkhorse-oauth-provider"));
+    }
+    server_task.abort();
 }
 
 #[tokio::test]

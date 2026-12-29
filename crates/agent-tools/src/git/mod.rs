@@ -15,6 +15,10 @@ use tokio::time::timeout;
 use crate::error::ToolsError;
 use crate::fs::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, resolve_workspace_path};
 
+mod worktree;
+
+pub use worktree::{GitBranchListTool, GitWorktreeAddTool, GitWorktreeListTool};
+
 #[derive(Debug, Clone)]
 struct GitCommandOutput {
     exit_code: Option<i32>,

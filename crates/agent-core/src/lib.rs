@@ -21,7 +21,7 @@ pub mod voice;
 
 pub use auth::{
     AuthOverrides, AuthResolver, CredentialFile, CredentialStore, DeviceCodeResponse, OAuthConfig,
-    OAuthFlow, PkceChallenge, ResolvedCredential, StoredAccount, StoredToken,
+    OAuthFlow, PkceChallenge, ResolvedCredential, StoredAccount, StoredOAuthClient, StoredToken,
 };
 pub use board::{BoardStore, DEFAULT_BOARD_PROJECT_ID};
 pub use budget::{

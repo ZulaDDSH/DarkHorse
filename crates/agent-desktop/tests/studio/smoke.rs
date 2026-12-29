@@ -3,9 +3,10 @@ use std::time::{Duration, Instant};
 use agent_desktop::{DesktopApp, DesktopConfig, HarnessConnectionState, StudioSnapshot};
 use agent_protocol::methods::names;
 use agent_protocol::{
-    ControlStatusParams, ControlStatusResult, HierarchySnapshotParams, JsonRpcRequest,
-    ProjectCreateParams, ProjectCreateResult, RequestId, SessionCreateParams, SessionCreateResult,
-    ThreadCreateParams, ThreadCreateResult,
+    ConnectorOAuthStartParams, ConnectorOAuthStartResult, ControlStatusParams, ControlStatusResult,
+    HierarchySnapshotParams, JsonRpcRequest, ProjectCreateParams, ProjectCreateResult,
+    ProviderKind, RequestId, SessionCreateParams, SessionCreateResult, ThreadCreateParams,
+    ThreadCreateResult,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -65,6 +66,7 @@ async fn wait_for_thread(desktop: &DesktopApp, thread_id: &str) -> StudioSnapsho
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn studio_smoke_boots_the_embedded_harness_and_answers_rpc() {
     let temp = TempDir::new().expect("tempdir");
     let workspace = temp.path().join("workspace");
@@ -92,6 +94,29 @@ async fn studio_smoke_boots_the_embedded_harness_and_answers_rpc() {
     assert!(ready.harness_connected);
     assert_eq!(ready.harness_status, HarnessConnectionState::Connected);
     assert!(ready.last_error.is_none(), "{:?}", ready.last_error);
+
+    // Browser sign-in right after startup must not wait out the desktop's request limit.
+    let oauth_response = tokio::time::timeout(
+        Duration::from_secs(10),
+        desktop.forward_request(request(
+            "smoke-oauth",
+            names::CONNECTOR_OAUTH_START,
+            &ConnectorOAuthStartParams {
+                provider: ProviderKind::OpenAi,
+                client_id: Some("smoke-client".to_owned()),
+                auth_url: Some("https://auth.example.com/authorize".to_owned()),
+                token_url: Some("https://auth.example.com/token".to_owned()),
+                scopes: Vec::new(),
+            },
+        )),
+    )
+    .await
+    .expect("connector/oauth_start answered in time")
+    .expect("connector/oauth_start");
+    let oauth: ConnectorOAuthStartResult =
+        serde_json::from_value(result_value(oauth_response, names::CONNECTOR_OAUTH_START))
+            .expect("oauth json");
+    assert!(oauth.auth_url.contains("code_challenge_method=S256"));
 
     let project_response = desktop
         .forward_request(request(

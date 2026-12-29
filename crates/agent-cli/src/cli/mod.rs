@@ -437,7 +437,7 @@ pub enum McpCommands {
     },
     Toggle {
         name: String,
-        #[arg(long)]
+        #[arg(long, action = clap::ArgAction::Set)]
         enabled: bool,
     },
     Test {
