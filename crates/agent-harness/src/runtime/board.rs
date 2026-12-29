@@ -159,12 +159,11 @@ impl HarnessRuntime {
         ) {
             return;
         }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout) {
-            if let Some(card_val) = val.get("card") {
-                if let Ok(card) = serde_json::from_value::<BoardCard>(card_val.clone()) {
-                    self.emit_board_updated(&card);
-                }
-            }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout)
+            && let Some(card_val) = val.get("card")
+            && let Ok(card) = serde_json::from_value::<BoardCard>(card_val.clone())
+        {
+            self.emit_board_updated(&card);
         }
     }
 
@@ -181,12 +180,11 @@ impl HarnessRuntime {
     }
 
     fn default_board_project_id(&self) -> ProjectId {
-        if let Some(hierarchy) = &self.hierarchy {
-            if let Ok(projects) = hierarchy.store().list_projects(Some(1)) {
-                if let Some(first) = projects.into_iter().next() {
-                    return first.id;
-                }
-            }
+        if let Some(hierarchy) = &self.hierarchy
+            && let Ok(projects) = hierarchy.store().list_projects(Some(1))
+            && let Some(first) = projects.into_iter().next()
+        {
+            return first.id;
         }
         ProjectId::new(DEFAULT_BOARD_PROJECT_ID)
     }

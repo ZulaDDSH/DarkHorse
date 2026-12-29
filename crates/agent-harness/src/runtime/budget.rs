@@ -83,30 +83,30 @@ impl HarnessRuntime {
             self.budgets
                 .record_usage(&key, total_tokens, resolved_micro_usd)
         };
-        if let Ok(outcome) = outcome {
-            if outcome.emit_warning {
-                let snap = outcome.snapshot;
-                let max_micro_usd = snap.max_usd.and_then(|usd| {
-                    if !usd.is_finite() || usd < 0.0 {
-                        None
-                    } else {
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        Some((usd * 1_000_000.0).round() as u64)
-                    }
-                });
-                let _ = self.event_tx.send(HarnessEvent::BudgetWarning {
-                    provider: snap.provider,
-                    date_utc: snap.date_utc,
-                    used_tokens: snap.used_tokens,
-                    max_tokens: snap.max_tokens,
-                    used_micro_usd: snap.used_micro_usd,
-                    max_micro_usd,
-                    pct_used: snap.pct_used,
-                    mode: snap.mode,
-                    paused: snap.paused,
-                    timestamp: Utc::now(),
-                });
-            }
+        if let Ok(outcome) = outcome
+            && outcome.emit_warning
+        {
+            let snap = outcome.snapshot;
+            let max_micro_usd = snap.max_usd.and_then(|usd| {
+                if !usd.is_finite() || usd < 0.0 {
+                    None
+                } else {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    Some((usd * 1_000_000.0).round() as u64)
+                }
+            });
+            let _ = self.event_tx.send(HarnessEvent::BudgetWarning {
+                provider: snap.provider,
+                date_utc: snap.date_utc,
+                used_tokens: snap.used_tokens,
+                max_tokens: snap.max_tokens,
+                used_micro_usd: snap.used_micro_usd,
+                max_micro_usd,
+                pct_used: snap.pct_used,
+                mode: snap.mode,
+                paused: snap.paused,
+                timestamp: Utc::now(),
+            });
         }
     }
 }

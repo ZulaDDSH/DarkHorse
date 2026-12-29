@@ -23,7 +23,7 @@ use crate::process::ProcessTreeGuard;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_MCP_TIMEOUT: Duration = Duration::from_secs(30);
-pub const DEFAULT_MCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+pub const DEFAULT_MCP_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
 const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 

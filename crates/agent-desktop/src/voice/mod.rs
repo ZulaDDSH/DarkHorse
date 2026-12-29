@@ -379,7 +379,7 @@ impl SparkyVoiceManager {
                     }
                     _ = poll_tick.tick() => {
                         ticks = ticks.saturating_add(1);
-                        if ticks % 10 == 0 {
+                        if ticks.is_multiple_of(10) {
                             let _ = heartbeat.touch();
                         }
                         match inbox.read_after_id(last_seen_id.as_deref()) {
