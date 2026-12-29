@@ -18,6 +18,7 @@ fn provider_flags(workspace: std::path::PathBuf) -> ProviderFlags {
         api_key: None,
         base_url: None,
         allow_network: false,
+        context_window: None,
     }
 }
 

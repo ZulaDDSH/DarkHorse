@@ -72,6 +72,7 @@ impl StudioStore {
             } => {
                 let thread = self.ensure_thread(thread_id, *started_at);
                 thread.active_turn_id = Some(turn_id.clone());
+                thread.telemetry.context_overflowed = false;
                 "Running".clone_into(&mut thread.status_label);
                 thread.summary.updated_at = *started_at;
                 thread.summary.turn_count = thread.summary.turn_count.saturating_add(1);
@@ -92,17 +93,22 @@ impl StudioStore {
                 cache_read_input_tokens,
                 cache_creation_input_tokens,
                 cost_micro_usd,
+                context_window,
+                context_overflowed,
                 ..
-            } => self.record_usage(
-                thread_id,
-                model,
-                *input_tokens,
-                *output_tokens,
-                *cache_read_input_tokens,
-                *cache_creation_input_tokens,
-                *cost_micro_usd,
-                now,
-            ),
+            } => {
+                self.record_usage(
+                    thread_id,
+                    model,
+                    *input_tokens,
+                    *output_tokens,
+                    *cache_read_input_tokens,
+                    *cache_creation_input_tokens,
+                    *cost_micro_usd,
+                    now,
+                );
+                self.record_context_window(thread_id, *context_window, *context_overflowed, now);
+            }
             HarnessEvent::TextDelta {
                 thread_id,
                 turn_id,
@@ -597,6 +603,36 @@ mod tests {
     use chrono::Utc;
 
     use crate::state::{DesktopConfig, StudioStore, ThreadItem};
+
+    #[test]
+    fn usage_shows_the_server_window_and_warns_once_on_overflow() {
+        let mut store = StudioStore::new(&DesktopConfig::default());
+        let thread_id = ThreadId::new("thread-window");
+        let usage = HarnessEvent::UsageUpdated {
+            thread_id: thread_id.clone(),
+            turn_id: TurnId::new_v4(),
+            model: "qwen3".to_owned(),
+            input_tokens: 4_000,
+            output_tokens: 200,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cost_micro_usd: None,
+            context_window: Some(4_096),
+            context_overflowed: true,
+        };
+        store.apply_harness_event(&usage);
+        store.apply_harness_event(&usage);
+
+        let view = store.thread(&thread_id).expect("thread exists");
+        assert_eq!(view.telemetry.context_window, Some(4_096));
+        assert_eq!(view.telemetry.max_context_tokens, 4_096);
+        let notes = view
+            .items
+            .iter()
+            .filter(|item| matches!(item, ThreadItem::SystemNote { .. }))
+            .count();
+        assert_eq!(notes, 1);
+    }
 
     #[test]
     fn thread_updated_tracks_models_and_fork_lineage() {

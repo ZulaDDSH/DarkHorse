@@ -44,6 +44,17 @@ pub enum HarnessError {
     #[error("turn exceeded maximum tool steps ({max_steps})")]
     MaxStepsExceeded { max_steps: usize },
 
+    #[error("response cut off (stop reason `{stop_reason}`): {detail}")]
+    ResponseTruncated { stop_reason: String, detail: String },
+
+    #[error("model returned an empty response")]
+    EmptyResponse,
+
+    #[error(
+        "request needs about {estimated} tokens but the context window is {window}; raise OLLAMA_CONTEXT_LENGTH / num_ctx (32k or more is recommended) or the context window setting, or start a new thread"
+    )]
+    ContextWindowExceeded { estimated: u64, window: u64 },
+
     #[error("invalid harness state: {0}")]
     InvalidState(String),
 

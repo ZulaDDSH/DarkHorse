@@ -121,3 +121,12 @@
 - `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::restore_file_backup`: PR 58's `ensure_restore_target_inside` is gone. `confined::write_confined` already keeps every write inside the workspace and also holds when a parent is swapped mid-rewind. The behaviour changes with it: a forced rewind replaces a symlink in the way with a real directory or file instead of refusing. PR 58's test for the refusal is replaced by `file_backup_rewind_does_not_write_through_symlinks`.
 - `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::restore_file_backup`: the parent check now runs with `force` too, so a manifest path that leaves the workspace fails before any file is removed.
 - `crates/agent-core/src/session/checkpoint.rs:verify_git_snapshot_objects`: runs through the rewind's private git directory, so it gets the same hook and config isolation as the other git calls.
+
+## Context windows and cut-off replies (issues 59 and 60)
+
+- `crates/agent-core/src/provider/ollama.rs:probe_context_window`: Ollama's `/v1` API has no `num_ctx` field and cannot switch off truncation or context shift, so the served window is read from the native API. `/api/ps` lists loaded models only; `/api/show` covers `serving_context_length` or a Modelfile `num_ctx`. The `model_info` context length is the model maximum, not the served window, so it is never used.
+- `crates/agent-harness/src/runtime/context.rs:HarnessRuntime::context_window_override`: order is thread value (RPC), then config (`--context-window`, then profile), then the provider, then the model-name guess. The provider is asked every step because Ollama reports nothing until the model is loaded.
+- `crates/agent-harness/src/runtime/context.rs:compact_for_request`: the window is enforced only when the server or the user reported it. A guess from the model name never refuses a request.
+- `crates/agent-harness/src/runtime/context.rs:context_overflowed`: over `/v1` a dropped or shifted context can only be inferred, from usage reaching the window or the prompt shrinking between steps with no compaction. It is a warning, not an error.
+- `crates/agent-harness/src/runtime/mod.rs:run_turn_inner`: a cut-off, failed or empty reply fails the turn. Its text is journaled so it is not lost; its tool calls are neither run nor journaled.
+- `crates/agent-core/src/compaction/mod.rs:ContextCompactor::compact`: earlier compaction summaries are folded into the new one under a token budget, otherwise they pile up in small windows.

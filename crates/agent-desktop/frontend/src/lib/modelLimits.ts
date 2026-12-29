@@ -58,17 +58,19 @@ export function modelMaxContextTokens(model?: string | null): number {
   return 200_000;
 }
 
-export function defaultCompactTokens(model?: string | null): number {
-  return Math.floor((modelMaxContextTokens(model) * 4) / 5);
-}
-
-export function clampCompactTokens(model?: string | null, requested?: number | null): number {
-  const maxCtx = modelMaxContextTokens(model);
-  const floor = Math.min(MIN_COMPACT_TOKENS, maxCtx);
+export function clampCompactTokens(
+  model?: string | null,
+  requested?: number | null,
+  contextWindow?: number | null,
+): number {
+  const maxCtx =
+    contextWindow != null && contextWindow > 0 ? contextWindow : modelMaxContextTokens(model);
+  const fallback = Math.floor((maxCtx * 4) / 5);
+  const floor = Math.min(MIN_COMPACT_TOKENS, fallback);
   const raw =
     requested != null && Number.isFinite(requested) && requested > 0
       ? Math.round(requested)
-      : defaultCompactTokens(model);
+      : fallback;
   return Math.max(floor, Math.min(maxCtx, raw));
 }
 

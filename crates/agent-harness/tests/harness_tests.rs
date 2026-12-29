@@ -442,6 +442,7 @@ async fn websocket_and_stdio_servers_round_trip_jsonrpc() -> TestResult {
             reasoning_effort: None,
             team_mode: None,
             available_models: None,
+            context_window: None,
         },
     )?;
     ws.send(WsMessage::Text(

@@ -364,6 +364,44 @@ impl DynamicEmbeddedProvider {
         None
     }
 
+    fn openrouter_endpoint(&self) -> Option<(String, String)> {
+        self.stored_custom_compat_endpoint(
+            "openrouter",
+            "https://openrouter.ai/api/v1",
+            Some("OPENROUTER_API_KEY"),
+        )
+    }
+
+    /// Endpoint of a route served by one hosted chat completions API.
+    fn hosted_compat_endpoint(
+        &self,
+        route: ModelRoute,
+        openrouter_endpoint: Option<(String, String)>,
+    ) -> Option<(String, String)> {
+        let (name, default_base_url, env_var) = match route {
+            ModelRoute::OpenRouter => return openrouter_endpoint,
+            ModelRoute::DeepSeek => (
+                "deepseek",
+                "https://api.deepseek.com/v1",
+                "DEEPSEEK_API_KEY",
+            ),
+            ModelRoute::Meta => ("meta", "https://api.llama.com/compat/v1", "LLAMA_API_KEY"),
+            ModelRoute::Gemini => (
+                "gemini",
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "GEMINI_API_KEY",
+            ),
+            ModelRoute::Groq => ("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
+            ModelRoute::Xai => ("xai", "https://api.x.ai/v1", "XAI_API_KEY"),
+            ModelRoute::OpenCode
+            | ModelRoute::Anthropic
+            | ModelRoute::OpenAi
+            | ModelRoute::Freebuff
+            | ModelRoute::GenericCompat => return None,
+        };
+        self.stored_custom_compat_endpoint(name, default_base_url, Some(env_var))
+    }
+
     fn stored_compat_endpoint(&self) -> Option<(String, String)> {
         let token = self
             .cred_store
@@ -1009,11 +1047,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
             }
         }
         let model = request.model.trim().to_owned();
-        let openrouter_endpoint = self.stored_custom_compat_endpoint(
-            "openrouter",
-            "https://openrouter.ai/api/v1",
-            Some("OPENROUTER_API_KEY"),
-        );
+        let openrouter_endpoint = self.openrouter_endpoint();
 
         match classify_model_route(&model, openrouter_endpoint.is_some()) {
             ModelRoute::OpenCode => {
@@ -1206,83 +1240,6 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     None,
                 );
             }
-            ModelRoute::OpenRouter => {
-                if let Some((base_url, secret)) = openrouter_endpoint {
-                    let normalized_base = normalize_openai_compat_base_url(&base_url);
-                    return OpenAiCompatibleProvider::new(normalized_base, secret)
-                        .stream_completion(request)
-                        .await;
-                }
-            }
-            ModelRoute::DeepSeek => {
-                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
-                    "deepseek",
-                    "https://api.deepseek.com/v1",
-                    Some("DEEPSEEK_API_KEY"),
-                ) {
-                    let normalized_base = normalize_openai_compat_base_url(&base_url);
-                    return OpenAiCompatibleProvider::new(normalized_base, secret)
-                        .stream_completion(request)
-                        .await;
-                }
-            }
-            ModelRoute::Meta => {
-                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
-                    "meta",
-                    "https://api.llama.com/compat/v1",
-                    Some("LLAMA_API_KEY"),
-                ) {
-                    let normalized_base = normalize_openai_compat_base_url(&base_url);
-                    return OpenAiCompatibleProvider::new(normalized_base, secret)
-                        .stream_completion(request)
-                        .await;
-                }
-            }
-            ModelRoute::Gemini => {
-                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
-                    "gemini",
-                    "https://generativelanguage.googleapis.com/v1beta/openai",
-                    Some("GEMINI_API_KEY"),
-                ) {
-                    let normalized_base = normalize_openai_compat_base_url(&base_url);
-                    return OpenAiCompatibleProvider::new(normalized_base, secret)
-                        .stream_completion(request)
-                        .await;
-                }
-            }
-            ModelRoute::Groq => {
-                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
-                    "groq",
-                    "https://api.groq.com/openai/v1",
-                    Some("GROQ_API_KEY"),
-                ) {
-                    let normalized_base = normalize_openai_compat_base_url(&base_url);
-                    let mut groq_req = request;
-                    if let Some(stripped) = groq_req
-                        .model
-                        .trim()
-                        .strip_prefix("groq/")
-                        .or_else(|| groq_req.model.trim().strip_prefix("GROQ/"))
-                    {
-                        groq_req.model = stripped.to_owned();
-                    }
-                    return OpenAiCompatibleProvider::new(normalized_base, secret)
-                        .stream_completion(groq_req)
-                        .await;
-                }
-            }
-            ModelRoute::Xai => {
-                if let Some((base_url, secret)) = self.stored_custom_compat_endpoint(
-                    "xai",
-                    "https://api.x.ai/v1",
-                    Some("XAI_API_KEY"),
-                ) {
-                    let normalized_base = normalize_openai_compat_base_url(&base_url);
-                    return OpenAiCompatibleProvider::new(normalized_base, secret)
-                        .stream_completion(request)
-                        .await;
-                }
-            }
             ModelRoute::Freebuff => {
                 let cwd = self.resolve_request_cwd(&request);
                 let non_system: Vec<_> = request
@@ -1375,7 +1332,25 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 };
                 return super::freebuff_pty::stream_freebuff_pty(prompt, &cwd);
             }
-            ModelRoute::GenericCompat => {}
+            route => {
+                if let Some((base_url, secret)) =
+                    self.hosted_compat_endpoint(route, openrouter_endpoint)
+                {
+                    let normalized_base = normalize_openai_compat_base_url(&base_url);
+                    if route == ModelRoute::Groq
+                        && let Some(stripped) = request
+                            .model
+                            .trim()
+                            .strip_prefix("groq/")
+                            .or_else(|| request.model.trim().strip_prefix("GROQ/"))
+                    {
+                        request.model = stripped.to_owned();
+                    }
+                    return OpenAiCompatibleProvider::new(normalized_base, secret)
+                        .stream_completion(request)
+                        .await;
+                }
+            }
         }
 
         if let Some((base_url, secret)) = self.stored_compat_endpoint() {
@@ -1389,6 +1364,29 @@ impl LlmProvider for DynamicEmbeddedProvider {
             "No live provider configured for model `{}`. Connect a provider in Settings -> Connectors & MCP.",
             request.model
         )))
+    }
+
+    /// Only a user-configured compatible endpoint can report a served window.
+    async fn context_window(&self, model: &str) -> Option<u64> {
+        let model = model.trim();
+        let openrouter_endpoint = self.openrouter_endpoint();
+        let route = classify_model_route(model, openrouter_endpoint.is_some());
+        if matches!(
+            route,
+            ModelRoute::OpenCode
+                | ModelRoute::Anthropic
+                | ModelRoute::OpenAi
+                | ModelRoute::Freebuff
+        ) || self
+            .hosted_compat_endpoint(route, openrouter_endpoint)
+            .is_some()
+        {
+            return None;
+        }
+        let (base_url, secret) = self.stored_compat_endpoint()?;
+        OpenAiCompatibleProvider::new(normalize_openai_compat_base_url(&base_url), secret)
+            .context_window(model)
+            .await
     }
 }
 
@@ -1758,5 +1756,47 @@ mod tests {
         let unset_args =
             DynamicEmbeddedProvider::build_claude_cli_args("claude-sonnet-4-6", &unset_req, None);
         assert!(!unset_args.iter().any(|a| a == "bypassPermissions"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn context_window_comes_from_the_user_endpoint_only() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/v1", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request).await;
+            let body = r#"{"models":[{"name":"qwen2.5:7b","context_length":8192}]}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path().join("credentials.json"));
+        store
+            .set(
+                &ProviderKind::OpenAiCompatible,
+                StoredToken {
+                    access_token: url,
+                    refresh_token: None,
+                    expires_at: None,
+                    token_type: "ApiKey".to_owned(),
+                    scope: None,
+                    account_label: None,
+                    model: None,
+                },
+            )
+            .expect("store endpoint");
+        let provider =
+            DynamicEmbeddedProvider::new(store, Arc::new(RwLock::new(dir.path().to_path_buf())));
+
+        assert_eq!(provider.context_window("claude-sonnet-4-5").await, None);
+        assert_eq!(provider.context_window("qwen2.5:7b").await, Some(8192));
+        server.await.expect("server");
     }
 }

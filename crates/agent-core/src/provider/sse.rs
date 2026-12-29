@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::error::CoreError;
-use crate::provider::{StreamEvent, TokenUsage, ToolCallRequest};
+use crate::provider::{StreamEvent, TokenUsage, ToolCallRequest, is_truncated_stop};
 
 /// Appends `chunk` to `buffer` with CRLF normalized to LF. A trailing `\r` is
 /// held back in `pending_cr` so a `\r\n` split across two chunks still
@@ -76,6 +76,9 @@ pub struct AnthropicSseParser {
     input_tokens: u64,
     cache_read_input_tokens: u64,
     cache_creation_input_tokens: u64,
+    finished: bool,
+    /// Held until the stop reason shows whether the block was merely cut off.
+    tool_error: Option<String>,
 }
 
 impl AnthropicSseParser {
@@ -104,6 +107,13 @@ impl AnthropicSseParser {
         if !self.buffer.trim().is_empty() {
             let block = std::mem::take(&mut self.buffer);
             self.parse_block(&block, &mut out)?;
+        }
+        if !self.finished {
+            return Err(CoreError::StreamParse(
+                self.tool_error
+                    .take()
+                    .unwrap_or_else(|| "stream ended before a stop reason".to_owned()),
+            ));
         }
         Ok(out)
     }
@@ -201,18 +211,21 @@ impl AnthropicSseParser {
             }
             "content_block_stop" => {
                 if let Some((id, name, raw_args)) = self.active_tool.take() {
-                    let arguments = if raw_args.trim().is_empty() {
-                        json!({})
+                    let parsed = if raw_args.trim().is_empty() {
+                        Ok(json!({}))
                     } else {
-                        serde_json::from_str(&raw_args).map_err(|e| {
-                            CoreError::StreamParse(format!("invalid tool_use JSON arguments: {e}"))
-                        })?
+                        serde_json::from_str(&raw_args)
                     };
-                    out.push(StreamEvent::ToolCall(ToolCallRequest {
-                        id,
-                        name,
-                        arguments,
-                    }));
+                    match parsed {
+                        Ok(arguments) => out.push(StreamEvent::ToolCall(ToolCallRequest {
+                            id,
+                            name,
+                            arguments,
+                        })),
+                        Err(e) => {
+                            self.tool_error = Some(format!("invalid tool_use JSON arguments: {e}"));
+                        }
+                    }
                 }
             }
             "message_delta" => {
@@ -245,9 +258,24 @@ impl AnthropicSseParser {
                     .pointer("/delta/stop_reason")
                     .and_then(Value::as_str)
                 {
+                    if let Some(error) = self.tool_error.take()
+                        && !is_truncated_stop(reason)
+                    {
+                        return Err(CoreError::StreamParse(error));
+                    }
+                    self.finished = true;
                     out.push(StreamEvent::Finished {
                         stop_reason: Some(reason.to_owned()),
                     });
+                }
+            }
+            "message_stop" => {
+                if !self.finished {
+                    if let Some(error) = self.tool_error.take() {
+                        return Err(CoreError::StreamParse(error));
+                    }
+                    self.finished = true;
+                    out.push(StreamEvent::Finished { stop_reason: None });
                 }
             }
             "error" => {
@@ -303,6 +331,11 @@ impl OpenAiSseParser {
             let block = std::mem::take(&mut self.buffer);
             self.parse_block(&block, &mut out)?;
         }
+        if !self.finished_emitted {
+            return Err(CoreError::StreamParse(
+                "stream ended before a finish reason".to_owned(),
+            ));
+        }
         self.flush_pending_tools(&mut out)?;
         if let Some(usage) = self.pending_usage.take() {
             out.push(StreamEvent::Usage(usage));
@@ -356,6 +389,15 @@ impl OpenAiSseParser {
 
         let payload: Value = serde_json::from_str(&payload_str)
             .map_err(|e| CoreError::StreamParse(format!("invalid openai SSE JSON: {e}")))?;
+
+        if let Some(error) = payload.get("error").filter(|v| !v.is_null()) {
+            let msg = error
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| error.as_str())
+                .unwrap_or("provider stream error");
+            return Err(CoreError::StreamParse(msg.to_owned()));
+        }
 
         if let Some(event_type) = payload.get("type").and_then(Value::as_str) {
             match event_type {
@@ -466,7 +508,12 @@ impl OpenAiSseParser {
                 }
 
                 if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-                    self.flush_pending_tools(out)?;
+                    if is_truncated_stop(reason) {
+                        // A cut-off reply leaves half-written arguments behind.
+                        let _ = self.flush_pending_tools(out);
+                    } else {
+                        self.flush_pending_tools(out)?;
+                    }
                     self.finished_emitted = true;
                     out.push(StreamEvent::Finished {
                         stop_reason: Some(reason.to_owned()),
@@ -581,19 +628,107 @@ mod tests {
     fn openai_usage_without_done_is_flushed_on_finish() {
         let mut parser = OpenAiSseParser::new();
         let mut events = parser
-            .push_chunk(
+            .push_chunk(concat!(
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
                 "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n",
-            )
+            ))
             .unwrap_or_default();
-        assert_eq!(events, Vec::new());
+        assert_eq!(events, vec![finished("stop")]);
         events.extend(parser.finish().unwrap_or_default());
         assert!(matches!(
             events.as_slice(),
-            [StreamEvent::Usage(TokenUsage {
-                input_tokens: 3,
-                output_tokens: 4,
-                ..
-            })]
+            [
+                StreamEvent::Finished { .. },
+                StreamEvent::Usage(TokenUsage {
+                    input_tokens: 3,
+                    output_tokens: 4,
+                    ..
+                })
+            ]
         ));
+    }
+
+    fn finished(reason: &str) -> StreamEvent {
+        StreamEvent::Finished {
+            stop_reason: Some(reason.to_owned()),
+        }
+    }
+
+    fn is_stream_error<T>(result: &Result<T, CoreError>, needle: &str) -> bool {
+        matches!(result, Err(CoreError::StreamParse(msg)) if msg.contains(needle))
+    }
+
+    #[test]
+    fn openai_error_payload_before_done_fails_the_stream() {
+        let mut parser = OpenAiSseParser::new();
+        let result = parser.push_chunk(concat!(
+            "data: {\"error\":{\"message\":\"model runner crashed\"}}\n\n",
+            "data: [DONE]\n\n",
+        ));
+        assert!(is_stream_error(&result, "model runner crashed"));
+    }
+
+    #[test]
+    fn openai_stream_without_a_terminator_is_an_error() {
+        for body in [
+            "",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+        ] {
+            let mut parser = OpenAiSseParser::new();
+            assert!(parser.push_chunk(body).is_ok());
+            assert!(is_stream_error(&parser.finish(), "before a finish reason"));
+        }
+    }
+
+    #[test]
+    fn openai_length_cutoff_drops_the_half_written_tool_call() {
+        let mut parser = OpenAiSseParser::new();
+        let events = parser.push_chunk(concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",",
+            "\"function\":{\"name\":\"ls\",\"arguments\":\"{\\\"dir\\\":\"}}]},",
+            "\"finish_reason\":\"length\"}]}\n\n",
+        ));
+        assert_eq!(events.ok(), Some(vec![finished("length")]));
+        assert_eq!(parser.finish().ok(), Some(Vec::new()));
+    }
+
+    const CUT_TOOL_USE: &str = concat!(
+        "data: {\"type\":\"content_block_start\",\"content_block\":",
+        "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"ls\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"delta\":",
+        "{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"dir\\\":\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\"}\n\n",
+    );
+
+    #[test]
+    fn anthropic_max_tokens_inside_tool_use_reports_the_stop_reason() {
+        let mut parser = AnthropicSseParser::new();
+        assert_eq!(parser.push_chunk(CUT_TOOL_USE).ok(), Some(Vec::new()));
+        let events = parser.push_chunk(
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n",
+        );
+        assert_eq!(events.ok(), Some(vec![finished("max_tokens")]));
+        assert_eq!(parser.finish().ok(), Some(Vec::new()));
+    }
+
+    #[test]
+    fn anthropic_bad_tool_json_still_fails_a_complete_reply() {
+        let mut parser = AnthropicSseParser::new();
+        assert!(parser.push_chunk(CUT_TOOL_USE).is_ok());
+        let result = parser.push_chunk(
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+        );
+        assert!(is_stream_error(&result, "invalid tool_use JSON"));
+    }
+
+    #[test]
+    fn anthropic_stream_without_a_stop_reason_is_an_error() {
+        let mut parser = AnthropicSseParser::new();
+        assert!(
+            parser
+                .push_chunk("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}\n\n")
+                .is_ok()
+        );
+        assert!(is_stream_error(&parser.finish(), "before a stop reason"));
     }
 }

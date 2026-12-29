@@ -4,6 +4,7 @@ mod budget;
 mod checkpoint;
 mod coalescer;
 mod connectors;
+mod context;
 mod fork_model;
 mod goal;
 mod memory;
@@ -51,6 +52,8 @@ pub struct HarnessConfig {
     pub workspace_dir: PathBuf,
     pub distill_on_compaction: bool,
     pub stt: Option<SttConfig>,
+    /// Overrides the context window the provider reports.
+    pub context_window: Option<u64>,
 }
 
 impl HarnessConfig {
@@ -63,6 +66,7 @@ impl HarnessConfig {
             workspace_dir,
             distill_on_compaction: false,
             stt: None,
+            context_window: None,
         }
     }
 
@@ -97,6 +101,7 @@ pub struct HarnessRuntime {
     active_goals: Mutex<HashMap<ThreadId, (String, watch::Sender<bool>)>>,
     thread_models: Mutex<HashMap<ThreadId, ThreadModelState>>,
     thread_team_modes: Mutex<HashMap<ThreadId, bool>>,
+    thread_context_windows: Mutex<HashMap<ThreadId, u64>>,
     thread_available_models: Mutex<HashMap<ThreadId, Vec<String>>>,
     swarm_config: Mutex<agent_protocol::SwarmSetConfigResult>,
     completed_items: Mutex<HashMap<ThreadId, HashSet<String>>>,
@@ -166,6 +171,7 @@ impl HarnessRuntime {
             active_goals: Mutex::new(HashMap::new()),
             thread_models: Mutex::new(HashMap::new()),
             thread_team_modes: Mutex::new(HashMap::new()),
+            thread_context_windows: Mutex::new(HashMap::new()),
             thread_available_models: Mutex::new(HashMap::new()),
             swarm_config: Mutex::new(agent_protocol::SwarmSetConfigResult {
                 max_concurrency: 4,
@@ -1592,6 +1598,10 @@ impl HarnessRuntime {
             Some(sections.join("\n\n---\n\n"))
         };
 
+        let window_override = self.context_window_override(thread_id);
+        let tool_tokens = context::tool_spec_tokens(&tool_specs);
+        let mut previous_input = None;
+
         for _step in 0..self.config.max_tool_steps {
             if *cancel_rx.borrow() {
                 return Err(HarnessError::TurnCancelled {
@@ -1602,14 +1612,22 @@ impl HarnessRuntime {
                 budget.check_budget()?;
             }
 
-            let effective_compact_tokens =
-                agent_core::clamp_compact_tokens(&model, compact_at_tokens);
-            let turn_compactor = ContextCompactor::new(
-                usize::try_from(effective_compact_tokens).unwrap_or(usize::MAX),
+            // Asked every step: Ollama only reports the window once the model is loaded.
+            let mut window = match window_override {
+                Some(window) => Some(window),
+                None => self.provider.context_window(&model).await,
+            };
+            let compaction = context::compact_for_request(
+                &model,
+                window,
+                compact_at_tokens,
                 self.compactor.preserve_recent_messages(),
-            );
-            let compaction = turn_compactor.compact(system_prompt.as_deref(), &messages);
+                system_prompt.as_deref(),
+                tool_tokens,
+                &messages,
+            )?;
             if compaction.compacted {
+                previous_input = None;
                 messages = compaction.messages;
                 if let Some(summary) = compaction.summary.as_deref() {
                     self.distill_compaction_to_memory(thread_id, summary);
@@ -1666,6 +1684,9 @@ impl HarnessRuntime {
             let mut assistant_text = String::new();
             let mut tool_calls: Vec<ToolCallRequest> = Vec::new();
             let mut coalescer = DeltaCoalescer::default();
+            let mut stop_reason: Option<String> = None;
+            let mut step_usage = None;
+            let mut stream_error = None;
 
             loop {
                 let next_item = tokio::select! {
@@ -1694,10 +1715,8 @@ impl HarnessRuntime {
                 let item = match item {
                     Ok(ev) => ev,
                     Err(err) => {
-                        if let Some(res) = budget_reservation.take() {
-                            self.release_provider_quota_call(res);
-                        }
-                        return Err(err.into());
+                        stream_error = Some(err);
+                        break;
                     }
                 };
                 match item {
@@ -1737,6 +1756,16 @@ impl HarnessRuntime {
                             usage.output_tokens,
                             usage.cost_micro_usd,
                         );
+                        if window.is_none() {
+                            window = self.provider.context_window(&model).await;
+                        }
+                        step_usage = Some((usage.input_tokens, usage.output_tokens));
+                        let context_overflowed = context::context_overflowed(
+                            window,
+                            usage.input_tokens,
+                            usage.output_tokens,
+                            previous_input,
+                        );
                         let _ = self.event_tx.send(HarnessEvent::UsageUpdated {
                             thread_id: thread_id.clone(),
                             turn_id: turn_id.clone(),
@@ -1746,9 +1775,15 @@ impl HarnessRuntime {
                             cache_read_input_tokens: usage.cache_read_input_tokens,
                             cache_creation_input_tokens: usage.cache_creation_input_tokens,
                             cost_micro_usd: usage.cost_micro_usd,
+                            context_window: window,
+                            context_overflowed,
                         });
                     }
-                    StreamEvent::Finished { .. } | _ => {}
+                    // `[DONE]` repeats no reason, so it must not erase an earlier one.
+                    StreamEvent::Finished {
+                        stop_reason: reason,
+                    } => stop_reason = reason.or(stop_reason),
+                    _ => {}
                 }
             }
             if let Some(res) = budget_reservation.take() {
@@ -1761,6 +1796,25 @@ impl HarnessRuntime {
                     item_id: text_item_id.clone(),
                     delta: pending,
                 });
+            }
+
+            if let Some(err) = stream_error {
+                self.journal_partial_reply(thread_id, &assistant_text);
+                return Err(err.into());
+            }
+            // A cut-off reply's tool calls are neither run nor journaled.
+            if let Some(reason) = stop_reason.filter(|reason| agent_core::is_truncated_stop(reason))
+            {
+                self.journal_partial_reply(thread_id, &assistant_text);
+                return Err(context::truncation_error(reason, step_usage, window));
+            }
+            if tool_calls.is_empty() && assistant_text.trim().is_empty() {
+                return Err(HarnessError::EmptyResponse);
+            }
+            if let Some((input, _)) = step_usage
+                && input > 0
+            {
+                previous_input = Some(input);
             }
 
             let mut assistant_msg = ChatMessage::assistant(assistant_text.clone());

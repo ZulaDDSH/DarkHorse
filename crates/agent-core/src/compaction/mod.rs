@@ -4,6 +4,8 @@ use crate::truncation::truncate_head_tail;
 const MIN_COMPACT_TOKENS: u64 = 8_000;
 const DEFAULT_COMPACT_RATIO_NUM: u64 = 4;
 const DEFAULT_COMPACT_RATIO_DEN: u64 = 5;
+const SUMMARY_PREFIX: &str = "Compacted ";
+const SUMMARY_SUFFIX: &str = " earlier messages:";
 
 pub fn model_max_context_tokens(model: &str) -> u64 {
     let lower = model.trim().to_ascii_lowercase();
@@ -58,10 +60,14 @@ pub fn default_compact_tokens(model: &str) -> u64 {
 }
 
 pub fn clamp_compact_tokens(model: &str, requested: Option<u64>) -> u64 {
-    let max_ctx = model_max_context_tokens(model);
-    let target = requested.unwrap_or_else(|| default_compact_tokens(model));
-    let floor = MIN_COMPACT_TOKENS.min(max_ctx);
-    target.clamp(floor, max_ctx)
+    clamp_compact_to_window(model_max_context_tokens(model), requested)
+}
+
+/// Compaction threshold for a context window, leaving room for the reply.
+pub fn clamp_compact_to_window(window: u64, requested: Option<u64>) -> u64 {
+    let default = window.saturating_mul(DEFAULT_COMPACT_RATIO_NUM) / DEFAULT_COMPACT_RATIO_DEN;
+    let floor = MIN_COMPACT_TOKENS.min(default);
+    requested.unwrap_or(default).clamp(floor, window)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,11 +136,15 @@ impl ContextCompactor {
 
         let mut system_messages = Vec::new();
         let mut non_system = Vec::new();
+        // Under a token budget, earlier summaries fold into the new one so they cannot pile up.
+        let mut earlier_lines = Vec::new();
         for msg in messages {
-            if msg.role == MessageRole::System {
-                system_messages.push(msg.clone());
-            } else {
+            if msg.role != MessageRole::System {
                 non_system.push(msg.clone());
+            } else if let Some(lines) = summary_body(&msg.content).filter(|_| self.max_tokens > 0) {
+                earlier_lines.extend(lines.lines().map(str::to_owned));
+            } else {
+                system_messages.push(msg.clone());
             }
         }
 
@@ -170,8 +180,9 @@ impl ContextCompactor {
         let older = &non_system[..split_idx];
         let recent = &non_system[split_idx..];
 
-        let mut summary_lines = Vec::with_capacity(older.len() + 1);
-        summary_lines.push(format!("Compacted {} earlier messages:", older.len()));
+        let mut summary_lines = Vec::with_capacity(older.len() + earlier_lines.len() + 1);
+        summary_lines.push(format!("{SUMMARY_PREFIX}{}{SUMMARY_SUFFIX}", older.len()));
+        summary_lines.append(&mut earlier_lines);
         for msg in older {
             let role = match msg.role {
                 MessageRole::System => "system",
@@ -206,9 +217,45 @@ impl ContextCompactor {
     }
 }
 
+fn summary_body(content: &str) -> Option<&str> {
+    let (header, body) = content.split_once('\n')?;
+    (header.starts_with(SUMMARY_PREFIX) && header.ends_with(SUMMARY_SUFFIX)).then_some(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_windows_compact_below_the_fixed_floor() {
+        assert_eq!(clamp_compact_to_window(4_096, None), 3_276);
+        assert_eq!(clamp_compact_to_window(4_096, Some(100_000)), 4_096);
+        assert_eq!(clamp_compact_to_window(4_096, Some(100)), 3_276);
+        assert_eq!(clamp_compact_to_window(200_000, Some(1_000)), 8_000);
+    }
+
+    #[test]
+    fn repeated_compaction_keeps_one_summary() {
+        let compactor = ContextCompactor::new(100, 1);
+        let first = compactor.compact(
+            None,
+            &[
+                ChatMessage::user(format!("first {}", "x".repeat(400))),
+                ChatMessage::assistant("second"),
+            ],
+        );
+        let mut messages = first.messages;
+        messages.push(ChatMessage::user("y".repeat(400)));
+        messages.push(ChatMessage::assistant("fourth"));
+        let second = compactor.compact(None, &messages);
+        let summaries: Vec<&ChatMessage> = second
+            .messages
+            .iter()
+            .filter(|msg| msg.role == MessageRole::System)
+            .collect();
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].content.contains("first"));
+    }
 
     #[test]
     fn model_limits_and_clamping_respect_model_max() {

@@ -7,6 +7,7 @@ use reqwest::Client;
 use serde_json::{Value, json};
 
 use crate::error::CoreError;
+use crate::provider::ollama::probe_context_window;
 use crate::provider::sse::{AnthropicSseParser, OpenAiSseParser, Utf8ChunkDecoder};
 use crate::provider::{CompletionRequest, LlmProvider, MessageRole, ProviderEventStream};
 
@@ -549,7 +550,8 @@ pub struct OpenAiCompatibleProvider {
 
 impl OpenAiCompatibleProvider {
     pub fn new(base_url: impl Into<String>, secret: impl Into<String>) -> Self {
-        let mut inner = OpenAiProvider::new(secret).with_base_url(base_url);
+        let base_url = base_url.into();
+        let mut inner = OpenAiProvider::new(secret).with_base_url(without_v1(&base_url));
         inner.kind = ProviderKind::OpenAiCompatible;
         Self { inner }
     }
@@ -573,6 +575,27 @@ impl LlmProvider for OpenAiCompatibleProvider {
     ) -> Result<ProviderEventStream, CoreError> {
         self.inner.stream_completion(request).await
     }
+
+    async fn context_window(&self, model: &str) -> Option<u64> {
+        probe_context_window(
+            &self.inner.http,
+            &self.inner.base_url,
+            &self.inner.secret,
+            model,
+        )
+        .await
+    }
+}
+
+/// Request paths append `/v1` themselves, so a base URL ending in it is trimmed.
+fn without_v1(base_url: &str) -> &str {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    trimmed
+        .len()
+        .checked_sub(3)
+        .and_then(|at| trimmed.split_at_checked(at))
+        .filter(|(_, tail)| tail.eq_ignore_ascii_case("/v1"))
+        .map_or(trimmed, |(root, _)| root)
 }
 
 #[cfg(test)]
