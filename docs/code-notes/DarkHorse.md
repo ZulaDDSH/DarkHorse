@@ -190,3 +190,14 @@
 - `crates/agent-desktop/src/bridge/mod.rs:is_mcp_mutation` and `schedule_embedded_mcp_reconnect`: a successful `mcp/add`, `mcp/remove` or `mcp/toggle` reboots the embedded harness in the background. `reconnect_embedded_mcp` waits up to `EMBEDDED_RECONNECT_WAIT` (300s) for active turns to finish, then gives up and the change applies on next restart.
 - `crates/agent-desktop/src/state/events.rs` test `swarm_progress_outside_a_swarm_run_fills_the_board`: a SwarmProgress event with no swarm run fills the members and board.
 - Not addressed here: the MCP auth header scheme for `Cli` and `ApiKey` token types (`crates/agent-tools/src/mcp/client.rs`), SSE multi-line data parsing (`crates/agent-tools/src/mcp/client.rs`), and the `harness-default` placeholder model on swarm members (`crates/agent-desktop/src/state/tasks.rs`).
+
+## Desktop MCP reboot queueing (`fix/desktop-live-progress`, review round)
+
+This supersedes the `MCP_DISCOVERY_TIMEOUT` (20s) and the 300s give-up bullets above.
+
+- `crates/agent-desktop/src/bridge/reboot_gate.rs:RebootGate`: `booting` refuses new `turn/start`, `goal/start` and `swarm/run` requests from the start of an embedded reboot until the new runtime is swapped in. Swarm runs also count in `swarm_runs` through `SwarmRunTicket`, because they never enter the runtime's active-turn map. `admit_swarm_run` bumps the count before it reads `booting`, and a reboot sets `booting` before it reads the count, so one side always sees the other.
+- `crates/agent-desktop/src/bridge/mod.rs:DesktopApp::reconnect_embedded_mcp`: waits for a quiet runtime and does not give up. After `EMBEDDED_RECONNECT_WAIT` it sets `StudioStore.last_error` to a pending-reload message, and the next successful boot clears it. `reboot_embedded_if_idle` checks idleness again under `embedded_boot_lock` before it boots.
+- `crates/agent-desktop/src/bridge/mod.rs:DesktopApp::boot_embedded_harness_async`: sets the booting flag around `boot_embedded_unlocked`. Every boot path, including profile rebind, refuses run starts while it runs.
+- Known gap: a `turn/start` accepted just before the flag rose may not yet be in `active_turns`, because the turn runs on a spawned task. The idle check can miss it for a few milliseconds. Closing this needs the harness to report admission.
+- Known gap (unchanged): auto-queue cards are not counted as busy, and `boot_embedded_harness_inner` still calls `stop_auto_queue`, so a reboot can cancel a card in progress.
+- `crates/agent-desktop/src/bridge/mod.rs:discover_mcp_tools`: connects enabled servers concurrently. Each server gets its own `ToolRegistry` and its own `MCP_SERVER_DISCOVERY_TIMEOUT` (8s), and the results are merged. A hung server no longer delays the others. Boot still waits for the slowest server, so the startup wait is at most about 8s. Each skipped server is logged by name.

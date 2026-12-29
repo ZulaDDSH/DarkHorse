@@ -1,11 +1,13 @@
 mod freebuff_pty;
 pub mod provider;
+mod reboot_gate;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use self::reboot_gate::RebootGate;
 use agent_control::{AutoQueueConfig, AutoQueueWorker, ControlConfig, MasterController};
 use agent_core::{
     BoardStore, ContextCompactor, CredentialStore, HierarchyStore, JsonlSessionStore, LlmProvider,
@@ -56,9 +58,11 @@ const UPSTREAM_QUEUE_CAPACITY: usize = 128;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
-const MCP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
+const MCP_SERVER_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const EMBEDDED_IDLE_POLL: Duration = Duration::from_millis(500);
 const EMBEDDED_RECONNECT_WAIT: Duration = Duration::from_secs(300);
+const REBOOT_IN_PROGRESS_MESSAGE: &str =
+    "The embedded harness is reloading MCP servers; retry in a moment.";
 
 type PendingMap = HashMap<String, oneshot::Sender<JsonRpcResponse>>;
 
@@ -119,6 +123,7 @@ pub struct DesktopApp {
     event_loop_cancel: Arc<RwLock<Option<watch::Sender<bool>>>>,
     auto_queue_cancel: Arc<std::sync::Mutex<Option<watch::Sender<bool>>>>,
     embedded_boot_lock: Arc<tokio::sync::Mutex<()>>,
+    reboot_gate: Arc<RebootGate>,
 }
 
 impl DesktopApp {
@@ -143,6 +148,7 @@ impl DesktopApp {
             event_loop_cancel: Arc::new(RwLock::new(None)),
             auto_queue_cancel: Arc::new(std::sync::Mutex::new(None)),
             embedded_boot_lock: Arc::new(tokio::sync::Mutex::new(())),
+            reboot_gate: Arc::new(RebootGate::default()),
         }
     }
 
@@ -236,6 +242,17 @@ impl DesktopApp {
         workspace: Option<&std::path::Path>,
     ) -> Result<(), DesktopError> {
         let _boot = self.embedded_boot_lock.lock().await;
+        self.reboot_gate.set_booting(true);
+        let outcome = self.boot_embedded_unlocked(workspace).await;
+        self.reboot_gate.set_booting(false);
+        outcome
+    }
+
+    /// Requires `embedded_boot_lock`; the caller owns the booting flag.
+    async fn boot_embedded_unlocked(
+        &self,
+        workspace: Option<&std::path::Path>,
+    ) -> Result<(), DesktopError> {
         let workspace_dir = workspace
             .map(std::path::Path::to_path_buf)
             .or_else(|| self.config.workspace.clone())
@@ -466,6 +483,11 @@ impl DesktopApp {
                         }
                         let resp = if method == names::SWARM_RUN {
                             app_clone.handle_swarm_run(&rt_clone, &req)
+                        } else if is_run_start(&method) && app_clone.reboot_gate.is_booting() {
+                            JsonRpcResponse::err(
+                                Some(req.id.clone()),
+                                JsonRpcError::internal_error(REBOOT_IN_PROGRESS_MESSAGE.to_owned()),
+                            )
                         } else {
                             dispatch_request_async(&rt_clone, req).await
                         };
@@ -545,23 +567,49 @@ impl DesktopApp {
         });
     }
 
+    /// Waits for a quiet runtime instead of dropping the change; a long turn only delays the reboot.
     async fn reconnect_embedded_mcp(&self) -> Result<(), DesktopError> {
         let is_embedded = self.embedded_runtime.read().await.is_some();
         if !is_embedded {
             return Ok(());
         }
         let started = Instant::now();
-        while self.has_active_turns().await {
-            if started.elapsed() >= EMBEDDED_RECONNECT_WAIT {
-                warn!(
-                    "MCP change saved; embedded harness reconnect skipped while turns stayed active"
-                );
+        let mut pending_noted = false;
+        loop {
+            if !self.embedded_busy().await && self.reboot_embedded_if_idle().await? {
                 return Ok(());
+            }
+            if !pending_noted && started.elapsed() >= EMBEDDED_RECONNECT_WAIT {
+                pending_noted = true;
+                warn!("MCP change saved; embedded harness reboot is waiting for running turns");
+                self.note_mcp_reboot_pending().await;
             }
             tokio::time::sleep(EMBEDDED_IDLE_POLL).await;
         }
+    }
+
+    async fn embedded_busy(&self) -> bool {
+        self.reboot_gate.swarm_runs_active() || self.has_active_turns().await
+    }
+
+    /// Reboots only when nothing is running; `false` means work started first and the caller retries.
+    async fn reboot_embedded_if_idle(&self) -> Result<bool, DesktopError> {
+        let _boot = self.embedded_boot_lock.lock().await;
+        self.reboot_gate.set_booting(true);
+        if self.embedded_busy().await {
+            self.reboot_gate.set_booting(false);
+            return Ok(false);
+        }
         let ws = self.embedded_workspace.read().await.clone();
-        self.boot_embedded_harness_async(ws.as_deref()).await
+        let outcome = self.boot_embedded_unlocked(ws.as_deref()).await;
+        self.reboot_gate.set_booting(false);
+        outcome.map(|()| true)
+    }
+
+    async fn note_mcp_reboot_pending(&self) {
+        self.store.write().await.last_error =
+            Some("MCP change saved; it loads when the running turns finish.".to_owned());
+        self.broadcast_status().await;
     }
 
     #[allow(clippy::too_many_lines)]
@@ -689,6 +737,12 @@ impl DesktopApp {
             },
         };
 
+        let Some(run_ticket) = RebootGate::admit_swarm_run(&self.reboot_gate) else {
+            return JsonRpcResponse::err(
+                Some(request_id),
+                JsonRpcError::internal_error(REBOOT_IN_PROGRESS_MESSAGE.to_owned()),
+            );
+        };
         let app = self.clone();
         let run_thread = thread_id.clone();
         let run_turn = turn_id.clone();
@@ -696,6 +750,7 @@ impl DesktopApp {
         let progress_turn = turn_id.clone();
         let progress_session = session_id.clone();
         tokio::spawn(async move {
+            let _run_ticket = run_ticket;
             // Progress reaches the studio through the runtime event loop; this task only reports completion.
             match coordinator.run_plan(&run_thread, &run_turn, plan).await {
                 Ok(report) => {
@@ -1409,6 +1464,11 @@ fn is_mcp_mutation(method: &str) -> bool {
     method == names::MCP_ADD || method == names::MCP_REMOVE || method == names::MCP_TOGGLE
 }
 
+/// Turn and goal starts run detached on the runtime, so they are refused while a reboot swaps it.
+fn is_run_start(method: &str) -> bool {
+    method == names::TURN_START || method == names::GOAL_START
+}
+
 fn embedded_credential_store(workspace_dir: &std::path::Path) -> CredentialStore {
     match CredentialStore::default_store() {
         Ok(global_store) => {
@@ -1449,24 +1509,37 @@ fn load_mcp_server_configs(path: &std::path::Path) -> Vec<McpServerConfig> {
     })
 }
 
-/// Connects enabled MCP servers under a timeout; failures are logged and never block boot.
+/// Connects enabled MCP servers concurrently, each under its own timeout; a failing server is skipped.
 async fn discover_mcp_tools(servers: &[McpServerConfig], store: CredentialStore) -> ToolRegistry {
+    let discoveries = servers
+        .iter()
+        .filter(|server| server.enabled)
+        .map(|server| Box::pin(discover_one_mcp_server(server.clone(), store.clone())));
     let mut registry = ToolRegistry::new();
-    if servers.is_empty() {
-        return registry;
+    for found in futures_util::future::join_all(discoveries).await {
+        for name in found.names() {
+            if let Some(tool) = found.get(&name) {
+                registry.register(tool);
+            }
+        }
     }
+    registry
+}
+
+async fn discover_one_mcp_server(server: McpServerConfig, store: CredentialStore) -> ToolRegistry {
+    let name = server.name.clone();
     let mut manager = McpManager::new().with_credential_store(store);
-    for server in servers {
-        manager.add_server(server.clone());
-    }
-    let outcome = {
-        let discovery = Box::pin(manager.register_all_enabled(&mut registry));
-        tokio::time::timeout(MCP_DISCOVERY_TIMEOUT, discovery).await
-    };
+    manager.add_server(server);
+    let mut registry = ToolRegistry::new();
+    let outcome = tokio::time::timeout(
+        MCP_SERVER_DISCOVERY_TIMEOUT,
+        manager.register_all_enabled(&mut registry),
+    )
+    .await;
     match outcome {
         Ok(Ok(_)) => {}
-        Ok(Err(err)) => warn!(error = %err, "some enabled MCP servers failed discovery"),
-        Err(_) => warn!("MCP discovery timed out; continuing without the remaining servers"),
+        Ok(Err(err)) => warn!(server = %name, error = %err, "MCP server discovery failed; skipped"),
+        Err(_) => warn!(server = %name, "MCP server discovery timed out; skipped"),
     }
     registry
 }
@@ -1500,7 +1573,9 @@ mod tests {
     use agent_protocol::methods::names;
     use agent_protocol::{McpServerConfig, McpTransport};
 
-    use super::{discover_mcp_tools, is_mcp_mutation, load_mcp_server_configs, mcp_config_path};
+    use super::{
+        discover_mcp_tools, is_mcp_mutation, is_run_start, load_mcp_server_configs, mcp_config_path,
+    };
 
     fn stdio_server(name: &str, enabled: bool) -> McpServerConfig {
         McpServerConfig {
@@ -1546,11 +1621,31 @@ mod tests {
         assert_eq!(registry.len(), 0);
     }
 
+    #[tokio::test]
+    async fn discovery_skips_broken_servers_and_keeps_going() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path().join("credentials.json"));
+        let servers = vec![
+            stdio_server("first", true),
+            stdio_server("second", true),
+            stdio_server("off", false),
+        ];
+        let registry = discover_mcp_tools(&servers, store).await;
+        assert_eq!(registry.len(), 0);
+    }
+
     #[test]
     fn only_mcp_roster_changes_reconnect_the_embedded_harness() {
         assert!(is_mcp_mutation(names::MCP_ADD));
         assert!(is_mcp_mutation(names::MCP_REMOVE));
         assert!(is_mcp_mutation(names::MCP_TOGGLE));
         assert!(!is_mcp_mutation(names::MCP_LIST));
+    }
+
+    #[test]
+    fn only_turn_and_goal_starts_wait_out_a_reboot() {
+        assert!(is_run_start(names::TURN_START));
+        assert!(is_run_start(names::GOAL_START));
+        assert!(!is_run_start(names::TURN_CANCEL));
     }
 }
