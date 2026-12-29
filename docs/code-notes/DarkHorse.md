@@ -130,4 +130,10 @@
 - `crates/agent-control/src/control/lifecycle.rs:MasterController::session_project`: A session only runs in its project's canonical root. `scoped_for_worktree` controllers are exempt because auto-kanban runs cards in their own worktrees.
 - `crates/agent-swarm/src/coordinator/policy.rs:narrow_to_baseline`: The project baseline can only narrow the runtime policy. `allow_network` needs both sides, so `--allow-network` has no effect until the project's `sandbox.allow_network` is true (no CLI sets it yet; edit `project.json`). `Project.mcp_servers` is still not wired.
 - `crates/agent-control/src/control/mod.rs:execute_dag`: Each batch member's token budget is taken from what the session has left, retries included, and the batch is capped by the remaining steps. A worker is stopped only after the model call that crosses its budget, so overshoot is at most one call per batch member.
-- Known limits: there is no per-session run lock, so two `control run` processes on one session still collide. Tokens spent by a batch that crashed are never charged.
+- Known limits: tokens spent by a batch that crashed are never charged. `control plan` does not take the run lock, so planning over a live run is still unsupported.
+
+## Control lifecycle review fixes
+
+- `crates/agent-control/src/control/run_lock.rs:RunLock`: One `run` per session, held in `run.lock` in the session directory. It is an OS lock (`flock` on Unix, a no-share open on Windows), so a dead process releases it and there is no pid or staleness guessing. `std::fs::File::try_lock` needs Rust 1.89, above the workspace MSRV. The file is never deleted, because unlinking a `flock` file lets two holders lock different inodes.
+- `crates/agent-control/src/control/mod.rs:MasterController::run`: Interrupted nodes are reset only under the lock, and a stored session newer than the caller's copy wins. Mappings are kept only for nodes of the current DAG that are not `Pending`, so a re-planned session never merges the discarded plan's branches. Their worktrees and branches stay on disk.
+- `crates/agent-control/src/control/auto_queue.rs:execute_auto_card`: A cancelled run returns the card to `Pending` before any gate, commit or review submission.

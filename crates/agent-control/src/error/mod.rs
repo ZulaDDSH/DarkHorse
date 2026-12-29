@@ -34,6 +34,12 @@ pub enum ControlError {
     #[error("session `{0}` has no executable plan")]
     EmptyPlan(SessionId),
 
+    #[error("session `{0}` is already being run")]
+    SessionBusy(SessionId),
+
+    #[error("session `{0}` was cancelled")]
+    SessionCancelled(SessionId),
+
     #[error("session `{session}` belongs to project root `{expected}`, not workspace `{actual}`")]
     WorkspaceMismatch {
         session: SessionId,

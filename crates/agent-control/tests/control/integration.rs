@@ -384,6 +384,28 @@ async fn interrupted_session_redispatches_running_nodes_only() {
 }
 
 #[tokio::test]
+async fn stale_session_copy_does_not_redispatch_finished_work() {
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = workspace_dir(&temp, false);
+    let config = ControlConfig::new("mock-v1", &workspace).without_gate();
+    let controller = build(&temp, &workspace, config);
+    let session = planned_session(&controller, &temp, vec![scout("a")]);
+
+    controller
+        .run(session.clone(), None, None)
+        .await
+        .expect("first run");
+    let outcome = controller
+        .run(session, None, None)
+        .await
+        .expect("second run");
+
+    assert_eq!(outcome.status, SessionStatus::Completed);
+    assert_eq!(worker_count(&outcome), 0);
+    assert_eq!(outcome.tokens_used, 12);
+}
+
+#[tokio::test]
 async fn token_budget_is_shared_across_a_batch() {
     let temp = TempDir::new().expect("tempdir");
     let workspace = workspace_dir(&temp, false);

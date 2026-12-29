@@ -1,5 +1,6 @@
 pub mod auto_queue;
 mod lifecycle;
+mod run_lock;
 pub mod scheduler;
 
 pub use auto_queue::{AutoQueueConfig, AutoQueueWorker};
@@ -21,6 +22,7 @@ use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 use tracing::warn;
 
+use crate::control::run_lock::RunLock;
 use crate::error::ControlError;
 use crate::plan::{HeuristicPlanner, TaskPlanner};
 use crate::verification::{GateReport, VerificationGate};
@@ -226,9 +228,13 @@ impl MasterController {
         plan: Option<TaskDag>,
     ) -> Result<ControlOutcome, ControlError> {
         let project = self.session_project(&session)?;
+        let _lock = RunLock::acquire(&self.store, &session)?;
+        // A copy loaded while another run held the lock is out of date.
         let mut session = self
             .stored_session(&session)?
-            .filter(|stored| stored.status == SessionStatus::Cancelled)
+            .filter(|stored| {
+                stored.status == SessionStatus::Cancelled || stored.updated_at > session.updated_at
+            })
             .unwrap_or(session);
         if session.status == SessionStatus::Cancelled {
             return Ok(ControlOutcome {
@@ -243,10 +249,7 @@ impl MasterController {
         let coordinator = self.coordinator.with_baseline_sandbox(&project.sandbox)?;
         // Worktrees tracked by an unfinished run still have to be merged.
         let merge_tracked = self.config.use_worktrees || session.status != SessionStatus::Completed;
-        // An interrupted node's worktree is recreated on dispatch, not merged.
-        for id in session.task_dag.reset_interrupted() {
-            session.worktrees.retain(|mapping| mapping.task_id != id);
-        }
+        session.task_dag.reset_interrupted();
 
         if let Some(dag) = plan {
             session.apply_plan(dag)?;
@@ -260,6 +263,14 @@ impl MasterController {
         if session.task_dag.is_empty() {
             return Err(ControlError::EmptyPlan(session.id.clone()));
         }
+
+        // Only a node of this plan that has already run has work to merge.
+        session.worktrees.retain(|mapping| {
+            session
+                .task_dag
+                .node(&mapping.task_id)
+                .is_some_and(|node| node.status != TaskStatus::Pending)
+        });
 
         let master = self.ensure_master_thread(&session)?;
         let turn_id = TurnId::new_v4();
