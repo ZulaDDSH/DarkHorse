@@ -647,6 +647,50 @@ async fn integration_refuses_to_start_from_its_own_leftover_branch() {
 }
 
 #[tokio::test]
+async fn coder_task_waits_out_a_leftover_gate_branch_instead_of_failing() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let controller = build(&temp, &repo, worktree_config(&repo, passing_gate()));
+    let session = pending_coder_session(&controller, &repo, "after a crash");
+    let manager = WorktreeManager::new(repo.clone(), repo.join(".darkhorse/worktrees"));
+    manager
+        .begin_integration("dead")
+        .await
+        .expect("gate branch");
+    fs::write(repo.join("unverified.txt"), "never gated\n").expect("unverified edit");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "unverified merge"]);
+
+    assert!(matches!(
+        manager.create(&TaskNodeId::new("late")).await,
+        Err(ControlError::InterruptedRun { .. })
+    ));
+    let blocked = controller
+        .run(session.clone(), None, None)
+        .await
+        .expect("blocked run");
+
+    assert_eq!(blocked.status, SessionStatus::Failed);
+    assert!(
+        blocked
+            .task_dag
+            .nodes
+            .iter()
+            .all(|node| node.status == TaskStatus::Pending),
+        "{:?}",
+        blocked.task_dag.nodes
+    );
+    assert_eq!(worktree_count(&repo), 1);
+
+    git(&repo, &["checkout", "main"]);
+    let rerun = controller.run(session, None, None).await.expect("rerun");
+
+    assert_eq!(rerun.status, SessionStatus::Completed);
+    assert!(!repo.join("unverified.txt").exists());
+}
+
+#[tokio::test]
 async fn read_only_project_baseline_blocks_worker_writes() {
     let temp = TempDir::new().expect("tempdir");
     let main = temp.path().join("main");
@@ -935,6 +979,25 @@ async fn unmerged_session(controller: &MasterController, repo: &Path, file: &str
     session
 }
 
+/// A coder task with a dependent check, neither dispatched yet.
+fn pending_coder_session(controller: &MasterController, repo: &Path, title: &str) -> Session {
+    let project = controller.ensure_project("fixture", repo).expect("project");
+    let mut session = controller
+        .create_session(&project.id, title)
+        .expect("session");
+    let coder = TaskNode::new("implement", "implement", WorkerRole::Coder);
+    let check =
+        TaskNode::new("check", "check", WorkerRole::Verifier).depends_on([coder.id.clone()]);
+    session
+        .apply_plan(TaskDag::new(vec![coder, check]))
+        .expect("plan");
+    controller
+        .store()
+        .create_session(&session)
+        .expect("persist");
+    session
+}
+
 /// A failing gate that creates `gating`, then blocks until `release` exists.
 /// Git runs `!` aliases with its own `sh` on Windows too.
 fn held_gate(gating: &Path, release: &Path) -> GateCommand {
@@ -1014,6 +1077,7 @@ async fn busy_repository_is_reported_and_the_work_merges_on_rerun() {
     let impatient = build(&temp, &repo, config);
     let first_session = unmerged_session(&holder, &repo, "first.txt").await;
     let second_session = unmerged_session(&impatient, &repo, "second.txt").await;
+    let queued = pending_coder_session(&impatient, &repo, "queued");
     let manager = WorktreeManager::new(repo.clone(), repo.join(".darkhorse/worktrees"))
         .with_lock_wait(short_wait);
 
@@ -1021,11 +1085,21 @@ async fn busy_repository_is_reported_and_the_work_merges_on_rerun() {
         wait_for_file(&gating).await;
         let created = manager.create(&TaskNodeId::new("late")).await;
         let blocked = impatient.run(second_session.clone(), None, None).await;
+        let undispatched = impatient.run(queued.clone(), None, None).await;
         fs::write(&release, "").expect("release");
-        (created, blocked)
+        (created, blocked, undispatched)
     };
-    let (first, (created, blocked)) =
+    let (first, (created, blocked, undispatched)) =
         tokio::join!(holder.run(first_session, None, None), contender);
+    let undispatched = undispatched.expect("queued run");
+    assert_eq!(undispatched.status, SessionStatus::Failed);
+    assert!(
+        undispatched
+            .task_dag
+            .nodes
+            .iter()
+            .all(|node| node.status == TaskStatus::Pending)
+    );
 
     assert!(matches!(created, Err(ControlError::RepositoryBusy(_))));
     assert_eq!(blocked.expect("blocked run").status, SessionStatus::Failed);
@@ -1037,4 +1111,6 @@ async fn busy_repository_is_reported_and_the_work_merges_on_rerun() {
         .expect("rerun");
     assert_eq!(rerun.status, SessionStatus::Completed);
     assert!(repo.join("second.txt").exists());
+    let resumed = impatient.run(queued, None, None).await.expect("resumed");
+    assert_eq!(resumed.status, SessionStatus::Completed);
 }

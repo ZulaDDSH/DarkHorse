@@ -400,11 +400,16 @@ impl MasterController {
     ) -> Result<(), ControlError> {
         let mut iterations = 0usize;
         let max_iterations = MAX_TASK_NODES.saturating_mul(2);
+        let mut repository_blocked = false;
 
         while !session.task_dag.is_complete() {
             if self.is_cancelled(session)? {
                 session.set_status(SessionStatus::Cancelled);
                 session.task_dag.skip_pending();
+                break;
+            }
+            // Blocked tasks stay `Pending`: a rerun never resets `Failed` or `Skipped`.
+            if repository_blocked {
                 break;
             }
             iterations += 1;
@@ -461,6 +466,14 @@ impl MasterController {
                                 continue;
                             }
                         }
+                        Err(
+                            err @ (ControlError::RepositoryBusy(_)
+                            | ControlError::InterruptedRun { .. }),
+                        ) => {
+                            warn!(task = %node.id, error = %err, "repository unavailable; leaving the task pending for a rerun");
+                            repository_blocked = true;
+                            break;
+                        }
                         Err(err) => {
                             warn!(task = %node.id, error = %err, "worktree creation failed; failing the task instead of falling back to the primary workspace");
                             session.task_dag.set_status(&node.id, TaskStatus::Failed);
@@ -489,6 +502,9 @@ impl MasterController {
                 dispatched.push(node);
             }
 
+            if dispatched.is_empty() && repository_blocked {
+                continue;
+            }
             if dispatched.is_empty() || self.save_progress(session)? {
                 session.task_dag.skip_pending();
                 break;

@@ -11,6 +11,7 @@ use crate::lock::{DEFAULT_REPO_LOCK_WAIT, wait_exclusive};
 
 const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const BRANCH_PREFIX: &str = "darkhorse";
+const GATE_PREFIX: &str = "darkhorse/gate/";
 const REPO_LOCK_FILE: &str = "darkhorse-repo.lock";
 
 /// Exclusive hold on one checkout: its `HEAD`, index and working tree.
@@ -128,8 +129,9 @@ impl WorktreeManager {
             std::fs::create_dir_all(parent)?;
         }
 
-        // `HEAD` is another run's unverified gate branch while it integrates.
+        // Check `HEAD` under the lock: an integrating run leaves it on unverified merges.
         let _lock = self.lock_repository().await?;
+        self.refuse_gate_branch(&self.original_ref().await?)?;
         if path.exists() {
             self.remove_stale(&path).await;
         }
@@ -283,6 +285,17 @@ impl WorktreeManager {
         Ok(sha.trim().to_owned())
     }
 
+    /// Call under the repository lock, where no live run can own a gate branch.
+    fn refuse_gate_branch(&self, head: &str) -> Result<(), ControlError> {
+        if head.starts_with(GATE_PREFIX) {
+            return Err(ControlError::InterruptedRun {
+                repo: self.repo_root.display().to_string(),
+                branch: head.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     pub async fn begin_integration(
         &self,
         session_id: &str,
@@ -292,16 +305,8 @@ impl WorktreeManager {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        let branch = format!("{BRANCH_PREFIX}/gate/{safe}");
-        if original.starts_with(&format!("{BRANCH_PREFIX}/gate/")) {
-            return Err(ControlError::Git {
-                operation: "checkout -B".to_owned(),
-                cwd: self.repo_root.display().to_string(),
-                message: format!(
-                    "`{original}` is still checked out from an interrupted run; check out your own branch and run again"
-                ),
-            });
-        }
+        let branch = format!("{GATE_PREFIX}{safe}");
+        self.refuse_gate_branch(&original)?;
         self.run_git(
             &self.repo_root,
             "checkout -B",
