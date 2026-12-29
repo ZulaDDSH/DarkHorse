@@ -549,19 +549,18 @@ impl McpClient {
         }
 
         if !has_authorization && let Some(token) = self.oauth_token().await {
-            match authorization_value(&token) {
-                Some(auth_value) => {
-                    let header_val =
-                        HeaderValue::from_str(&auth_value).map_err(|err| ToolsError::Mcp {
-                            server: self.config.name.clone(),
-                            message: format!("invalid OAuth token header: {err}"),
-                        })?;
-                    headers.insert(AUTHORIZATION, header_val);
-                }
-                None => tracing::warn!(
+            if let Some(auth_value) = authorization_value(&token) {
+                let header_val =
+                    HeaderValue::from_str(&auth_value).map_err(|err| ToolsError::Mcp {
+                        server: self.config.name.clone(),
+                        message: format!("invalid OAuth token header: {err}"),
+                    })?;
+                headers.insert(AUTHORIZATION, header_val);
+            } else {
+                tracing::warn!(
                     server = %self.config.name,
                     "MCP credential is a CLI connector; request sent without Authorization"
-                ),
+                );
             }
         }
 
