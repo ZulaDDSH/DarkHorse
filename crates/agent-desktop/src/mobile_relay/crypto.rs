@@ -73,10 +73,10 @@ pub fn seal_json(
         serde_json::to_vec(&payload).map_err(|e| RelayCryptoError::InvalidJson(e.to_string()))?;
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| RelayCryptoError::EncryptFailed)?;
     let nonce_bytes: [u8; NONCE_LEN] = rand::random();
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
     let ciphertext = cipher
         .encrypt(
-            nonce,
+            &nonce,
             Payload {
                 msg: &plaintext,
                 aad: FRAME_AAD,
@@ -111,11 +111,13 @@ where
     if raw.len() < NONCE_LEN + 16 {
         return Err(RelayCryptoError::FrameTooShort);
     }
-    let (nonce_bytes, ciphertext) = raw.split_at(NONCE_LEN);
+    let (nonce_bytes, ciphertext) = raw
+        .split_first_chunk::<NONCE_LEN>()
+        .ok_or(RelayCryptoError::FrameTooShort)?;
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| RelayCryptoError::DecryptFailed)?;
     let plaintext = cipher
         .decrypt(
-            Nonce::from_slice(nonce_bytes),
+            &Nonce::from(*nonce_bytes),
             Payload {
                 msg: ciphertext,
                 aad: FRAME_AAD,
@@ -186,7 +188,7 @@ mod tests {
             .map_err(|e| RelayCryptoError::InvalidJson(e.to_string()))?;
         let ciphertext = cipher
             .encrypt(
-                Nonce::from_slice(&nonce_bytes),
+                &Nonce::from(nonce_bytes),
                 Payload {
                     msg: &plaintext,
                     aad: FRAME_AAD,
