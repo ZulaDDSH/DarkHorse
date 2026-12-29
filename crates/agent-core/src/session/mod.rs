@@ -1,4 +1,5 @@
 pub mod checkpoint;
+mod confined;
 pub mod fork;
 pub mod recovery;
 

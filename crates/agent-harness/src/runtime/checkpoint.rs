@@ -20,13 +20,15 @@ impl HarnessRuntime {
         thread_id: &ThreadId,
         frame_id: u64,
     ) -> Result<CheckpointInfo, HarnessError> {
+        let workspace_dir = self.resolve_thread_workspace(thread_id);
         Ok(self
             .checkpoints
-            .record(thread_id, frame_id, &self.config.workspace_dir)?)
+            .record(thread_id, frame_id, &workspace_dir)?)
     }
 
     pub(crate) fn record_checkpoint_at_current_frame(&self, thread_id: &ThreadId) {
-        if !self.config.workspace_dir.is_dir() {
+        let workspace_dir = self.resolve_thread_workspace(thread_id);
+        if !workspace_dir.is_dir() {
             return;
         }
         let Ok(count) = self.sessions.frame_count(thread_id) else {
@@ -45,10 +47,7 @@ impl HarnessRuntime {
         {
             return;
         }
-        if let Err(err) = self
-            .checkpoints
-            .record(thread_id, frame_id, &self.config.workspace_dir)
-        {
+        if let Err(err) = self.checkpoints.record(thread_id, frame_id, &workspace_dir) {
             warn!(
                 thread_id = %thread_id,
                 frame_id,
