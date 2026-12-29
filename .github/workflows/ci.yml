@@ -34,6 +34,7 @@ jobs:
         run: |
           if [ -f package.json ]; then
             npm ci
+            npm test
             npm run build
           fi
 
