@@ -134,13 +134,38 @@ fn resolve_allowing_missing_tail(
     Ok(resolved)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellDialect {
+    Posix,
+    /// `cmd /C`. Lexed without any quoting, a safe over-approximation that
+    /// also covers the POSIX container and SSH backends on a Windows host.
+    Cmd,
+}
+
+const HOST_DIALECT: ShellDialect = if cfg!(windows) {
+    ShellDialect::Cmd
+} else {
+    ShellDialect::Posix
+};
+
 pub fn split_shell_segments(command: &str) -> Vec<String> {
+    split_segments(command, HOST_DIALECT)
+}
+
+fn split_segments(command: &str, dialect: ShellDialect) -> Vec<String> {
+    let posix = dialect == ShellDialect::Posix;
     let mut segments = Vec::new();
     let mut current = String::new();
     let mut chars = command.chars().peekable();
     let mut quote: Option<char> = None;
 
     while let Some(ch) = chars.next() {
+        // An escaped character is never a quote or an operator.
+        if posix && ch == '\\' && quote != Some('\'') {
+            current.push(ch);
+            current.extend(chars.next());
+            continue;
+        }
         if let Some(active) = quote {
             current.push(ch);
             if ch == active {
@@ -149,7 +174,7 @@ pub fn split_shell_segments(command: &str) -> Vec<String> {
             continue;
         }
         match ch {
-            '\'' | '"' => {
+            '\'' | '"' if posix => {
                 quote = Some(ch);
                 current.push(ch);
             }
@@ -159,7 +184,12 @@ pub fn split_shell_segments(command: &str) -> Vec<String> {
             }
             '`' => push_segment(&mut segments, &mut current),
             // `2>&1` / `<&3` duplicate descriptors; the `&` is not a separator.
-            '>' | '<' if chars.peek() == Some(&'&') => {
+            '>' | '<'
+                if chars.peek() == Some(&'&')
+                    && (posix
+                        || (!current.ends_with(['^', '\\'])
+                            && chars.clone().nth(1).is_some_and(|c| c.is_ascii_digit()))) =>
+            {
                 current.push(ch);
                 current.push('&');
                 chars.next();
@@ -174,11 +204,24 @@ pub fn split_shell_segments(command: &str) -> Vec<String> {
     segments
 }
 
-/// Returns true when `command` contains an unquoted `<`/`>` redirection
-/// other than descriptor duplication (`2>&1`) or `/dev/null`. Such
-/// redirections read or write arbitrary files, so they must not ride on an
-/// allow-listed program name.
+/// Returns true when `command` contains a `<`/`>` redirection other than
+/// descriptor duplication (`2>&1`) or the null device. Such redirections read
+/// or write arbitrary files, so they must not ride on an allow-listed program
+/// name. Quoting and escapes are honoured only for POSIX shells.
 pub fn has_file_redirection(command: &str) -> bool {
+    redirects_file(command, HOST_DIALECT)
+}
+
+/// Constructs that hide commands or quoting from `split_segments`: line breaks
+/// (comments, continuations), substitutions and parameter or ANSI-C quoting.
+fn has_opaque_syntax(command: &str) -> bool {
+    ["\n", "`", "$(", "${", "$'"]
+        .iter()
+        .any(|token| command.contains(token))
+}
+
+fn redirects_file(command: &str, dialect: ShellDialect) -> bool {
+    let posix = dialect == ShellDialect::Posix;
     let chars: Vec<char> = command.chars().collect();
     let mut quote: Option<char> = None;
     let mut i = 0usize;
@@ -196,11 +239,11 @@ pub fn has_file_redirection(command: &str) -> bool {
             continue;
         }
         match ch {
-            '\\' => {
+            '\\' if posix => {
                 i += 2;
                 continue;
             }
-            '\'' | '"' => quote = Some(ch),
+            '\'' | '"' if posix => quote = Some(ch),
             '>' | '<' => {
                 let mut j = i + 1;
                 let mut dup = false;
@@ -228,8 +271,10 @@ pub fn has_file_redirection(command: &str) -> bool {
                 let harmless = if dup {
                     target == "-"
                         || (!target.is_empty() && target.chars().all(|c| c.is_ascii_digit()))
-                } else {
+                } else if posix {
                     target == "/dev/null"
+                } else {
+                    target.eq_ignore_ascii_case("nul")
                 };
                 if !harmless {
                     return true;
@@ -497,6 +542,7 @@ impl PolicyEngine {
         });
 
         let explicitly_allowed = !env_overrides
+            && !has_opaque_syntax(trimmed)
             && !has_file_redirection(trimmed)
             && segments.iter().all(|segment| {
                 let normalized = normalize_command(segment);
@@ -605,7 +651,9 @@ impl PolicyEngine {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod shell_tests {
-    use super::{PolicyDecision, PolicyEngine, SandboxPolicy, has_file_redirection};
+    use super::{
+        PolicyDecision, PolicyEngine, SandboxPolicy, ShellDialect, redirects_file, split_segments,
+    };
     use serde_json::json;
 
     fn engine(allowed: &[&str]) -> (tempfile::TempDir, PolicyEngine) {
@@ -639,6 +687,58 @@ mod shell_tests {
     }
 
     #[test]
+    fn hidden_commands_require_approval() {
+        let (_ws, engine) = engine(&["echo"]);
+        for cmd in [
+            r"echo \>&id",
+            r"echo \<&id",
+            r#"echo \"; id"#,
+            r#"echo "$(id)""#,
+            r#"echo "`id`""#,
+            "echo #'\nid",
+            r#"echo "${x#'"'}"; id"#,
+        ] {
+            assert!(
+                matches!(
+                    engine.evaluate_shell(cmd),
+                    PolicyDecision::RequireApproval { .. }
+                ),
+                "{cmd} was auto-allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn posix_escapes_do_not_hide_operators() {
+        let split = |cmd| split_segments(cmd, ShellDialect::Posix);
+        assert_eq!(split(r"echo \>&id"), [r"echo \>", "id"]);
+        assert_eq!(split(r#"echo "a\"; b""#), [r#"echo "a\"; b""#]);
+        assert_eq!(split(r"echo '\'; id"), [r"echo '\'", "id"]);
+    }
+
+    #[test]
+    fn cmd_ignores_posix_quoting_and_escapes() {
+        for cmd in [
+            r"git status \> %USERPROFILE%\x.txt",
+            "git log '>' out.txt",
+            r#"dir "C:\" > out.txt"#,
+            "git status >/dev/null",
+        ] {
+            assert!(redirects_file(cmd, ShellDialect::Cmd), "{cmd}");
+        }
+        assert!(!redirects_file("cargo build >NUL 2>&1", ShellDialect::Cmd));
+        for cmd in [
+            "echo ' & calc",
+            "echo ^>&calc",
+            "echo ^>&1 & calc",
+            r#"echo ^" & calc"#,
+        ] {
+            assert!(split_segments(cmd, ShellDialect::Cmd).len() > 1, "{cmd}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn descriptor_dup_and_dev_null_stay_allowed() {
         let (_ws, engine) = engine(&["cargo"]);
         assert_eq!(
@@ -649,7 +749,7 @@ mod shell_tests {
             engine.evaluate_shell("cargo build >/dev/null 2>&1"),
             PolicyDecision::Allow
         );
-        assert!(!has_file_redirection("echo 'a > b'"));
+        assert!(!redirects_file("echo 'a > b'", ShellDialect::Posix));
     }
 
     #[test]

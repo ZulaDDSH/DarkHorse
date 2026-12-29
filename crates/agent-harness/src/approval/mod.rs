@@ -44,7 +44,10 @@ pub fn approval_scope_key(kind: ApprovalKind, details: &Value) -> String {
             .to_owned()
     };
     match kind {
-        ApprovalKind::ShellCommand => format!("shell:{}", text("command")),
+        ApprovalKind::ShellCommand => match details.get("env") {
+            Some(env) => format!("shell_env:{}:{}", value_digest(Some(env)), text("command")),
+            None => format!("shell:{}", text("command")),
+        },
         ApprovalKind::FileWrite if details.get("memory_tool").is_some() => format!(
             "memory_write:{}:{}",
             text("memory_tool"),
@@ -384,6 +387,21 @@ mod tests {
         assert!(pending.contains(&hooks.0.id));
         assert!(pending.contains(&explorer.0.id));
         Ok(())
+    }
+
+    #[test]
+    fn shell_keys_cover_the_env_overrides() {
+        let key =
+            |details: serde_json::Value| approval_scope_key(ApprovalKind::ShellCommand, &details);
+        let plain = key(json!({"command": "git status"}));
+        let env_a = key(json!({"command": "git status", "env": {"GIT_PAGER": "a"}}));
+        let env_b = key(json!({"command": "git status", "env": {"GIT_PAGER": "b"}}));
+        assert_ne!(plain, env_a);
+        assert_ne!(env_a, env_b);
+        assert_eq!(
+            env_a,
+            key(json!({"command": "git status", "env": {"GIT_PAGER": "a"}}))
+        );
     }
 
     #[test]

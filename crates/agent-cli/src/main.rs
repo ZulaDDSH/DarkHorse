@@ -29,6 +29,8 @@ fn main() -> ExitCode {
     };
 
     let cli = Cli::parse();
+    #[cfg(unix)]
+    runtime.spawn(agent_cli::exit_on_termination_signal());
     match runtime.block_on(run_cli_with_exit_code(cli)) {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(err) => {

@@ -3,6 +3,8 @@
 pub mod cli;
 pub mod commands;
 pub mod config;
+#[cfg(unix)]
+mod shutdown;
 
 use std::io;
 use std::path::PathBuf;
@@ -23,6 +25,8 @@ pub use commands::{
     HeadlessJsonResult, HeadlessOptions, HeadlessUsage,
 };
 pub use config::CliPaths;
+#[cfg(unix)]
+pub use shutdown::exit_on_termination_signal;
 
 pub async fn run_cli(cli: Cli) -> Result<()> {
     let code = run_cli_with_exit_code(cli).await?;

@@ -3,7 +3,7 @@ pub mod fork;
 pub mod recovery;
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use agent_protocol::{HarnessEvent, ThreadId, ThreadSummary};
@@ -72,12 +72,8 @@ impl JsonlSessionStore {
         let mut line = serde_json::to_string(record)?;
         line.push('\n');
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&path)?;
-        Self::repair_torn_tail(&path, &mut file)?;
+        Self::repair_torn_tail(&path)?;
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
         file.write_all(line.as_bytes())?;
         file.flush()?;
         Ok(())
@@ -87,8 +83,14 @@ impl JsonlSessionStore {
     /// Appending after it would glue the next record onto the torn bytes and
     /// make the file unloadable, so drop the torn tail first (or terminate it
     /// if it is actually a complete record).
-    fn repair_torn_tail(path: &Path, file: &mut fs::File) -> Result<(), CoreError> {
+    fn repair_torn_tail(path: &Path) -> Result<(), CoreError> {
         const BLOCK: u64 = 64 * 1024;
+        // Not an append handle: Windows denies `set_len` without FILE_WRITE_DATA.
+        let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
         let len = file.metadata()?.len();
         if len == 0 {
             return Ok(());
@@ -123,6 +125,7 @@ impl JsonlSessionStore {
         let complete = std::str::from_utf8(&tail)
             .is_ok_and(|text| serde_json::from_str::<SessionRecord>(text.trim()).is_ok());
         if complete {
+            file.seek(SeekFrom::End(0))?;
             file.write_all(b"\n")?;
         } else {
             warn!(

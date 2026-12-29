@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use crate::error::ToolsError;
+use crate::process::ProcessTreeGuard;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_MCP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -75,19 +76,12 @@ impl McpCallResult {
 
 #[derive(Debug)]
 struct StdioSession {
+    // Declared before `_child`: the tree is killed while its parent is alive.
+    _tree: ProcessTreeGuard,
     _child: Child,
-    pid: Option<u32>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     last_used_at: Instant,
-}
-
-impl Drop for StdioSession {
-    fn drop(&mut self) {
-        if let Some(pid) = self.pid {
-            crate::process::kill_process_tree_detached(pid);
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -288,10 +282,9 @@ impl McpClient {
                 message: "stdio server child missing stdout pipe".to_owned(),
             })?;
 
-            let pid = child.id();
             *guard = Some(StdioSession {
+                _tree: ProcessTreeGuard::new(child.id(), None),
                 _child: child,
-                pid,
                 stdin,
                 stdout: BufReader::new(stdout),
                 last_used_at: Instant::now(),

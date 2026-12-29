@@ -659,7 +659,14 @@ impl MobileRelayManager {
                     kind,
                     "rejected mobile relay frame from unpaired or revoked device"
                 );
-                return Vec::new();
+                let Some(reply) = unpaired_rpc_reply(kind, &decrypted) else {
+                    return Vec::new();
+                };
+                return self
+                    .seal_for_target(&from, reply)
+                    .await
+                    .into_iter()
+                    .collect();
             }
         }
         let mut out = Vec::new();
@@ -833,6 +840,19 @@ fn is_frame_from_paired_device(config: &MobileRelayConfig, payload: &Value) -> b
         .is_some_and(|id| config.is_paired_device(id))
 }
 
+/// A rejected RPC still gets an answer so an outdated phone does not wait forever.
+fn unpaired_rpc_reply(kind: &str, payload: &Value) -> Option<Value> {
+    if kind != "rpc_req" {
+        return None;
+    }
+    let id = payload.get("id").and_then(Value::as_str)?;
+    Some(json!({
+        "kind": "rpc_res",
+        "id": id,
+        "error": "This device is not paired. Pair it again from the desktop app.",
+    }))
+}
+
 async fn send_text_bounded<S>(write: &mut S, text: String) -> bool
 where
     S: futures_util::Sink<Message> + Unpin,
@@ -939,6 +959,17 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn rejected_rpc_requests_get_an_error_reply() {
+        let req = json!({ "kind": "rpc_req", "id": "7", "method": "ping" });
+        let reply = unpaired_rpc_reply("rpc_req", &req);
+        assert!(reply.is_some_and(|r| {
+            r["kind"] == "rpc_res" && r["id"] == "7" && r["error"].is_string()
+        }));
+        assert!(unpaired_rpc_reply("snapshot_req", &req).is_none());
+        assert!(unpaired_rpc_reply("rpc_req", &json!({ "kind": "rpc_req" })).is_none());
+    }
 
     #[test]
     fn frames_must_name_a_currently_paired_device() {
