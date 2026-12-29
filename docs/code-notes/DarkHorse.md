@@ -133,3 +133,4 @@
 - `crates/agent-swarm/src/types/mod.rs:AgentScope::WriteSlice`: shell and MCP tools are disabled, because their writes cannot be confined.
 - `crates/agent-swarm/src/coordinator/verdict.rs:passed`: a verifier reply with no `VERDICT:` line passes, so a model that ignores the instruction does not fail every run.
 - Not covered: sub-agent usage is still not counted in the profile daily budget, and Studio still drops `SwarmProgress` outside `swarm/run`.
+- `crates/agent-swarm/src/tools/mod.rs:SwarmHandle`: `Ready` is boxed because the coordinator is far larger than the `Deferred` handle (`clippy::large_enum_variant`).

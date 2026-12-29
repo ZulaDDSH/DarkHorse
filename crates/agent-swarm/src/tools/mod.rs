@@ -141,7 +141,7 @@ struct SpawnTeamInput {
 
 #[derive(Debug, Clone)]
 pub enum SwarmHandle {
-    Ready(SwarmCoordinator),
+    Ready(Box<SwarmCoordinator>),
     Deferred(Arc<OnceLock<SwarmCoordinator>>),
 }
 
@@ -164,7 +164,7 @@ pub struct SpawnSubagentTool {
 impl SpawnSubagentTool {
     pub fn new(coordinator: SwarmCoordinator) -> Self {
         Self {
-            coordinator: SwarmHandle::Ready(coordinator),
+            coordinator: SwarmHandle::Ready(Box::new(coordinator)),
         }
     }
 
@@ -281,7 +281,7 @@ pub struct SpawnTeamTool {
 impl SpawnTeamTool {
     pub fn new(coordinator: SwarmCoordinator) -> Self {
         Self {
-            coordinator: SwarmHandle::Ready(coordinator),
+            coordinator: SwarmHandle::Ready(Box::new(coordinator)),
         }
     }
 
