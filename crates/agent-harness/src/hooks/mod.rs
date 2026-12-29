@@ -1,3 +1,7 @@
+mod gate;
+
+pub use gate::{HookCall, HookGate, HookJournal, ProjectHookApprovals};
+
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};

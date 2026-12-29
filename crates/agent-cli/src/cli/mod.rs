@@ -486,6 +486,12 @@ pub struct SwarmRunArgs {
     #[arg(long, default_value_t = 120_000)]
     pub max_tokens: u64,
 
+    #[arg(long)]
+    pub max_tokens_per_agent: Option<u64>,
+
+    #[arg(long)]
+    pub max_total_steps: Option<usize>,
+
     #[arg(long, default_value_t = 120_000)]
     pub timeout_ms: u64,
 

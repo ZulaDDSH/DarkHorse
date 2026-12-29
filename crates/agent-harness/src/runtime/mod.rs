@@ -25,22 +25,23 @@ use agent_core::{
     AuthResolver, BoardStore, ChatMessage, CheckpointStore, CompletionRequest, ContextCompactor,
     JsonlSessionStore, LlmProvider, MemoryStore, PluginStore, ProfileBudgetStore,
     ProviderBudgetStore, ScheduleStore, SessionRecord, SkillLoader, StreamEvent, ToolCallRequest,
-    ToolContext, ToolRegistry, load_hooks_toml, parse_hooks_toml_str, truncate_head_tail,
+    ToolContext, ToolRegistry, truncate_head_tail,
 };
 use agent_protocol::{
-    AccessMode, ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent,
-    HookEvent, ItemId, McpServerConfig, ThreadCreateParams, ThreadId, ThreadListParams,
-    ThreadSummary, ToolOutputEnvelope, TurnId,
+    AccessMode, ApprovalDecision, ApprovalId, ApprovalKind, ConnectorStatus, HarnessEvent, ItemId,
+    McpServerConfig, ThreadCreateParams, ThreadId, ThreadListParams, ThreadSummary,
+    ToolOutputEnvelope, TurnId,
 };
 use chrono::Utc;
 use futures_util::StreamExt as _;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
 use crate::approval::ApprovalBroker;
 use crate::error::HarnessError;
 use crate::hierarchy::HierarchyService;
-use crate::policy::{PolicyDecision, PolicyEngine};
+use crate::hooks::{HookCall, HookGate, ProjectHookApprovals};
+use crate::policy::{PolicyDecision, PolicyEngine, evaluate_tool_policy};
 
 #[derive(Debug, Clone)]
 pub struct HarnessConfig {
@@ -101,7 +102,7 @@ pub struct HarnessRuntime {
     swarm_config: Mutex<agent_protocol::SwarmSetConfigResult>,
     completed_items: Mutex<HashMap<ThreadId, HashSet<String>>>,
     thread_workspaces: Mutex<HashMap<ThreadId, PathBuf>>,
-    approved_project_hooks: Mutex<HashMap<PathBuf, String>>,
+    approved_project_hooks: ProjectHookApprovals,
     hierarchy: Option<Arc<HierarchyService>>,
     schedules: Arc<ScheduleStore>,
     budget: Option<Arc<ProfileBudgetStore>>,
@@ -176,7 +177,7 @@ impl HarnessRuntime {
             }),
             completed_items: Mutex::new(HashMap::new()),
             thread_workspaces: Mutex::new(HashMap::new()),
-            approved_project_hooks: Mutex::new(HashMap::new()),
+            approved_project_hooks: ProjectHookApprovals::default(),
             hierarchy: None,
             schedules,
             budget: None,
@@ -188,6 +189,16 @@ impl HarnessRuntime {
             event_tx,
             config,
         }
+    }
+
+    /// The hook gate tool calls go through; sub-agents share it so consent is asked once.
+    pub fn hook_gate(&self) -> HookGate {
+        HookGate::new(
+            self.skills_global_dir(),
+            Arc::clone(&self.approvals),
+            self.event_tx.clone(),
+        )
+        .with_project_approvals(Arc::clone(&self.approved_project_hooks))
     }
 
     pub fn with_memory_store(mut self, memory: MemoryStore) -> Self {
@@ -820,7 +831,7 @@ impl HarnessRuntime {
         let thread_policy = self.policy_for_workspace(&thread_workspace);
         let policy_ref = thread_policy.as_ref().unwrap_or(&self.policy);
         let path_defaults_to_root = tool.input_schema().pointer("/properties/path").is_some();
-        let decision = Self::evaluate_tool_policy_with(
+        let decision = evaluate_tool_policy(
             policy_ref,
             tool.approval_kind(),
             tool_name,
@@ -892,157 +903,25 @@ impl HarnessRuntime {
             }
         }
 
-        let mut effective_hooks = load_hooks_toml(&self.skills_global_dir().join("hooks.toml"))?;
-        effective_hooks.retain(|h| h.enabled);
-        effective_hooks.sort_by(|a, b| a.name.cmp(&b.name));
-
-        let project_hooks_path = thread_workspace.join(".darkhorse").join("hooks.toml");
-        if project_hooks_path.is_file() {
-            let raw_bytes = std::fs::read(&project_hooks_path).map_err(|err| {
-                HarnessError::InvalidState(format!(
-                    "failed to read project hooks config `{}`: {err}",
-                    project_hooks_path.display()
-                ))
-            })?;
-            let raw_str = String::from_utf8(raw_bytes.clone()).map_err(|err| {
-                HarnessError::InvalidState(format!(
-                    "project hooks config `{}` is not valid UTF-8: {err}",
-                    project_hooks_path.display()
-                ))
-            })?;
-            let mut project_hooks = parse_hooks_toml_str(&project_hooks_path, &raw_str)?;
-            project_hooks.retain(|h| h.enabled);
-            project_hooks.sort_by(|a, b| a.name.cmp(&b.name));
-
-            if !project_hooks.is_empty() {
-                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-                for &b in &raw_bytes {
-                    hash ^= u64::from(b);
-                    hash = hash.wrapping_mul(0x0100_0000_01b3);
-                }
-                let digest = format!("{hash:016x}");
-                let approval_key = std::fs::canonicalize(&project_hooks_path)
-                    .unwrap_or_else(|_| project_hooks_path.clone());
-                let already_approved = self
-                    .approved_project_hooks
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&approval_key).cloned())
-                    .is_some_and(|prev| prev == digest);
-                if !already_approved {
-                    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
-                        return Err(HarnessError::TurnCancelled {
-                            turn_id: turn_id.clone(),
-                        });
-                    }
-                    let summary = format!(
-                        "Approve project lifecycle hooks in {} (hash {digest})",
-                        approval_key.display()
-                    );
-                    let details = serde_json::json!({
-                        "command": format!("hooks:{}:{digest}", approval_key.display()),
-                        "hooks_file": approval_key.display().to_string(),
-                        "digest": digest,
-                    });
-                    if let Some((request, rx)) = self.approvals.create_pending(
-                        agent_protocol::ApprovalKind::ShellCommand,
-                        summary,
-                        details,
-                    )? {
-                        let approval_event = HarnessEvent::ApprovalRequested {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            request: request.clone(),
-                        };
-                        let _ = self.event_tx.send(approval_event.clone());
-                        let _ = self
-                            .sessions
-                            .append(thread_id, &SessionRecord::Event(approval_event));
-                        let approval_decision = tokio::select! {
-                            biased;
-                            () = wait_for_optional_cancel(&mut cancel_rx) => {
-                                self.abandon_pending_approval(thread_id, turn_id, &request);
-                                return Err(HarnessError::TurnCancelled {
-                                    turn_id: turn_id.clone(),
-                                });
-                            }
-                            res = self.approvals.await_pending(
-                                thread_id,
-                                turn_id,
-                                request.clone(),
-                                rx,
-                                &self.event_tx,
-                            ) => res?,
-                        };
-                        let resolved_event = HarnessEvent::ApprovalResolved {
-                            thread_id: thread_id.clone(),
-                            turn_id: turn_id.clone(),
-                            approval_id: request.id.clone(),
-                            decision: approval_decision.clone(),
-                        };
-                        let _ = self
-                            .sessions
-                            .append(thread_id, &SessionRecord::Event(resolved_event));
-                        if let ApprovalDecision::Deny { reason } = approval_decision {
-                            return Err(HarnessError::ApprovalDenied {
-                                approval_id: request.id,
-                                reason,
-                            });
-                        }
-                    }
-                    if let Ok(mut g) = self.approved_project_hooks.lock() {
-                        g.insert(approval_key, digest);
-                    }
-                }
-                effective_hooks.extend(project_hooks);
-            }
-        }
-
-        if !effective_hooks.is_empty() {
-            if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
-                return Err(HarnessError::TurnCancelled {
-                    turn_id: turn_id.clone(),
-                });
-            }
-            let pre_outcome = tokio::select! {
-                biased;
-                () = wait_for_optional_cancel(&mut cancel_rx) => {
-                    return Err(HarnessError::TurnCancelled {
-                        turn_id: turn_id.clone(),
-                    });
-                }
-                res = crate::hooks::run_lifecycle_hooks(
-                    &effective_hooks,
-                    HookEvent::PreToolUse,
-                    tool_name,
-                    &arguments,
-                    &thread_workspace,
-                    None,
-                ) => res?,
-            };
-            for record in pre_outcome.records {
-                let hook_evt = HarnessEvent::HookExecuted {
-                    thread_id: thread_id.clone(),
-                    turn_id: turn_id.clone(),
-                    item_id: item_id.clone(),
-                    record,
-                    timestamp: Utc::now(),
-                };
-                let _ = self.event_tx.send(hook_evt.clone());
-                let _ = self
-                    .sessions
-                    .append(thread_id, &SessionRecord::Event(hook_evt));
-            }
-            if let Some(err) = pre_outcome.terminal_error {
-                return Err(err);
-            }
-            if let Some(reason) = pre_outcome.denied_reason {
-                return Err(HarnessError::PolicyDenied {
-                    action: tool_name.to_owned(),
-                    reason,
-                });
-            }
-        }
+        let hook_gate = self.hook_gate();
+        let hook_call = HookCall {
+            thread_id,
+            turn_id,
+            item_id,
+            tool_name,
+            arguments: &arguments,
+            project_root: &thread_workspace,
+            workspace: &thread_workspace,
+        };
+        let journal = |event: HarnessEvent| {
+            let _ = self
+                .sessions
+                .append(thread_id, &SessionRecord::Event(event));
+        };
+        let hooks = hook_gate.load(&hook_call, &mut cancel_rx, &journal).await?;
+        hook_gate
+            .pre_tool_use(&hooks, &hook_call, &mut cancel_rx, &journal)
+            .await?;
 
         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             return Err(HarnessError::TurnCancelled {
@@ -1125,33 +1004,10 @@ impl HarnessRuntime {
             .append(thread_id, &SessionRecord::Event(completed_event));
         self.mark_tool_item_completed(thread_id, item_id);
 
-        if !is_error && !effective_hooks.is_empty() {
-            let result_summary = Some(envelope.stdout.chars().take(500).collect::<String>());
-            let post_outcome = crate::hooks::run_lifecycle_hooks(
-                &effective_hooks,
-                HookEvent::PostToolUse,
-                tool_name,
-                &arguments,
-                &thread_workspace,
-                result_summary,
-            )
-            .await?;
-            for record in post_outcome.records {
-                let hook_evt = HarnessEvent::HookExecuted {
-                    thread_id: thread_id.clone(),
-                    turn_id: turn_id.clone(),
-                    item_id: item_id.clone(),
-                    record,
-                    timestamp: Utc::now(),
-                };
-                let _ = self.event_tx.send(hook_evt.clone());
-                let _ = self
-                    .sessions
-                    .append(thread_id, &SessionRecord::Event(hook_evt));
-            }
-            if let Some(err) = post_outcome.terminal_error {
-                return Err(err);
-            }
+        if !is_error {
+            hook_gate
+                .post_tool_use(&hooks, &hook_call, &envelope.stdout, &journal)
+                .await?;
         }
 
         Ok(envelope)
@@ -1960,7 +1816,7 @@ impl HarnessRuntime {
         arguments: &Value,
         access_mode: AccessMode,
     ) -> PolicyDecision {
-        Self::evaluate_tool_policy_with(
+        evaluate_tool_policy(
             &self.policy,
             approval_kind,
             tool_name,
@@ -1968,165 +1824,6 @@ impl HarnessRuntime {
             access_mode,
             false,
         )
-    }
-
-    /// `path_defaults_to_root`: the tool takes an optional `path` and reads the workspace root without one.
-    #[allow(clippy::too_many_lines)]
-    fn evaluate_tool_policy_with(
-        policy: &PolicyEngine,
-        approval_kind: Option<ApprovalKind>,
-        tool_name: &str,
-        arguments: &Value,
-        access_mode: AccessMode,
-        path_defaults_to_root: bool,
-    ) -> PolicyDecision {
-        match tool_name {
-            SPAWN_SUBAGENT_TOOL_NAME | SPAWN_TEAM_TOOL_NAME
-                if access_mode == AccessMode::ReadOnly =>
-            {
-                return PolicyDecision::Deny {
-                    reason: format!("access mode is read-only; `{tool_name}` is disabled"),
-                };
-            }
-            "memory_search" | "memory_read" | "memory_commitments" => {
-                return policy.evaluate_memory_read();
-            }
-            "memory_save" | "memory_delete" | "memory_pin" => {
-                if access_mode == AccessMode::ReadOnly {
-                    return PolicyDecision::Deny {
-                        reason: format!("access mode is read-only; `{tool_name}` is disabled"),
-                    };
-                }
-                if access_mode == AccessMode::FullAccess {
-                    return PolicyDecision::Allow;
-                }
-                let scope = arguments.get("scope").and_then(Value::as_str).map_or(
-                    agent_protocol::MemoryScope::Project,
-                    |s| match s {
-                        "global" => agent_protocol::MemoryScope::Global,
-                        _ => agent_protocol::MemoryScope::Project,
-                    },
-                );
-                return policy.evaluate_memory_write(tool_name, scope, arguments);
-            }
-            "task_claim" | "task_set_plan" | "task_create_subtask" | "task_submit_for_review" => {
-                if access_mode == AccessMode::ReadOnly || policy.policy().read_only {
-                    return PolicyDecision::Deny {
-                        reason: format!("access mode is read-only; `{tool_name}` is disabled"),
-                    };
-                }
-                return PolicyDecision::Allow;
-            }
-            _ => {}
-        }
-        match approval_kind {
-            Some(ApprovalKind::FileWrite) => {
-                if access_mode == AccessMode::ReadOnly {
-                    return PolicyDecision::Deny {
-                        reason: "access mode is read-only; file writes are disabled".to_owned(),
-                    };
-                }
-                let path = arguments
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from);
-                match path {
-                    Some(p) => {
-                        let base = policy.evaluate_file_write(&p);
-                        if access_mode == AccessMode::FullAccess
-                            && matches!(base, PolicyDecision::RequireApproval { .. })
-                        {
-                            PolicyDecision::Allow
-                        } else {
-                            base
-                        }
-                    }
-                    None => PolicyDecision::Deny {
-                        reason: format!("tool `{tool_name}` missing required `path` argument"),
-                    },
-                }
-            }
-            Some(ApprovalKind::ShellCommand) => {
-                if access_mode == AccessMode::ReadOnly {
-                    return PolicyDecision::Deny {
-                        reason: "access mode is read-only; shell commands are disabled".to_owned(),
-                    };
-                }
-                let cmd = arguments
-                    .get("command")
-                    .or_else(|| arguments.get("cmd"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let base = policy.evaluate_shell_with_env(cmd, arguments.get("env"));
-                if access_mode == AccessMode::FullAccess
-                    && matches!(base, PolicyDecision::RequireApproval { .. })
-                {
-                    PolicyDecision::Allow
-                } else {
-                    base
-                }
-            }
-            Some(ApprovalKind::NetworkAccess) => {
-                if access_mode == AccessMode::ReadOnly {
-                    return PolicyDecision::Deny {
-                        reason: "access mode is read-only; network access is disabled".to_owned(),
-                    };
-                }
-                if access_mode == AccessMode::FullAccess {
-                    return PolicyDecision::Allow;
-                }
-                let url = arguments
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                policy.evaluate_network(url)
-            }
-            Some(ApprovalKind::McpTool) => {
-                if access_mode == AccessMode::ReadOnly {
-                    return PolicyDecision::Deny {
-                        reason: format!(
-                            "access mode is read-only; MCP tool `{tool_name}` is disabled"
-                        ),
-                    };
-                }
-                if access_mode == AccessMode::FullAccess {
-                    return PolicyDecision::Allow;
-                }
-                let server = arguments
-                    .get("server")
-                    .and_then(Value::as_str)
-                    .unwrap_or("mcp");
-                policy.evaluate_mcp_tool(server, tool_name, arguments)
-            }
-            None => {
-                if let Some(path_str) = arguments.get("path").and_then(Value::as_str) {
-                    if access_mode == AccessMode::FullAccess {
-                        PolicyDecision::Allow
-                    } else {
-                        policy.evaluate_file_read(&PathBuf::from(path_str))
-                    }
-                } else if path_defaults_to_root && access_mode != AccessMode::FullAccess {
-                    policy.evaluate_file_read(policy.canonical_root())
-                } else {
-                    PolicyDecision::Allow
-                }
-            }
-            _ => {
-                if access_mode == AccessMode::ReadOnly {
-                    PolicyDecision::Deny {
-                        reason: format!("access mode is read-only; `{tool_name}` is disabled"),
-                    }
-                } else if access_mode == AccessMode::FullAccess {
-                    PolicyDecision::Allow
-                } else {
-                    PolicyDecision::RequireApproval {
-                        kind: ApprovalKind::McpTool,
-                        summary: format!("Invoke tool `{tool_name}`"),
-                        details: json!({ "tool": tool_name, "arguments": arguments }),
-                    }
-                }
-            }
-        }
     }
 
     fn is_recoverable_tool_error(err: &HarnessError) -> bool {
@@ -2205,7 +1902,7 @@ pub(crate) fn effective_turn_access_mode(
     }
 }
 
-async fn wait_for_optional_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
+pub(crate) async fn wait_for_optional_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
     if let Some(rx) = cancel_rx.as_mut() {
         wait_for_cancel(rx).await;
     } else {
@@ -2354,14 +2051,7 @@ mod access_mode_tests {
         sliced.allowed_read_paths = Some(vec![slice]);
         let policy = PolicyEngine::new(sliced)?;
         let eval = |name: &str, args: serde_json::Value, mode, defaults_to_root| {
-            HarnessRuntime::evaluate_tool_policy_with(
-                &policy,
-                None,
-                name,
-                &args,
-                mode,
-                defaults_to_root,
-            )
+            crate::policy::evaluate_tool_policy(&policy, None, name, &args, mode, defaults_to_root)
         };
 
         assert!(matches!(
