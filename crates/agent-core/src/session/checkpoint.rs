@@ -275,7 +275,12 @@ impl CheckpointStore {
     }
 
     pub fn from_sessions_dir(sessions_root: &Path) -> Self {
-        Self::new(sessions_root.join("checkpoints"))
+        let root = sessions_root.join("checkpoints");
+        // An older build's store may not be ignored yet; captures retry and report failures.
+        if root.is_dir() {
+            let _ = ignore_store(&root);
+        }
+        Self::new(root)
     }
 
     pub fn root_dir(&self) -> &Path {
@@ -4229,6 +4234,18 @@ mod tests {
         git(&ws, &["add", "-A"]);
         let staged = git(&ws, &["ls-files"]);
         assert!(!staged.contains("checkpoints/"), "{staged}");
+    }
+
+    #[test]
+    fn opening_an_existing_store_ignores_it() {
+        let dir = tempdir().expect("tempdir");
+        let sessions = dir.path().join("sessions");
+        fs::create_dir_all(sessions.join("checkpoints")).expect("create old store");
+
+        let checkpoints = CheckpointStore::from_sessions_dir(&sessions);
+
+        let rules = fs::read(checkpoints.root_dir().join(".gitignore")).expect("ignore file");
+        assert_eq!(rules, STORE_IGNORE);
     }
 
     #[test]
