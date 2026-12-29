@@ -2,6 +2,7 @@ pub mod checkpoint;
 mod confined;
 pub mod fork;
 pub mod recovery;
+mod replay;
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -22,6 +23,7 @@ pub use recovery::{
     InFlightToolRecord, IncompleteTurnKind, IncompleteTurnScan, PendingApprovalRecord,
     scan_records_for_incomplete_turn,
 };
+pub use replay::CompactionRecord;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
@@ -30,6 +32,8 @@ pub enum SessionRecord {
     Header(ThreadSummary),
     Message(ChatMessage),
     Event(HarnessEvent),
+    /// Replaces the messages before it on replay; the records it replaces stay on disk.
+    Compaction(CompactionRecord),
 }
 
 #[derive(Debug, Clone)]
@@ -139,7 +143,14 @@ impl JsonlSessionStore {
         Ok(())
     }
 
+    /// Returns the compacted view: records replaced by a compaction are not included.
     pub fn load(&self, thread_id: &ThreadId) -> Result<Vec<SessionRecord>, CoreError> {
+        self.load_full_history(thread_id)
+            .map(replay::replay_compacted_view)
+    }
+
+    /// Returns every record on disk, including history replaced by compaction.
+    pub fn load_full_history(&self, thread_id: &ThreadId) -> Result<Vec<SessionRecord>, CoreError> {
         let path = self.thread_path(thread_id);
         if !path.is_file() {
             return Err(CoreError::SessionNotFound(thread_id.clone()));
@@ -188,31 +199,18 @@ impl JsonlSessionStore {
         Ok(summaries)
     }
 
-    pub fn rewrite_messages(
+    /// Appends a compaction record; readers replay from the newest one, nothing is rewritten.
+    pub fn append_compaction(
         &self,
         thread_id: &ThreadId,
-        header: &ThreadSummary,
         messages: &[ChatMessage],
+        summary: Option<String>,
     ) -> Result<(), CoreError> {
-        fs::create_dir_all(&self.root_dir)?;
-        let path = self.thread_path(thread_id);
-        if path.is_file() {
-            let backup = path.with_extension("jsonl.bak");
-            fs::copy(&path, &backup)?;
-        }
-
-        let mut out = String::new();
-        out.push_str(&serde_json::to_string(&SessionRecord::Header(
-            header.clone(),
-        ))?);
-        out.push('\n');
-        for message in messages {
-            out.push_str(&serde_json::to_string(&SessionRecord::Message(
-                message.clone(),
-            ))?);
-            out.push('\n');
-        }
-        write_file_atomic(&path, out.as_bytes())
+        let record = CompactionRecord {
+            messages: messages.to_vec(),
+            summary,
+        };
+        self.append(thread_id, &SessionRecord::Compaction(record))
     }
 
     pub fn frame_count(&self, thread_id: &ThreadId) -> Result<u64, CoreError> {
@@ -303,7 +301,7 @@ impl JsonlSessionStore {
     }
 
     pub(crate) fn load_path(path: &Path) -> Result<Vec<SessionRecord>, CoreError> {
-        Self::load_from_path(path)
+        Self::load_from_path(path).map(replay::replay_compacted_view)
     }
 
     fn read_latest_header(path: &Path) -> Result<Option<ThreadSummary>, CoreError> {

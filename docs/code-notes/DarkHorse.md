@@ -52,7 +52,7 @@
 - `crates/agent-harness/src/hierarchy/mod.rs:run_session`: `control/run` returns an explicit error; the harness cannot run a DAG (that lives in `agent-control`), so it must not report success.
 - `crates/agent-control/src/control/mod.rs:run`: Worker branches merge onto a temporary `darkhorse/gate/<session>` branch, the gate runs there, and the real branch moves only with `--ff-only` after a pass. A failed gate leaves `HEAD`, the branch list, and the worktrees untouched. `verification/mod.rs:run` executes every check instead of stopping at the first failure.
 - `crates/agent-control/src/worktree/mod.rs:create` / `begin_integration`: Stale worktrees are removed and branches reset with `-B`; conflicted merges are rolled back with `merge --abort` so reruns do not fail on leftovers.
-- `crates/agent-harness/src/runtime/mod.rs:compact_thread`: The compacted message list is written back (`JsonlSessionStore::rewrite_messages`, old log kept as `.jsonl.bak`) so `thread/compact` has a lasting effect.
+- `crates/agent-harness/src/runtime/mod.rs:compact_thread`: The compacted message list is appended as a `compaction` record (`JsonlSessionStore::append_compaction`) so `thread/compact` has a lasting effect. The log is never rewritten; see "Append-only thread compaction".
 - `crates/agent-harness/src/runtime/recovery.rs:recover_sessions`: An interrupted LLM stream is marked `TurnInterrupted`; boot never calls the model again without a user action.
 - `crates/agent-harness/src/approval/mod.rs:approval_scope_key`: "Approve for session" remembers the exact command, path, URL, or MCP tool, not the whole approval kind.
 - `crates/agent-core/src/hierarchy/store.rs:create_thread` / `write_json_atomic` / `read_latest_header`: An existing log is never truncated (unique temp names for atomic JSON), and `thread/list` reads only the first and last 64 KiB chunk to find the newest header.
@@ -178,3 +178,14 @@
 ## Desktop helper hooks (`fix/desktop-helper-hooks`)
 
 - `crates/agent-desktop/src/bridge/mod.rs`: the three swarm coordinators (team mode, auto-queue, `swarm/run`) take `runtime.hook_gate()`, so Studio sub-agents share the lead's project-hook consent instead of asking again, as `commands/control.rs` already does. They already ran the hooks.
+
+## Append-only thread compaction (`fix/append-only-compaction`)
+
+- `crates/agent-core/src/session/replay.rs:replay_compacted_view`: the view is the newest header, then the newest `compaction` record's messages, then later records. Compaction and headers before that point are dropped, as the old rewrite dropped them. A log without a compaction record is returned unchanged, so existing logs load as before.
+- `crates/agent-core/src/session/mod.rs:JsonlSessionStore::append_compaction`: appends one `compaction` record with the replacement messages and an optional summary. `load`, `resume_thread`, the recovery scan and `fork_thread` all read the compacted view. `load_full_history` returns every record on disk.
+- `crates/agent-core/src/session/mod.rs:JsonlSessionStore::rewrite_messages`: removed, along with the `.jsonl.bak` copy. Repeated compaction appends again and never overwrites earlier history.
+- `crates/agent-core/src/session/fork.rs:fork_thread`: a fork copies the full history, so its `turn_count` is taken from the compacted view, which keeps the old count.
+- Torn tails: a crash mid-append leaves a partial `compaction` line. It is dropped on load and before the next append, so the log stays at the state before compaction.
+- Costs: a log keeps everything, so it grows and a fork of a log over `MAX_FORK_BYTES` (64 MiB) now fails. Compaction only flushes, so after a power loss the newest compaction can be missing; the history is never lost.
+- Downgrade: an older binary reads a mid-file `compaction` record as corruption and refuses the log.
+- Not changed: `thread/compact` still uses `ContextCompactor::new(0, preserve)`, which caps the summary at 256 bytes.

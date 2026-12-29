@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use agent_protocol::{ThreadId, ThreadSummary};
+use agent_protocol::{HarnessEvent, ThreadId, ThreadSummary};
 use chrono::Utc;
 use serde_json::Value;
 
@@ -179,25 +179,17 @@ fn value_match_kind(val: &Value, target_id: &str) -> Option<FrameMatchKind> {
     matches_at(val, target_id, 0)
 }
 
-fn count_completed_turns_in_prefix(bytes: &[u8]) -> u64 {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return 0;
-    };
-    let mut count = 0u64;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let is_completed = val.get("type").and_then(Value::as_str) == Some("turn_completed");
-        if is_completed {
-            count = count.saturating_add(1);
-        }
-    }
-    count
+fn count_completed_turns(records: &[SessionRecord]) -> u64 {
+    let count = records
+        .iter()
+        .filter(|rec| {
+            matches!(
+                rec,
+                SessionRecord::Event(HarnessEvent::TurnCompleted { .. })
+            )
+        })
+        .count();
+    u64::try_from(count).unwrap_or(u64::MAX)
 }
 
 impl JsonlSessionStore {
@@ -221,8 +213,9 @@ impl JsonlSessionStore {
         let copied_frames =
             copy_jsonl_frames_byte_for_byte(&parent_path, &child_path, fork_from_frame_id)?;
 
-        let child_turn_count =
-            fs::read(&child_path).map_or(0, |bytes| count_completed_turns_in_prefix(&bytes));
+        let child_turn_count = self
+            .load(&new_thread_id)
+            .map_or(0, |records| count_completed_turns(&records));
         let now = Utc::now();
         let child_title =
             title.or_else(|| parent_header.title.as_ref().map(|t| format!("{t} (fork)")));
