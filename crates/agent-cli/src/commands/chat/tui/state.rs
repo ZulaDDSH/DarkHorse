@@ -8,7 +8,7 @@ use super::transcript::{Entry, Tone};
 use crate::commands::chat::command::{ChatCommand, parse_command};
 use crate::commands::runtime::{OverflowWarning, progress_line};
 
-/// Rows moved by PageUp and PageDown.
+/// Rows moved by `PageUp` and `PageDown`.
 const PAGE_ROWS: usize = 10;
 
 /// What the event loop must do after a key press.
