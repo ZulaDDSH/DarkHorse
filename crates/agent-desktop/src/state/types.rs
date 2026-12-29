@@ -51,6 +51,40 @@ impl DesktopConfig {
     pub fn is_embedded(&self) -> bool {
         self.remote_harness_url.is_none() && self.harness_url.starts_with("embedded://")
     }
+
+    /// Harness URL safe for logs, status text and error messages.
+    pub fn display_harness_url(&self) -> String {
+        redact_url_token(&self.harness_url)
+    }
+}
+
+/// Replaces the value of any `token` query parameter so the harness auth token is
+/// not written to logs or shown in the UI.
+pub(crate) fn redact_url_token(url: &str) -> String {
+    let Some((base, rest)) = url.split_once('?') else {
+        return url.to_owned();
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (rest, None),
+    };
+    let redacted: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+            if key.eq_ignore_ascii_case("token") {
+                format!("{key}=[redacted]")
+            } else {
+                pair.to_owned()
+            }
+        })
+        .collect();
+    let mut out = format!("{base}?{}", redacted.join("&"));
+    if let Some(frag) = fragment {
+        out.push('#');
+        out.push_str(frag);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -327,12 +327,18 @@ impl Session {
         Ok(())
     }
 
-    pub fn add_worker_mapping(&mut self, mapping: WorkerMapping) {
+    /// Tracks a worker worktree. Mappings are never evicted: every tracked
+    /// worktree still has to be merged or kept, so a full session rejects
+    /// new mappings instead.
+    pub fn add_worker_mapping(&mut self, mapping: WorkerMapping) -> Result<(), HierarchyError> {
         if self.worktrees.len() >= MAX_WORKER_MAPPINGS {
-            self.worktrees.remove(0);
+            return Err(HierarchyError::TooManyWorktrees {
+                max: MAX_WORKER_MAPPINGS,
+            });
         }
         self.worktrees.push(mapping);
         self.updated_at = Utc::now();
+        Ok(())
     }
 
     pub fn set_status(&mut self, status: SessionStatus) {
@@ -437,6 +443,31 @@ mod tests {
         let cyclic_id = cyclic.id.clone();
         let cyclic = cyclic.depends_on([cyclic_id]);
         assert!(session.apply_plan(TaskDag::new(vec![cyclic])).is_err());
+    }
+
+    #[test]
+    fn worker_mappings_are_never_evicted() {
+        let mut session = Session::new(ProjectId::new_v4(), "full");
+        for idx in 0..MAX_WORKER_MAPPINGS {
+            session
+                .add_worker_mapping(WorkerMapping {
+                    task_id: TaskNodeId::new(format!("t{idx}")),
+                    path: format!("/wt/t{idx}"),
+                    branch: format!("darkhorse/t{idx}"),
+                })
+                .expect("within cap");
+        }
+        let overflow = session.add_worker_mapping(WorkerMapping {
+            task_id: TaskNodeId::new("extra"),
+            path: "/wt/extra".to_owned(),
+            branch: "darkhorse/extra".to_owned(),
+        });
+        assert!(matches!(
+            overflow,
+            Err(HierarchyError::TooManyWorktrees { .. })
+        ));
+        assert_eq!(session.worktrees.len(), MAX_WORKER_MAPPINGS);
+        assert_eq!(session.worktrees[0].task_id.as_str(), "t0");
     }
 
     #[test]

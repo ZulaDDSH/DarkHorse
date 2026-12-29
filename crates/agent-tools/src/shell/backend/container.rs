@@ -109,7 +109,7 @@ impl ContainerBackend {
             }
             Err(_) => {
                 if let Some(pid) = child.id() {
-                    crate::process::kill_process_tree(pid);
+                    crate::process::kill_process_tree_async(pid).await;
                 }
                 let _ = child.kill().await;
                 let _ = child.wait().await;

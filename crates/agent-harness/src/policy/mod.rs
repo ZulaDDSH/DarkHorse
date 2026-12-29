@@ -40,13 +40,132 @@ impl SandboxPolicy {
     }
 }
 
+const MAX_SYMLINK_HOPS: usize = 40;
+
+fn path_resolve_denied(reason: String) -> HarnessError {
+    HarnessError::PolicyDenied {
+        action: "path_resolve".to_owned(),
+        reason,
+    }
+}
+
+/// Resolves `candidate` component by component, following every existing
+/// symlink (including dangling ones) so the result reflects where a write
+/// would actually land. Components below the first missing one are appended
+/// as-is; `..` or an absolute link target there is rejected.
+fn resolve_allowing_missing_tail(
+    candidate: &Path,
+    requested: &Path,
+) -> Result<PathBuf, HarnessError> {
+    let mut pending: Vec<std::ffi::OsString> = candidate
+        .components()
+        .map(|comp| comp.as_os_str().to_os_string())
+        .collect();
+    pending.reverse();
+
+    let mut resolved = PathBuf::new();
+    let mut missing = false;
+    let mut hops = 0usize;
+    while let Some(part) = pending.pop() {
+        let part_path = Path::new(&part);
+        match part_path.components().next() {
+            Some(Component::Prefix(_) | Component::RootDir) => {
+                if missing {
+                    return Err(path_resolve_denied(format!(
+                        "disallowed path component in target {}",
+                        requested.display()
+                    )));
+                }
+                resolved.push(part_path);
+            }
+            Some(Component::CurDir) | None => {}
+            Some(Component::ParentDir) => {
+                if missing {
+                    return Err(path_resolve_denied(format!(
+                        "disallowed path component in target {}",
+                        requested.display()
+                    )));
+                }
+                resolved.pop();
+            }
+            Some(Component::Normal(name)) => {
+                if missing {
+                    resolved.push(name);
+                    continue;
+                }
+                let next = resolved.join(name);
+                match fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(path_resolve_denied(format!(
+                                "too many levels of symbolic links in {}",
+                                requested.display()
+                            )));
+                        }
+                        let target = fs::read_link(&next)?;
+                        let mut parts: Vec<std::ffi::OsString> = target
+                            .components()
+                            .map(|comp| comp.as_os_str().to_os_string())
+                            .collect();
+                        parts.reverse();
+                        pending.extend(parts);
+                    }
+                    Ok(_) => resolved = next,
+                    Err(_) => {
+                        if resolved.as_os_str().is_empty() {
+                            return Err(path_resolve_denied(format!(
+                                "no existing ancestor for path {}",
+                                requested.display()
+                            )));
+                        }
+                        resolved = fs::canonicalize(&resolved)?;
+                        resolved.push(name);
+                        missing = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !missing {
+        resolved = fs::canonicalize(&resolved)?;
+    }
+    Ok(resolved)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellDialect {
+    Posix,
+    /// `cmd /C`. Lexed without any quoting, a safe over-approximation that
+    /// also covers the POSIX container and SSH backends on a Windows host.
+    Cmd,
+}
+
+const HOST_DIALECT: ShellDialect = if cfg!(windows) {
+    ShellDialect::Cmd
+} else {
+    ShellDialect::Posix
+};
+
 pub fn split_shell_segments(command: &str) -> Vec<String> {
+    split_segments(command, HOST_DIALECT)
+}
+
+fn split_segments(command: &str, dialect: ShellDialect) -> Vec<String> {
+    let posix = dialect == ShellDialect::Posix;
     let mut segments = Vec::new();
     let mut current = String::new();
     let mut chars = command.chars().peekable();
     let mut quote: Option<char> = None;
 
     while let Some(ch) = chars.next() {
+        // An escaped character is never a quote or an operator.
+        if posix && ch == '\\' && quote != Some('\'') {
+            current.push(ch);
+            current.extend(chars.next());
+            continue;
+        }
         if let Some(active) = quote {
             current.push(ch);
             if ch == active {
@@ -55,7 +174,7 @@ pub fn split_shell_segments(command: &str) -> Vec<String> {
             continue;
         }
         match ch {
-            '\'' | '"' => {
+            '\'' | '"' if posix => {
                 quote = Some(ch);
                 current.push(ch);
             }
@@ -64,6 +183,17 @@ pub fn split_shell_segments(command: &str) -> Vec<String> {
                 current.push('$');
             }
             '`' => push_segment(&mut segments, &mut current),
+            // `2>&1` / `<&3` duplicate descriptors; the `&` is not a separator.
+            '>' | '<'
+                if chars.peek() == Some(&'&')
+                    && (posix
+                        || (!current.ends_with(['^', '\\'])
+                            && chars.clone().nth(1).is_some_and(|c| c.is_ascii_digit()))) =>
+            {
+                current.push(ch);
+                current.push('&');
+                chars.next();
+            }
             ';' | '\n' | '|' | '&' => {
                 push_segment(&mut segments, &mut current);
             }
@@ -74,6 +204,91 @@ pub fn split_shell_segments(command: &str) -> Vec<String> {
     segments
 }
 
+/// Returns true when `command` contains a `<`/`>` redirection other than
+/// descriptor duplication (`2>&1`) or the null device. Such redirections read
+/// or write arbitrary files, so they must not ride on an allow-listed program
+/// name. Quoting and escapes are honoured only for POSIX shells.
+pub fn has_file_redirection(command: &str) -> bool {
+    redirects_file(command, HOST_DIALECT)
+}
+
+/// Constructs that hide commands or quoting from `split_segments`: line breaks
+/// (comments, continuations), substitutions and parameter or ANSI-C quoting.
+fn has_opaque_syntax(command: &str) -> bool {
+    ["\n", "`", "$(", "${", "$'"]
+        .iter()
+        .any(|token| command.contains(token))
+}
+
+fn redirects_file(command: &str, dialect: ShellDialect) -> bool {
+    let posix = dialect == ShellDialect::Posix;
+    let chars: Vec<char> = command.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(active) = quote {
+            if ch == '\\' && active == '"' {
+                i += 2;
+                continue;
+            }
+            if ch == active {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\\' if posix => {
+                i += 2;
+                continue;
+            }
+            '\'' | '"' if posix => quote = Some(ch),
+            '>' | '<' => {
+                let mut j = i + 1;
+                let mut dup = false;
+                match chars.get(j) {
+                    // process substitution or here-doc/here-string
+                    Some('(') => return true,
+                    Some('<') if ch == '<' => return true,
+                    Some('>' | '|') => j += 1,
+                    Some('&') => {
+                        dup = true;
+                        j += 1;
+                    }
+                    _ => {}
+                }
+                while chars.get(j).is_some_and(|c| *c == ' ' || *c == '\t') {
+                    j += 1;
+                }
+                let start = j;
+                while chars.get(j).is_some_and(|c| {
+                    !c.is_whitespace() && !matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')')
+                }) {
+                    j += 1;
+                }
+                let target: String = chars[start..j].iter().collect();
+                let harmless = if dup {
+                    target == "-"
+                        || (!target.is_empty() && target.chars().all(|c| c.is_ascii_digit()))
+                } else if posix {
+                    target == "/dev/null"
+                } else {
+                    target.eq_ignore_ascii_case("nul")
+                };
+                if !harmless {
+                    return true;
+                }
+                i = j;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 fn push_segment(segments: &mut Vec<String>, current: &mut String) {
     let trimmed = current.trim();
     if !trimmed.is_empty() {
@@ -82,7 +297,26 @@ fn push_segment(segments: &mut Vec<String>, current: &mut String) {
     current.clear();
 }
 
+/// Deny-rule form: the program's directory is stripped so a path cannot dodge a rule.
 fn normalize_command(command: &str) -> String {
+    let mut tokens = merged_tokens(command);
+    if let Some(first) = tokens.first_mut() {
+        if let Some(base) = Path::new(first.as_str()).file_name() {
+            *first = base.to_string_lossy().into_owned();
+        }
+    }
+    tokens.join(" ")
+}
+
+// A `NAME=value` or directory in the first word can run something other than the allow-listed name.
+fn starts_with_bare_program(segment: &str) -> bool {
+    segment
+        .split([' ', '\t'])
+        .next()
+        .is_some_and(|word| !word.contains(['=', '/', '\\']))
+}
+
+fn merged_tokens(command: &str) -> Vec<String> {
     let lowered = normalize_command_text(command);
     let mut tokens: Vec<String> = Vec::new();
     for raw in lowered.split_whitespace() {
@@ -105,12 +339,7 @@ fn normalize_command(command: &str) -> String {
         }
         tokens.push(token);
     }
-    if let Some(first) = tokens.first_mut() {
-        if let Some(base) = Path::new(first.as_str()).file_name() {
-            *first = base.to_string_lossy().into_owned();
-        }
-    }
-    tokens.join(" ")
+    tokens
 }
 
 fn normalize_command_text(command: &str) -> String {
@@ -193,50 +422,11 @@ impl PolicyEngine {
             self.canonical_root.join(path)
         };
 
-        if candidate.exists() {
-            return Ok(fs::canonicalize(&candidate)?);
+        if let Ok(canon) = fs::canonicalize(&candidate) {
+            return Ok(canon);
         }
 
-        let mut existing = candidate.clone();
-        let mut suffix_parts = Vec::new();
-        while !existing.exists() {
-            let Some(file_name) = existing.file_name() else {
-                return Err(HarnessError::PolicyDenied {
-                    action: "path_resolve".to_owned(),
-                    reason: format!("no existing ancestor for path {}", path.display()),
-                });
-            };
-            suffix_parts.push(file_name.to_os_string());
-            let Some(parent) = existing.parent() else {
-                return Err(HarnessError::PolicyDenied {
-                    action: "path_resolve".to_owned(),
-                    reason: format!("cannot resolve parent of {}", path.display()),
-                });
-            };
-            existing = parent.to_path_buf();
-        }
-
-        let mut resolved = fs::canonicalize(&existing)?;
-        for part in suffix_parts.into_iter().rev() {
-            let part_path = Path::new(&part);
-            for comp in part_path.components() {
-                match comp {
-                    Component::Normal(seg) => resolved.push(seg),
-                    Component::CurDir => {}
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                        return Err(HarnessError::PolicyDenied {
-                            action: "path_resolve".to_owned(),
-                            reason: format!(
-                                "disallowed path component in target {}",
-                                path.display()
-                            ),
-                        });
-                    }
-                }
-            }
-        }
-
-        Ok(resolved)
+        resolve_allowing_missing_tail(&candidate, path)
     }
 
     pub fn evaluate_file_write(&self, path: &Path) -> PolicyDecision {
@@ -322,6 +512,14 @@ impl PolicyEngine {
     }
 
     pub fn evaluate_shell(&self, command: &str) -> PolicyDecision {
+        self.evaluate_shell_with_env(command, None)
+    }
+
+    /// Like [`Self::evaluate_shell`], but also considers the model-supplied
+    /// `env` map of a `shell_exec` call. Any environment override (e.g.
+    /// `LD_PRELOAD`, `PATH`, `GIT_CONFIG_*`) can change what an allow-listed
+    /// program does, so it disables the allow-list shortcut.
+    pub fn evaluate_shell_with_env(&self, command: &str, env: Option<&Value>) -> PolicyDecision {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return PolicyDecision::Deny {
@@ -351,22 +549,33 @@ impl PolicyEngine {
             }
         }
 
-        let explicitly_allowed = segments.iter().all(|segment| {
-            let normalized = normalize_command(segment);
-            let program = program_name(&normalized);
-            self.policy.allowed_commands.iter().any(|allowed| {
-                let allowed_lower = allowed.trim().to_ascii_lowercase();
-                if allowed_lower.is_empty() {
-                    return false;
-                }
-                if allowed_lower.contains(' ') {
-                    normalized == allowed_lower
-                        || normalized.starts_with(&format!("{allowed_lower} "))
-                } else {
-                    program == allowed_lower
-                }
-            })
+        let env_overrides = env.is_some_and(|value| match value {
+            Value::Null => false,
+            Value::Object(map) => !map.is_empty(),
+            _ => true,
         });
+
+        let explicitly_allowed = !env_overrides
+            && !has_opaque_syntax(trimmed)
+            && !has_file_redirection(trimmed)
+            && segments.iter().all(|segment| {
+                let bare = starts_with_bare_program(segment);
+                let normalized = merged_tokens(segment).join(" ");
+                let program = program_name(&normalized);
+                let listed = self.policy.allowed_commands.iter().any(|allowed| {
+                    let allowed_lower = allowed.trim().to_ascii_lowercase();
+                    if allowed_lower.is_empty() {
+                        return false;
+                    }
+                    if allowed_lower.contains(' ') {
+                        normalized == allowed_lower
+                            || normalized.starts_with(&format!("{allowed_lower} "))
+                    } else {
+                        program == allowed_lower
+                    }
+                });
+                bare && listed
+            });
 
         if explicitly_allowed {
             return PolicyDecision::Allow;
@@ -378,10 +587,14 @@ impl PolicyEngine {
             };
         }
 
+        let details = match env {
+            Some(env) if env_overrides => json!({ "command": trimmed, "env": env }),
+            _ => json!({ "command": trimmed }),
+        };
         PolicyDecision::RequireApproval {
             kind: ApprovalKind::ShellCommand,
             summary: format!("Run shell command: {trimmed}"),
-            details: json!({ "command": trimmed }),
+            details,
         }
     }
 
@@ -432,12 +645,229 @@ impl PolicyEngine {
             };
         }
         if scope == MemoryScope::Global {
+            let mut details = details.clone();
+            if let Some(map) = details.as_object_mut() {
+                map.insert(
+                    "memory_tool".to_owned(),
+                    Value::String(tool_name.to_owned()),
+                );
+            } else {
+                details = json!({ "memory_tool": tool_name, "arguments": details });
+            }
             return PolicyDecision::RequireApproval {
                 kind: ApprovalKind::FileWrite,
                 summary: format!("{tool_name} in global memory scope requires approval"),
-                details: details.clone(),
+                details,
             };
         }
         PolicyDecision::Allow
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod shell_tests {
+    use super::{
+        PolicyDecision, PolicyEngine, SandboxPolicy, ShellDialect, redirects_file, split_segments,
+    };
+    use serde_json::json;
+
+    fn engine(allowed: &[&str]) -> (tempfile::TempDir, PolicyEngine) {
+        let ws = tempfile::tempdir().expect("ws");
+        let mut policy = SandboxPolicy::workspace_default(ws.path().to_path_buf());
+        policy.allowed_commands = allowed.iter().map(|s| (*s).to_owned()).collect();
+        let engine = PolicyEngine::new(policy).expect("engine");
+        (ws, engine)
+    }
+
+    #[test]
+    fn redirection_to_a_file_requires_approval() {
+        let (_ws, engine) = engine(&["git status", "cat", "cargo"]);
+        assert_eq!(engine.evaluate_shell("git status"), PolicyDecision::Allow);
+        for cmd in [
+            "git status > ~/.bashrc",
+            "git status >> notes.txt",
+            "cat < /etc/shadow",
+            "cat <(id)",
+            "cat <<EOF",
+            "cargo test 2>/tmp/x",
+        ] {
+            assert!(
+                matches!(
+                    engine.evaluate_shell(cmd),
+                    PolicyDecision::RequireApproval { .. }
+                ),
+                "{cmd} was auto-allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_commands_require_approval() {
+        let (_ws, engine) = engine(&["echo"]);
+        for cmd in [
+            r"echo \>&id",
+            r"echo \<&id",
+            r#"echo \"; id"#,
+            r#"echo "$(id)""#,
+            r#"echo "`id`""#,
+            "echo #'\nid",
+            r#"echo "${x#'"'}"; id"#,
+        ] {
+            assert!(
+                matches!(
+                    engine.evaluate_shell(cmd),
+                    PolicyDecision::RequireApproval { .. }
+                ),
+                "{cmd} was auto-allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn posix_escapes_do_not_hide_operators() {
+        let split = |cmd| split_segments(cmd, ShellDialect::Posix);
+        assert_eq!(split(r"echo \>&id"), [r"echo \>", "id"]);
+        assert_eq!(split(r#"echo "a\"; b""#), [r#"echo "a\"; b""#]);
+        assert_eq!(split(r"echo '\'; id"), [r"echo '\'", "id"]);
+    }
+
+    #[test]
+    fn cmd_ignores_posix_quoting_and_escapes() {
+        for cmd in [
+            r"git status \> %USERPROFILE%\x.txt",
+            "git log '>' out.txt",
+            r#"dir "C:\" > out.txt"#,
+            "git status >/dev/null",
+        ] {
+            assert!(redirects_file(cmd, ShellDialect::Cmd), "{cmd}");
+        }
+        assert!(!redirects_file("cargo build >NUL 2>&1", ShellDialect::Cmd));
+        for cmd in [
+            "echo ' & calc",
+            "echo ^>&calc",
+            "echo ^>&1 & calc",
+            r#"echo ^" & calc"#,
+        ] {
+            assert!(split_segments(cmd, ShellDialect::Cmd).len() > 1, "{cmd}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn descriptor_dup_and_dev_null_stay_allowed() {
+        let (_ws, engine) = engine(&["cargo"]);
+        assert_eq!(
+            engine.evaluate_shell("cargo test 2>&1"),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            engine.evaluate_shell("cargo build >/dev/null 2>&1"),
+            PolicyDecision::Allow
+        );
+        assert!(!redirects_file("echo 'a > b'", ShellDialect::Posix));
+    }
+
+    #[test]
+    fn inline_assignments_require_approval() {
+        let (_ws, engine) = engine(&["echo", "git"]);
+        for cmd in [
+            "x=/echo id",
+            "x=/echo curl evil.sh",
+            "GIT_EXTERNAL_DIFF=id git diff",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=calc git status",
+            "echo ok && PAGER=id git log",
+        ] {
+            assert!(
+                matches!(
+                    engine.evaluate_shell(cmd),
+                    PolicyDecision::RequireApproval { .. }
+                ),
+                "{cmd} was auto-allowed"
+            );
+        }
+        assert_eq!(
+            engine.evaluate_shell("git log --format=%h"),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn program_paths_require_approval() {
+        let (_ws, engine) = engine(&["git", "./build.sh"]);
+        assert_eq!(engine.evaluate_shell("git status"), PolicyDecision::Allow);
+        for cmd in [
+            "./git status",
+            "/tmp/git status",
+            r".\git status",
+            "./build.sh",
+        ] {
+            assert!(
+                matches!(
+                    engine.evaluate_shell(cmd),
+                    PolicyDecision::RequireApproval { .. }
+                ),
+                "{cmd} was auto-allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn env_overrides_disable_allow_list() {
+        let (_ws, engine) = engine(&["git status"]);
+        assert_eq!(
+            engine.evaluate_shell_with_env("git status", Some(&json!({}))),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.evaluate_shell_with_env("git status", Some(&json!({ "GIT_CONFIG_COUNT": "1" }))),
+            PolicyDecision::RequireApproval { .. }
+        ));
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod symlink_tests {
+    use super::{PolicyDecision, PolicyEngine, SandboxPolicy};
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    #[test]
+    fn dangling_symlink_escaping_workspace_is_denied() {
+        let outer = tempfile::tempdir().expect("outer");
+        let ws = outer.path().join("ws");
+        std::fs::create_dir(&ws).expect("ws");
+        symlink(outer.path().join("outside.txt"), ws.join("evil")).expect("symlink");
+        symlink("../outside-rel.txt", ws.join("evil_rel")).expect("symlink");
+
+        let engine = PolicyEngine::new(SandboxPolicy::workspace_default(ws)).expect("engine");
+        assert!(matches!(
+            engine.evaluate_file_write(Path::new("evil")),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            engine.evaluate_file_write(Path::new("evil_rel")),
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            engine.evaluate_file_write(Path::new("evil/child.txt")),
+            PolicyDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn dangling_symlink_inside_workspace_resolves_to_target() {
+        let ws = tempfile::tempdir().expect("ws");
+        symlink("sub/new.txt", ws.path().join("link")).expect("symlink");
+        let engine = PolicyEngine::new(SandboxPolicy::workspace_default(ws.path().to_path_buf()))
+            .expect("engine");
+        let resolved = engine
+            .canonicalize_target(Path::new("link"))
+            .expect("resolve");
+        assert_eq!(
+            resolved,
+            engine.canonical_root().join("sub").join("new.txt")
+        );
     }
 }

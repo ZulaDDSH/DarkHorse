@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use agent_protocol::ProviderKind;
@@ -120,10 +121,22 @@ impl CredentialStore {
             fs::create_dir_all(parent)?;
         }
         let serialized = serde_json::to_string_pretty(file)?;
-        let tmp_path = self.path.with_extension("json.tmp");
-        fs::write(&tmp_path, serialized)?;
-        restrict_file_permissions(&tmp_path)?;
-        fs::rename(&tmp_path, &self.path)?;
+        let tmp_path = self
+            .path
+            .with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+        let result = (|| -> Result<(), CoreError> {
+            let mut tmp = open_private_new_file(&tmp_path)?;
+            restrict_file_permissions(&tmp_path)?;
+            tmp.write_all(serialized.as_bytes())?;
+            tmp.sync_all()?;
+            drop(tmp);
+            fs::rename(&tmp_path, &self.path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        result?;
         restrict_file_permissions(&self.path)?;
         Ok(())
     }
@@ -220,6 +233,39 @@ impl CredentialStore {
     pub fn set(&self, provider: &ProviderKind, token: StoredToken) -> Result<(), CoreError> {
         let mut file = self.load_file()?;
         let key = provider_key(provider);
+        Self::remove_token(&mut file, &key);
+        file.tokens.insert(key, token);
+        self.write_file(&file)
+    }
+
+    /// Stores a token obtained by refreshing `old_refresh_token` and writes it
+    /// back to every saved account entry that still holds that refresh token,
+    /// so switching accounts later does not restore a stale token.
+    pub fn set_refreshed(
+        &self,
+        provider: &ProviderKind,
+        old_refresh_token: &str,
+        token: StoredToken,
+    ) -> Result<(), CoreError> {
+        let mut file = self.load_file()?;
+        let key = provider_key(provider);
+        for candidate in Self::account_keys(&file, &key) {
+            let Some(entries) = file.accounts.get_mut(&candidate) else {
+                continue;
+            };
+            for account in entries
+                .iter_mut()
+                .filter(|account| account.token.refresh_token.as_deref() == Some(old_refresh_token))
+            {
+                let mut updated = token.clone();
+                if updated.account_label.is_none() {
+                    updated
+                        .account_label
+                        .clone_from(&account.token.account_label);
+                }
+                account.token = updated;
+            }
+        }
         Self::remove_token(&mut file, &key);
         file.tokens.insert(key, token);
         self.write_file(&file)
@@ -478,6 +524,24 @@ impl CredentialStore {
 }
 
 #[cfg(unix)]
+fn open_private_new_file(path: &Path) -> Result<fs::File, CoreError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    Ok(fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?)
+}
+
+#[cfg(not(unix))]
+fn open_private_new_file(path: &Path) -> Result<fs::File, CoreError> {
+    Ok(fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?)
+}
+
+#[cfg(unix)]
 fn restrict_file_permissions(path: &Path) -> Result<(), CoreError> {
     use std::os::unix::fs::PermissionsExt as _;
     let perms = fs::Permissions::from_mode(0o600);
@@ -518,4 +582,88 @@ fn restrict_file_permissions(path: &Path) -> Result<(), CoreError> {
 #[allow(clippy::unnecessary_wraps)]
 fn restrict_file_permissions(_path: &Path) -> Result<(), CoreError> {
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn token(access: &str, refresh: &str) -> StoredToken {
+        StoredToken {
+            access_token: access.to_owned(),
+            refresh_token: Some(refresh.to_owned()),
+            expires_at: None,
+            token_type: "Bearer".to_owned(),
+            scope: None,
+            account_label: None,
+            model: None,
+        }
+    }
+
+    #[test]
+    fn refreshed_token_survives_account_switch() {
+        let dir = tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path().join("credentials.json"));
+        let provider = ProviderKind::Anthropic;
+        let first = store
+            .add_or_update_account(&provider, None, Some("first"), token("a1", "r1"))
+            .expect("add first");
+        let second = store
+            .add_or_update_account(&provider, None, Some("second"), token("b1", "s1"))
+            .expect("add second");
+        store
+            .switch_account(&provider, &first)
+            .expect("switch first");
+
+        store
+            .set_refreshed(&provider, "r1", token("a2", "r2"))
+            .expect("store refreshed");
+        assert_eq!(
+            store.get(&provider).expect("get").map(|t| t.access_token),
+            Some("a2".to_owned())
+        );
+
+        store
+            .switch_account(&provider, &second)
+            .expect("switch second");
+        let back = store
+            .switch_account(&provider, &first)
+            .expect("switch back");
+        assert_eq!(back.token.access_token, "a2");
+        assert_eq!(back.token.refresh_token.as_deref(), Some("r2"));
+        assert_eq!(back.token.account_label.as_deref(), Some("first"));
+        assert_eq!(
+            store
+                .get(&provider)
+                .expect("get")
+                .and_then(|t| t.refresh_token),
+            Some("r2".to_owned())
+        );
+    }
+
+    #[test]
+    fn credential_file_is_private_and_leaves_no_tmp_files() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("credentials.json");
+        let store = CredentialStore::new(path.clone());
+        store
+            .set(&ProviderKind::OpenAi, token("a", "r"))
+            .expect("set");
+        store
+            .set(&ProviderKind::Anthropic, token("b", "s"))
+            .expect("set again");
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("credentials.json")]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
 }

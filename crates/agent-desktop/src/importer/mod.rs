@@ -658,6 +658,12 @@ pub fn read_external_chat_messages(
     }
     match source.trim().to_ascii_lowercase().as_str() {
         "opencode" => {
+            if !crate::bridge::provider::is_safe_cli_identifier(trimmed) {
+                return Err(format!(
+                    "invalid OpenCode session id `{}`",
+                    trimmed.escape_debug()
+                ));
+            }
             let stdout = run_cli_capture("opencode", &["export", trimmed])
                 .ok_or_else(|| format!("failed to export OpenCode session `{trimmed}`"))?;
             let val: Value = serde_json::from_str(&stdout)
@@ -699,6 +705,12 @@ pub fn read_external_chat_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_import_rejects_session_ids_with_cmd_metacharacters() {
+        let err = read_external_chat_messages("opencode", "ses_123&calc");
+        assert!(matches!(err, Err(ref msg) if msg.contains("invalid OpenCode session id")));
+    }
 
     #[test]
     fn parses_antigravity_transcript_format() -> std::io::Result<()> {

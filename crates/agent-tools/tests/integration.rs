@@ -348,6 +348,18 @@ async fn shell_exec_captures_output_truncates_and_enforces_timeout() {
     );
 }
 
+async fn accept_mock_notification(stream: &mut tokio::net::TcpStream, body: &Value) {
+    assert_eq!(
+        body.get("method").and_then(Value::as_str),
+        Some("notifications/initialized")
+    );
+    stream
+        .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+}
+
 async fn spawn_mock_mcp_http_server(
     captured_headers: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
@@ -355,7 +367,7 @@ async fn spawn_mock_mcp_http_server(
     let addr = listener.local_addr().unwrap();
 
     let server_task = tokio::spawn(async move {
-        for _ in 0..3 {
+        for _ in 0..4 {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];
@@ -393,7 +405,17 @@ async fn spawn_mock_mcp_http_server(
             captured_headers.lock().await.push(req_headers);
 
             let body_bytes = &raw[header_end..header_end + content_length];
-            let rpc_req: JsonRpcRequest = serde_json::from_slice(body_bytes).unwrap();
+            let body_value: Value = serde_json::from_slice(body_bytes).unwrap();
+            if body_value.get("id").is_none() {
+                accept_mock_notification(&mut stream, &body_value).await;
+                continue;
+            }
+            let rpc_req: JsonRpcRequest = serde_json::from_value(body_value).unwrap();
+            let session_header = if rpc_req.method == "initialize" {
+                "Mcp-Session-Id: mock-session-1\r\n"
+            } else {
+                ""
+            };
 
             let result: Value = match rpc_req.method.as_str() {
                 "initialize" => json!({
@@ -433,7 +455,7 @@ async fn spawn_mock_mcp_http_server(
             let rpc_resp = JsonRpcResponse::ok(rpc_req.id, result);
             let resp_body = serde_json::to_string(&rpc_resp).unwrap();
             let http_resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{session_header}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                 resp_body.len(),
                 resp_body
             );
@@ -510,7 +532,15 @@ async fn mcp_http_mock_server_verifies_oauth_bearer_header_and_tool_registry() {
         .unwrap();
 
     let recorded = captured_headers.lock().await;
-    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded[0].get("mcp-session-id"), None);
+    for hdrs in recorded.iter().skip(1) {
+        assert_eq!(
+            hdrs.get("mcp-session-id").map(String::as_str),
+            Some("mock-session-1"),
+            "requests after initialize must echo the session id"
+        );
+    }
     let expected_auth_header = format!("Bearer {expected_bearer_val}");
     for hdrs in recorded.iter() {
         assert_eq!(

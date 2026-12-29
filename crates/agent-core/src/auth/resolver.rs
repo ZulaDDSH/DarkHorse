@@ -181,7 +181,8 @@ impl AuthResolver {
                 if refreshed.model.is_none() {
                     refreshed.model.clone_from(&stored.model);
                 }
-                self.store.set(provider, refreshed.clone())?;
+                self.store
+                    .set_refreshed(provider, refresh, refreshed.clone())?;
                 return Ok(ResolvedCredential {
                     provider: provider.clone(),
                     auth_mode: stored_auth_mode(&refreshed.token_type),

@@ -29,6 +29,21 @@ use crate::types::{AgentRole, SubAgentResult, SubAgentTask, SwarmBudget, SwarmPl
 
 pub use policy::derive_child_policy;
 
+fn is_recoverable_tool_error(err: &SwarmError) -> bool {
+    matches!(
+        err,
+        SwarmError::PolicyViolation { .. }
+            | SwarmError::Harness(
+                HarnessError::PolicyDenied { .. }
+                    | HarnessError::ApprovalDenied { .. }
+                    | HarnessError::ApprovalTimedOut { .. }
+                    | HarnessError::ApprovalChannelClosed { .. }
+                    | HarnessError::Core(CoreError::ToolNotFound(_))
+            )
+            | SwarmError::Core(CoreError::ToolNotFound(_))
+    )
+}
+
 type AccessModeProvider = Arc<dyn Fn() -> AccessMode + Send + Sync>;
 type BudgetProvider = Arc<dyn Fn() -> SwarmBudget + Send + Sync>;
 
@@ -217,12 +232,25 @@ impl SwarmCoordinator {
         turn_id: &TurnId,
         plan: SwarmPlan,
     ) -> Result<SwarmReport, SwarmError> {
+        self.run_plan_metered(thread_id, turn_id, plan, Arc::new(AtomicU64::new(0)))
+            .await
+    }
+
+    /// Like [`Self::run_plan`], but accumulates spent tokens into
+    /// `total_tokens` so callers can account for runs that fail or time out.
+    pub async fn run_plan_metered(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        plan: SwarmPlan,
+        total_tokens: Arc<AtomicU64>,
+    ) -> Result<SwarmReport, SwarmError> {
         plan.budget.validate()?;
         let timeout_ms = plan.budget.timeout_ms;
 
         tokio::time::timeout(
             Duration::from_millis(timeout_ms),
-            self.run_plan_inner(thread_id, turn_id, plan),
+            self.run_plan_inner(thread_id, turn_id, plan, total_tokens),
         )
         .await
         .map_err(|_| SwarmError::Timeout { timeout_ms })?
@@ -233,8 +261,8 @@ impl SwarmCoordinator {
         thread_id: &ThreadId,
         turn_id: &TurnId,
         plan: SwarmPlan,
+        total_tokens: Arc<AtomicU64>,
     ) -> Result<SwarmReport, SwarmError> {
-        let total_tokens = Arc::new(AtomicU64::new(0));
         let budget = plan.budget;
 
         let explorer_results = self
@@ -558,7 +586,7 @@ impl SwarmCoordinator {
             }
 
             for call in tool_calls {
-                let envelope = self
+                let executed = self
                     .execute_sub_agent_tool(
                         thread_id,
                         turn_id,
@@ -568,7 +596,14 @@ impl SwarmCoordinator {
                         &call.name,
                         call.arguments,
                     )
-                    .await?;
+                    .await;
+                let envelope = match executed {
+                    Ok(envelope) => envelope,
+                    Err(err) if is_recoverable_tool_error(&err) => {
+                        self.rejected_tool_envelope(thread_id, turn_id, &call.id, &call.name, &err)
+                    }
+                    Err(err) => return Err(err),
+                };
                 let content = serde_json::to_string(&envelope)?;
                 messages.push(ChatMessage::tool_result(call.id, call.name, content));
             }
@@ -611,10 +646,16 @@ impl SwarmCoordinator {
             .get(tool_name)
             .ok_or_else(|| CoreError::ToolNotFound(tool_name.to_owned()))?;
 
-        let decision =
-            evaluate_tool_decision(child_policy, tool.approval_kind(), tool_name, &arguments);
-        let auto_approve = task.role != AgentRole::Explorer
-            && self.live_access_mode() == Some(AccessMode::FullAccess);
+        let access_mode = self.live_access_mode().unwrap_or_default();
+        let decision = evaluate_tool_decision(
+            child_policy,
+            tool.approval_kind(),
+            tool_name,
+            &arguments,
+            access_mode,
+        );
+        let auto_approve =
+            task.role != AgentRole::Explorer && access_mode == AccessMode::FullAccess;
 
         match decision {
             PolicyDecision::Allow => {}
@@ -714,6 +755,33 @@ impl SwarmCoordinator {
         });
 
         Ok(envelope)
+    }
+
+    fn rejected_tool_envelope(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        call_id: &str,
+        tool_name: &str,
+        err: &SwarmError,
+    ) -> ToolOutputEnvelope {
+        let stderr = truncate_head_tail(
+            &format!("tool `{tool_name}` was not run: {err}"),
+            self.max_output_bytes,
+            self.max_output_lines,
+        );
+        let mut envelope =
+            ToolOutputEnvelope::from_output(Some(1), 0, String::new(), stderr.content);
+        envelope.truncated = envelope.truncated || stderr.truncated;
+        let _ = self.event_tx.send(HarnessEvent::ToolCallCompleted {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: ItemId::new(call_id),
+            tool_name: tool_name.to_owned(),
+            output: envelope.clone(),
+            is_error: true,
+        });
+        envelope
     }
 
     fn emit_budget_warning(&self, snap: ProviderQuotaSnapshot) {

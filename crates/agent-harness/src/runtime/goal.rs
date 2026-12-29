@@ -231,27 +231,35 @@ impl HarnessRuntime {
             }
 
             let turn_id = TurnId::new_v4();
+            let turn = self.run_turn_with_access_mode(
+                &thread_id,
+                &turn_id,
+                next_prompt,
+                model_override.clone(),
+                compact_at_tokens,
+                access_mode,
+            );
+            tokio::pin!(turn);
             let turn_result = tokio::select! {
                 biased;
                 () = wait_for_stop(&mut stop_rx) => {
-                    let _ = self.cancel_turn(&turn_id);
-                    self.emit_goal_stopped(
-                        &thread_id,
-                        &goal_id,
-                        completed_iterations,
-                        "Stopped by user".to_owned(),
-                    );
-                    self.cleanup_goal_handle(&thread_id, &goal_id);
-                    return;
+                    // A turn that already started must run its own cleanup (active_turns, terminal event).
+                    if self.cancel_turn(&turn_id) {
+                        let _ = turn.as_mut().await;
+                    }
+                    None
                 }
-                res = self.run_turn_with_access_mode(
+                res = turn.as_mut() => Some(res),
+            };
+            let Some(turn_result) = turn_result else {
+                self.emit_goal_stopped(
                     &thread_id,
-                    &turn_id,
-                    next_prompt,
-                    model_override.clone(),
-                    compact_at_tokens,
-                    access_mode,
-                ) => res,
+                    &goal_id,
+                    completed_iterations,
+                    "Stopped by user".to_owned(),
+                );
+                self.cleanup_goal_handle(&thread_id, &goal_id);
+                return;
             };
 
             completed_iterations = iteration;

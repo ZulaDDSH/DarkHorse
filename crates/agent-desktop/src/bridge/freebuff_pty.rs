@@ -34,7 +34,9 @@ pub(super) fn is_freebuff_model(model: &str) -> bool {
 
 fn sanitize_pty_prompt(prompt: &str) -> String {
     let collapsed = prompt
-        .replace(['\r', '\n', '\t'], " ")
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -250,7 +252,8 @@ impl VtScreen {
                 self.row = p0.saturating_sub(1).min(self.rows.saturating_sub(1));
             }
             'S' => {
-                for _ in 0..p0.max(1) {
+                let count = p0.max(1).min(self.rows);
+                for _ in 0..count {
                     self.scroll_up();
                 }
             }
@@ -1517,6 +1520,23 @@ mod tests {
             sanitize_pty_prompt("Line one\r\nLine two\n\tLine three  "),
             "Line one Line two Line three"
         );
+    }
+
+    #[test]
+    fn sanitize_pty_prompt_strips_c0_and_c1_control_characters() {
+        assert_eq!(
+            sanitize_pty_prompt("a\x1b[2Jb\x03c\x7fd\u{9b}31me\u{85}f\x00g"),
+            "a [2Jb c d 31me f g"
+        );
+    }
+
+    #[test]
+    fn csi_scroll_up_count_is_capped_at_screen_rows() {
+        let mut screen = VtScreen::new(4, 20);
+        screen.feed("\x1b[1;1Hkeep-me");
+        screen.feed("\x1b[4000000000S");
+        assert!(screen.lines().iter().all(|l| l.trim().is_empty()));
+        assert!(screen.all_lines().iter().any(|l| l == "keep-me"));
     }
 
     #[test]

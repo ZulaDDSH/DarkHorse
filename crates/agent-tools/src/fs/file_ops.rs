@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+use std::path::Path;
 use std::time::Instant;
 
 use agent_core::truncation::truncate_head_tail;
@@ -7,9 +9,52 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 
 use crate::error::ToolsError;
 use crate::fs::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, elapsed_ms, resolve_workspace_path};
+
+/// Largest prefix of a file that `read_file` loads into memory.
+const MAX_READ_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Rejects FIFOs, devices and directories before opening: opening a FIFO
+/// blocks until a writer appears, and devices can stream forever.
+async fn ensure_regular_file(path: &Path) -> Result<(), ToolsError> {
+    let meta = fs::metadata(path).await?;
+    if !meta.is_file() {
+        return Err(ToolsError::InvalidInput(format!(
+            "`{}` is not a regular file",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Reads at most `cap` bytes of a regular UTF-8 file. A larger file is cut
+/// at `cap` and a marker line records how much was left unread.
+async fn read_text_capped(path: &Path, cap: usize) -> Result<String, ToolsError> {
+    ensure_regular_file(path).await?;
+    let file = fs::File::open(path).await?;
+    let total = file.metadata().await?.len();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).await?;
+    if bytes.len() <= cap {
+        return String::from_utf8(bytes).map_err(|err| {
+            ToolsError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+        });
+    }
+    bytes.truncate(cap);
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let _ = write!(
+        text,
+        "... [file truncated: read {cap} of {total} bytes] ..."
+    );
+    Ok(text)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ReadFileTool {
@@ -104,9 +149,9 @@ impl Tool for ReadFileTool {
         let resolved = resolve_workspace_path(&ctx.workspace_dir, &params.path)
             .map_err(|err| err.into_core_error(self.name()))?;
 
-        let content = fs::read_to_string(&resolved)
+        let content = read_text_capped(&resolved, MAX_READ_FILE_BYTES)
             .await
-            .map_err(|err| ToolsError::Io(err).into_core_error(self.name()))?;
+            .map_err(|err| err.into_core_error(self.name()))?;
 
         let selected = if params.start_line.is_some() || params.end_line.is_some() {
             let lines: Vec<&str> = content.lines().collect();
@@ -293,6 +338,9 @@ impl Tool for EditFileTool {
         let resolved = resolve_workspace_path(&ctx.workspace_dir, &params.path)
             .map_err(|err| err.into_core_error(self.name()))?;
 
+        ensure_regular_file(&resolved)
+            .await
+            .map_err(|err| err.into_core_error(self.name()))?;
         let content = fs::read_to_string(&resolved)
             .await
             .map_err(|err| ToolsError::Io(err).into_core_error(self.name()))?;
@@ -327,5 +375,45 @@ impl Tool for EditFileTool {
             summary,
             String::new(),
         ))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::read_text_capped;
+
+    #[tokio::test]
+    async fn read_is_capped_and_marks_truncation() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("big.txt");
+        std::fs::write(&path, "a".repeat(100)).expect("write");
+
+        let full = read_text_capped(&path, 100).await.expect("read");
+        assert_eq!(full, "a".repeat(100));
+
+        let capped = read_text_capped(&path, 10).await.expect("read");
+        assert!(capped.starts_with(&"a".repeat(10)));
+        assert!(capped.contains("read 10 of 100 bytes"), "{capped}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fifo_is_rejected_without_blocking() {
+        let dir = tempfile::tempdir().expect("dir");
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_text_capped(&fifo, 1024),
+        )
+        .await
+        .expect("read_file must not block on a FIFO");
+        assert!(res.is_err());
     }
 }

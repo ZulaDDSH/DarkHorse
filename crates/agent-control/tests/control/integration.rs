@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use agent_control::{ControlConfig, GateCommand, MasterController, VerificationGate};
 use agent_core::{
-    HierarchyStore, LlmProvider, MockProvider, StreamEvent, TokenUsage, ToolRegistry,
+    HierarchyStore, LlmProvider, MockProvider, StreamEvent, TokenUsage, ToolCallRequest,
+    ToolRegistry,
 };
 use agent_harness::{ApprovalBroker, PolicyEngine, SandboxPolicy};
 use agent_protocol::{SessionStatus, TaskStatus, ThreadRole};
@@ -250,4 +251,62 @@ async fn controller_reuses_project_for_same_workspace() {
         controller.store().list_projects(None).expect("list").len(),
         1
     );
+}
+
+#[tokio::test]
+async fn failed_and_retried_workers_are_charged_to_the_session() {
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = workspace_dir(&temp, false);
+    let looping_turn = || {
+        vec![
+            Ok(StreamEvent::ToolCall(ToolCallRequest {
+                id: "t1".to_owned(),
+                name: "missing_tool".to_owned(),
+                arguments: serde_json::json!({}),
+            })),
+            Ok(StreamEvent::Usage(TokenUsage {
+                input_tokens: 8,
+                output_tokens: 4,
+                total_tokens: 12,
+                ..TokenUsage::default()
+            })),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("tool_use".to_owned()),
+            }),
+        ]
+    };
+    let provider: Arc<dyn LlmProvider> =
+        Arc::new(MockProvider::new(vec![looping_turn(), looping_turn()]));
+    let store = HierarchyStore::new(temp.path().join("data").join("projects"));
+    let policy = Arc::new(
+        PolicyEngine::new(SandboxPolicy::workspace_default(workspace.clone())).expect("policy"),
+    );
+    let (event_tx, _events) = broadcast::channel(256);
+    let coordinator = SwarmCoordinator::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        policy,
+        Arc::new(ApprovalBroker::default()),
+        event_tx.clone(),
+        "mock-v1".to_owned(),
+    );
+    let mut config = ControlConfig::new("mock-v1", &workspace).without_gate();
+    config.max_tasks = 1;
+    config.max_steps_per_task = 1;
+    config.max_retries = 1;
+    let controller = MasterController::new(store, coordinator, event_tx, workspace.clone(), config);
+    let project = controller
+        .ensure_project("demo", &workspace)
+        .expect("project");
+    let session = controller
+        .create_session(&project.id, "retries")
+        .expect("session");
+
+    let outcome = controller
+        .run(session, Some("look around"), None)
+        .await
+        .expect("run");
+
+    assert_eq!(outcome.status, SessionStatus::Failed);
+    assert_eq!(outcome.tokens_used, 24, "both failed attempts are charged");
 }

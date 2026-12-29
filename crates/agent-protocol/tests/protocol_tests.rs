@@ -144,6 +144,32 @@ fn jsonrpc_rejects_malformed_messages() {
 }
 
 #[test]
+fn jsonrpc_accepts_numeric_ids_and_echoes_them_as_numbers() -> TestResult {
+    let raw = r#"{"jsonrpc":"2.0","id":7,"method":"roots/list"}"#;
+    let parsed: RpcMessage = serde_json::from_str(raw)?;
+    let RpcMessage::Request(request) = parsed else {
+        return Err("expected a request".into());
+    };
+    assert_eq!(request.id.as_str(), "7");
+    assert_eq!(request.id, RequestId::new("7"));
+
+    let reply = JsonRpcResponse::ok(request.id, json!({}));
+    let encoded = serde_json::to_value(&reply)?;
+    assert_eq!(encoded["id"], json!(7));
+
+    let response: RpcMessage = serde_json::from_str(r#"{"jsonrpc":"2.0","id":-3,"result":null}"#)?;
+    assert!(matches!(
+        response,
+        RpcMessage::Response(JsonRpcResponse { id: Some(ref id), .. }) if id.as_str() == "-3"
+    ));
+
+    let string_id = serde_json::to_value(RequestId::new("7"))?;
+    assert_eq!(string_id, json!("7"));
+    assert!(serde_json::from_str::<RequestId>("true").is_err());
+    Ok(())
+}
+
+#[test]
 fn harness_events_all_variants_round_trip() -> TestResult {
     let now = Utc::now();
     let thread_id = ThreadId::new_v4();

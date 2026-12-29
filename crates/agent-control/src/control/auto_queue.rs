@@ -204,7 +204,20 @@ async fn execute_auto_card(
         (workspace_root.clone(), None, None, None)
     };
 
-    let card_controller = controller.scoped_for_worktree(exec_dir.clone(), budgets);
+    let card_controller = match controller.scoped_for_worktree(exec_dir.clone(), budgets) {
+        Ok(scoped) => scoped,
+        Err(err) => {
+            recover_failed_card(
+                &board,
+                &event_tx,
+                &claimed,
+                worktree_branch,
+                None,
+                &format!("Worktree scope setup failed: {err}"),
+            );
+            return Err(err);
+        }
+    };
     let prompt = build_card_prompt(&claimed);
     let session = match card_controller.create_session(&claimed.project_id, &claimed.title) {
         Ok(session) => session,

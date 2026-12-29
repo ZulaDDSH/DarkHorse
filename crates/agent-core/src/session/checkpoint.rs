@@ -578,6 +578,7 @@ impl CheckpointStore {
         // capture does.
         let bound = bind_repository(&self.root_dir, &git, &location, "rewind refused")?;
         let bound_git = git.bound_to(&bound);
+        verify_git_snapshot_objects(&bound_git, &manifest.info.snapshot_ref)?;
         let kinds = snapshot_entry_kinds(&bound_git, &location, manifest)?;
         let kind_of = |rel: &str| kinds.get(rel).copied().unwrap_or(EntryKind::File);
         let untracked = list_paths(&git, &["ls-files", "-z", "--others", "--exclude-standard"])?;
@@ -740,12 +741,12 @@ impl CheckpointStore {
             }
         }
 
-        if !force {
+        // Runs with `force` too: a path outside the workspace must fail before anything is
+        // removed.
+        for rel in manifest.files.keys() {
             // A directory replaced by a symlink would send the restored file elsewhere.
-            for rel in manifest.files.keys() {
-                if !parents_are_real_dirs(workspace_dir, rel)? {
-                    modified_files.push(rel.clone());
-                }
+            if !parents_are_real_dirs(workspace_dir, rel)? && !force {
+                modified_files.push(rel.clone());
             }
         }
 
@@ -1619,6 +1620,25 @@ fn snapshot_entry_kinds(
                 .map(|rel| (rel.to_owned(), kind))
         })
         .collect())
+}
+
+/// Confirms the snapshot tree and every object it references still exist in
+/// the repository. Snapshot trees are not referenced by any ref, so `git gc`
+/// may prune them; rewinding must fail before any workspace file is removed.
+fn verify_git_snapshot_objects(git: &Git<'_>, tree_oid: &str) -> Result<(), CoreError> {
+    if tree_oid.is_empty() || !tree_oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(CoreError::InvalidConfig(format!(
+            "invalid git checkpoint snapshot ref `{tree_oid}`"
+        )));
+    }
+    let output = git.run(None, &["rev-list", "--objects", "--quiet", tree_oid], None)?;
+    if !output.status.success() {
+        return Err(CoreError::InvalidConfig(format!(
+            "git checkpoint snapshot {tree_oid} is no longer available: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
 }
 
 /// Whether a snapshot entry is still on disk exactly as captured, kind included.
@@ -2509,6 +2529,66 @@ mod tests {
         checkpoints
             .rewind(&sessions, &tid, 1, false)
             .expect("unchanged workspace must rewind without force");
+    }
+
+    #[test]
+    fn git_rewind_with_pruned_snapshot_leaves_workspace_untouched() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("app.rs"), "v1\n").expect("write v1");
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        let info = checkpoints
+            .record(&tid, 0, &ws)
+            .expect("record git checkpoint");
+        assert_eq!(info.storage_kind, CheckpointStorageKind::GitTree);
+
+        fs::write(ws.join("later.rs"), "added after checkpoint\n").expect("write later");
+        git(&ws, &["add", "later.rs"]);
+
+        // A blob, not the tree: listing the tree still works, so only verification sees it.
+        let oid = git(&ws, &["hash-object", "app.rs"]);
+        let object = ws.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+        fs::remove_file(&object).expect("remove snapshot blob");
+
+        let err = checkpoints
+            .rewind(&sessions, &tid, 0, true)
+            .expect_err("rewind must fail when the snapshot is gone");
+        assert!(err.to_string().contains("is no longer available"), "{err}");
+        assert!(ws.join("later.rs").is_file());
+        assert!(ws.join("app.rs").is_file());
+    }
+
+    #[test]
+    fn file_backup_rewind_refuses_an_outside_path_before_removing_anything() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("workspace");
+        fs::create_dir_all(&ws).expect("create ws");
+        fs::write(ws.join("main.txt"), "v1").expect("write v1");
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        let path = checkpoints.manifest_path(&tid, 0);
+        let raw = fs::read_to_string(&path).expect("manifest");
+        let mut manifest: CheckpointManifest = serde_json::from_str(&raw).expect("parse manifest");
+        manifest
+            .files
+            .insert("../escape.txt".to_owned(), sha256_hex(b"v1"));
+        fs::write(&path, serde_json::to_string(&manifest).expect("serialize")).expect("rewrite");
+        fs::write(ws.join("extra.txt"), "added later").expect("write extra");
+
+        let err = checkpoints
+            .rewind(&sessions, &tid, 0, true)
+            .expect_err("must refuse a path outside the workspace");
+        assert!(matches!(err, CoreError::InvalidConfig(_)));
+        assert!(ws.join("extra.txt").is_file());
+        assert!(!dir.path().join("escape.txt").exists());
     }
 
     #[cfg(unix)]

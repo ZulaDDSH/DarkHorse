@@ -41,7 +41,7 @@ impl StudioStore {
 
         let embedded = config.is_embedded();
         Self {
-            harness_url: config.harness_url.clone(),
+            harness_url: config.display_harness_url(),
             harness_status: if embedded {
                 HarnessConnectionState::Connecting
             } else {
@@ -221,6 +221,31 @@ mod tests {
     use chrono::Utc;
 
     use super::*;
+    use crate::state::types::redact_url_token;
+
+    #[test]
+    fn harness_token_is_redacted_from_snapshot_url() {
+        let config = DesktopConfig::new_remote("ws://127.0.0.1:7878/ws?token=s3cr3t", None);
+        let store = StudioStore::new(&config);
+        let shown = store.snapshot().harness_url;
+        assert!(!shown.contains("s3cr3t"));
+        assert_eq!(shown, "ws://127.0.0.1:7878/ws?token=[redacted]");
+        assert_eq!(config.harness_url, "ws://127.0.0.1:7878/ws?token=s3cr3t");
+    }
+
+    #[test]
+    fn redact_url_token_only_touches_token_param() {
+        assert_eq!(
+            redact_url_token("ws://h:1/ws?a=1&Token=xyz&b=2#frag"),
+            "ws://h:1/ws?a=1&Token=[redacted]&b=2#frag"
+        );
+        assert_eq!(redact_url_token("ws://h:1/ws"), "ws://h:1/ws");
+        assert_eq!(
+            redact_url_token("ws://h:1/ws?mytoken=1"),
+            "ws://h:1/ws?mytoken=1"
+        );
+        assert_eq!(redact_url_token("embedded://local"), "embedded://local");
+    }
 
     #[test]
     fn tracks_model_usage_and_access_mode_in_snapshot() {

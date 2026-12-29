@@ -51,7 +51,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::error::HarnessError;
-use crate::runtime::HarnessRuntime;
+use crate::runtime::{HarnessRuntime, access_mode_rank};
 
 #[allow(clippy::too_many_lines)]
 pub async fn dispatch_request_async(
@@ -284,6 +284,13 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::TURN_START => match parse_params::<TurnStartParams>(params_val) {
+            Ok(params) if runtime.is_thread_running(&params.thread_id) => JsonRpcResponse::err(
+                Some(id),
+                JsonRpcError::invalid_params(format!(
+                    "a turn is already running on thread `{}`; cancel it or wait for it to finish",
+                    params.thread_id
+                )),
+            ),
             Ok(params) => {
                 if let Some(enabled) = params.team_mode {
                     runtime.set_thread_team_mode(&params.thread_id, enabled);
@@ -979,64 +986,88 @@ impl StdioServer {
             warn!(error = %err, "startup session recovery failed");
         }
 
-        let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<JsonRpcResponse>(64);
-        let mut resp_tx = Some(resp_tx);
-        let mut eof = false;
-
-        loop {
-            if eof {
-                let Some(resp) = resp_rx.recv().await else {
+        // The line reader is not cancel-safe, so it runs on its own future and never sits in select!.
+        let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<
+            Result<Option<RpcMessage>, agent_protocol::ProtocolError>,
+        >(16);
+        let codec = &self.codec;
+        let reader_loop = async move {
+            loop {
+                let incoming =
+                    agent_core::codec::read_message_async::<_, RpcMessage>(codec, &mut reader)
+                        .await;
+                let at_eof = matches!(incoming, Ok(None));
+                if in_tx.send(incoming).await.is_err() || at_eof {
                     break;
-                };
-                agent_core::codec::write_message_async(
-                    &self.codec,
-                    &mut writer,
-                    &RpcMessage::Response(resp),
-                )
-                .await?;
-                continue;
-            }
-            tokio::select! {
-                incoming = agent_core::codec::read_message_async::<_, RpcMessage>(&self.codec, &mut reader) => {
-                    match incoming {
-                        Ok(Some(RpcMessage::Request(req))) => {
-                            if let Some(tx) = resp_tx.clone() {
-                                let rt = Arc::clone(&runtime);
-                                tokio::spawn(async move {
-                                    let resp = dispatch_request_async(&rt, req).await;
-                                    let _ = tx.send(resp).await;
-                                });
-                            }
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            eof = true;
-                            resp_tx.take();
-                        }
-                        Err(err) => {
-                            let resp = JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string()));
-                            agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
-                        }
-                    }
-                }
-                Some(resp) = resp_rx.recv() => {
-                    agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
-                }
-                event = events.recv() => {
-                    match event {
-                        Ok(ev) => {
-                            if let Ok(notif) = JsonRpcNotification::typed(names::HARNESS_EVENT, &ev) {
-                                agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Notification(notif)).await?;
-                            }
-                        }
-                        Err(RecvError::Lagged(_)) => {}
-                        Err(RecvError::Closed) => break,
-                    }
                 }
             }
-        }
+            std::future::pending::<()>().await;
+        };
 
-        Ok(())
+        let main_loop = async {
+            let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<JsonRpcResponse>(64);
+            let mut resp_tx = Some(resp_tx);
+            let mut eof = false;
+
+            loop {
+                if eof {
+                    let Some(resp) = resp_rx.recv().await else {
+                        break;
+                    };
+                    agent_core::codec::write_message_async(
+                        &self.codec,
+                        &mut writer,
+                        &RpcMessage::Response(resp),
+                    )
+                    .await?;
+                    continue;
+                }
+                tokio::select! {
+                    incoming = in_rx.recv() => {
+                        match incoming {
+                            Some(Ok(Some(RpcMessage::Request(req)))) => {
+                                if let Some(tx) = resp_tx.clone() {
+                                    let rt = Arc::clone(&runtime);
+                                    tokio::spawn(async move {
+                                        let resp = dispatch_request_async(&rt, req).await;
+                                        let _ = tx.send(resp).await;
+                                    });
+                                }
+                            }
+                            Some(Ok(Some(_))) => {}
+                            Some(Ok(None)) | None => {
+                                eof = true;
+                                resp_tx.take();
+                            }
+                            Some(Err(err)) => {
+                                let resp = JsonRpcResponse::err(None, JsonRpcError::parse_error(err.to_string()));
+                                agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
+                            }
+                        }
+                    }
+                    Some(resp) = resp_rx.recv() => {
+                        agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Response(resp)).await?;
+                    }
+                    event = events.recv() => {
+                        match event {
+                            Ok(ev) => {
+                                if let Ok(notif) = JsonRpcNotification::typed(names::HARNESS_EVENT, &ev) {
+                                    agent_core::codec::write_message_async(&self.codec, &mut writer, &RpcMessage::Notification(notif)).await?;
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+            Ok::<(), HarnessError>(())
+        };
+
+        tokio::select! {
+            res = main_loop => res,
+            () = reader_loop => Ok(()),
+        }
     }
 }
 
@@ -1156,14 +1187,6 @@ fn origin_is_allowed(headers: &HeaderMap) -> bool {
     })
 }
 
-fn access_mode_rank(mode: AccessMode) -> u8 {
-    match mode {
-        AccessMode::WorkspaceWrite => 1,
-        AccessMode::FullAccess => 2,
-        _ => 0,
-    }
-}
-
 fn restrict_access_mode(current: AccessMode, requested: Option<AccessMode>) -> AccessMode {
     match requested {
         Some(mode) if access_mode_rank(mode) <= access_mode_rank(current) => mode,
@@ -1210,6 +1233,16 @@ async fn handle_ws_connection(socket: WebSocket, runtime: Arc<HarnessRuntime>) {
     let (mut sink, mut stream) = socket.split();
     let mut events = runtime.subscribe();
     let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel::<JsonRpcResponse>(64);
+
+    // Approvals rehydrated at startup were broadcast before any client connected.
+    for event in runtime.approvals().pending_replay_events() {
+        if let Ok(notif) = JsonRpcNotification::typed(names::HARNESS_EVENT, &event)
+            && let Ok(serialized) = serde_json::to_string(&RpcMessage::Notification(notif))
+            && sink.send(Message::Text(serialized.into())).await.is_err()
+        {
+            return;
+        }
+    }
 
     loop {
         tokio::select! {

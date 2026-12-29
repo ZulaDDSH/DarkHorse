@@ -132,6 +132,10 @@ impl MobileRelayConfig {
         Some(removed.token_hash)
     }
 
+    pub fn is_paired_device(&self, device_id: &str) -> bool {
+        !device_id.is_empty() && self.paired_devices.iter().any(|d| d.id == device_id)
+    }
+
     pub fn touch_device(&mut self, device_id: &str) -> bool {
         if let Some(dev) = self.paired_devices.iter_mut().find(|d| d.id == device_id) {
             dev.last_seen_at = Utc::now();

@@ -775,8 +775,14 @@ impl HarnessRuntime {
 
         if let Ok(listener) = TcpListener::from_std(std_listener) {
             tokio::spawn(async move {
-                match await_loopback_code(listener, port, &expected_state, Duration::from_secs(300))
-                    .await
+                match await_loopback_code(
+                    listener,
+                    port,
+                    callback_path,
+                    &expected_state,
+                    Duration::from_secs(300),
+                )
+                .await
                 {
                     Ok(code) => match flow.exchange_code(&code, &pkce.verifier).await {
                         Ok(token) => {
@@ -2919,66 +2925,123 @@ fn env_value(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-async fn await_loopback_code(
-    listener: TcpListener,
-    port: u16,
+#[derive(Debug, PartialEq, Eq)]
+enum LoopbackCallback {
+    /// Not the OAuth callback (favicon, probe, stray client): answer 404 and keep waiting.
+    Ignore,
+    /// Callback whose state does not match this flow: answer 400 and keep waiting.
+    StateMismatch,
+    Failed(String),
+    Code(String),
+}
+
+fn parse_loopback_callback(
+    request_line: &str,
+    callback_path: &str,
     expected_state: &str,
-    timeout: Duration,
-) -> Result<String, String> {
-    let accepted = tokio::time::timeout(timeout, listener.accept())
-        .await
-        .map_err(|_| "oauth loopback callback timed out".to_owned())?
-        .map_err(|err| err.to_string())?;
-    let (mut stream, _) = accepted;
-
-    let mut reader = BufReader::new(&mut stream);
-    let mut request_line = String::new();
-    let bytes = reader
-        .read_line(&mut request_line)
-        .await
-        .map_err(|err| err.to_string())?;
-    if bytes == 0 {
-        return Err("empty callback request".to_owned());
+) -> LoopbackCallback {
+    let Some(target) = request_line.split_whitespace().nth(1) else {
+        return LoopbackCallback::Ignore;
+    };
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if path != callback_path {
+        return LoopbackCallback::Ignore;
     }
-
-    let target = request_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| "malformed HTTP request line".to_owned())?;
-    let query = target.split_once('?').map_or("", |(_, q)| q);
 
     let mut code = None;
     let mut state = None;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            match k {
-                "code" => code = Some(v.to_owned()),
-                "state" => state = Some(v.to_owned()),
-                _ => {}
-            }
+    let mut error = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "code" => code = Some(value.into_owned()),
+            "state" => state = Some(value.into_owned()),
+            "error" => error = Some(value.into_owned()),
+            _ => {}
         }
     }
 
     if state.as_deref() != Some(expected_state) {
-        let body = "<html><body>State mismatch.</body></html>";
-        let resp = format!(
-            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = stream.write_all(resp.as_bytes()).await;
-        return Err(format!("oauth state mismatch on port {port}"));
+        return LoopbackCallback::StateMismatch;
     }
+    if let Some(err) = error {
+        return LoopbackCallback::Failed(format!("oauth provider returned error `{err}`"));
+    }
+    code.filter(|c| !c.is_empty()).map_or_else(
+        || LoopbackCallback::Failed("missing `code` parameter".to_owned()),
+        LoopbackCallback::Code,
+    )
+}
 
-    let auth_code = code.ok_or_else(|| "missing `code` parameter".to_owned())?;
-    let body =
-        "<html><body>DarkHorse authentication complete. You may close this window.</body></html>";
+async fn write_loopback_response(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
     let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes()).await;
     let _ = stream.flush().await;
-    Ok(auth_code)
+}
+
+async fn await_loopback_code(
+    listener: TcpListener,
+    port: u16,
+    callback_path: &str,
+    expected_state: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let (mut stream, _) = tokio::time::timeout_at(deadline, listener.accept())
+            .await
+            .map_err(|_| "oauth loopback callback timed out".to_owned())?
+            .map_err(|err| err.to_string())?;
+
+        let read_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(10));
+        let mut request_line = String::new();
+        let read = tokio::time::timeout_at(read_deadline, async {
+            let mut reader = BufReader::new(&mut stream);
+            reader.read_line(&mut request_line).await
+        })
+        .await;
+        if !matches!(read, Ok(Ok(n)) if n > 0) {
+            continue;
+        }
+
+        match parse_loopback_callback(&request_line, callback_path, expected_state) {
+            LoopbackCallback::Ignore => {
+                write_loopback_response(&mut stream, "404 Not Found", "").await;
+            }
+            LoopbackCallback::StateMismatch => {
+                write_loopback_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "<html><body>State mismatch.</body></html>",
+                )
+                .await;
+                warn!(
+                    port,
+                    "ignoring oauth loopback callback with mismatched state"
+                );
+            }
+            LoopbackCallback::Failed(reason) => {
+                write_loopback_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "<html><body>DarkHorse authentication failed. You may close this window.</body></html>",
+                )
+                .await;
+                return Err(reason);
+            }
+            LoopbackCallback::Code(code) => {
+                write_loopback_response(
+                    &mut stream,
+                    "200 OK",
+                    "<html><body>DarkHorse authentication complete. You may close this window.</body></html>",
+                )
+                .await;
+                return Ok(code);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2986,6 +3049,69 @@ mod tests {
     use agent_protocol::ProviderKind;
 
     use super::default_oauth_for;
+
+    #[test]
+    fn loopback_callback_decodes_params_and_ignores_other_paths() {
+        use super::{LoopbackCallback, parse_loopback_callback};
+        assert_eq!(
+            parse_loopback_callback(
+                "GET /callback?code=a%2Fb%3D%3D&state=s%2B1 HTTP/1.1",
+                "/callback",
+                "s+1"
+            ),
+            LoopbackCallback::Code("a/b==".to_owned())
+        );
+        assert_eq!(
+            parse_loopback_callback("GET /favicon.ico HTTP/1.1", "/callback", "s"),
+            LoopbackCallback::Ignore
+        );
+        assert_eq!(
+            parse_loopback_callback(
+                "GET /callback?code=x&state=other HTTP/1.1",
+                "/callback",
+                "s"
+            ),
+            LoopbackCallback::StateMismatch
+        );
+        assert!(matches!(
+            parse_loopback_callback(
+                "GET /callback?error=access_denied&state=s HTTP/1.1",
+                "/callback",
+                "s"
+            ),
+            LoopbackCallback::Failed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn loopback_waits_past_stray_connections() -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let waiter = tokio::spawn(super::await_loopback_code(
+            listener,
+            addr.port(),
+            "/callback",
+            "st",
+            std::time::Duration::from_secs(10),
+        ));
+
+        for request in [
+            "",
+            "GET /favicon.ico HTTP/1.1\r\n\r\n",
+            "GET /callback?code=evil&state=wrong HTTP/1.1\r\n\r\n",
+            "GET /callback?code=c%2F1&state=st HTTP/1.1\r\n\r\n",
+        ] {
+            let mut client = tokio::net::TcpStream::connect(addr).await?;
+            client.write_all(request.as_bytes()).await?;
+            client.shutdown().await?;
+        }
+
+        let code = tokio::time::timeout(std::time::Duration::from_secs(10), waiter).await??;
+        assert_eq!(code, Ok("c/1".to_owned()));
+        Ok(())
+    }
 
     #[test]
     fn anthropic_and_openai_have_defaults() {

@@ -1172,3 +1172,78 @@ async fn memory_tools_route_through_policy_engine() -> TestResult {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn stdio_server_keeps_long_requests_intact_while_events_stream() -> TestResult {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    let dir = tempdir()?;
+    let workspace = dir.path().join("stdio-long");
+    fs::create_dir_all(&workspace)?;
+    let runtime = Arc::new(HarnessRuntime::new(
+        Arc::new(MockProvider::new(Vec::new())),
+        Arc::new(ToolRegistry::new()),
+        Arc::new(PolicyEngine::new(SandboxPolicy::workspace_default(
+            workspace.clone(),
+        ))?),
+        Arc::new(ApprovalBroker::default()),
+        JsonlSessionStore::new(dir.path().join("sessions")),
+        ContextCompactor::new(64_000, 4),
+        HarnessConfig::new(workspace, "mock-model"),
+    ));
+
+    let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+    let server_rt = Arc::clone(&runtime);
+    let server = tokio::spawn(async move {
+        StdioServer::new(StdioCodec::default())
+            .run(server_rt, tokio::io::BufReader::new(server_in), server_out)
+            .await
+    });
+
+    let event_tx = runtime.event_sender().clone();
+    let pump = tokio::spawn(async move {
+        let thread_id = ThreadId::new_v4();
+        loop {
+            let _ = event_tx.send(HarnessEvent::TurnCompleted {
+                thread_id: thread_id.clone(),
+                turn_id: TurnId::new_v4(),
+                completed_at: chrono::Utc::now(),
+            });
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+
+    let reader = tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(client_out).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(RpcMessage::Response(resp)) = serde_json::from_str::<RpcMessage>(&line) {
+                return Some(resp);
+            }
+        }
+        None
+    });
+
+    let title = "t".repeat(40 * 1024);
+    let req = JsonRpcRequest::new(
+        RequestId::new("big"),
+        names::THREAD_CREATE,
+        Some(json!({ "title": title })),
+    );
+    let line = StdioCodec::default().encode_line(&RpcMessage::Request(req))?;
+    for chunk in line.as_bytes().chunks(1500) {
+        client_in.write_all(chunk).await?;
+        client_in.flush().await?;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let resp = tokio::time::timeout(Duration::from_secs(10), reader)
+        .await??
+        .ok_or("no response from stdio server")?;
+    pump.abort();
+    drop(client_in);
+    assert_eq!(resp.id, Some(RequestId::new("big")));
+    assert!(!resp.is_error(), "long request was garbled: {resp:?}");
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    Ok(())
+}
