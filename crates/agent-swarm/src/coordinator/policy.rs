@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use agent_harness::{PolicyEngine, SandboxPolicy};
+use agent_protocol::BaselineSandbox;
 
 use crate::error::SwarmError;
 use crate::types::{AgentRole, AgentScope, SubAgentResult};
@@ -160,6 +161,22 @@ fn narrow_write_slice(
     Ok(narrowed)
 }
 
+// Only narrows. An empty baseline allow-list adds no restriction.
+pub(crate) fn narrow_to_baseline(policy: &mut SandboxPolicy, baseline: &BaselineSandbox) {
+    policy.read_only |= baseline.read_only;
+    policy.allow_network &= baseline.allow_network;
+    if !baseline.allowed_commands.is_empty() {
+        policy
+            .allowed_commands
+            .retain(|command| baseline.allowed_commands.contains(command));
+    }
+    for command in &baseline.denied_commands {
+        if !policy.denied_commands.contains(command) {
+            policy.denied_commands.push(command.clone());
+        }
+    }
+}
+
 fn within_parent_slice(parent: &SandboxPolicy, path: &Path) -> bool {
     parent.allowed_read_paths.as_ref().is_none_or(|slice| {
         slice.iter().any(|allowed| {
@@ -209,6 +226,32 @@ pub(crate) fn synthesize_explorer_findings(objective: &str, results: &[SubAgentR
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_baseline_only_narrows() {
+        let mut policy = SandboxPolicy::workspace_default(PathBuf::from("."));
+        policy.allow_network = true;
+        policy.allowed_commands = vec!["git".to_owned(), "ls".to_owned()];
+        let mut baseline = BaselineSandbox::new(".");
+        baseline.read_only = true;
+        baseline.allowed_commands = vec!["ls".to_owned(), "curl".to_owned()];
+        baseline.denied_commands = vec!["git push".to_owned()];
+
+        narrow_to_baseline(&mut policy, &baseline);
+
+        assert!(policy.read_only);
+        assert!(!policy.allow_network);
+        assert_eq!(policy.allowed_commands, vec!["ls".to_owned()]);
+        assert!(policy.denied_commands.contains(&"git push".to_owned()));
+        assert!(policy.denied_commands.contains(&"mkfs".to_owned()));
+
+        let mut open = BaselineSandbox::new(".");
+        open.allow_network = true;
+        narrow_to_baseline(&mut policy, &open);
+        assert!(policy.read_only);
+        assert!(!policy.allow_network);
+        assert_eq!(policy.allowed_commands, vec!["ls".to_owned()]);
+    }
 
     #[test]
     fn read_slice_is_intersected_with_parent_slice() {

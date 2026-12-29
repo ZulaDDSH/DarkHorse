@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use agent_core::{BoardStore, ProviderBudgetStore};
 use agent_protocol::{
-    BoardCard, BoardColumn, HarnessEvent, ImplementationSummary, ProjectId, TaskNodeId, ThreadId,
-    VerificationGateResult,
+    BoardCard, BoardColumn, HarnessEvent, ImplementationSummary, ProjectId, SessionStatus,
+    TaskNodeId, ThreadId, VerificationGateResult,
 };
 use chrono::Utc;
 use tokio::process::Command;
@@ -284,6 +284,23 @@ async fn execute_auto_card(
             return Err(err);
         }
     };
+    if outcome.status == SessionStatus::Cancelled {
+        let (_, partial_diff) = if is_git_repo {
+            capture_git_changes(&exec_dir, base_rev.as_deref()).await
+        } else {
+            (Vec::new(), None)
+        };
+        let err = ControlError::SessionCancelled(outcome.session_id);
+        recover_failed_card(
+            &board,
+            &event_tx,
+            &claimed,
+            worktree_branch,
+            partial_diff,
+            &format!("Auto execution stopped: {err}"),
+        );
+        return Err(err);
+    }
     let gate_report = if let Some(report) = outcome.gate {
         report
     } else if !card_controller.config().gate.is_empty() {

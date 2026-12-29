@@ -1,11 +1,15 @@
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_control::{
     ControlConfig, DEFAULT_MAX_TASKS, HeuristicPlanner, MasterController, TaskPlanner,
+    cancel_stored_session,
 };
 use agent_harness::HarnessRuntime;
-use agent_protocol::{ApprovalDecision, HarnessEvent, ProjectId, SessionId, TaskDag, ThreadInfo};
+use agent_protocol::{
+    ApprovalDecision, HarnessEvent, Project, ProjectId, SessionId, TaskDag, ThreadInfo,
+};
 use agent_swarm::SwarmCoordinator;
 use anyhow::Result;
 use tokio::sync::broadcast;
@@ -13,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::cli::{
     ControlCommands, ControlPlanArgs, ControlRunArgs, ProjectCommands, ProjectCreateArgs,
-    SessionCommands, SessionCreateArgs, ThreadCommands,
+    ProviderFlags, SessionCommands, SessionCreateArgs, ThreadCommands,
 };
 use crate::commands::runtime::build_runtime;
 use crate::config::CliPaths;
@@ -181,12 +185,23 @@ pub async fn execute_control<W: Write>(
             print_dag(&dag, out)?;
             Ok(())
         }
+        ControlCommands::Cancel { session_id } => {
+            let session = cancel_stored_session(
+                &paths.hierarchy_store(),
+                &SessionId::new(session_id.clone()),
+            )?;
+            writeln!(out, "Session {} — {}", session.id, session.status.as_str())?;
+            print_dag(&session.task_dag, out)?;
+            Ok(())
+        }
         ControlCommands::Run(args) => {
-            let runtime = build_runtime(&args.common, paths, 64).await?;
+            let session = find_session(paths, &SessionId::new(args.session_id.clone()))?;
+            let project = paths.hierarchy_store().load_project(&session.project_id)?;
+            let common = project_flags(&args.common, &project, out)?;
+            let runtime = build_runtime(&common, paths, 64).await?;
             let controller = controller_from(&runtime, paths, args);
             let approver = spawn_approver(&runtime, args.auto_approve);
 
-            let session = controller.find_session(&SessionId::new(args.session_id.clone()))?;
             let result = controller.run(session, args.prompt.as_deref(), None).await;
             approver.abort();
 
@@ -204,6 +219,43 @@ pub async fn execute_control<W: Write>(
             ensure_succeeded(&outcome)
         }
     }
+}
+
+/// Points a controlled run at the session's project root, never at the
+/// directory the command was started from.
+fn project_flags<W: Write>(
+    flags: &ProviderFlags,
+    project: &Project,
+    out: &mut W,
+) -> Result<ProviderFlags> {
+    let root = PathBuf::from(&project.workspace_root);
+    if !root.is_dir() {
+        anyhow::bail!(
+            "project {} workspace `{}` is not a directory",
+            project.name,
+            project.workspace_root
+        );
+    }
+    // `.` is the flag's default and means "not given".
+    if flags.workspace != Path::new(".")
+        && flags.workspace.canonicalize()? != root.canonicalize()?
+    {
+        anyhow::bail!(
+            "--workspace `{}` does not match the session's project root `{}`; omit --workspace or point it at the project root",
+            flags.workspace.display(),
+            project.workspace_root
+        );
+    }
+    if flags.allow_network && !project.sandbox.allow_network {
+        writeln!(
+            out,
+            "note: project {} disables network access; --allow-network is ignored",
+            project.name
+        )?;
+    }
+    let mut flags = flags.clone();
+    flags.workspace = root;
+    Ok(flags)
 }
 
 fn controller_from(

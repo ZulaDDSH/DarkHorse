@@ -1,197 +1,196 @@
 # DarkHorse
 
-**DarkHorse** is a high-performance Rust AI coding and agent runtime that combines:
+DarkHorse is a Rust AI coding agent runtime with a command-line tool (`darkhorse`) and a desktop
+app (DarkHorse Studio, built with Tauri v2 and React).
 
-- **Modular Core (`agent-core`)** — OAuth 2.0 + PKCE and CLI connectors, streaming Anthropic & OpenAI/OpenAI-compatible providers, crash-resilient JSONL session persistence, deterministic head/tail truncation, and token-budget context compaction.
-- **Bidirectional Harness & Sandbox (`agent-harness`)** — a single canonicalized `PolicyEngine` chokepoint, interactive `ApprovalBroker` interrupts, workspace rules injection (`AGENTS.md` / `CLAUDE.md`), and JSON-RPC 2.0 `stdio` + WebSocket (`/ws`) app-servers.
-- **Repo, Shell & MCP Tools (`agent-tools`)** — workspace-confined file read/write/edit, `.gitignore`-aware glob & regex search, git status/diff/worktree helpers, bounded shell execution, and an MCP client/manager supporting both `stdio` and Streamable HTTP transports.
-- **Bounded Multi-Agent Swarm (`agent-swarm`)** — parallel read-only `Explorer` scouts (`JoinSet` + `Semaphore`) feeding a single write-gated `Implementer` and optional `Verifier`, strictly narrowing parent sandbox policies and enforcing step, token, concurrency, and timeout budgets.
-- **Hierarchy & Master Control (`agent-control`)** — a `Project -> Session -> Thread` state model with typed `TaskDag` planning, a single `MasterController` orchestration authority per session, isolated git worktree workers, and a verification gate (`cargo fmt`/`clippy`/`test`) before changes merge back.
-- **Native Desktop Studio (`agent-desktop`)** — an `eframe`/`egui` desktop window (`darkhorse-studio`) connected to `agent-harness` over WebSocket: flat matte dark UI, `Project → Session → Thread` tree, streaming chat with collapsible tool envelopes, approval queue/modal, read-only Task DAG plus session budget, and connector/MCP status.
+- Streaming Anthropic, OpenAI and OpenAI-compatible providers, with OAuth 2.0 + PKCE, API keys
+  or installed CLI connectors.
+- One policy and approval chokepoint for every tool call, confined to the workspace.
+- File, search, git, shell and memory tools, plus MCP servers over stdio or Streamable HTTP.
+- A bounded multi-agent swarm and a `Project -> Session -> Thread` hierarchy with a single
+  orchestrator and optional git worktree isolation.
+- Append-only JSONL session logs that survive crashes.
 
-Track roadmap progress on the [DarkHorse Roadmap Kanban Board](https://github.com/orgs/ZulaDDSH/projects/1).
+Documentation:
 
----
+- [Quickstart](docs/quickstart.md)
+- [OAuth and MCP setup](docs/oauth-mcp-setup.md)
+- [Architecture](docs/architecture.md)
+- [Changelog](CHANGELOG.md)
+- [Security policy](SECURITY.md)
 
-## Workspace Layout
-
-| Crate | Purpose |
-| --- | --- |
-| `crates/agent-protocol` | Pure synchronous wire types: newtype IDs, bidirectional JSON-RPC 2.0 framing, `HarnessEvent` lifecycle events, approval types, `ToolOutputEnvelope`, connector/MCP wire types, `Project`/`Session`/`Thread` hierarchy state, RPC method payloads, and a bounded sync `StdioCodec` (zero async/runtime dependencies). |
-| `crates/agent-core` | `CredentialStore`, OAuth 2.0 + PKCE (`S256`) loopback/device-code flows, `AuthResolver`, streaming `LlmProvider` clients (`AnthropicProvider`, `OpenAiProvider`, `OpenAiCompatibleProvider`, `MockProvider`), `Tool`/`ToolRegistry`, `SkillLoader`, `JsonlSessionStore`, `truncate_head_tail`, and `ContextCompactor`. |
-| `crates/agent-harness` | Single `PolicyEngine` chokepoint (`SandboxPolicy`), `ApprovalBroker`, `HarnessRuntime` (`execute_tool_with_policy`, thread/turn lifecycle), and `StdioServer` / `WsServer`. |
-| `crates/agent-tools` | Built-in `ReadFileTool`, `WriteFileTool`, `EditFileTool`, `GlobFilesTool`, `GrepSearchTool`, `GitStatusTool`, `GitDiffTool`, `GitWorktreeHelper`, `ShellExecTool`, and `McpClient`/`McpToolAdapter`/`McpManager`. |
-| `crates/agent-swarm` | `SwarmCoordinator`, `derive_child_policy`, bounded parallel `Explorer` -> `Implementer` -> `Verifier` execution, and live `SwarmProgress` reporting. |
-| `crates/agent-control` | `MasterController` (typed `TaskDag` planning, bounded worker dispatch, approval escalation, verification gate, worktree merge), `HeuristicPlanner`, `VerificationGate`, and `WorktreeManager`. |
-| `crates/agent-cli` | `darkhorse` CLI binary (`run`, `chat`, `serve`, `auth`, `mcp`, `swarm`, `threads`, `project`, `session`, `thread`, `control`). |
-| `crates/agent-desktop` | `darkhorse-desktop` native `eframe`/`egui` client (no HTTP server, no browser assets): hierarchy sidebar, streaming chat + tool envelopes, approval queue/modal, read-only Task DAG + session budget, connector/MCP status — all driven by the bridge to `agent-harness`. |
-
-## Engineering Standards
-
-- `#![forbid(unsafe_code)]` across every crate and `[lints] workspace = true`.
-- Structured `thiserror` error enums (`#[non_exhaustive]`) in library crates; `anyhow` at binary entry points.
-- Zero `.unwrap()`, `.expect()`, or `panic!()` in production code.
-- No `std::sync::MutexGuard` held across `.await` points.
-- Single `PolicyEngine` + `ApprovalBroker` chokepoint for both single-agent and swarm tool calls.
-- Bounded I/O everywhere: line-length-capped NDJSON codecs, bounded buffers, bounded hierarchy listings, and deterministic `truncate_head_tail` output envelopes.
-- `agent-protocol` stays pure and synchronous; async framing adapters live in `agent-core::codec` and are shared by the harness server and MCP clients.
+Roadmap: [DarkHorse Kanban board](https://github.com/orgs/ZulaDDSH/projects/1).
 
 ---
 
-## Connectors: OAuth 2.0 + PKCE (Preferred) & CLI Options
+## Install
 
-DarkHorse resolves credentials in strict precedence order:
+### Windows desktop app
 
-1. Explicit CLI overrides (`--api-key`, `--auth-mode`, `--cli-binary`)
-2. Stored OAuth 2.0 token in `CredentialStore` (automatically refreshed when expired)
-3. Provider environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DARKHORSE_API_KEY`)
-4. CLI-backed connector (`--cli-binary` / `DARKHORSE_CLI_BINARY`)
-5. Explicit `Unauthenticated` error (never a silent no-op)
+Download `DarkHorse_*_x64-setup.exe` (recommended) or the `.msi` from
+[GitHub Releases](https://github.com/ZulaDDSH/DarkHorse/releases/latest). The installers contain
+the desktop app only. To get the `darkhorse` CLI, build from source.
+
+### From source
+
+You need a current stable Rust toolchain and Node.js 20.19+ or 22.12+ (CI uses Node 24).
+
+`scripts/install.sh` builds the frontend and both binaries, then installs `darkhorse` and
+`darkhorse-studio` into `${PREFIX:-$HOME/.local/bin}`:
 
 ```bash
-# Preferred: OAuth 2.0 + PKCE (S256) with local loopback callback
+scripts/install.sh
+scripts/install.sh --prefix /usr/local/bin
+scripts/install.sh --no-desktop-entry
+```
+
+On Linux it also checks the Tauri system libraries and writes an application-menu launcher.
+`scripts/uninstall.sh [--prefix <dir>]` removes both.
+
+To build by hand, build the frontend first. The desktop crate embeds `frontend/dist`, which is not
+checked in:
+
+```bash
+(cd crates/agent-desktop/frontend && npm ci && npm run build)
+cargo build --release -p agent-cli -p agent-desktop
+```
+
+### Linux build dependencies
+
+```bash
+# Debian / Ubuntu
+sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config libdbus-1-dev
+# Fedora
+sudo dnf install -y webkit2gtk4.1-devel openssl-devel curl wget file libappindicator-gtk3-devel librsvg2-devel libxdo-devel dbus-devel gcc gcc-c++ make pkgconf-pkg-config
+# Arch
+sudo pacman -S --needed webkit2gtk-4.1 base-devel curl wget file openssl appmenu-gtk-module libayatana-appindicator librsvg xdotool dbus
+```
+
+CI builds on Ubuntu only.
+
+---
+
+## Quick start
+
+```bash
+# No credentials needed: the mock provider returns a canned reply
+darkhorse run "Summarize this workspace" --workspace . --provider mock
+
+# Store an API key, then run against a real provider
+darkhorse auth login anthropic --mode api-key --api-key <key>
+darkhorse run "Summarize this workspace" --workspace .
+
+# Interactive chat
+darkhorse chat --workspace .
+```
+
+Without installing, replace `darkhorse` with `cargo run -p agent-cli --`.
+
+## CLI commands
+
+| Command | Purpose |
+| --- | --- |
+| `darkhorse -p "<prompt>"` | Headless single turn (`--output-format text\|json\|stream-json`) |
+| `run` | Single turn with interactive approvals |
+| `chat` | Interactive REPL (`/threads`, `/resume <id>`, `/status`, `/exit`) |
+| `serve` | JSON-RPC app-server over WebSocket or `--stdio` |
+| `auth login\|status\|logout` | Provider and MCP credentials |
+| `mcp add\|list\|toggle\|test\|remove` | MCP server configuration |
+| `swarm run` | Explorer -> Implementer -> Verifier swarm |
+| `threads list` | Persisted threads |
+| `project create\|list` | Projects |
+| `session create\|list` | Sessions in a project |
+| `thread list` | Threads in a session |
+| `control plan\|run\|status` | Orchestrated task plans for a session |
+| `memory ask\|organize\|commitments` | Stored memory |
+| `profile list\|create\|use\|delete` | Isolated profiles |
+| `setup` | Set up a profile's provider, key, models and budgets |
+| `schedule list\|add\|enable\|disable\|remove\|run` | Scheduled prompts (5-field cron) |
+| `skill list\|draft\|save` | Skills |
+| `sparky say` | Queue a message for the Studio voice assistant |
+
+`darkhorse <command> --help` lists every flag.
+
+## Desktop app
+
+`darkhorse-studio` runs the agent harness inside its own process by default. It starts no server
+and opens no harness port.
+
+```bash
+darkhorse-studio --workspace /path/to/repo
+```
+
+It can instead connect to a separate harness. Start one, then pass the whole URL it prints,
+including `?token=`:
+
+```bash
+darkhorse serve --ws 127.0.0.1:7878 --workspace .
+# prints ws://127.0.0.1:7878/ws?token=<token>
+darkhorse-studio --harness-url "ws://127.0.0.1:7878/ws?token=<token>"
+```
+
+`--spawn-harness` makes the app start that `darkhorse serve` process itself. It only takes effect
+together with `--harness-url`:
+
+```bash
+darkhorse-studio --harness-url ws://127.0.0.1:7878/ws --spawn-harness --workspace .
+```
+
+See the [quickstart](docs/quickstart.md#desktop-app) for what differs between the two modes.
+
+## Connectors and MCP
+
+```bash
+# Browser login (OAuth 2.0 + PKCE)
 darkhorse auth login anthropic --mode oauth \
-  --client-id <client-id> \
-  --auth-url <authorize-url> \
-  --token-url <token-url>
+  --client-id <client-id> --auth-url <authorize-url> --token-url <token-url>
 
-# Device Code OAuth flow (headless / remote environments)
-darkhorse auth login openai --mode oauth --device-code \
-  --client-id <client-id> \
-  --token-url <token-url>
-
-# API key or CLI-backed connector registration
+# API key or installed CLI
 darkhorse auth login anthropic --mode api-key --api-key <key>
 darkhorse auth login anthropic --mode cli --cli-binary claude
 
-# Inspect connector status or remove stored credentials
 darkhorse auth status
 darkhorse auth logout anthropic
-```
 
-MCP servers support both local `stdio` and remote Streamable HTTP with OAuth Bearer injection from `CredentialStore` or custom headers:
+# MCP over stdio: one --arg= per argument
+darkhorse mcp add fs --stdio npx --arg=-y --arg=@modelcontextprotocol/server-filesystem --arg=.
 
-```bash
-darkhorse mcp add fs --stdio "npx -y @modelcontextprotocol/server-filesystem ."
-darkhorse mcp add linear --http https://mcp.linear.app/sse --oauth-provider openai
+# MCP over Streamable HTTP, with its own OAuth login
+darkhorse mcp add tracker --http https://mcp.example.com/mcp
+darkhorse auth login mcp:tracker --client-id <client-id> \
+  --auth-url <authorize-url> --token-url <token-url>
+
 darkhorse mcp list
-darkhorse mcp toggle linear --enabled true
 darkhorse mcp test fs
+darkhorse mcp toggle tracker --enabled false
 ```
+
+Credential precedence, device-code login and provider-token reuse are covered in
+[OAuth and MCP setup](docs/oauth-mcp-setup.md).
 
 ---
 
-## Quickstart
+## Workspace layout
 
-### Build, Lint, and Test
+| Crate | Purpose |
+| --- | --- |
+| `crates/agent-protocol` | Synchronous wire types: JSON-RPC 2.0 framing, IDs, events, approvals, connector/MCP and hierarchy types |
+| `crates/agent-core` | Credentials and OAuth, LLM providers, tool and skill traits, session storage, truncation, compaction |
+| `crates/agent-tools` | Built-in file, search, git, shell and memory tools, and the MCP client |
+| `crates/agent-harness` | `PolicyEngine`, `ApprovalBroker`, turn loop, stdio and WebSocket servers |
+| `crates/agent-swarm` | Bounded multi-agent coordination |
+| `crates/agent-control` | `MasterController`: task DAG, worker dispatch, verification gate, worktree merge |
+| `crates/agent-cli` | The `darkhorse` binary |
+| `crates/agent-desktop` | The `darkhorse-desktop` Tauri v2 app; React frontend in `frontend/` |
+
+## Development
 
 ```bash
+(cd crates/agent-desktop/frontend && npm ci && npm test && npm run build)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-### Run the CLI & Swarm
-
-```bash
-# Single-turn coding run (interactive approvals by default; pass --auto-approve to skip prompts)
-cargo run -p agent-cli -- run "Summarize the workspace crates" --workspace . --provider mock
-
-# Interactive terminal REPL with JSONL persistence (/threads, /resume <id>, /status, /exit)
-cargo run -p agent-cli -- chat --workspace .
-
-# Bounded multi-agent swarm run (Explorer -> Implementer -> Verifier)
-cargo run -p agent-cli -- swarm run "Audit error handling across crates" \
-  --max-concurrency 4 --max-steps 8 --max-tokens 120000 --timeout-ms 120000
-
-# List persisted threads
-cargo run -p agent-cli -- threads list
-```
-
-### Project → Session → Thread & Master Control
-
-The three-tier hierarchy persists under the OS config dir:
-`<config>/projects/<project_id>/sessions/<session_id>/threads/<thread_id>.jsonl`.
-
-```bash
-# Create a project (records AGENTS.md / CLAUDE.md rules and the workspace root)
-cargo run -p agent-cli -- project create darkhorse --workspace .
-cargo run -p agent-cli -- project list
-
-# Open a session inside that project
-cargo run -p agent-cli -- session create <project-id> "runtime hardening"
-
-# Plan a typed Task DAG (scout -> coder -> verifier, deterministic and bounded)
-cargo run -p agent-cli -- control plan <session-id> "refactor crates/agent-core"
-
-# Dispatch bounded workers, run the verification gate, then finalize the session
-cargo run -p agent-cli -- control run <session-id> --provider mock --auto-approve --skip-gate
-
-# Inspect session status, plan, threads, and budgets
-cargo run -p agent-cli -- control status <session-id>
-cargo run -p agent-cli -- thread list <session-id>
-```
-
-`control run` without `--auto-approve` denies gated tool calls (it never blocks on stdin);
-add `--use-worktrees` to isolate coder workers in git worktrees that are only merged
-back after the `cargo fmt`/`cargo clippy`/`cargo test` gate passes.
-
-### Run the App-Server & Native Desktop Studio
-
-Start the bidirectional JSON-RPC 2.0 WebSocket harness server in one terminal:
-
-```bash
-cargo run -p agent-cli -- serve --ws 127.0.0.1:7878 --workspace .
-```
-
-Open the native DarkHorse window in a second terminal (it reconnects automatically):
-
-```bash
-cargo run -p agent-desktop -- --harness-url ws://127.0.0.1:7878/ws
-```
-
-Pass `--spawn-harness` to let the window start a local `darkhorse serve` child process itself
-(`--workspace <dir>` selects the workspace it serves).
-
----
-
-## Install & Launch
-
-`scripts/install.sh` builds the release binaries and installs them into `${PREFIX:-$HOME/.local/bin}`.
-
-```bash
-# Default prefix (~/.local/bin)
-scripts/install.sh
-
-# Custom prefix
-scripts/install.sh --prefix /usr/local/bin
-
-# Launch the native window (harness must be running, or add --spawn-harness)
-darkhorse-studio --harness-url ws://127.0.0.1:7878/ws
-```
-
-On Linux the installer also writes `~/.local/share/applications/darkhorse.desktop`, so DarkHorse
-launches straight from the application menu. `scripts/uninstall.sh [--prefix <dir>]` removes the
-binaries and the launcher.
-
-### Linux build dependencies
-
-The native window needs X11/Wayland, xkbcommon, and OpenGL development packages:
-
-```bash
-# Debian / Ubuntu
-sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
-# Fedora
-sudo dnf install -y gcc pkgconf-pkg-config libX11-devel libxkbcommon-devel wayland-devel mesa-libGL-devel
-# Arch
-sudo pacman -S --needed base-devel pkgconf libx11 libxkbcommon wayland mesa
-```
-
-`scripts/install.sh` checks these with `pkg-config` and fails fast with the list above when one is
-missing.
-
----
-
-## Project Board
-
-- GitHub Kanban Roadmap: <https://github.com/orgs/ZulaDDSH/projects/1>
+Project rules are in [AGENTS.md](AGENTS.md). Design notes are in
+[docs/code-notes/DarkHorse.md](docs/code-notes/DarkHorse.md).

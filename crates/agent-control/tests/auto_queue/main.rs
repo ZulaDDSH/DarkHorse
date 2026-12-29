@@ -1,14 +1,20 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_control::{
     AutoQueueConfig, AutoQueueWorker, ControlConfig, MasterController, VerificationGate,
+    cancel_stored_session,
 };
 use agent_core::{
-    BoardStore, HierarchyStore, MockProvider, ProviderBudgetStore, StreamEvent, ToolRegistry,
+    BoardStore, CompletionRequest, CoreError, HierarchyStore, LlmProvider, MockProvider,
+    ProviderBudgetStore, ProviderEventStream, StreamEvent, ToolRegistry,
 };
 use agent_harness::{ApprovalBroker, PolicyEngine, SandboxPolicy};
-use agent_protocol::{BoardCard, BoardColumn, BudgetEnforcementMode, ProviderBudgetLimit};
+use agent_protocol::{
+    BoardCard, BoardColumn, BudgetEnforcementMode, ProviderBudgetLimit, ProviderKind,
+};
 use agent_swarm::SwarmCoordinator;
+use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 type ControllerFixture = (
@@ -17,13 +23,8 @@ type ControllerFixture = (
     broadcast::Sender<agent_protocol::HarnessEvent>,
 );
 
-fn build_controller(
-    dir: &std::path::Path,
-) -> Result<ControllerFixture, Box<dyn std::error::Error>> {
-    let hierarchy = HierarchyStore::new(dir.join("hierarchy"));
-    let board = Arc::new(BoardStore::from_hierarchy(&hierarchy));
-    let (event_tx, _) = broadcast::channel(64);
-    let turns: Vec<Vec<Result<StreamEvent, agent_core::CoreError>>> = (0..6)
+fn done_turns() -> Vec<Vec<Result<StreamEvent, CoreError>>> {
+    (0..6)
         .map(|_| {
             vec![
                 Ok(StreamEvent::TextDelta("done".to_owned())),
@@ -32,10 +33,25 @@ fn build_controller(
                 }),
             ]
         })
-        .collect();
+        .collect()
+}
+
+fn build_controller(
+    dir: &std::path::Path,
+) -> Result<ControllerFixture, Box<dyn std::error::Error>> {
+    build_controller_with(dir, Arc::new(MockProvider::new(done_turns())))
+}
+
+fn build_controller_with(
+    dir: &std::path::Path,
+    provider: Arc<dyn LlmProvider>,
+) -> Result<ControllerFixture, Box<dyn std::error::Error>> {
+    let hierarchy = HierarchyStore::new(dir.join("hierarchy"));
+    let board = Arc::new(BoardStore::from_hierarchy(&hierarchy));
+    let (event_tx, _) = broadcast::channel(64);
     let policy = PolicyEngine::new(SandboxPolicy::workspace_default(dir.to_path_buf()))?;
     let coordinator = SwarmCoordinator::new(
-        Arc::new(MockProvider::new(turns)),
+        provider,
         Arc::new(ToolRegistry::new()),
         Arc::new(policy),
         Arc::new(ApprovalBroker::default()),
@@ -99,5 +115,66 @@ async fn auto_queue_processes_auto_cards_and_respects_budget_pause()
     assert_eq!(processed[0].column, BoardColumn::InTesting);
     assert!(processed[0].implementation_summary.is_some());
 
+    Ok(())
+}
+
+struct CancelOnDispatch {
+    inner: MockProvider,
+    store_root: PathBuf,
+}
+
+#[async_trait]
+impl LlmProvider for CancelOnDispatch {
+    fn provider_kind(&self) -> ProviderKind {
+        self.inner.provider_kind()
+    }
+
+    async fn stream_completion(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<ProviderEventStream, CoreError> {
+        let store = HierarchyStore::new(self.store_root.clone());
+        for project in store.list_projects(None)? {
+            for session in store.list_sessions(&project.id, None)? {
+                cancel_stored_session(&store, &session.id)
+                    .map_err(|err| CoreError::InvalidConfig(err.to_string()))?;
+            }
+        }
+        self.inner.stream_completion(request).await
+    }
+}
+
+#[tokio::test]
+async fn cancelled_auto_card_returns_to_pending_instead_of_review()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let provider = Arc::new(CancelOnDispatch {
+        inner: MockProvider::new(done_turns()),
+        store_root: dir.path().join("hierarchy"),
+    });
+    let (controller, board, event_tx) = build_controller_with(dir.path(), provider)?;
+    let project = controller.ensure_project("auto-proj", dir.path())?;
+    let card = board.create_card(
+        BoardCard::new(project.id.clone(), "Auto card", "Cancelled mid run")
+            .with_column(BoardColumn::Auto),
+    )?;
+    let worker = AutoQueueWorker::new(
+        controller,
+        Arc::clone(&board),
+        event_tx,
+        AutoQueueConfig::default(),
+    );
+
+    let processed = worker.process_once(&project.id).await?;
+
+    assert_eq!(processed.len(), 0);
+    let stored = board.get_card(&project.id, &card.id)?;
+    assert_eq!(stored.column, BoardColumn::Pending);
+    assert!(stored.implementation_summary.is_none());
+    assert!(
+        stored
+            .rejection_reason
+            .is_some_and(|reason| reason.contains("was cancelled"))
+    );
     Ok(())
 }
