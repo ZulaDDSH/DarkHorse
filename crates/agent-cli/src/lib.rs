@@ -3,7 +3,7 @@
 pub mod cli;
 pub mod commands;
 pub mod config;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod shutdown;
 
 use std::io;
@@ -25,7 +25,7 @@ pub use commands::{
     HeadlessJsonResult, HeadlessOptions, HeadlessUsage,
 };
 pub use config::CliPaths;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use shutdown::exit_on_termination_signal;
 
 pub async fn run_cli(cli: Cli) -> Result<()> {

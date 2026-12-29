@@ -53,7 +53,16 @@ fn tree_targets(pid: u32) -> [String; 2] {
 }
 
 /// Kills every guarded tree. For signal handlers that exit without unwinding:
-/// children lead their own process groups and do not see the terminal's signals.
+/// children have their own console (Windows) or process group and see no signal.
+#[cfg(windows)]
+pub fn kill_tracked_process_trees() {
+    let pids: Vec<u32> = live_trees().iter().copied().collect();
+    for pid in pids {
+        kill_process_tree(pid);
+    }
+}
+
+/// Kills every guarded tree, see the Windows variant.
 #[cfg(not(windows))]
 pub fn kill_tracked_process_trees() {
     let targets: Vec<String> = live_trees()

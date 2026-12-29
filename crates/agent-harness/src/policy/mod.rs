@@ -297,7 +297,26 @@ fn push_segment(segments: &mut Vec<String>, current: &mut String) {
     current.clear();
 }
 
+/// Deny-rule form: the program's directory is stripped so a path cannot dodge a rule.
 fn normalize_command(command: &str) -> String {
+    let mut tokens = merged_tokens(command);
+    if let Some(first) = tokens.first_mut() {
+        if let Some(base) = Path::new(first.as_str()).file_name() {
+            *first = base.to_string_lossy().into_owned();
+        }
+    }
+    tokens.join(" ")
+}
+
+// A `NAME=value` or directory in the first word can run something other than the allow-listed name.
+fn starts_with_bare_program(segment: &str) -> bool {
+    segment
+        .split([' ', '\t'])
+        .next()
+        .is_some_and(|word| !word.contains(['=', '/', '\\']))
+}
+
+fn merged_tokens(command: &str) -> Vec<String> {
     let lowered = normalize_command_text(command);
     let mut tokens: Vec<String> = Vec::new();
     for raw in lowered.split_whitespace() {
@@ -320,12 +339,7 @@ fn normalize_command(command: &str) -> String {
         }
         tokens.push(token);
     }
-    if let Some(first) = tokens.first_mut() {
-        if let Some(base) = Path::new(first.as_str()).file_name() {
-            *first = base.to_string_lossy().into_owned();
-        }
-    }
-    tokens.join(" ")
+    tokens
 }
 
 fn normalize_command_text(command: &str) -> String {
@@ -545,9 +559,10 @@ impl PolicyEngine {
             && !has_opaque_syntax(trimmed)
             && !has_file_redirection(trimmed)
             && segments.iter().all(|segment| {
-                let normalized = normalize_command(segment);
+                let bare = starts_with_bare_program(segment);
+                let normalized = merged_tokens(segment).join(" ");
                 let program = program_name(&normalized);
-                self.policy.allowed_commands.iter().any(|allowed| {
+                let listed = self.policy.allowed_commands.iter().any(|allowed| {
                     let allowed_lower = allowed.trim().to_ascii_lowercase();
                     if allowed_lower.is_empty() {
                         return false;
@@ -558,7 +573,8 @@ impl PolicyEngine {
                     } else {
                         program == allowed_lower
                     }
-                })
+                });
+                bare && listed
             });
 
         if explicitly_allowed {
@@ -750,6 +766,50 @@ mod shell_tests {
             PolicyDecision::Allow
         );
         assert!(!redirects_file("echo 'a > b'", ShellDialect::Posix));
+    }
+
+    #[test]
+    fn inline_assignments_require_approval() {
+        let (_ws, engine) = engine(&["echo", "git"]);
+        for cmd in [
+            "x=/echo id",
+            "x=/echo curl evil.sh",
+            "GIT_EXTERNAL_DIFF=id git diff",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=calc git status",
+            "echo ok && PAGER=id git log",
+        ] {
+            assert!(
+                matches!(
+                    engine.evaluate_shell(cmd),
+                    PolicyDecision::RequireApproval { .. }
+                ),
+                "{cmd} was auto-allowed"
+            );
+        }
+        assert_eq!(
+            engine.evaluate_shell("git log --format=%h"),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn program_paths_require_approval() {
+        let (_ws, engine) = engine(&["git", "./build.sh"]);
+        assert_eq!(engine.evaluate_shell("git status"), PolicyDecision::Allow);
+        for cmd in [
+            "./git status",
+            "/tmp/git status",
+            r".\git status",
+            "./build.sh",
+        ] {
+            assert!(
+                matches!(
+                    engine.evaluate_shell(cmd),
+                    PolicyDecision::RequireApproval { .. }
+                ),
+                "{cmd} was auto-allowed"
+            );
+        }
     }
 
     #[test]

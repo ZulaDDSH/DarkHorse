@@ -32,11 +32,9 @@ pub use plugins::{
     load_enabled_mcp_bundles_with_env, load_enabled_skill_packs, load_mcp_bundle_config,
     load_skill_packs_from_store, render_skill_pack_prompt_prefix,
 };
-#[cfg(not(windows))]
-pub use process::kill_tracked_process_trees;
 pub use process::{
     MAX_CONCURRENT_WORKERS, ProcessTreeGuard, acquire_worker_permit, kill_process_tree,
-    kill_process_tree_async,
+    kill_process_tree_async, kill_tracked_process_trees,
 };
 pub use registry::{
     register_board_tools, register_builtin_tools, register_builtin_tools_with_backend,
