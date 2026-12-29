@@ -272,6 +272,8 @@ fn turn_and_session_events_round_trip() -> TestResult {
             cache_read_input_tokens: 30,
             cache_creation_input_tokens: 40,
             cost_micro_usd: Some(50),
+            context_window: Some(32_768),
+            context_overflowed: true,
         },
         "usage_updated",
     )?;

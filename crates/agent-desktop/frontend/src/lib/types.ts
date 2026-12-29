@@ -320,6 +320,8 @@ export interface ThreadTelemetry {
   cost_micro_usd?: number | null;
   tool_calls: number;
   total_tool_duration_ms: number;
+  context_window?: number | null;
+  context_overflowed?: boolean;
 }
 
 export interface ActiveGoalState {

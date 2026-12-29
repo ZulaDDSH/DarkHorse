@@ -311,6 +311,9 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
                 if let Some(models) = params.available_models {
                     runtime.set_thread_available_models(&params.thread_id, models);
                 }
+                if let Some(window) = params.context_window {
+                    runtime.set_thread_context_window(&params.thread_id, Some(window));
+                }
                 let turn_id = TurnId::new_v4();
                 let rt = Arc::clone(runtime);
                 let tid = params.thread_id.clone();

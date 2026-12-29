@@ -62,6 +62,7 @@ import {
   type FinishedThreadBriefing,
 } from "./lib/sparkyMonitor";
 import { clampCompactTokens } from "./lib/modelLimits";
+import { savedContextWindow } from "./lib/contextWindow";
 import {
   buildLiveModelsByProvider,
   mergeProviderModelsCache,
@@ -1454,7 +1455,13 @@ export function App() {
             : {}),
           ...(availableModels.length > 0 ? { available_models: availableModels.slice(0, 32) } : {}),
           ...(customCompact != null
-            ? { compact_at_tokens: clampCompactTokens(resolvedModel, customCompact) }
+            ? {
+                compact_at_tokens: clampCompactTokens(
+                  resolvedModel,
+                  customCompact,
+                  savedContextWindow(resolvedModel),
+                ),
+              }
             : {}),
         },
         slashResolved?.toastMessage,
@@ -1596,7 +1603,13 @@ export function App() {
               ? { access_mode: "read_only" }
               : {}),
           ...(customCompact != null
-            ? { compact_at_tokens: clampCompactTokens(effectiveModel, customCompact) }
+            ? {
+                compact_at_tokens: clampCompactTokens(
+                  effectiveModel,
+                  customCompact,
+                  savedContextWindow(effectiveModel),
+                ),
+              }
             : {}),
         },
         slashResolved?.toastMessage,
@@ -1725,7 +1738,13 @@ export function App() {
           ...(activeWorkspacePath ? { workspace_dir: activeWorkspacePath } : {}),
           ...(effectiveModel ? { model: effectiveModel } : {}),
           ...(customCompact != null
-            ? { compact_at_tokens: clampCompactTokens(effectiveModel, customCompact) }
+            ? {
+                compact_at_tokens: clampCompactTokens(
+                  effectiveModel,
+                  customCompact,
+                  savedContextWindow(effectiveModel),
+                ),
+              }
             : {}),
         },
         "Autonomous goal loop started",

@@ -343,6 +343,10 @@ pub struct ProviderFlags {
 
     #[arg(long, default_value_t = false)]
     pub allow_network: bool,
+
+    /// Context window of the model, when the server's cannot be discovered.
+    #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u64).range(1..))]
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, Args)]

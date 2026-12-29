@@ -162,6 +162,9 @@ pub struct TurnStartParams {
     pub team_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_models: Option<Vec<String>>,
+    /// Sets the thread's context window; zero clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -863,6 +866,8 @@ pub struct GoalStartParams {
     pub max_iterations: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -68,12 +68,15 @@ import {
   type EntityMetaStore,
 } from "../lib/entityMeta";
 import {
-  MIN_COMPACT_TOKENS,
   clampCompactTokens,
-  defaultCompactTokens,
   formatTokenCount,
   modelMaxContextTokens,
 } from "../lib/modelLimits";
+import {
+  loadContextWindowPrefs,
+  saveContextWindowPrefs,
+  withModelWindow,
+} from "../lib/contextWindow";
 import {
   SLASH_COMMANDS,
   detectActiveSlashProvider,
@@ -1087,6 +1090,7 @@ export function ChatView({
   ).trim();
   const hasRealModels = availableModels.length > 0 || Boolean(threadModel);
   const activeModel = threadModel || fallbackModel;
+  const [windowPrefs, setWindowPrefs] = useState(loadContextWindowPrefs);
   const pendingModel = hasRealModels
     ? activeThread?.pending_model || activeThread?.summary.pending_model || null
     : null;
@@ -1947,12 +1951,19 @@ export function ChatView({
   }, [activeThread, onCancelTurn, onStopGoal, stoppingGoal]);
 
   const contextTokens = telemetry?.context_tokens ?? 0;
-  const maxContextTokens = Math.max(
-    modelMaxContextTokens(activeModel),
-    telemetry?.max_context_tokens ?? 0,
-  );
-  const modelDefaultCompact = defaultCompactTokens(activeModel);
-  const effectiveCompactTokens = clampCompactTokens(activeModel, compactAtTokens);
+  const userWindow = windowPrefs[activeModel] ?? null;
+  const knownWindow = userWindow ?? telemetry?.context_window ?? null;
+  const maxContextTokens =
+    knownWindow ??
+    Math.max(modelMaxContextTokens(activeModel), telemetry?.max_context_tokens ?? 0);
+  const modelDefaultCompact = clampCompactTokens(activeModel, null, knownWindow);
+  const minCompactTokens = clampCompactTokens(activeModel, 1, knownWindow);
+  const effectiveCompactTokens = clampCompactTokens(activeModel, compactAtTokens, knownWindow);
+  const handleContextWindowChange = (raw: string) => {
+    const next = withModelWindow(windowPrefs, activeModel, Number(raw));
+    saveContextWindowPrefs(next);
+    setWindowPrefs(next);
+  };
   const isCustomCompact = compactAtTokens != null;
   const compactThresholdPct =
     maxContextTokens > 0
@@ -2894,17 +2905,37 @@ export function ChatView({
                       {isCustomCompact ? "Custom" : "Model default"} ({compactThresholdPct}%)
                     </span>
                   </div>
+                  <label className="mb-3 block text-[11px] text-[#9AA2B1]">
+                    Context window (tokens, blank for automatic)
+                    <input
+                      type="number"
+                      min={1}
+                      value={userWindow ?? ""}
+                      placeholder={String(maxContextTokens)}
+                      disabled={!activeModel}
+                      onChange={(e) => handleContextWindowChange(e.target.value)}
+                      className="mt-1.5 w-full rounded-md border border-[#2D313A] bg-[#0F1115] px-2 py-1 font-mono text-xs text-[#ECEEF2] outline-none focus:border-indigo-400"
+                    />
+                  </label>
                   <label className="mb-1.5 block text-[11px] text-[#9AA2B1]">
                     Auto-compact threshold (cannot exceed {formatTokenCount(maxContextTokens)})
                   </label>
                   <input
                     type="range"
-                    min={MIN_COMPACT_TOKENS}
+                    min={minCompactTokens}
                     max={maxContextTokens}
-                    step={Math.max(1_000, Math.round(maxContextTokens / 100 / 1_000) * 1_000)}
+                    step={
+                      maxContextTokens < 32_000
+                        ? 256
+                        : Math.max(1_000, Math.round(maxContextTokens / 100 / 1_000) * 1_000)
+                    }
                     value={effectiveCompactTokens}
                     onChange={(e) => {
-                      const next = clampCompactTokens(activeModel, Number(e.target.value));
+                      const next = clampCompactTokens(
+                        activeModel,
+                        Number(e.target.value),
+                        knownWindow,
+                      );
                       onSetCompactAtTokens?.(next);
                     }}
                     className="mb-2.5 w-full accent-indigo-500"
@@ -2912,13 +2943,15 @@ export function ChatView({
                   <div className="mb-3 flex items-center gap-2">
                     <input
                       type="number"
-                      min={Math.round(MIN_COMPACT_TOKENS / 1_000)}
+                      min={Math.round(minCompactTokens / 1_000)}
                       max={Math.round(maxContextTokens / 1_000)}
                       value={Math.round(effectiveCompactTokens / 1_000)}
                       onChange={(e) => {
                         const k = Number(e.target.value);
                         if (Number.isFinite(k) && k > 0) {
-                          onSetCompactAtTokens?.(clampCompactTokens(activeModel, k * 1_000));
+                          onSetCompactAtTokens?.(
+                            clampCompactTokens(activeModel, k * 1_000, knownWindow),
+                          );
                         }
                       }}
                       className="w-24 rounded-md border border-[#2D313A] bg-[#0F1115] px-2 py-1 font-mono text-xs text-[#ECEEF2] outline-none focus:border-indigo-400"
@@ -2940,7 +2973,11 @@ export function ChatView({
                       Default ({formatTokenCount(modelDefaultCompact)})
                     </button>
                     {[0.5, 0.75, 1].map((ratio) => {
-                      const val = clampCompactTokens(activeModel, Math.floor(maxContextTokens * ratio));
+                      const val = clampCompactTokens(
+                        activeModel,
+                        Math.floor(maxContextTokens * ratio),
+                        knownWindow,
+                      );
                       const label = ratio === 1 ? "Max" : `${Math.round(ratio * 100)}%`;
                       return (
                         <button

@@ -1,4 +1,5 @@
 mod clients;
+mod ollama;
 mod sse;
 
 use std::collections::VecDeque;
@@ -143,6 +144,14 @@ pub enum StreamEvent {
 
 pub type ProviderEventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, CoreError>> + Send>>;
 
+/// Whether a stop reason means the reply was cut off or failed.
+pub fn is_truncated_stop(reason: &str) -> bool {
+    matches!(
+        reason,
+        "length" | "max_tokens" | "model_context_window_exceeded" | "error"
+    )
+}
+
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     fn provider_kind(&self) -> ProviderKind;
@@ -151,6 +160,12 @@ pub trait LlmProvider: Send + Sync {
         &self,
         request: CompletionRequest,
     ) -> Result<ProviderEventStream, CoreError>;
+
+    /// Context window the server serves `model` with, when it can report one.
+    async fn context_window(&self, model: &str) -> Option<u64> {
+        let _ = model;
+        None
+    }
 }
 
 type ScriptedTurn = Vec<Result<StreamEvent, CoreError>>;

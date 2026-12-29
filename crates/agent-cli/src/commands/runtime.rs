@@ -98,6 +98,10 @@ pub(crate) async fn build_runtime_for_profile(
     if let Some(max_steps) = opts.max_tool_steps {
         config.max_tool_steps = max_steps.max(1);
     }
+    config.context_window = flags
+        .context_window
+        .or(profile_cfg.context_window)
+        .filter(|window| *window > 0);
     let auth_resolver = Arc::new(build_auth_resolver(flags, paths));
 
     let runtime = HarnessRuntime::new(
@@ -144,6 +148,7 @@ pub(crate) fn spawn_event_stream(
 ) -> mpsc::Receiver<String> {
     let (line_tx, line_rx) = mpsc::channel(256);
     tokio::spawn(async move {
+        let mut overflow_reported = false;
         loop {
             let line = match rx.recv().await {
                 Ok(event) => match event {
@@ -176,6 +181,19 @@ pub(crate) fn spawn_event_stream(
                     } => {
                         let msg = message.unwrap_or_default();
                         Some(format!("[swarm:{role}] {status}: {msg}"))
+                    }
+                    HarnessEvent::UsageUpdated {
+                        context_window: Some(window),
+                        context_overflowed: true,
+                        ..
+                    } => {
+                        let first = !overflow_reported;
+                        overflow_reported = true;
+                        first.then(|| {
+                            format!(
+                                "warning: the server trimmed or shifted context to fit its {window}-token window"
+                            )
+                        })
                     }
                     HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. } => {
                         break;
@@ -368,19 +386,22 @@ pub async fn execute_chat(args: &ChatArgs, paths: &CliPaths) -> Result<()> {
             args.auto_approve,
         );
         let turn_id = TurnId::new_v4();
-        let reply = runtime
+        let result = runtime
             .run_turn(
                 &current_thread,
                 &turn_id,
                 trimmed.to_owned(),
                 args.common.model.clone(),
             )
-            .await?;
+            .await;
         let event_lines = listener.await.unwrap_or_default();
         for ev in event_lines {
             writeln!(stdout, "{ev}")?;
         }
-        writeln!(stdout, "{reply}")?;
+        match result {
+            Ok(reply) => writeln!(stdout, "{reply}")?,
+            Err(err) => writeln!(stdout, "error: {err}")?,
+        }
     }
 
     Ok(())

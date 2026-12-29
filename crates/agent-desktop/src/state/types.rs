@@ -235,6 +235,10 @@ pub struct ThreadTelemetry {
     pub cost_micro_usd: Option<u64>,
     pub tool_calls: u64,
     pub total_tool_duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub context_overflowed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
