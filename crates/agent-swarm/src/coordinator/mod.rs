@@ -709,17 +709,17 @@ impl SwarmCoordinator {
             }
 
             for call in tool_calls {
-                let executed = self
-                    .execute_sub_agent_tool(
-                        thread_id,
-                        turn_id,
-                        &task,
-                        &child_policy,
-                        &call.id,
-                        &call.name,
-                        call.arguments,
-                    )
-                    .await;
+                // Boxed to keep every future that embeds this loop under `large_futures`.
+                let executed = Box::pin(self.execute_sub_agent_tool(
+                    thread_id,
+                    turn_id,
+                    &task,
+                    &child_policy,
+                    &call.id,
+                    &call.name,
+                    call.arguments,
+                ))
+                .await;
                 let envelope = match executed {
                     Ok(envelope) => envelope,
                     Err(err) if is_recoverable_tool_error(&err) => {

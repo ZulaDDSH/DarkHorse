@@ -134,3 +134,4 @@
 - `crates/agent-swarm/src/coordinator/verdict.rs:passed`: a verifier reply with no `VERDICT:` line passes, so a model that ignores the instruction does not fail every run.
 - Not covered: sub-agent usage is still not counted in the profile daily budget, and Studio still drops `SwarmProgress` outside `swarm/run`.
 - `crates/agent-swarm/src/tools/mod.rs:SwarmHandle`: `Ready` is boxed because the coordinator is far larger than the `Deferred` handle (`clippy::large_enum_variant`).
+- `crates/agent-swarm/src/coordinator/mod.rs:SwarmCoordinator::run_single_agent`: the tool call future is boxed. The hook and approval path otherwise grows every future that embeds a swarm run past the `clippy::large_futures` limit, including the CLI's.

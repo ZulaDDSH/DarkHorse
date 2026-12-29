@@ -110,12 +110,11 @@ async fn execute_swarm_run<W: Write>(
     let thread_id = ThreadId::new_v4();
     let turn_id = TurnId::new_v4();
     // Dropping the coordinator closes the event channel, which ends the line stream.
-    let run = async move {
+    let mut run = Box::pin(async move {
         let report = coordinator.run_plan(&thread_id, &turn_id, plan).await;
         drop(coordinator);
         report
-    };
-    tokio::pin!(run);
+    });
     let report = loop {
         tokio::select! {
             Some(line) = lines.recv() => writeln!(out, "{line}")?,
