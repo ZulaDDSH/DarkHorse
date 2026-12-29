@@ -180,7 +180,8 @@ async fn execute_auto_card(
         } else {
             workspace_root.join(".darkhorse").join("worktrees")
         };
-        let manager = WorktreeManager::new(workspace_root.clone(), worktree_root);
+        let manager = WorktreeManager::new(workspace_root.clone(), worktree_root)
+            .with_lock_wait(controller.config().repo_lock_wait);
         let task_node = TaskNodeId::new(format!("card-{}", card.id.as_str()));
         let mapping = match manager.create(&task_node).await {
             Ok(mapping) => mapping,

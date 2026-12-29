@@ -1,14 +1,24 @@
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use agent_protocol::{TaskNodeId, WorkerMapping};
+use agent_protocol::{SessionId, TaskNodeId, WorkerMapping};
 use tokio::process::Command;
 
 use crate::error::ControlError;
+use crate::lock::{DEFAULT_REPO_LOCK_WAIT, wait_exclusive};
 
 const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const BRANCH_PREFIX: &str = "darkhorse";
+const GATE_PREFIX: &str = "darkhorse/gate/";
+const REPO_LOCK_FILE: &str = "darkhorse-repo.lock";
+
+/// Exclusive hold on one checkout: its `HEAD`, index and working tree.
+#[derive(Debug)]
+pub(crate) struct RepoLock {
+    _file: File,
+}
 
 /// Short stable digest (FNV-1a) of the raw task id, so ids that sanitize to
 /// the same name still get distinct branches and worktree directories.
@@ -26,6 +36,7 @@ pub struct WorktreeManager {
     repo_root: PathBuf,
     worktree_root: PathBuf,
     timeout: Duration,
+    lock_wait: Duration,
 }
 
 impl WorktreeManager {
@@ -34,6 +45,30 @@ impl WorktreeManager {
             repo_root,
             worktree_root,
             timeout: DEFAULT_GIT_TIMEOUT,
+            lock_wait: DEFAULT_REPO_LOCK_WAIT,
+        }
+    }
+
+    /// How long to wait for another run to release the repository.
+    pub fn with_lock_wait(mut self, lock_wait: Duration) -> Self {
+        self.lock_wait = lock_wait;
+        self
+    }
+
+    pub(crate) async fn lock_repository(&self) -> Result<RepoLock, ControlError> {
+        let git_dir = self
+            .run_git(
+                &self.repo_root,
+                "rev-parse --absolute-git-dir",
+                &["rev-parse".to_owned(), "--absolute-git-dir".to_owned()],
+            )
+            .await?;
+        let path = Path::new(git_dir.trim_end_matches(['\r', '\n'])).join(REPO_LOCK_FILE);
+        match wait_exclusive(&path, self.lock_wait).await? {
+            Some(file) => Ok(RepoLock { _file: file }),
+            None => Err(ControlError::RepositoryBusy(
+                self.repo_root.display().to_string(),
+            )),
         }
     }
 
@@ -73,6 +108,20 @@ impl WorktreeManager {
             .join(format!("{stem}-{}", id_digest(task_id)))
     }
 
+    /// Like [`Self::create`], with the branch and directory also named after
+    /// `session`, because plans of different sessions reuse task ids.
+    pub async fn create_for(
+        &self,
+        session: &SessionId,
+        task_id: &TaskNodeId,
+    ) -> Result<WorkerMapping, ControlError> {
+        let owner = id_digest(&TaskNodeId::new(session.as_str()));
+        let scoped = TaskNodeId::new(format!("{task_id}-{owner}"));
+        let mut mapping = self.create(&scoped).await?;
+        mapping.task_id = task_id.clone();
+        Ok(mapping)
+    }
+
     pub async fn create(&self, task_id: &TaskNodeId) -> Result<WorkerMapping, ControlError> {
         let branch = Self::branch_for(task_id);
         let path = self.path_for(task_id);
@@ -80,6 +129,9 @@ impl WorktreeManager {
             std::fs::create_dir_all(parent)?;
         }
 
+        // Check `HEAD` under the lock: an integrating run leaves it on unverified merges.
+        let _lock = self.lock_repository().await?;
+        self.refuse_gate_branch(&self.original_ref().await?)?;
         if path.exists() {
             self.remove_stale(&path).await;
         }
@@ -233,6 +285,17 @@ impl WorktreeManager {
         Ok(sha.trim().to_owned())
     }
 
+    /// Call under the repository lock, where no live run can own a gate branch.
+    fn refuse_gate_branch(&self, head: &str) -> Result<(), ControlError> {
+        if head.starts_with(GATE_PREFIX) {
+            return Err(ControlError::InterruptedRun {
+                repo: self.repo_root.display().to_string(),
+                branch: head.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     pub async fn begin_integration(
         &self,
         session_id: &str,
@@ -242,16 +305,8 @@ impl WorktreeManager {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        let branch = format!("{BRANCH_PREFIX}/gate/{safe}");
-        if original == branch {
-            return Err(ControlError::Git {
-                operation: "checkout -B".to_owned(),
-                cwd: self.repo_root.display().to_string(),
-                message: format!(
-                    "`{branch}` is still checked out from an interrupted run; check out your own branch and run again"
-                ),
-            });
-        }
+        let branch = format!("{GATE_PREFIX}{safe}");
+        self.refuse_gate_branch(&original)?;
         self.run_git(
             &self.repo_root,
             "checkout -B",
