@@ -9,9 +9,7 @@ use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy, StdioServer,
     WsServer,
 };
-use agent_protocol::{
-    ApprovalDecision, HarnessEvent, ThreadCreateParams, ThreadId, ThreadListParams, TurnId,
-};
+use agent_protocol::{ApprovalDecision, HarnessEvent, ThreadCreateParams, ThreadId, TurnId};
 use agent_tools::{
     McpManager, backend_from_config, register_board_tools, register_builtin_tools_with_backend,
 };
@@ -20,7 +18,7 @@ use tokio::io::BufReader;
 use tokio::sync::{broadcast, mpsc};
 use tracing::warn;
 
-use crate::cli::{ChatArgs, ProviderFlags, RunArgs, ServeArgs};
+use crate::cli::{ProviderFlags, RunArgs, ServeArgs};
 use crate::config::{CliPaths, build_auth_resolver, build_provider, default_model_for};
 
 #[derive(Debug, Clone, Default)]
@@ -178,7 +176,7 @@ pub(crate) fn spawn_event_stream(
             let line = match rx.recv().await {
                 Ok(event) => {
                     let warning = overflow.observe(&event);
-                    match event {
+                    match &event {
                         HarnessEvent::ApprovalRequested { request, .. } => {
                             let decision = if auto_approve {
                                 ApprovalDecision::ApproveForSession
@@ -188,31 +186,10 @@ pub(crate) fn spawn_event_stream(
                             let _ = approvals.resolve(&request.id, decision);
                             None
                         }
-                        HarnessEvent::ToolCallCompleted {
-                            tool_name,
-                            output,
-                            is_error,
-                            ..
-                        } => {
-                            let status = if is_error { "error" } else { "ok" };
-                            Some(format!(
-                                "[tool:{tool_name} {status} {}ms {}B]",
-                                output.duration_ms, output.total_bytes
-                            ))
-                        }
-                        HarnessEvent::SwarmProgress {
-                            role,
-                            status,
-                            message,
-                            ..
-                        } => {
-                            let msg = message.unwrap_or_default();
-                            Some(format!("[swarm:{role}] {status}: {msg}"))
-                        }
                         HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. } => {
                             break;
                         }
-                        _ => warning,
+                        _ => progress_line(&event).or(warning),
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => None,
@@ -226,6 +203,34 @@ pub(crate) fn spawn_event_stream(
         }
     });
     line_rx
+}
+
+/// One-line progress text for tool and sub-agent events, shared by `run` and the chat front ends.
+pub(crate) fn progress_line(event: &HarnessEvent) -> Option<String> {
+    match event {
+        HarnessEvent::ToolCallCompleted {
+            tool_name,
+            output,
+            is_error,
+            ..
+        } => {
+            let status = if *is_error { "error" } else { "ok" };
+            Some(format!(
+                "[tool:{tool_name} {status} {}ms {}B]",
+                output.duration_ms, output.total_bytes
+            ))
+        }
+        HarnessEvent::SwarmProgress {
+            role,
+            status,
+            message,
+            ..
+        } => {
+            let msg = message.as_deref().unwrap_or_default();
+            Some(format!("[swarm:{role}] {status}: {msg}"))
+        }
+        _ => None,
+    }
 }
 
 async fn prompt_approval_interactive(summary: &str) -> ApprovalDecision {
@@ -317,132 +322,6 @@ pub async fn execute_run<W: Write>(
     }
     writeln!(out, "{response}")?;
     Ok(response)
-}
-
-#[allow(clippy::too_many_lines)]
-pub async fn execute_chat(args: &ChatArgs, paths: &CliPaths, profile: Option<&str>) -> Result<()> {
-    let runtime = build_runtime_for_profile(
-        &args.common,
-        paths,
-        64,
-        RuntimeProfileOptions {
-            profile,
-            max_tool_steps: None,
-        },
-    )
-    .await?;
-    let mut current_thread = if let Some(ref existing) = args.thread {
-        let tid = ThreadId::new(existing.clone());
-        let _ = runtime.resume_thread(&tid)?;
-        tid
-    } else {
-        runtime
-            .create_thread(ThreadCreateParams {
-                title: Some("interactive chat".to_owned()),
-                workspace_dir: Some(
-                    runtime
-                        .config()
-                        .workspace_dir
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                model: args.common.model.clone(),
-                session_id: None,
-            })?
-            .thread_id
-    };
-
-    let mut stdout = io::stdout();
-    writeln!(
-        stdout,
-        "DarkHorse chat (thread: {current_thread}). Commands: /threads, /resume <id>, /status, /exit"
-    )?;
-
-    loop {
-        write!(stdout, "\ndarkhorse> ")?;
-        stdout.flush()?;
-
-        let read_result = tokio::task::spawn_blocking(|| {
-            let mut buf = String::new();
-            let bytes = io::stdin().read_line(&mut buf)?;
-            Ok::<(usize, String), io::Error>((bytes, buf))
-        })
-        .await??;
-
-        let (bytes, line) = read_result;
-        if bytes == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        if trimmed == "/exit" || trimmed == "/quit" {
-            break;
-        }
-        if trimmed == "/threads" {
-            let threads = runtime.list_threads(&ThreadListParams {
-                limit: Some(20),
-                cursor: None,
-            })?;
-            for t in threads {
-                writeln!(
-                    stdout,
-                    "  {}  {}  (turns: {})",
-                    t.thread_id,
-                    t.title.as_deref().unwrap_or("<untitled>"),
-                    t.turn_count
-                )?;
-            }
-            continue;
-        }
-        if let Some(id_str) = trimmed.strip_prefix("/resume ") {
-            let tid = ThreadId::new(id_str.trim().to_owned());
-            match runtime.resume_thread(&tid) {
-                Ok((summary, _)) => {
-                    current_thread = summary.thread_id;
-                    writeln!(stdout, "Resumed thread {current_thread}")?;
-                }
-                Err(err) => writeln!(stdout, "error: {err}")?,
-            }
-            continue;
-        }
-        if trimmed == "/status" {
-            writeln!(
-                stdout,
-                "thread={current_thread} model={} workspace={}",
-                runtime.config().default_model,
-                runtime.config().workspace_dir.display()
-            )?;
-            continue;
-        }
-
-        let listener = spawn_event_listener(
-            runtime.subscribe(),
-            Arc::clone(runtime.approvals()),
-            args.auto_approve,
-        );
-        let turn_id = TurnId::new_v4();
-        let result = runtime
-            .run_turn(
-                &current_thread,
-                &turn_id,
-                trimmed.to_owned(),
-                args.common.model.clone(),
-            )
-            .await;
-        let event_lines = listener.await.unwrap_or_default();
-        for ev in event_lines {
-            writeln!(stdout, "{ev}")?;
-        }
-        match result {
-            Ok(reply) => writeln!(stdout, "{reply}")?,
-            Err(err) => writeln!(stdout, "error: {err}")?,
-        }
-    }
-
-    Ok(())
 }
 
 pub async fn execute_serve(

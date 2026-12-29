@@ -371,6 +371,10 @@ pub struct ChatArgs {
     #[arg(long, default_value_t = false)]
     pub auto_approve: bool,
 
+    /// Use the plain line prompt even when stdin and stdout are terminals.
+    #[arg(long, default_value_t = false)]
+    pub no_tui: bool,
+
     #[command(flatten)]
     pub common: ProviderFlags,
 }

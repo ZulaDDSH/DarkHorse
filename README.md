@@ -92,7 +92,7 @@ Without installing, replace `darkhorse` with `cargo run -p agent-cli --`.
 | --- | --- |
 | `darkhorse -p "<prompt>"` | Headless single turn (`--output-format text\|json\|stream-json`) |
 | `run` | Single turn with interactive approvals |
-| `chat` | Interactive REPL (`/threads`, `/resume <id>`, `/status`, `/exit`) |
+| `chat` | Full-screen chat in a terminal, line REPL otherwise or with `--no-tui` (`/threads`, `/resume <id>`, `/status`, `/help`, `/exit`) |
 | `serve` | JSON-RPC app-server over WebSocket or `--stdio` |
 | `auth login\|status\|logout` | Provider and MCP credentials |
 | `mcp add\|list\|toggle\|test\|remove` | MCP server configuration |
