@@ -37,6 +37,9 @@ pub enum ControlError {
     #[error("session `{0}` is already being run")]
     SessionBusy(SessionId),
 
+    #[error("repository `{0}` is locked by another run")]
+    RepositoryBusy(String),
+
     #[error("session `{0}` was cancelled")]
     SessionCancelled(SessionId),
 

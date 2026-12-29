@@ -2,6 +2,7 @@
 
 pub mod control;
 pub mod error;
+mod lock;
 pub mod plan;
 pub mod verification;
 pub mod worktree;
