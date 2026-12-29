@@ -242,6 +242,58 @@ async fn history_is_compacted_to_the_server_window() -> TestResult {
     Ok(())
 }
 
+fn tool_step(id: &str, arguments: Value) -> Script {
+    vec![Ok(StreamEvent::ToolCall(ToolCallRequest {
+        id: id.to_owned(),
+        name: "read_file".to_owned(),
+        arguments,
+    }))]
+}
+
+#[tokio::test]
+async fn tool_step_keeps_a_long_prompt_that_still_fits() -> TestResult {
+    let dir = tempdir()?;
+    let mock = MockProvider::new(vec![tool_step("call_1", json!({})), reply("done")]);
+    let rt = runtime(dir.path(), scripted(&mock, 40_000))?;
+    let thread = rt.create_thread(ThreadCreateParams::default())?;
+    let prompt = "x".repeat(136_000);
+
+    assert_eq!(run(&rt, &thread.thread_id, prompt.clone()).await?, "done");
+
+    let requests = mock.recorded_requests().await;
+    let second = requests.get(1).ok_or("no second request")?;
+    assert_eq!(second.messages.len(), 3);
+    assert_eq!(second.messages[0].content, prompt);
+    Ok(())
+}
+
+#[tokio::test]
+async fn over_window_turn_drops_old_steps_but_not_its_prompt() -> TestResult {
+    let dir = tempdir()?;
+    let big = json!({ "note": "y".repeat(48_000) });
+    let mock = MockProvider::new(vec![
+        tool_step("call_1", big.clone()),
+        tool_step("call_2", big),
+        reply("done"),
+    ]);
+    let rt = runtime(dir.path(), scripted(&mock, 40_000))?;
+    let thread = rt.create_thread(ThreadCreateParams::default())?;
+    let prompt = "x".repeat(80_000);
+
+    assert_eq!(run(&rt, &thread.thread_id, prompt.clone()).await?, "done");
+
+    let requests = mock.recorded_requests().await;
+    let third = requests.get(2).ok_or("no third request")?;
+    assert!(third.messages.iter().any(|m| m.content == prompt));
+    let calls: Vec<&str> = third
+        .messages
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().map(|call| call.id.as_str()))
+        .collect();
+    assert_eq!(calls, ["call_2"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn oversized_request_is_never_sent() -> TestResult {
     let dir = tempdir()?;

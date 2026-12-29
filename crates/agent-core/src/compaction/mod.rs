@@ -83,6 +83,7 @@ pub struct CompactionResult {
 pub struct ContextCompactor {
     max_tokens: usize,
     preserve_recent_messages: usize,
+    keep_last_prompt: bool,
 }
 
 impl ContextCompactor {
@@ -90,7 +91,14 @@ impl ContextCompactor {
         Self {
             max_tokens,
             preserve_recent_messages,
+            keep_last_prompt: false,
         }
+    }
+
+    /// Carries the latest user message over verbatim instead of summarising it.
+    pub const fn keeping_last_prompt(mut self) -> Self {
+        self.keep_last_prompt = true;
+        self
     }
 
     pub const fn max_tokens(&self) -> usize {
@@ -125,13 +133,7 @@ impl ContextCompactor {
         let before_u64 = u64::try_from(before).unwrap_or(u64::MAX);
 
         if before <= self.max_tokens || messages.len() <= self.preserve_recent_messages {
-            return CompactionResult {
-                messages: messages.to_vec(),
-                compacted: false,
-                before_tokens: before_u64,
-                after_tokens: before_u64,
-                summary: None,
-            };
+            return unchanged(messages, before_u64);
         }
 
         let mut system_messages = Vec::new();
@@ -149,13 +151,7 @@ impl ContextCompactor {
         }
 
         if non_system.len() <= self.preserve_recent_messages {
-            return CompactionResult {
-                messages: messages.to_vec(),
-                compacted: false,
-                before_tokens: before_u64,
-                after_tokens: before_u64,
-                summary: None,
-            };
+            return unchanged(messages, before_u64);
         }
 
         let mut split_idx = non_system
@@ -168,14 +164,16 @@ impl ContextCompactor {
         {
             split_idx -= 1;
         }
+        let prompt = non_system
+            .iter()
+            .rposition(|msg| msg.role == MessageRole::User)
+            .filter(|&index| self.keep_last_prompt && index < split_idx)
+            .map(|index| non_system.remove(index));
+        if prompt.is_some() {
+            split_idx -= 1;
+        }
         if split_idx == 0 {
-            return CompactionResult {
-                messages: messages.to_vec(),
-                compacted: false,
-                before_tokens: before_u64,
-                after_tokens: before_u64,
-                summary: None,
-            };
+            return unchanged(messages, before_u64);
         }
         let older = &non_system[..split_idx];
         let recent = &non_system[split_idx..];
@@ -199,9 +197,10 @@ impl ContextCompactor {
         let summary_budget_bytes = (self.max_tokens / 4).saturating_mul(4).max(256);
         let bounded_summary = truncate_head_tail(&summary_text, summary_budget_bytes, 40).content;
 
-        let mut compacted_messages = Vec::with_capacity(system_messages.len() + 1 + recent.len());
+        let mut compacted_messages = Vec::with_capacity(system_messages.len() + 2 + recent.len());
         compacted_messages.extend(system_messages);
         compacted_messages.push(ChatMessage::system(bounded_summary.clone()));
+        compacted_messages.extend(prompt);
         compacted_messages.extend_from_slice(recent);
 
         let after = Self::estimate_total_tokens(system, &compacted_messages);
@@ -214,6 +213,16 @@ impl ContextCompactor {
             after_tokens: after_u64,
             summary: Some(bounded_summary),
         }
+    }
+}
+
+fn unchanged(messages: &[ChatMessage], tokens: u64) -> CompactionResult {
+    CompactionResult {
+        messages: messages.to_vec(),
+        compacted: false,
+        before_tokens: tokens,
+        after_tokens: tokens,
+        summary: None,
     }
 }
 
@@ -255,6 +264,41 @@ mod tests {
             .collect();
         assert_eq!(summaries.len(), 1);
         assert!(summaries[0].content.contains("first"));
+    }
+
+    #[test]
+    fn kept_prompt_follows_the_summary_verbatim() {
+        let prompt = format!("task {}", "x".repeat(400));
+        let messages = [
+            ChatMessage::user("earlier question"),
+            ChatMessage::assistant("earlier answer"),
+            ChatMessage::user(prompt.clone()),
+            ChatMessage::assistant("step one"),
+            ChatMessage::assistant("step two"),
+        ];
+        let result = ContextCompactor::new(50, 1)
+            .keeping_last_prompt()
+            .compact(None, &messages);
+        assert!(result.compacted);
+        assert_eq!(result.messages.len(), 3);
+        assert_eq!(result.messages[0].role, MessageRole::System);
+        assert!(result.messages[0].content.contains("step one"));
+        assert!(!result.messages[0].content.contains("task"));
+        assert_eq!(result.messages[1].content, prompt);
+        assert_eq!(result.messages[2].content, "step two");
+    }
+
+    #[test]
+    fn kept_prompt_alone_leaves_nothing_to_compact() {
+        let messages = [
+            ChatMessage::user("x".repeat(400)),
+            ChatMessage::assistant("step one"),
+        ];
+        let result = ContextCompactor::new(50, 1)
+            .keeping_last_prompt()
+            .compact(None, &messages);
+        assert!(!result.compacted);
+        assert_eq!(result.messages, messages);
     }
 
     #[test]

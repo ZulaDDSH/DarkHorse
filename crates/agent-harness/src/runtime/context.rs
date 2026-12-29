@@ -1,7 +1,7 @@
 //! Context window limits and the handling of replies that did not complete.
 
 use agent_core::{
-    ChatMessage, CompactionResult, ContextCompactor, SessionRecord, ToolSpec,
+    ChatMessage, CompactionResult, ContextCompactor, MessageRole, SessionRecord, ToolSpec,
     clamp_compact_to_window, clamp_compact_tokens,
 };
 use agent_protocol::ThreadId;
@@ -62,12 +62,29 @@ pub(super) fn compact_for_request(
         None => clamp_compact_tokens(model, requested),
     };
     let target = usize::try_from(threshold).unwrap_or(usize::MAX).max(1);
-    let mut best = ContextCompactor::new(target, preserve).compact(system, messages);
+    let compact = |keep: usize| {
+        ContextCompactor::new(target, keep)
+            .keeping_last_prompt()
+            .compact(system, messages)
+    };
+    let mut best = compact(preserve);
     if let Some(window) = window {
+        // The current turn: its prompt and everything after it.
+        let turn_len = messages
+            .iter()
+            .rev()
+            .position(|message| message.role == MessageRole::User)
+            .map_or(1, |index| index + 1);
         let mut keep = preserve;
-        while best.after_tokens > threshold && keep > 1 {
-            keep /= 2;
-            let tighter = ContextCompactor::new(target, keep).compact(system, messages);
+        while best.after_tokens > threshold {
+            // Only a request that does not fit may cost the current turn its own steps.
+            let over_window = best.after_tokens.saturating_add(tool_tokens) > window;
+            let floor = if over_window { 1 } else { turn_len };
+            if keep <= floor {
+                break;
+            }
+            keep = (keep / 2).max(floor);
+            let tighter = compact(keep);
             if tighter.compacted && tighter.after_tokens < best.after_tokens {
                 best = tighter;
             }
