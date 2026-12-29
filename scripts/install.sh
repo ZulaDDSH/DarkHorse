@@ -6,7 +6,10 @@ INSTALL_DESKTOP_ENTRY=1
 
 usage() {
   cat <<'EOF'
-Install DarkHorse (darkhorse CLI + native darkhorse-studio window).
+Install DarkHorse (darkhorse CLI + darkhorse-studio desktop app).
+
+Builds the desktop frontend and both release binaries from source. Requires
+cargo, and Node.js 20.19+ or 22.12+ with npm.
 
 Usage: scripts/install.sh [--prefix <dir>] [--no-desktop-entry]
 
@@ -67,25 +70,49 @@ esac
 
 command -v cargo >/dev/null 2>&1 ||
   fail "cargo not found. Install Rust from https://rustup.rs and run this script again."
+command -v node >/dev/null 2>&1 ||
+  fail "node not found. Install Node.js 20.19+ or 22.12+ from https://nodejs.org and run this script again."
+command -v npm >/dev/null 2>&1 ||
+  fail "npm not found. Install it with Node.js and run this script again."
+
+node_version="$(node --version)"
+if [[ ! "$node_version" =~ ^v([0-9]+)\.([0-9]+)\. ]]; then
+  fail "could not read the Node.js version: $node_version"
+fi
+node_major="${BASH_REMATCH[1]}"
+node_minor="${BASH_REMATCH[2]}"
+if ! ((node_major > 22 || (node_major == 22 && node_minor >= 12) || (node_major == 20 && node_minor >= 19))); then
+  fail "Node.js $node_version is too old; the frontend build needs 20.19+ or 22.12+."
+fi
 
 if [[ "$platform" == "Linux" ]]; then
   command -v cc >/dev/null 2>&1 ||
-    fail "a C toolchain (cc) is required to build the windowing stack."
+    fail "a C toolchain (cc) is required."
   command -v pkg-config >/dev/null 2>&1 ||
-    fail "pkg-config is required to verify the windowing libraries."
+    fail "pkg-config is required to verify the Tauri system libraries."
 
   missing=""
-  for package in x11 xkbcommon wayland-client gl; do
+  pkg-config --atleast-version=2.40 webkit2gtk-4.1 || missing="$missing webkit2gtk-4.1(>=2.40)"
+  for package in javascriptcoregtk-4.1 libsoup-3.0 gtk+-3.0 librsvg-2.0 dbus-1; do
     pkg-config --exists "$package" || missing="$missing $package"
   done
+  pkg-config --exists ayatana-appindicator3-0.1 || pkg-config --exists appindicator3-0.1 ||
+    missing="$missing ayatana-appindicator3-0.1"
   if [[ -n "$missing" ]]; then
-    fail "missing Linux windowing libraries:$missing
+    fail "missing Tauri system libraries:$missing
 Install them first, then re-run:
-  Debian/Ubuntu: sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
-  Fedora:        sudo dnf install -y gcc pkgconf-pkg-config libX11-devel libxkbcommon-devel wayland-devel mesa-libGL-devel
-  Arch:          sudo pacman -S --needed base-devel pkgconf libx11 libxkbcommon wayland mesa"
+  Debian/Ubuntu: sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config libdbus-1-dev
+  Fedora:        sudo dnf install -y webkit2gtk4.1-devel openssl-devel curl wget file libappindicator-gtk3-devel librsvg2-devel libxdo-devel dbus-devel gcc gcc-c++ make pkgconf-pkg-config
+  Arch:          sudo pacman -S --needed webkit2gtk-4.1 base-devel curl wget file openssl appmenu-gtk-module libayatana-appindicator librsvg xdotool dbus"
   fi
 fi
+
+echo "==> building the desktop frontend"
+(
+  cd crates/agent-desktop/frontend
+  npm ci
+  npm run build
+)
 
 echo "==> building release binaries (agent-cli, agent-desktop)"
 cargo build --release -p agent-cli -p agent-desktop
@@ -111,7 +138,7 @@ Type=Application
 Version=1.0
 Name=DarkHorse
 GenericName=Agent Runtime Studio
-Comment=Native client for the DarkHorse agent-harness
+Comment=DarkHorse desktop app
 Exec=$PREFIX/darkhorse-studio
 Icon=utilities-terminal
 Terminal=false
