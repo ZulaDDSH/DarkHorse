@@ -180,7 +180,8 @@ async fn execute_auto_card(
         } else {
             workspace_root.join(".darkhorse").join("worktrees")
         };
-        let manager = WorktreeManager::new(workspace_root.clone(), worktree_root);
+        let manager = WorktreeManager::new(workspace_root.clone(), worktree_root)
+            .with_lock_wait(controller.config().repo_lock_wait);
         let task_node = TaskNodeId::new(format!("card-{}", card.id.as_str()));
         let mapping = match manager.create(&task_node).await {
             Ok(mapping) => mapping,
@@ -414,17 +415,17 @@ fn build_card_prompt(card: &BoardCard) -> String {
         prompt.push_str("\n\nDescription:\n");
         prompt.push_str(card.description.trim());
     }
-    if let Some(plan) = &card.plan {
-        if !plan.trim().is_empty() {
-            prompt.push_str("\n\nPlan:\n");
-            prompt.push_str(plan.trim());
-        }
+    if let Some(plan) = &card.plan
+        && !plan.trim().is_empty()
+    {
+        prompt.push_str("\n\nPlan:\n");
+        prompt.push_str(plan.trim());
     }
-    if let Some(reason) = &card.rejection_reason {
-        if !reason.trim().is_empty() {
-            prompt.push_str("\n\nRequested Changes (from previous review):\n");
-            prompt.push_str(reason.trim());
-        }
+    if let Some(reason) = &card.rejection_reason
+        && !reason.trim().is_empty()
+    {
+        prompt.push_str("\n\nRequested Changes (from previous review):\n");
+        prompt.push_str(reason.trim());
     }
     prompt
 }

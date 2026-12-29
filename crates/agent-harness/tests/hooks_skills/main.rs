@@ -203,10 +203,11 @@ async fn pre_and_post_hooks_run_and_never_bypass_policy_engine()
 
     let mut saw_pre_deny = false;
     while let Ok(evt) = rx.try_recv() {
-        if let HarnessEvent::HookExecuted { record, .. } = evt {
-            if record.hook_name == "block-secret" && record.verdict == HookVerdictKind::Deny {
-                saw_pre_deny = true;
-            }
+        if let HarnessEvent::HookExecuted { record, .. } = evt
+            && record.hook_name == "block-secret"
+            && record.verdict == HookVerdictKind::Deny
+        {
+            saw_pre_deny = true;
         }
     }
     assert!(saw_pre_deny);
@@ -224,10 +225,11 @@ async fn pre_and_post_hooks_run_and_never_bypass_policy_engine()
 
     let mut saw_post = false;
     while let Ok(evt) = rx.try_recv() {
-        if let HarnessEvent::HookExecuted { record, .. } = evt {
-            if record.hook_name == "post-echo" && record.event == HookEvent::PostToolUse {
-                saw_post = true;
-            }
+        if let HarnessEvent::HookExecuted { record, .. } = evt
+            && record.hook_name == "post-echo"
+            && record.event == HookEvent::PostToolUse
+        {
+            saw_post = true;
         }
     }
     assert!(saw_post);

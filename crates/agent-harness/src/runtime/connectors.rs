@@ -420,7 +420,7 @@ impl HarnessRuntime {
         let target_spec = format!("{package_name}@latest");
         let mut cmd = cli_command_async("npm", &["install", "-g", target_spec.as_str()]);
         cmd.kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+        let output = tokio::time::timeout(Duration::from_mins(2), cmd.output())
             .await
             .map_err(|_| {
                 HarnessError::InvalidState(format!("timed out installing `{target_spec}` via npm"))
@@ -587,10 +587,10 @@ impl HarnessRuntime {
         params: &ConnectorSwitchAccountParams,
     ) -> Result<ConnectorStatus, HarnessError> {
         let store = self.credential_store()?;
-        if matches!(params.provider, ProviderKind::Anthropic) {
-            if let Ok((_, Some(prev_id))) = store.list_accounts(&params.provider) {
-                snapshot_claude_credentials(&prev_id);
-            }
+        if matches!(params.provider, ProviderKind::Anthropic)
+            && let Ok((_, Some(prev_id))) = store.list_accounts(&params.provider)
+        {
+            snapshot_claude_credentials(&prev_id);
         }
         let account = store.switch_account(&params.provider, &params.account_id)?;
         if matches!(params.provider, ProviderKind::Anthropic) {
@@ -626,17 +626,17 @@ impl HarnessRuntime {
             (token_type, cli_backed)
         };
         let removed = store.remove_account(provider, target_id)?;
-        if target_id.is_none() {
-            if let ProviderKind::Custom(name) = provider {
-                let lowered = name.trim().to_ascii_lowercase();
-                if lowered == "github" || lowered == "github-mcp" {
-                    let alias = ProviderKind::Custom(if lowered == "github" {
-                        "github-mcp".to_owned()
-                    } else {
-                        "github".to_owned()
-                    });
-                    let _ = store.remove_account(&alias, None);
-                }
+        if target_id.is_none()
+            && let ProviderKind::Custom(name) = provider
+        {
+            let lowered = name.trim().to_ascii_lowercase();
+            if lowered == "github" || lowered == "github-mcp" {
+                let alias = ProviderKind::Custom(if lowered == "github" {
+                    "github-mcp".to_owned()
+                } else {
+                    "github".to_owned()
+                });
+                let _ = store.remove_account(&alias, None);
             }
         }
         if removed && was_cli_backed && is_cli_browser_provider(provider) {
@@ -793,7 +793,7 @@ impl HarnessRuntime {
                     port,
                     callback_path,
                     &expected_state,
-                    Duration::from_secs(300),
+                    Duration::from_mins(5),
                 )
                 .await
                 {
@@ -1443,10 +1443,10 @@ fn read_freebuff_token() -> Option<String> {
         let target = format!("freebuff-cli/{cred_path_str}");
         if let Ok(entry) = keyring::Entry::new_with_target(&target, "freebuff-cli", &cred_path_str)
         {
-            if let Ok(secret) = entry.get_secret() {
-                if let Some(tok) = decode_keyring_bytes(&secret) {
-                    return Some(tok);
-                }
+            if let Ok(secret) = entry.get_secret()
+                && let Some(tok) = decode_keyring_bytes(&secret)
+            {
+                return Some(tok);
             }
             if let Ok(pw) = entry.get_password() {
                 let trimmed = pw.trim();
@@ -1479,10 +1479,12 @@ fn decode_keyring_bytes(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
-    if bytes.contains(&0) && bytes.len() >= 2 && bytes.len() % 2 == 0 {
+    if bytes.contains(&0) && bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
         let utf16: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         let decoded = String::from_utf16_lossy(&utf16);
         let trimmed = decoded.trim_matches('\0').trim();
@@ -2142,7 +2144,7 @@ async fn fetch_opencode_models_async() -> Vec<String> {
     let now = Instant::now();
     if let Ok(guard) = opencode_models_cache().lock()
         && let Some((ts, cached)) = guard.as_ref()
-        && now.saturating_duration_since(*ts) < Duration::from_secs(300)
+        && now.saturating_duration_since(*ts) < Duration::from_mins(5)
     {
         return cached.clone();
     }
@@ -2235,7 +2237,7 @@ async fn probe_installed_cli_version(binary: &str) -> Option<String> {
     let now = Instant::now();
     if let Ok(guard) = installed_cli_version_cache().lock()
         && let Some((ts, cached)) = guard.get(binary)
-        && now.saturating_duration_since(*ts) < Duration::from_secs(600)
+        && now.saturating_duration_since(*ts) < Duration::from_mins(10)
     {
         return cached.clone();
     }
@@ -2266,7 +2268,7 @@ async fn fetch_npm_latest_version(package_name: &str) -> Option<String> {
     let now = Instant::now();
     if let Ok(guard) = npm_version_cache().lock()
         && let Some((ts, version)) = guard.get(package_name)
-        && now.saturating_duration_since(*ts) < Duration::from_secs(600)
+        && now.saturating_duration_since(*ts) < Duration::from_mins(10)
     {
         return Some(version.clone());
     }
@@ -2484,7 +2486,7 @@ async fn fetch_github_usage_async() -> Option<ConnectorUsageSummary> {
 }
 
 const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-const CLAUDE_USAGE_CACHE_TTL: Duration = Duration::from_secs(60);
+const CLAUDE_USAGE_CACHE_TTL: Duration = Duration::from_mins(1);
 
 fn claude_usage_cache() -> &'static Mutex<Option<(Instant, ConnectorUsageSummary)>> {
     static CACHE: OnceLock<Mutex<Option<(Instant, ConnectorUsageSummary)>>> = OnceLock::new();

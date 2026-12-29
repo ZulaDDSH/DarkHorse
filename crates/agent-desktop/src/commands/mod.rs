@@ -1471,14 +1471,13 @@ pub fn spawn_tauri_event_bridge(bridge: DesktopApp, app_handle: AppHandle) -> Jo
                     let prefs = crate::notifications::load_notification_prefs();
                     if let Some((title, body)) =
                         crate::notifications::evaluate_harness_event_notification(&prefs, &event)
-                    {
-                        if let Err(err) = crate::notifications::send_native_notification_via_handle(
+                        && let Err(err) = crate::notifications::send_native_notification_via_handle(
                             &notif_handle,
                             &title,
                             &body,
-                        ) {
-                            warn!(error = %err, "native notification dispatch failed");
-                        }
+                        )
+                    {
+                        warn!(error = %err, "native notification dispatch failed");
                     }
                 }
                 Err(RecvError::Lagged(skipped)) => {
