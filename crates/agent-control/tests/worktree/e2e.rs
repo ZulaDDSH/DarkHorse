@@ -790,7 +790,7 @@ async fn replanned_session_never_merges_the_discarded_plans_branch() {
     assert!(!repo.join("rejected.txt").exists());
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head_before);
     let reloaded = plain.find_session(&session.id).expect("reload");
-    assert!(reloaded.worktrees.is_empty());
+    assert_eq!(reloaded.worktrees.len(), 0);
 }
 
 #[tokio::test]
