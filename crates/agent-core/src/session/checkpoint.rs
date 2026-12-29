@@ -1731,15 +1731,15 @@ fn unstaged_edits(
         let path = workspace_dir.join(rel);
         let oid = if is_link {
             let target = fs::read_link(&path)?;
-            let hashed = git.run(
+            let output = git.run(
                 None,
                 &["hash-object", "--no-filters", "--stdin"],
                 Some(target.as_os_str().as_encoded_bytes()),
             )?;
-            if !hashed.status.success() {
-                return Err(git_failed("hash-object", &hashed));
+            if !output.status.success() {
+                return Err(git_failed("hash-object", &output));
             }
-            Some(String::from_utf8_lossy(&hashed.stdout).trim().to_owned())
+            Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
         } else {
             hashes.get(rel.as_str()).cloned()
         };
@@ -1774,11 +1774,11 @@ fn raw_hashes<'r>(git: &Git<'_>, rels: &[&'r str]) -> Result<BTreeMap<&'r str, S
         let (batch, tail) = rest.split_at(count);
         let mut args = vec!["hash-object", "--no-filters", "--"];
         args.extend_from_slice(batch);
-        let hashed = git.run(None, &args, None)?;
-        if !hashed.status.success() {
-            return Err(git_failed("hash-object", &hashed));
+        let output = git.run(None, &args, None)?;
+        if !output.status.success() {
+            return Err(git_failed("hash-object", &output));
         }
-        let oids = String::from_utf8_lossy(&hashed.stdout);
+        let oids = String::from_utf8_lossy(&output.stdout);
         hashes.extend(
             batch
                 .iter()
@@ -1799,9 +1799,9 @@ fn matches_lfs_pointer(
     blob: &str,
 ) -> Result<bool, CoreError> {
     let size = git.line(&["cat-file", "-s", blob])?;
-    if !size
+    if size
         .and_then(|size| size.parse::<u64>().ok())
-        .is_some_and(|size| size < MAX_LFS_POINTER_BYTES)
+        .is_none_or(|size| size >= MAX_LFS_POINTER_BYTES)
     {
         return Ok(false);
     }

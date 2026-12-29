@@ -141,6 +141,20 @@
 - `crates/agent-core/src/session/mod.rs:repair_torn_tail`: a complete record missing its newline is terminated through the append itself.
 - `crates/agent-desktop/src/mobile_relay/client.rs:RpcGate`: phone RPCs running or waiting are capped, and pairing is checked again when a queued one starts.
 
+## Sub-agent policy, hooks and budgets (issues 5 and 6)
+
+- `crates/agent-harness/src/policy/tool.rs:evaluate_tool_policy`: the lead loop and sub-agents share this one rule set. Unknown and MCP tools cannot be confined to paths, so a `read_only` or write-sliced sandbox denies them even in full access.
+- `crates/agent-swarm/src/coordinator/execute.rs:SwarmCoordinator::execute_sub_agent_tool`: full access is clamped to workspace-write for the rule check, so it only skips the prompt and never a scope check.
+- `crates/agent-harness/src/hooks/gate.rs:HookGate`: sub-agents run the same lifecycle hooks. Project hooks come from `hooks_root` (the project), not from a worker worktree an agent can edit. Hooks run in the agent's own workspace. Hook events from sub-agents are broadcast but not written to the thread log.
+- `crates/agent-swarm/src/coordinator/run_state.rs:TurnLedger`: tokens and steps add up across spawn calls in one turn (last 128 turns). `run_plan` counts per call, because control reuses one turn id for every task node.
+- `crates/agent-swarm/src/types/mod.rs:SwarmLimits`: kept on the coordinator, apart from `SwarmBudget`. Defaults: no per-agent token cap, 512 steps.
+- `crates/agent-swarm/src/coordinator/run_state.rs:WriterLocks`: implementers and verifiers take turns per workspace root, so separate worktrees still run in parallel. Waiting counts against the run's timeout.
+- `crates/agent-swarm/src/types/mod.rs:AgentScope::WriteSlice`: shell and MCP tools are disabled, because their writes cannot be confined.
+- `crates/agent-swarm/src/coordinator/verdict.rs:passed`: a verifier reply with no `VERDICT:` line passes, so a model that ignores the instruction does not fail every run.
+- Not covered: sub-agent usage is still not counted in the profile daily budget, and Studio still drops `SwarmProgress` outside `swarm/run`.
+- `crates/agent-swarm/src/tools/mod.rs:SwarmHandle`: `Ready` is boxed because the coordinator is far larger than the `Deferred` handle (`clippy::large_enum_variant`).
+- `crates/agent-swarm/src/coordinator/mod.rs:SwarmCoordinator::run_single_agent`: the tool call future is boxed. The hook and approval path otherwise grows every future that embeds a swarm run past the `clippy::large_futures` limit, including the CLI's.
+
 ## OAuth refresh, OAuth start and server bounds (`fix/oauth-mcp-server-bounds`)
 
 - `crates/agent-core/src/auth/store.rs:CredentialStore::set_oauth_client`: a generic PKCE or device login records its `client_id` and `token_url` so it can be refreshed later. The record is keyed by a hash of the refresh token, not by provider, so one account's refresh token is never sent to the server another account signed in with. `set_refreshed` moves the record when the token rotates.

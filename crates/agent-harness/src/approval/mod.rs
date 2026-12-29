@@ -278,13 +278,13 @@ impl ApprovalBroker {
     }
 
     /// Dropping the returned future before a decision removes the approval and reports it denied.
-    pub fn await_pending(
-        &self,
-        thread_id: &ThreadId,
-        turn_id: &TurnId,
+    pub fn await_pending<'a>(
+        &'a self,
+        thread_id: &'a ThreadId,
+        turn_id: &'a TurnId,
         request: ApprovalRequest,
         rx: oneshot::Receiver<ApprovalDecision>,
-        event_tx: &broadcast::Sender<HarnessEvent>,
+        event_tx: &'a broadcast::Sender<HarnessEvent>,
     ) -> impl Future<Output = Result<ApprovalDecision, HarnessError>> {
         let ApprovalRequest {
             id: approval_id,

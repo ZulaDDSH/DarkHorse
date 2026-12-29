@@ -605,3 +605,50 @@ async fn read_only_access_mode_hard_denies_subagent_writes() -> TestResult {
     assert_eq!(errored_calls, vec!["write_file", "no_such_tool"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn implementers_sharing_a_workspace_never_overlap() -> TestResult {
+    let dir = tempdir()?;
+    let peak = Arc::new(AtomicUsize::new(0));
+    let provider = Arc::new(ConcurrencyTrackingProvider {
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        peak: Arc::clone(&peak),
+    });
+    let policy = Arc::new(PolicyEngine::new(SandboxPolicy::workspace_default(
+        dir.path().to_path_buf(),
+    ))?);
+    let (event_tx, _rx) = broadcast::channel(64);
+    let coordinator = SwarmCoordinator::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        policy,
+        Arc::new(ApprovalBroker::default()),
+        event_tx,
+        "mock",
+    );
+    let tasks = (0..2)
+        .map(|i| {
+            SubAgentTask::new(
+                AgentRole::Implementer,
+                format!("Edit part {i}"),
+                AgentScope::WorkspaceScoped {
+                    root: dir.path().to_path_buf(),
+                },
+            )
+        })
+        .collect();
+
+    let results = coordinator
+        .run_subagents_parallel(
+            &ThreadId::new_v4(),
+            &TurnId::new_v4(),
+            tasks,
+            String::new(),
+            SwarmBudget::default(),
+        )
+        .await?;
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+    Ok(())
+}

@@ -67,13 +67,57 @@ impl SwarmBudget {
     }
 }
 
+/// Caps that sit on top of [`SwarmBudget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmLimits {
+    pub max_tokens_per_agent: Option<u64>,
+    /// Model steps across all agents counted against one budget.
+    pub max_total_steps: Option<usize>,
+}
+
+impl Default for SwarmLimits {
+    fn default() -> Self {
+        Self {
+            max_tokens_per_agent: None,
+            max_total_steps: Some(512),
+        }
+    }
+}
+
+impl SwarmLimits {
+    pub fn validate(&self) -> Result<(), SwarmError> {
+        if self.max_tokens_per_agent == Some(0) {
+            return Err(SwarmError::InvalidPlan(
+                "max_tokens_per_agent must be at least 1".to_owned(),
+            ));
+        }
+        if self.max_total_steps == Some(0) {
+            return Err(SwarmError::InvalidPlan(
+                "max_total_steps must be at least 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AgentScope {
-    ReadOnlySlice { allowed_paths: Vec<PathBuf> },
-    WorkspaceScoped { root: PathBuf },
-    GitWorktree { path: PathBuf },
+    ReadOnlySlice {
+        allowed_paths: Vec<PathBuf>,
+    },
+    WorkspaceScoped {
+        root: PathBuf,
+    },
+    GitWorktree {
+        path: PathBuf,
+    },
+    /// Like [`Self::WorkspaceScoped`], but writes are confined to `allowed_paths`.
+    WriteSlice {
+        root: PathBuf,
+        allowed_paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

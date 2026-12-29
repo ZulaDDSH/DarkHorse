@@ -205,7 +205,7 @@ async fn execute_auto_card(
     };
 
     let card_controller = match controller.scoped_for_worktree(exec_dir.clone(), budgets) {
-        Ok(scoped) => scoped,
+        Ok(scoped) => scoped.with_hooks_root(workspace_root.clone()),
         Err(err) => {
             recover_failed_card(
                 &board,
