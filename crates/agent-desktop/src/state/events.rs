@@ -597,12 +597,37 @@ impl StudioStore {
 #[allow(clippy::expect_used)]
 mod tests {
     use agent_protocol::{
-        FrameStatus, HarnessEvent, InterruptedToolInfo, ItemId, SessionRecoverySummary, ThreadId,
-        ThreadRecoveryState, ThreadRecoverySummary, TurnId,
+        FrameStatus, HarnessEvent, InterruptedToolInfo, ItemId, SessionRecoverySummary, SubAgentId,
+        ThreadId, ThreadRecoveryState, ThreadRecoverySummary, TurnId,
     };
     use chrono::Utc;
 
     use crate::state::{DesktopConfig, StudioStore, ThreadItem};
+
+    #[test]
+    fn swarm_progress_outside_a_swarm_run_fills_the_board() {
+        let mut store = StudioStore::new(&DesktopConfig::default());
+        let event = HarnessEvent::SwarmProgress {
+            thread_id: ThreadId::new("thread-team"),
+            turn_id: TurnId::new_v4(),
+            sub_agent_id: SubAgentId::new("explorer-1"),
+            role: "explorer".to_owned(),
+            status: "running".to_owned(),
+            message: Some("Scanning repository layout".to_owned()),
+        };
+        store.apply_harness_event(&event);
+
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.members.len(), 1);
+        assert_eq!(snapshot.members[0].state, "working");
+        assert_eq!(snapshot.tasks.len(), 1);
+        assert!(
+            snapshot
+                .board_messages
+                .iter()
+                .any(|message| message.text == "Scanning repository layout")
+        );
+    }
 
     #[test]
     fn usage_shows_the_server_window_and_warns_once_on_overflow() {

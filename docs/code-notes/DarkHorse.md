@@ -178,3 +178,15 @@
 ## Desktop helper hooks (`fix/desktop-helper-hooks`)
 
 - `crates/agent-desktop/src/bridge/mod.rs`: the three swarm coordinators (team mode, auto-queue, `swarm/run`) take `runtime.hook_gate()`, so Studio sub-agents share the lead's project-hook consent instead of asking again, as `commands/control.rs` already does. They already ran the hooks.
+
+## Desktop live swarm progress and MCP connection (`fix/desktop-live-progress`)
+
+- `crates/agent-desktop/src/bridge/mod.rs:DesktopApp` main event loop: `HarnessEvent::SwarmProgress` is routed to `apply_swarm_progress`, so team mode, auto-queue and `swarm/run` progress reach the Studio board. Other events still go to `apply_harness_event_direct`. Lagged receives log at `warn!`.
+- `crates/agent-desktop/src/bridge/mod.rs:handle_swarm_run`: no longer runs a per-run subscriber and `select!` loop. That loop duplicated progress already delivered by the main loop and dropped buffered trailing events when the run finished. It now only broadcasts the completed or failed notification.
+- `crates/agent-desktop/src/bridge/mod.rs:boot_embedded_harness_inner`: the embedded event receiver is subscribed before any coordinator starts, so early recovery events are not lost.
+- `crates/agent-desktop/src/bridge/mod.rs:DesktopApp::boot_embedded_harness_async`: replaces the sync boot. It holds `embedded_boot_lock` and runs MCP discovery first. `spawn_upstream_bridge` and `rebind_embedded_profile` both use it.
+- `crates/agent-desktop/src/bridge/mod.rs:load_mcp_server_configs` and `mcp_config_path`: read `mcp_servers.json` beside the embedded credential store. A missing or corrupt file loads no servers and logs a warning.
+- `crates/agent-desktop/src/bridge/mod.rs:discover_mcp_tools`: runs `McpManager::register_all_enabled` into a separate `ToolRegistry` under `MCP_DISCOVERY_TIMEOUT` (20s). Discovered tools are merged into the main and worker registries. Failures and timeouts log and continue. Boot can wait up to 20s for MCP discovery.
+- `crates/agent-desktop/src/bridge/mod.rs:is_mcp_mutation` and `schedule_embedded_mcp_reconnect`: a successful `mcp/add`, `mcp/remove` or `mcp/toggle` reboots the embedded harness in the background. `reconnect_embedded_mcp` waits up to `EMBEDDED_RECONNECT_WAIT` (300s) for active turns to finish, then gives up and the change applies on next restart.
+- `crates/agent-desktop/src/state/events.rs` test `swarm_progress_outside_a_swarm_run_fills_the_board`: a SwarmProgress event with no swarm run fills the members and board.
+- Not addressed here: the MCP auth header scheme for `Cli` and `ApiKey` token types (`crates/agent-tools/src/mcp/client.rs`), SSE multi-line data parsing (`crates/agent-tools/src/mcp/client.rs`), and the `harness-default` placeholder model on swarm members (`crates/agent-desktop/src/state/tasks.rs`).
