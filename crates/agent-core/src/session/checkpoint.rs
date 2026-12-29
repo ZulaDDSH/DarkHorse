@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::session::JsonlSessionStore;
+use crate::session::confined::{parents_are_real_dirs, remove_entry, write_confined};
 
 pub const MAX_CHECKPOINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_CHECKPOINT_FILES: usize = 10_000;
@@ -64,6 +65,8 @@ const GIT_SETTINGS: [&str; 7] = [
 /// programs, and includes pull in config files the copy made for a capture would not cover.
 const REFUSED_REPOSITORY_CONFIG: &str =
     r"^(filter\..*\.(clean|smudge|process)|include\..*|includeif\..*)$";
+/// The private git directory's stand-in for the user's global and system config.
+const USER_CONFIG: &str = "user-config";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CheckpointManifest {
@@ -229,7 +232,7 @@ impl CheckpointStore {
             root_dir,
             capture_timeout: GIT_CAPTURE_TIMEOUT,
             timed_out: Arc::default(),
-            git_env: Arc::from(Vec::new()),
+            git_env: Arc::from(default_git_env()),
             #[cfg(test)]
             stall: None,
             #[cfg(test)]
@@ -244,9 +247,9 @@ impl CheckpointStore {
         self
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     fn with_git_env(mut self, env: Vec<(OsString, OsString)>) -> Self {
-        self.git_env = Arc::from(env);
+        self.git_env = self.git_env.iter().cloned().chain(env).collect();
         self
     }
 
@@ -425,17 +428,8 @@ impl CheckpointStore {
         // The grace period is for the worker to stop git and clean up. A capture that only
         // finished during it still missed the deadline.
         let wait = deadline.saturating_duration_since(Instant::now()) + CAPTURE_GRACE;
-        let result = match receiver.recv_timeout(wait) {
-            Ok((Ok(_), finished)) if finished > deadline => {
-                Err(capture_timed_out("workspace capture"))
-            }
-            Ok((result, _)) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(capture_timed_out("workspace capture")),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(CoreError::InvalidConfig(
-                "workspace checkpoint capture stopped unexpectedly".to_owned(),
-            )),
-        };
-        if result.is_err() && Instant::now() >= deadline {
+        let (result, ran_late) = settle_capture(receiver.recv_timeout(wait), deadline);
+        if ran_late {
             self.timed_out
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -505,20 +499,18 @@ impl CheckpointStore {
         let cache = self.index_cache_path(git.workspace_dir)?;
         let tree_oid = snapshot_git_tree(&bound_git, location, &cache)?;
         let (files, links) = hash_tree_entries(&bound_git, location, &tree_oid, &cache)?;
-        // Listing names runs no program, so the repository's own index can be read directly.
-        let omitted = list_paths(
-            git,
-            &[
-                "ls-files",
-                "-z",
-                "--cached",
-                "--ignored",
-                "--exclude-standard",
-            ],
-        )?
-        .into_iter()
-        .filter(|rel| !files.contains_key(rel))
-        .collect();
+        // A tracked file that is on disk but not in the tree was left out by the rules the tree
+        // was staged under, whatever the ignore rules say by now. Listing runs no program.
+        let omitted = list_paths(git, &["ls-files", "-z"])?
+            .into_iter()
+            .filter(|rel| {
+                !files.contains_key(rel)
+                    && fs::symlink_metadata(git.workspace_dir.join(rel)).map_or_else(
+                        |err| err.kind() != ErrorKind::NotFound,
+                        |meta| !meta.is_dir(),
+                    )
+            })
+            .collect();
 
         let info = CheckpointInfo {
             thread_id: thread_id.clone(),
@@ -580,8 +572,29 @@ impl CheckpointStore {
         let kinds = snapshot_entry_kinds(&bound_git, &location, manifest)?;
         let kind_of = |rel: &str| kinds.get(rel).copied().unwrap_or(EntryKind::File);
         let untracked = list_paths(&git, &["ls-files", "-z", "--others", "--exclude-standard"])?;
+        let snapshot_paths: BTreeSet<&String> = manifest.files.keys().collect();
+        // Captures leave out tracked files the ignore rules match, so they are not part of
+        // the snapshot either and a rewind must not take them away. The capture lists the ones
+        // it left out, since the rules may have changed since; older manifests only have the
+        // rules in force now.
+        let mut kept: BTreeSet<String> = manifest.omitted.clone();
+        kept.extend(list_paths(
+            &git,
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--ignored",
+                "--exclude-standard",
+            ],
+        )?);
+        // Tracked since the capture, or otherwise absent from it: the rewind removes these.
+        let removable: Vec<String> = list_paths(&git, &["ls-files", "-z"])?
+            .into_iter()
+            .filter(|rel| !snapshot_paths.contains(rel) && !kept.contains(rel))
+            .collect();
         if !force {
-            let mut conflicts = Vec::new();
+            let mut conflicts = unstaged_edits(&git, workspace_dir, &removable)?;
             for rel in &untracked {
                 let full_path = workspace_dir.join(rel);
                 let unchanged_snapshot_file = manifest.files.contains_key(rel)
@@ -604,26 +617,8 @@ impl CheckpointStore {
         }
 
         let mut restored = 0usize;
-        let snapshot_paths: BTreeSet<&String> = manifest.files.keys().collect();
-        // Captures leave out tracked files the ignore rules match, so they are not part of
-        // the snapshot either and a rewind must not take them away. The capture lists the ones
-        // it left out, since the rules may have changed since; older manifests only have the
-        // rules in force now.
-        let mut kept: BTreeSet<String> = manifest.omitted.clone();
-        kept.extend(list_paths(
-            &git,
-            &[
-                "ls-files",
-                "-z",
-                "--cached",
-                "--ignored",
-                "--exclude-standard",
-            ],
-        )?);
-        for rel in list_paths(&git, &["ls-files", "-z"])? {
-            if !snapshot_paths.contains(&rel) && !kept.contains(&rel) {
-                restored = restored.saturating_add(remove_entry(workspace_dir, &rel)?);
-            }
+        for rel in &removable {
+            restored = restored.saturating_add(remove_entry(workspace_dir, rel)?);
         }
 
         if force {
@@ -762,6 +757,15 @@ impl CheckpointStore {
 
         let blobs_dir = self.blobs_dir();
         for (rel, hash) in &manifest.files {
+            // Rewriting an identical file would only lose its permissions and access rules.
+            let path = workspace_dir.join(rel);
+            if parents_are_real_dirs(workspace_dir, rel)?
+                && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+                && sha256_file(&path).is_ok_and(|actual| actual == *hash)
+            {
+                restored = restored.saturating_add(1);
+                continue;
+            }
             let blob_path = blobs_dir.join(hash);
             let bytes = fs::read(&blob_path)?;
             write_confined(workspace_dir, rel, &bytes)?;
@@ -782,6 +786,40 @@ impl CheckpointStore {
     fn manifest_path(&self, thread_id: &ThreadId, frame_id: u64) -> PathBuf {
         self.thread_dir(thread_id)
             .join(format!("frame-{frame_id}.json"))
+    }
+}
+
+/// Tests pin the attribute lookup, so a `GIT_ATTR_NOSYSTEM` where they run cannot turn off the
+/// cache they exercise.
+fn default_git_env() -> Vec<(OsString, OsString)> {
+    if cfg!(test) {
+        vec![("GIT_ATTR_NOSYSTEM".into(), "0".into())]
+    } else {
+        Vec::new()
+    }
+}
+
+/// A capture's result, and whether the capture ran past `deadline`. A result is judged by when
+/// the worker finished it, not by when the caller got round to reading it.
+fn settle_capture<T>(
+    received: Result<(Result<T, CoreError>, Instant), mpsc::RecvTimeoutError>,
+    deadline: Instant,
+) -> (Result<T, CoreError>, bool) {
+    match received {
+        Ok((Ok(_), finished)) if finished > deadline => {
+            (Err(capture_timed_out("workspace capture")), true)
+        }
+        Ok((result, finished)) => {
+            let ran_late = result.is_err() && finished >= deadline;
+            (result, ran_late)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => (Err(capture_timed_out("workspace capture")), true),
+        Err(mpsc::RecvTimeoutError::Disconnected) => (
+            Err(CoreError::InvalidConfig(
+                "workspace checkpoint capture stopped unexpectedly".to_owned(),
+            )),
+            Instant::now() >= deadline,
+        ),
     }
 }
 
@@ -871,6 +909,7 @@ fn bind_repository(
         config.extend_from_slice(&worktree_config);
     }
     fs::write(bound.dir.join("config"), config)?;
+    write_user_config(git, location, &bound.dir.join(USER_CONFIG))?;
     fs::write(bound.dir.join("HEAD"), "ref: refs/heads/checkpoint\n")?;
     let info = location.common_dir.join("info");
     if let Some(exclude) = read_if_present(&info.join("exclude"))? {
@@ -932,6 +971,80 @@ fn bind_repository(
         return Err(git_failed("config", &output));
     }
     Ok(bound)
+}
+
+/// Writes the user's and system's settings, as git resolves them for the repository itself, to
+/// `path`. A `includeIf "gitdir:..."` in them would not match the private git directory.
+fn write_user_config(git: &Git<'_>, location: &RepoLocation, path: &Path) -> Result<(), CoreError> {
+    let output = git.run(None, &["config", "--list", "--show-scope", "-z"], None)?;
+    if !output.status.success() {
+        return Err(git_failed("config", &output));
+    }
+    // git-lfs keeps objects under the git directory by default, and the private one is deleted
+    // after the run. This comes first so that the user's own setting still wins.
+    let mut config = b"[lfs]\n\tstorage = ".to_vec();
+    let lfs = location.common_dir.join("lfs");
+    push_quoted(&mut config, lfs.to_string_lossy().as_bytes(), true);
+    config.push(b'\n');
+
+    let mut fields = output.stdout.split(|&b| b == 0);
+    while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+        if scope != b"system" && scope != b"global" {
+            continue;
+        }
+        let mut parts = entry.splitn(2, |&b| b == b'\n');
+        let key = parts.next().unwrap_or_default();
+        let value = parts.next();
+        let (Some(first), Some(last)) = (
+            key.iter().position(|&b| b == b'.'),
+            key.iter().rposition(|&b| b == b'.'),
+        ) else {
+            continue;
+        };
+        let section = &key[..first];
+        // Their contents are already part of the list.
+        if section == b"include" || section == b"includeif" {
+            continue;
+        }
+        config.push(b'[');
+        config.extend_from_slice(section);
+        if first < last {
+            config.push(b' ');
+            push_quoted(&mut config, &key[first + 1..last], false);
+        }
+        config.extend_from_slice(b"]\n\t");
+        config.extend_from_slice(&key[last + 1..]);
+        if let Some(value) = value {
+            config.extend_from_slice(b" = ");
+            push_quoted(&mut config, value, true);
+        }
+        config.push(b'\n');
+    }
+
+    // Global config can hold credentials.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(&config)?;
+    Ok(())
+}
+
+/// Quotes a config value or subsection name. Only values understand control-character escapes.
+fn push_quoted(out: &mut Vec<u8>, text: &[u8], value: bool) {
+    out.push(b'"');
+    for &byte in text {
+        match byte {
+            b'"' | b'\\' => out.extend_from_slice(&[b'\\', byte]),
+            b'\n' if value => out.extend_from_slice(b"\\n"),
+            b'\t' if value => out.extend_from_slice(b"\\t"),
+            _ => out.push(byte),
+        }
+    }
+    out.push(b'"');
 }
 
 fn read_if_present(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
@@ -1188,7 +1301,7 @@ fn conversion_config(git: &Git<'_>) -> Result<Vec<u8>, CoreError> {
             "config",
             "-z",
             "--get-regexp",
-            r"^(filter\..*|core\.eol|core\.safecrlf|core\.checkroundtripencoding)$",
+            r"^(filter\..*|core\.(eol|safecrlf|checkroundtripencoding|filemode|symlinks))$",
         ],
         None,
     )?;
@@ -1498,82 +1611,62 @@ fn entry_unchanged(
     }
 }
 
-/// Removes the file or symlink at `rel` under `root`, never a directory, and never through a
-/// symlink in a parent: that entry would be outside `root`. Returns how many it removed.
-fn remove_entry(root: &Path, rel: &str) -> Result<usize, CoreError> {
-    if !parents_are_real_dirs(root, rel)? {
-        return Ok(0);
+/// The paths among `rels` whose bytes on disk are not what the index holds, so deleting them
+/// would lose an edit git cannot give back.
+fn unstaged_edits(
+    git: &Git<'_>,
+    workspace_dir: &Path,
+    rels: &[String],
+) -> Result<Vec<String>, CoreError> {
+    let mut edited = Vec::new();
+    if rels.is_empty() {
+        return Ok(edited);
     }
-    let path = root.join(rel);
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if !meta.is_dir() => {
-            fs::remove_file(&path)?;
-            Ok(1)
-        }
-        _ => Ok(0),
+    let output = git.run(None, &["ls-files", "-s", "-z"], None)?;
+    if !output.status.success() {
+        return Err(git_failed("ls-files", &output));
     }
-}
-
-/// The parts of a workspace-relative path, refusing any that would leave the workspace.
-fn relative_parts(rel: &str) -> Result<Vec<&std::ffi::OsStr>, CoreError> {
-    Path::new(rel)
-        .components()
-        .map(|part| match part {
-            Component::Normal(part) => Ok(part),
-            _ => Err(CoreError::InvalidConfig(format!(
-                "checkpoint path {rel:?} is not inside the workspace"
-            ))),
+    // `<mode> <blob> <stage>\t<path>`. A conflicted path has no stage 0, so it counts as edited.
+    let staged: BTreeMap<String, String> = split_nul(&output.stdout)
+        .into_iter()
+        .filter_map(|record| {
+            let (meta, path) = record.split_once('\t')?;
+            let mut fields = meta.split(' ').skip(1);
+            let (oid, stage) = (fields.next()?, fields.next()?);
+            (stage == "0").then(|| (path.to_owned(), oid.to_owned()))
         })
-        .collect()
-}
-
-/// Whether every directory between `root` and `rel` is a real directory, not a symlink or
-/// missing, so `root.join(rel)` names a place inside `root`.
-fn parents_are_real_dirs(root: &Path, rel: &str) -> Result<bool, CoreError> {
-    let parts = relative_parts(rel)?;
-    let mut dir = root.to_path_buf();
-    for part in parts.iter().take(parts.len().saturating_sub(1)) {
-        dir.push(part);
-        if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
-            return Ok(false);
+        .collect();
+    for rel in rels {
+        if !parents_are_real_dirs(workspace_dir, rel)? {
+            continue;
+        }
+        let path = workspace_dir.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            continue;
+        }
+        // `--no-filters`: a line-ending change is still the user's bytes.
+        let hashed = if meta.file_type().is_symlink() {
+            let target = fs::read_link(&path)?;
+            git.run(
+                None,
+                &["hash-object", "--no-filters", "--stdin"],
+                Some(target.as_os_str().as_encoded_bytes()),
+            )?
+        } else {
+            git.run(None, &["hash-object", "--no-filters", "--", rel], None)?
+        };
+        if !hashed.status.success() {
+            return Err(git_failed("hash-object", &hashed));
+        }
+        let oid = String::from_utf8_lossy(&hashed.stdout);
+        if staged.get(rel).map(String::as_str) != Some(oid.trim()) {
+            edited.push(rel.clone());
         }
     }
-    Ok(true)
-}
-
-/// Writes `bytes` to `rel` under `root` without following a symlink: a symlink or file where
-/// a directory belongs, or a symlink where the file belongs, is removed and replaced, so the
-/// write cannot land outside `root`.
-fn write_confined(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), CoreError> {
-    let parts = relative_parts(rel)?;
-    let Some((leaf, parents)) = parts.split_last() else {
-        return Err(CoreError::InvalidConfig(
-            "checkpoint path is empty".to_owned(),
-        ));
-    };
-    let mut path = root.to_path_buf();
-    for part in parents {
-        path.push(part);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => continue,
-            Ok(_) => fs::remove_file(&path)?,
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
-        fs::create_dir(&path)?;
-    }
-    path.push(leaf);
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if !meta.is_dir() => fs::remove_file(&path)?,
-        _ => {}
-    }
-    // `create_new` fails rather than follow a symlink that appears at the path meanwhile.
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    file.write_all(bytes)?;
-    Ok(())
+    Ok(edited)
 }
 
 fn read_and_check_out(git: &Git<'_>, tmp_index: &Path, tree_oid: &str) -> Result<(), CoreError> {
@@ -1711,6 +1804,7 @@ impl<'a> Git<'a> {
             cmd.args(["-c", setting]);
         }
         cmd.args(args);
+        cmd.envs(self.env.iter().map(|(key, value)| (key, value)));
         if let Some(index_path) = index_path {
             cmd.env("GIT_INDEX_FILE", index_path);
         }
@@ -1718,9 +1812,10 @@ impl<'a> Git<'a> {
             cmd.env("GIT_DIR", &bound.dir)
                 .env("GIT_WORK_TREE", &bound.work_tree)
                 .env("GIT_OBJECT_DIRECTORY", &bound.objects_dir)
+                .env("GIT_CONFIG_GLOBAL", bound.dir.join(USER_CONFIG))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env_remove("GIT_COMMON_DIR");
         }
-        cmd.envs(self.env.iter().map(|(key, value)| (key, value)));
         cmd.stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -2129,6 +2224,7 @@ mod tests {
             .arg(ws)
             .args(["-c", "core.autocrlf=false"])
             .args(args)
+            .env("GIT_ATTR_NOSYSTEM", "0")
             .output()
             .expect("run git");
         assert!(
@@ -3130,7 +3226,207 @@ mod tests {
         let with_eol = fingerprint();
         assert_ne!(with_eol, base);
         git(&ws, &["config", "filter.probe.smudge", "cat"]);
-        assert_ne!(fingerprint(), with_eol);
+        let with_filter = fingerprint();
+        assert_ne!(with_filter, with_eol);
+        git(&ws, &["config", "core.filemode", "true"]);
+        let executable_bits = fingerprint();
+        git(&ws, &["config", "core.filemode", "false"]);
+        assert_ne!(fingerprint(), executable_bits);
+    }
+
+    #[test]
+    fn attribute_files_are_unknown_when_git_has_no_system_file() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        let checkpoints = CheckpointStore::from_sessions_dir(&dir.path().join("sessions"))
+            .with_git_env(vec![("GIT_ATTR_NOSYSTEM".into(), "1".into())]);
+        let git_runner = checkpoints.git(&ws, None);
+        let location = locate_worktree(&git_runner)
+            .expect("locate")
+            .expect("work tree");
+        assert_eq!(
+            user_attribute_files(&git_runner, &location).expect("lookup"),
+            None
+        );
+    }
+
+    #[test]
+    fn an_early_capture_error_read_after_the_deadline_is_not_a_timeout() {
+        let finished = Instant::now();
+        let deadline = finished + Duration::from_millis(1);
+        thread::sleep(Duration::from_millis(5));
+        let failed = || Err::<(), _>(CoreError::InvalidConfig("early".to_owned()));
+
+        let (result, ran_late) = settle_capture(Ok((failed(), finished)), deadline);
+        assert!(result.is_err());
+        assert!(!ran_late);
+
+        let (_, ran_late) = settle_capture(Ok((failed(), deadline)), deadline);
+        assert!(ran_late);
+    }
+
+    #[test]
+    fn git_capture_records_an_omission_made_under_rules_that_change_mid_run() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        let exclude = ws.join(".git/info/exclude");
+        fs::create_dir_all(exclude.parent().expect("info dir")).expect("info dir");
+        fs::write(&exclude, "local.env\n").expect("exclude");
+        fs::write(ws.join("local.env"), "SECRET=1\n").expect("write env");
+        fs::write(ws.join("app.rs"), "v1\n").expect("write app");
+        git(&ws, &["add", "-f", "local.env"]);
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let hook_exclude = exclude.clone();
+        let checkpoints =
+            CheckpointStore::from_sessions_dir(sessions.root_dir()).with_hook(move |point| {
+                if point == TestPoint::RepositoryBound {
+                    fs::write(&hook_exclude, "").expect("clear exclude");
+                }
+            });
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        let raw = fs::read_to_string(checkpoints.manifest_path(&tid, 0)).expect("manifest");
+        let manifest: CheckpointManifest = serde_json::from_str(&raw).expect("parse manifest");
+        assert!(!manifest.files.contains_key("local.env"));
+        assert!(manifest.omitted.contains("local.env"), "{manifest:?}");
+    }
+
+    #[test]
+    fn git_rewind_keeps_an_unstaged_edit_to_a_file_tracked_after_the_capture() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("app.rs"), "v1\n").expect("write app");
+        git(&ws, &["add", "app.rs"]);
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        fs::write(ws.join("new.rs"), "staged\n").expect("write new");
+        fs::write(ws.join("same.rs"), "staged\n").expect("write same");
+        git(&ws, &["add", "new.rs", "same.rs"]);
+        fs::write(ws.join("new.rs"), "edited\n").expect("edit new");
+        sessions
+            .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+            .expect("append");
+
+        let err = checkpoints
+            .rewind(&sessions, &tid, 0, false)
+            .expect_err("an unstaged edit would be lost");
+        expect_conflict(err, &["new.rs"]);
+        assert!(ws.join("same.rs").exists());
+
+        // What the index still holds can go without force.
+        git(&ws, &["add", "new.rs"]);
+        checkpoints
+            .rewind(&sessions, &tid, 0, false)
+            .expect("nothing left to lose");
+        assert!(!ws.join("new.rs").exists());
+        assert!(!ws.join("same.rs").exists());
+    }
+
+    #[test]
+    fn git_checkpoint_honors_config_included_for_the_repository_directory() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("app.rs"), "v1\n").expect("write app");
+        fs::write(ws.join("local.env"), "SECRET=1\n").expect("write env");
+        let global = dir.path().join("global.gitconfig");
+        let scoped = dir.path().join("scoped.gitconfig");
+        let ignore = dir.path().join("scoped.ignore");
+        fs::write(&ignore, "local.env\n").expect("write ignore");
+        git(
+            &ws,
+            &[
+                "config",
+                "--file",
+                &scoped.to_string_lossy(),
+                "core.excludesFile",
+                &ignore.to_string_lossy(),
+            ],
+        );
+        git(
+            &ws,
+            &[
+                "config",
+                "--file",
+                &global.to_string_lossy(),
+                "includeIf.gitdir:repo/.git.path",
+                &scoped.to_string_lossy(),
+            ],
+        );
+
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir())
+            .with_git_env(vec![("GIT_CONFIG_GLOBAL".into(), global.into_os_string())]);
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        let files = manifest_files(&checkpoints, &tid, 0);
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["app.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_capture_keeps_lfs_storage_in_the_repository() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        let seen = dir.path().join("lfs-storage");
+        let env = slow_repo(
+            &ws,
+            &format!("git config lfs.storage > '{}'; cat", seen.display()),
+        );
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir()).with_git_env(env);
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        let storage = fs::read_to_string(&seen).expect("the filter ran");
+        assert!(storage.trim().ends_with("repo/.git/lfs"), "{storage:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_backup_rewind_keeps_file_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("workspace");
+        fs::create_dir_all(&ws).expect("create ws");
+        let files = [("secret.txt", 0o600), ("run.sh", 0o750)];
+        for (name, mode) in files {
+            fs::write(ws.join(name), "v1").expect("write");
+            fs::set_permissions(ws.join(name), fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        checkpoints.record(&tid, 0, &ws).expect("capture");
+
+        for force in [false, true] {
+            if force {
+                for (name, _) in files {
+                    fs::write(ws.join(name), "v2").expect("edit");
+                }
+            }
+            sessions
+                .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+                .expect("append");
+            checkpoints
+                .rewind(&sessions, &tid, 0, force)
+                .expect("rewind");
+            for (name, mode) in files {
+                let meta = fs::metadata(ws.join(name)).expect("stat");
+                assert_eq!(meta.permissions().mode() & 0o777, mode, "{name}");
+                assert_eq!(fs::read_to_string(ws.join(name)).expect("read"), "v1");
+            }
+        }
     }
 
     #[cfg(unix)]

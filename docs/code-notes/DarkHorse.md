@@ -93,3 +93,11 @@
 - `crates/agent-tools/src/shell/mod.rs:ShellExecTool::execute`: An explicit `timeout_ms` is capped by the tool-context timeout (`ctx.timeout`), the same bound the default timeout already used. Before, a caller-supplied `timeout_ms` could run past the policy timeout.
 - `crates/agent-desktop/frontend/src/components/ModelPicker.tsx:ModelPicker`: The search input no longer binds its own key handler. The handler lives on the panel, so the input's keys bubbled into it a second time and one key press moved the highlight by two rows, or selected a model twice.
 - `crates/agent-harness/src/approval/mod.rs:approval_scope_key`: A half-comment left by an earlier edit is replaced by one full sentence about the per-action approval scope.
+
+## Checkpoint capture and rewind safety
+
+- `crates/agent-core/src/session/checkpoint.rs:write_user_config`: git runs against a private git directory, so an `includeIf "gitdir:..."` in global or system config would not match there. The settings are resolved once against the real repository and written to a private stand-in for both scopes. `lfs.storage` is pointed at the repository's `lfs` directory first, because git-lfs would otherwise store captured objects in the private directory that is deleted after the run.
+- `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::capture_git_tree`: `omitted` is every tracked path that is on disk but not in the tree. Asking the ignore rules again could disagree with the rules the tree was staged under.
+- `crates/agent-core/src/session/checkpoint.rs:unstaged_edits`: a non-force rewind removes tracked files added since the capture only when the index still holds their exact bytes.
+- `crates/agent-core/src/session/confined.rs`: rewind deletes and writes resolve names against a parent directory that is held open (`openat` family on unix; on Windows a handle that denies delete sharing), so a parent swapped for a symlink or junction cannot redirect them. Replaced files keep their unix permission bits; identical files are not rewritten.
+- Known limits: a build older than the `omitted` field can delete an omitted tracked file when it rewinds a newer checkpoint. On Windows a replaced file that was edited gets its parent's inherited ACL.
