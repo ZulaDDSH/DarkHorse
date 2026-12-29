@@ -12,5 +12,6 @@ pub use tools::{
     register_swarm_tools,
 };
 pub use types::{
-    AgentRole, AgentScope, SubAgentResult, SubAgentTask, SwarmBudget, SwarmPlan, SwarmReport,
+    AgentRole, AgentScope, SubAgentResult, SubAgentTask, SwarmBudget, SwarmLimits, SwarmPlan,
+    SwarmReport,
 };

@@ -29,7 +29,7 @@ pub use config::CliPaths;
 pub use shutdown::exit_on_termination_signal;
 
 pub async fn run_cli(cli: Cli) -> Result<()> {
-    let code = run_cli_with_exit_code(cli).await?;
+    let code = Box::pin(run_cli_with_exit_code(cli)).await?;
     if code != EXIT_SUCCESS {
         bail!("command exited with status code {code}");
     }
