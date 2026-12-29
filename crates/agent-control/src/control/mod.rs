@@ -10,6 +10,7 @@ pub use scheduler::ScheduleRunner;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use agent_core::{ChatMessage, HierarchyStore, ThreadRecord, truncate_head_tail};
 use agent_protocol::hierarchy::dag::MAX_TASK_NODES;
@@ -24,6 +25,7 @@ use tracing::warn;
 
 use crate::control::run_lock::RunLock;
 use crate::error::ControlError;
+use crate::lock::DEFAULT_REPO_LOCK_WAIT;
 use crate::plan::{HeuristicPlanner, TaskPlanner};
 use crate::verification::{GateReport, VerificationGate};
 use crate::worktree::WorktreeManager;
@@ -40,6 +42,7 @@ pub struct ControlConfig {
     pub gate: VerificationGate,
     pub use_worktrees: bool,
     pub worktree_root: PathBuf,
+    pub repo_lock_wait: Duration,
 }
 
 impl ControlConfig {
@@ -53,6 +56,7 @@ impl ControlConfig {
             gate: VerificationGate::workspace_defaults(),
             use_worktrees: false,
             worktree_root: workspace.join(".darkhorse").join("worktrees"),
+            repo_lock_wait: DEFAULT_REPO_LOCK_WAIT,
         }
     }
 
@@ -291,13 +295,25 @@ impl MasterController {
 
         let mut gate = None;
         let mut dispatch_ok = session.task_dag.all_succeeded() && !self.is_cancelled(&session)?;
-        let manager = WorktreeManager::new(
-            self.workspace_root.clone(),
-            self.config.worktree_root.clone(),
-        );
+        let manager = self.worktree_manager();
 
         let mut integration: Option<(String, String)> = None;
+        // Held until the target branch is checked out again.
+        let mut repo_lock = None;
         if dispatch_ok && merge_tracked && !session.worktrees.is_empty() {
+            match manager.lock_repository().await {
+                Ok(lock) => {
+                    repo_lock = Some(lock);
+                    // The wait can be long; a cancel made meanwhile skips integration.
+                    dispatch_ok = !self.is_cancelled(&session)?;
+                }
+                Err(err) => {
+                    warn!(error = %err, "cannot lock the repository for integration");
+                    dispatch_ok = false;
+                }
+            }
+        }
+        if dispatch_ok && repo_lock.is_some() {
             match manager.begin_integration(session.id.as_ref()).await {
                 Ok((original, branch)) => {
                     let mut merge_error = None;
@@ -390,11 +406,16 @@ impl MasterController {
     ) -> Result<(), ControlError> {
         let mut iterations = 0usize;
         let max_iterations = MAX_TASK_NODES.saturating_mul(2);
+        let mut repository_blocked = false;
 
         while !session.task_dag.is_complete() {
             if self.is_cancelled(session)? {
                 session.set_status(SessionStatus::Cancelled);
                 session.task_dag.skip_pending();
+                break;
+            }
+            // Blocked tasks stay `Pending`: a rerun never resets `Failed` or `Skipped`.
+            if repository_blocked {
                 break;
             }
             iterations += 1;
@@ -435,11 +456,8 @@ impl MasterController {
                     && node.role == WorkerRole::Coder
                     && matches!(node.scope, TaskScope::Workspace { .. })
                 {
-                    let manager = WorktreeManager::new(
-                        self.workspace_root.clone(),
-                        self.config.worktree_root.clone(),
-                    );
-                    match manager.create(&node.id).await {
+                    let manager = self.worktree_manager();
+                    match manager.create_for(&session.id, &node.id).await {
                         Ok(mapping) => {
                             node.scope = TaskScope::Worktree {
                                 path: mapping.path.clone(),
@@ -453,6 +471,14 @@ impl MasterController {
                                 session.task_dag.set_status(&node.id, TaskStatus::Failed);
                                 continue;
                             }
+                        }
+                        Err(
+                            err @ (ControlError::RepositoryBusy(_)
+                            | ControlError::InterruptedRun { .. }),
+                        ) => {
+                            warn!(task = %node.id, error = %err, "repository unavailable; leaving the task pending for a rerun");
+                            repository_blocked = true;
+                            break;
                         }
                         Err(err) => {
                             warn!(task = %node.id, error = %err, "worktree creation failed; failing the task instead of falling back to the primary workspace");
@@ -482,6 +508,9 @@ impl MasterController {
                 dispatched.push(node);
             }
 
+            if dispatched.is_empty() && repository_blocked {
+                continue;
+            }
             if dispatched.is_empty() || self.save_progress(session)? {
                 session.task_dag.skip_pending();
                 break;
@@ -592,13 +621,18 @@ impl MasterController {
         else {
             return Ok(());
         };
-        let manager = WorktreeManager::new(
-            self.workspace_root.clone(),
-            self.config.worktree_root.clone(),
-        );
+        let manager = self.worktree_manager();
         let message = format!("darkhorse worker {}", mapping.task_id);
         manager.commit_all(&mapping, &message).await?;
         Ok(())
+    }
+
+    fn worktree_manager(&self) -> WorktreeManager {
+        WorktreeManager::new(
+            self.workspace_root.clone(),
+            self.config.worktree_root.clone(),
+        )
+        .with_lock_wait(self.config.repo_lock_wait)
     }
 
     fn ensure_master_thread(&self, session: &Session) -> Result<ThreadInfo, ControlError> {

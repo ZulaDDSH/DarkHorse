@@ -132,7 +132,7 @@ async fn execute_auth_login<W: Write>(
                 let pkce = OAuthFlow::generate_pkce();
                 let state = OAuthFlow::generate_state();
                 let (port, callback_handle) =
-                    OAuthFlow::listen_loopback_callback(state.clone(), Duration::from_secs(180))
+                    OAuthFlow::listen_loopback_callback(state.clone(), Duration::from_mins(3))
                         .await?;
                 let redirect_uri = format!("http://127.0.0.1:{port}/callback");
                 let cfg = OAuthConfig {

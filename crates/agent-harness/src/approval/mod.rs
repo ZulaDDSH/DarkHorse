@@ -77,7 +77,7 @@ fn value_digest(value: Option<&Value>) -> String {
 
 impl Default for ApprovalBroker {
     fn default() -> Self {
-        Self::new(Duration::from_secs(120))
+        Self::new(Duration::from_mins(2))
     }
 }
 

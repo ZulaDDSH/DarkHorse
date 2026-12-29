@@ -2,7 +2,7 @@
 
 ## Workspace Layout
 
-This repository is a Cargo workspace (edition 2024, MSRV 1.85) with eight crates:
+This repository is a Cargo workspace (edition 2024, MSRV 1.92) with eight crates:
 
 - `crates/agent-protocol`: Pure synchronous wire types, JSON-RPC 2.0 framing, newtype IDs, lifecycle events, approval types, tool envelopes, connector/MCP configs, hierarchy state, and bounded sync line framing (zero async/runtime dependencies).
 - `crates/agent-core`: Core domain logic, auth/OAuth connectors, streaming LLM providers, tool/skill traits, JSONL session storage, head/tail truncation, and context compaction.
