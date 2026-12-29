@@ -5,6 +5,27 @@ so `darkhorse --version` does not match them.
 
 ## Unreleased
 
+### Security
+
+- Shell allow-list: a command now needs approval if it redirects to or from a file (`2>&1` and
+  `/dev/null` are still allowed), sets environment variables, names the program by path, or uses
+  line breaks or substitutions. Allow-list entries containing a path or an assignment no longer
+  auto-allow (#58).
+- Only advertised tools run, search and git tools obey the allowed read paths, and a turn's
+  stricter access mode is enforced (#58).
+- Subagents follow the lead's access mode, and their read paths and worktree scopes stay inside
+  the parent's (#58).
+- Approve-for-session is narrower for MCP calls and global memory writes, and switching to Full
+  Access no longer releases hook consent or explorer subagent approvals (#58).
+- Writes through dangling symlinks cannot leave the workspace, `git_status` and `git_diff` no
+  longer run repository-configured programs, and `read_file` and shell output files are size
+  capped (#58).
+- The desktop app ignores mobile relay frames from unpaired or revoked devices, rejects unsafe
+  model and session ids, strips control characters from freebuff prompts and redacts the harness
+  token (#58).
+- The credentials temporary file is created private, and OAuth sign-in ignores stray loopback
+  connections (#58).
+
 ### Added
 
 - Quickstart, architecture, and OAuth and MCP setup guides.
@@ -23,6 +44,20 @@ so `darkhorse --version` does not match them.
   (#68).
 - `mcp toggle <name> --enabled true|false` parses, so servers can be disabled from the CLI (#68).
 - OAuth logins are refreshed when they expire (#68).
+- MCP servers recover after a crash or timeout, HTTP sessions are tracked, and one failing server
+  no longer stops the others from registering (#58).
+- Streaming keeps split characters and line endings intact, counts OpenAI usage once, and sends
+  compaction summaries to Anthropic (#58).
+- Session logs recover from a half-written last line, interrupted turns no longer leave tool calls
+  unanswered, and rewind checks that a git snapshot is complete before touching files (#58).
+- Turn cancel and goal stop work during approvals and running tools, a busy thread rejects a second
+  turn, and approvals restored after a restart reach WebSocket clients (#58).
+- A failed worker commit fails the task and keeps the edits, auto-queue workers edit their own
+  worktree instead of the main checkout, and failed attempts count against the budget (#58).
+- Refreshed OAuth tokens are saved to their account, interrupted voice downloads no longer count as
+  installed, and a locked memory database is no longer deleted (#58).
+- Shell calls no longer hang on background jobs, and Ctrl-C stops shell and MCP child processes
+  (#58).
 - `scripts/install.sh` builds the desktop frontend and checks the Tauri system libraries.
 - The README describes the Tauri desktop app and has working OAuth and MCP examples.
 
