@@ -67,6 +67,8 @@ const REFUSED_REPOSITORY_CONFIG: &str =
     r"^(filter\..*\.(clean|smudge|process)|include\..*|includeif\..*)$";
 /// The private git directory's stand-in for the user's global and system config.
 const USER_CONFIG: &str = "user-config";
+/// The store holds copies of git config, so no git listing or snapshot may see any of it.
+const STORE_IGNORE: &[u8] = b"*\n";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CheckpointManifest {
@@ -347,7 +349,7 @@ impl CheckpointStore {
         }
         sessions.validate_frame_range(thread_id, frame_id)?;
         let raw = fs::read_to_string(&manifest_path)?;
-        let manifest: CheckpointManifest = serde_json::from_str(&raw)?;
+        let mut manifest: CheckpointManifest = serde_json::from_str(&raw)?;
         if manifest.info.frame_id != frame_id {
             return Err(CoreError::InvalidConfig(format!(
                 "checkpoint manifest frame_id {} does not match requested frame_id {frame_id}",
@@ -372,9 +374,15 @@ impl CheckpointStore {
             )));
         }
 
+        // Older snapshots can hold the store itself, which a rewind must not write back.
+        let store = store_prefix(&self.root_dir, &workspace_dir);
+        if let Some(store) = &store {
+            manifest.files.retain(|rel, _| !rel.starts_with(store));
+        }
+
         let restored_files = match manifest.info.storage_kind {
             CheckpointStorageKind::GitTree => {
-                self.restore_git_tree(&workspace_dir, &manifest, force)?
+                self.restore_git_tree(&workspace_dir, &manifest, store.as_deref(), force)?
             }
             CheckpointStorageKind::FileBackup => {
                 self.restore_file_backup(&workspace_dir, &manifest, force)?
@@ -556,6 +564,7 @@ impl CheckpointStore {
         &self,
         workspace_dir: &Path,
         manifest: &CheckpointManifest,
+        store: Option<&str>,
         force: bool,
     ) -> Result<usize, CoreError> {
         let git = self.git(workspace_dir, None);
@@ -633,7 +642,7 @@ impl CheckpointStore {
             fs::create_dir_all(&self.root_dir)?;
             let tmp_index = self.root_dir.join(format!("index-{}.tmp", Uuid::new_v4()));
             let checked_out =
-                read_and_check_out(&bound_git, &tmp_index, &manifest.info.snapshot_ref);
+                read_and_check_out(&bound_git, &tmp_index, &manifest.info.snapshot_ref, store);
             let _ = fs::remove_file(&tmp_index);
             let _ = fs::remove_file(index_lock_path(&tmp_index));
             checked_out?;
@@ -894,6 +903,7 @@ fn bind_repository(
     location: &RepoLocation,
     action: &str,
 ) -> Result<BoundRepo, CoreError> {
+    ignore_store(root)?;
     let dir = root.join("repos").join(Uuid::new_v4().to_string());
     fs::create_dir_all(dir.join("refs"))?;
     fs::create_dir_all(dir.join("info"))?;
@@ -971,6 +981,40 @@ fn bind_repository(
         return Err(git_failed("config", &output));
     }
     Ok(bound)
+}
+
+/// Makes git ignore everything under `root`, which may sit inside the workspace. It is in
+/// place before any config is copied there.
+fn ignore_store(root: &Path) -> Result<(), CoreError> {
+    let path = root.join(".gitignore");
+    let in_place = || {
+        fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == 2)
+            && fs::read(&path).is_ok_and(|bytes| bytes == STORE_IGNORE)
+    };
+    if in_place() {
+        return Ok(());
+    }
+    fs::create_dir_all(root)?;
+    // Renamed into place: git never reads a partial file, and a link is replaced, not followed.
+    let tmp = root.join(format!("gitignore-{}.tmp", Uuid::new_v4()));
+    fs::write(&tmp, STORE_IGNORE)?;
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        // A concurrent run may have put it there first.
+        if !in_place() {
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
+/// The store's path inside the workspace, in manifest form with a trailing slash, or `None`
+/// when the workspace does not contain it.
+fn store_prefix(root: &Path, workspace_dir: &Path) -> Option<String> {
+    let root = fs::canonicalize(root).ok()?;
+    let workspace = fs::canonicalize(workspace_dir).ok()?;
+    let rel = normalize_relative_path(&workspace, &root).ok()?;
+    (!rel.is_empty()).then(|| format!("{rel}/"))
 }
 
 /// Writes the user's and system's settings, as git resolves them for the repository itself, to
@@ -1669,14 +1713,51 @@ fn unstaged_edits(
     Ok(edited)
 }
 
-fn read_and_check_out(git: &Git<'_>, tmp_index: &Path, tree_oid: &str) -> Result<(), CoreError> {
+fn read_and_check_out(
+    git: &Git<'_>,
+    tmp_index: &Path,
+    tree_oid: &str,
+    skip_prefix: Option<&str>,
+) -> Result<(), CoreError> {
     let read = git.run(Some(tmp_index), &["read-tree", tree_oid], None)?;
     if !read.status.success() {
         return Err(git_failed("read-tree", &read));
     }
+    if let Some(prefix) = skip_prefix {
+        drop_entries_under(git, tmp_index, prefix)?;
+    }
     let checkout = git.run(Some(tmp_index), &["checkout-index", "-a", "-f"], None)?;
     if !checkout.status.success() {
         return Err(git_failed("checkout-index", &checkout));
+    }
+    Ok(())
+}
+
+/// Removes the entries under `prefix`, relative to the workspace, from the index.
+fn drop_entries_under(git: &Git<'_>, index_path: &Path, prefix: &str) -> Result<(), CoreError> {
+    let listed = git.run(Some(index_path), &["ls-files", "-z"], None)?;
+    if !listed.status.success() {
+        return Err(git_failed("ls-files", &listed));
+    }
+    let mut dropped = Vec::new();
+    for raw in listed
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|raw| raw.starts_with(prefix.as_bytes()))
+    {
+        dropped.extend_from_slice(raw);
+        dropped.push(0);
+    }
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    let output = git.run(
+        Some(index_path),
+        &["update-index", "--force-remove", "-z", "--stdin"],
+        Some(&dropped),
+    )?;
+    if !output.status.success() {
+        return Err(git_failed("update-index", &output));
     }
     Ok(())
 }
@@ -4047,5 +4128,92 @@ mod tests {
             .record(&tid, 1, &ws)
             .expect_err("the workspace is skipped from then on");
         assert!(err.to_string().contains("until restart"), "{err}");
+    }
+
+    #[test]
+    fn git_capture_keeps_a_store_inside_the_workspace_out_of_the_repository() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("app.rs"), "v1\n").expect("write app");
+        git(
+            &ws,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://repo-secret-token@example.invalid/repo.git",
+            ],
+        );
+        let global = dir.path().join("global.gitconfig");
+        git(
+            &ws,
+            &[
+                "config",
+                "--file",
+                &global.to_string_lossy(),
+                "http.extraheader",
+                "Authorization: Bearer user-secret-token",
+            ],
+        );
+
+        let sessions = JsonlSessionStore::new(ws.join(".darkhorse").join("sessions"));
+        let checkpoints = CheckpointStore::from_sessions_dir(sessions.root_dir())
+            .with_git_env(vec![("GIT_CONFIG_GLOBAL".into(), global.into_os_string())]);
+        let tid = seed_thread(&sessions, &ws);
+        // The second capture reuses the cached index.
+        for frame in [0, 1] {
+            checkpoints.record(&tid, frame, &ws).expect("capture");
+            let files = manifest_files(&checkpoints, &tid, frame);
+            assert!(files.contains_key("app.rs"), "{files:?}");
+            assert!(
+                !files
+                    .keys()
+                    .any(|rel| rel.starts_with(".darkhorse/sessions/checkpoints/")),
+                "{files:?}"
+            );
+        }
+
+        let objects = git(&ws, &["cat-file", "--batch-all-objects", "--batch"]);
+        assert!(!objects.contains("secret-token"), "{objects}");
+    }
+
+    #[test]
+    fn git_rewind_leaves_out_a_store_an_older_snapshot_holds() {
+        let dir = tempdir().expect("tempdir");
+        let ws = dir.path().join("repo");
+        init_repo(&ws);
+        fs::write(ws.join("app.rs"), "v1\n").expect("write app");
+        let store_dir = ws.join(".darkhorse").join("sessions").join("checkpoints");
+        let held = store_dir.join("repos").join("old").join("user-config");
+        fs::create_dir_all(store_dir.join("repos").join("old")).expect("create old repo dir");
+        fs::write(&held, "secret\n").expect("write old config");
+
+        // A store outside the workspace captures these as ordinary files, as older builds did.
+        let sessions = JsonlSessionStore::new(dir.path().join("sessions"));
+        let outside = CheckpointStore::from_sessions_dir(sessions.root_dir());
+        let tid = seed_thread(&sessions, &ws);
+        outside.record(&tid, 0, &ws).expect("capture");
+        let checkpoints = CheckpointStore::new(store_dir);
+        fs::create_dir_all(checkpoints.thread_dir(&tid)).expect("create thread dir");
+        fs::copy(
+            outside.manifest_path(&tid, 0),
+            checkpoints.manifest_path(&tid, 0),
+        )
+        .expect("copy manifest");
+        assert!(
+            manifest_files(&checkpoints, &tid, 0)
+                .contains_key(".darkhorse/sessions/checkpoints/repos/old/user-config")
+        );
+        fs::remove_file(&held).expect("remove old config");
+
+        for force in [false, true] {
+            sessions
+                .append(&tid, &SessionRecord::Message(ChatMessage::user("hi")))
+                .expect("append");
+            checkpoints
+                .rewind(&sessions, &tid, 0, force)
+                .expect("rewind");
+            assert!(!held.exists(), "force={force}");
+        }
     }
 }
