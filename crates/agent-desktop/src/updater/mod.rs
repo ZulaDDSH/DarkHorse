@@ -356,7 +356,7 @@ impl UpdaterManager {
             },
         );
 
-        let bytes = match tokio::time::timeout(Duration::from_secs(300), download_fut).await {
+        let bytes = match tokio::time::timeout(Duration::from_mins(5), download_fut).await {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(err)) => {
                 emit_progress(

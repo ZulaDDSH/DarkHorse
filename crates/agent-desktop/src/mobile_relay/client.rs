@@ -729,12 +729,12 @@ impl MobileRelayManager {
                 }
             }
             "hello" | "snapshot_req" => {
-                if let Some(device_id) = decrypted.get("device_id").and_then(Value::as_str) {
-                    if !device_id.is_empty() {
-                        let mut g = self.inner.write().await;
-                        if g.config.touch_device(device_id) {
-                            let _ = g.store.save(&g.config);
-                        }
+                if let Some(device_id) = decrypted.get("device_id").and_then(Value::as_str)
+                    && !device_id.is_empty()
+                {
+                    let mut g = self.inner.write().await;
+                    if g.config.touch_device(device_id) {
+                        let _ = g.store.save(&g.config);
                     }
                 }
                 if let Ok(snap) = self.build_encrypted_snapshot(bridge, &from).await {

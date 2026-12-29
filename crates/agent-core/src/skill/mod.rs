@@ -238,43 +238,41 @@ impl SkillLoader {
         let disabled = load_disabled_skills(global_dir);
         let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
 
-        if let Some(store) = plugin_store {
-            if let Ok(installed) = store.list_installed(false) {
-                for info in installed {
-                    if !info.enabled || info.manifest.kind != PluginKind::SkillPack {
-                        continue;
-                    }
-                    let root = PathBuf::from(&info.install_dir);
-                    if let Ok(canon_root) = fs::canonicalize(&root) {
-                        if let Some(spec) = info.manifest.skill_pack.as_ref() {
-                            for rel in &spec.instructions {
-                                let candidate = root.join(rel);
-                                let fallback =
-                                    plugin_instruction_fallback_name(&info.manifest.id, rel);
-                                if candidate.is_file()
-                                    && let Ok(canon_file) = fs::canonicalize(&candidate)
-                                    && canon_file.starts_with(&canon_root)
-                                    && let Ok(content) = fs::read_to_string(&canon_file)
-                                    && let Ok(mut skill) = Self::parse_skill_markdown_with_fallback(
-                                        canon_file,
-                                        &content,
-                                        SkillScope::Plugin,
-                                        Some(fallback),
-                                    )
-                                {
-                                    skill.enabled = !disabled.contains(&skill.name);
-                                    by_name.insert(skill.name.clone(), skill);
-                                }
-                            }
-                        }
-                    }
-                    if let Ok(found) =
-                        Self::load_skills_from_dir_with_scope(&root, SkillScope::Plugin)
-                    {
-                        for mut skill in found {
+        if let Some(store) = plugin_store
+            && let Ok(installed) = store.list_installed(false)
+        {
+            for info in installed {
+                if !info.enabled || info.manifest.kind != PluginKind::SkillPack {
+                    continue;
+                }
+                let root = PathBuf::from(&info.install_dir);
+                if let Ok(canon_root) = fs::canonicalize(&root)
+                    && let Some(spec) = info.manifest.skill_pack.as_ref()
+                {
+                    for rel in &spec.instructions {
+                        let candidate = root.join(rel);
+                        let fallback = plugin_instruction_fallback_name(&info.manifest.id, rel);
+                        if candidate.is_file()
+                            && let Ok(canon_file) = fs::canonicalize(&candidate)
+                            && canon_file.starts_with(&canon_root)
+                            && let Ok(content) = fs::read_to_string(&canon_file)
+                            && let Ok(mut skill) = Self::parse_skill_markdown_with_fallback(
+                                canon_file,
+                                &content,
+                                SkillScope::Plugin,
+                                Some(fallback),
+                            )
+                        {
                             skill.enabled = !disabled.contains(&skill.name);
                             by_name.insert(skill.name.clone(), skill);
                         }
+                    }
+                }
+                if let Ok(found) = Self::load_skills_from_dir_with_scope(&root, SkillScope::Plugin)
+                {
+                    for mut skill in found {
+                        skill.enabled = !disabled.contains(&skill.name);
+                        by_name.insert(skill.name.clone(), skill);
                     }
                 }
             }

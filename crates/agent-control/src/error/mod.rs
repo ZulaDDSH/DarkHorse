@@ -37,6 +37,14 @@ pub enum ControlError {
     #[error("session `{0}` is already being run")]
     SessionBusy(SessionId),
 
+    #[error("repository `{0}` is locked by another run")]
+    RepositoryBusy(String),
+
+    #[error(
+        "`{branch}` is still checked out in `{repo}` from an interrupted run; check out your own branch and run again"
+    )]
+    InterruptedRun { repo: String, branch: String },
+
     #[error("session `{0}` was cancelled")]
     SessionCancelled(SessionId),
 

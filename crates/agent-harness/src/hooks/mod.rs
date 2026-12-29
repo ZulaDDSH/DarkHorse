@@ -81,12 +81,12 @@ pub async fn run_lifecycle_hooks(
             outcome.terminal_error = Some(err);
             break;
         }
-        if let Some(m) = msg {
-            if !m.trim().is_empty() {
-                outcome.messages.push(m.clone());
-                if is_denied && outcome.denied_reason.is_none() {
-                    outcome.denied_reason = Some(m);
-                }
+        if let Some(m) = msg
+            && !m.trim().is_empty()
+        {
+            outcome.messages.push(m.clone());
+            if is_denied && outcome.denied_reason.is_none() {
+                outcome.denied_reason = Some(m);
             }
         }
         if is_denied {
@@ -364,38 +364,38 @@ async fn execute_single_hook(
         );
     }
 
-    if let Ok(parsed) = serde_json::from_str::<HookVerdictPayload>(stdout_str.trim()) {
-        if let Some(verdict_str) = parsed.verdict.as_deref() {
-            let verdict = match verdict_str.trim().to_ascii_lowercase().as_str() {
-                "allow" => HookVerdictKind::Allow,
-                "deny" | "block" => HookVerdictKind::Deny,
-                "message" | "warn" => HookVerdictKind::Message,
-                other => {
-                    return handle_hook_failure(
-                        hook,
-                        event,
-                        tool_name,
-                        started,
-                        exit_code,
-                        false,
-                        format!("hook returned unknown verdict `{other}`"),
-                    );
-                }
-            };
-            return SingleHookOutcome {
-                record: HookExecutionRecord {
-                    hook_name: hook.name.clone(),
+    if let Ok(parsed) = serde_json::from_str::<HookVerdictPayload>(stdout_str.trim())
+        && let Some(verdict_str) = parsed.verdict.as_deref()
+    {
+        let verdict = match verdict_str.trim().to_ascii_lowercase().as_str() {
+            "allow" => HookVerdictKind::Allow,
+            "deny" | "block" => HookVerdictKind::Deny,
+            "message" | "warn" => HookVerdictKind::Message,
+            other => {
+                return handle_hook_failure(
+                    hook,
                     event,
-                    tool_name: tool_name.to_owned(),
-                    verdict,
-                    message: parsed.message,
-                    duration_ms,
+                    tool_name,
+                    started,
                     exit_code,
-                    timed_out: false,
-                },
-                fatal_error: None,
-            };
-        }
+                    false,
+                    format!("hook returned unknown verdict `{other}`"),
+                );
+            }
+        };
+        return SingleHookOutcome {
+            record: HookExecutionRecord {
+                hook_name: hook.name.clone(),
+                event,
+                tool_name: tool_name.to_owned(),
+                verdict,
+                message: parsed.message,
+                duration_ms,
+                exit_code,
+                timed_out: false,
+            },
+            fatal_error: None,
+        };
     }
 
     if status.success() {
