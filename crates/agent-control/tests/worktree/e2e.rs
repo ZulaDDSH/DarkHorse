@@ -641,7 +641,9 @@ async fn interrupted_coder_node_is_redispatched_over_its_stale_worktree() {
     assert_eq!(outcome.status, SessionStatus::Completed);
     let reloaded = controller.find_session(&session.id).expect("reload");
     assert_eq!(reloaded.worktrees.len(), 1, "no duplicate mapping");
-    assert_eq!(worktree_count(&repo), 1);
+    assert_eq!(worktree_count(&repo), 2, "partial work is set aside");
+    let kept = manager.path_for(&node_id).with_extension("kept-1");
+    assert!(kept.join("partial.txt").exists());
     assert!(!repo.join("partial.txt").exists());
 }
 
