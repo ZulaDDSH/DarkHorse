@@ -72,6 +72,7 @@ jobs:
 
       - name: Build desktop frontend
         working-directory: crates/agent-desktop/frontend
+        shell: bash
         run: |
           npm ci
           npm run build
