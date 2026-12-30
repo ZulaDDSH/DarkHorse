@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::Emitter as _;
-use tokio::sync::{RwLock, Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -31,6 +32,7 @@ const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CONCURRENT_MOBILE_RPCS: usize = 4;
+const MAX_PENDING_MOBILE_RPCS: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MobileRelayStatus {
@@ -53,6 +55,41 @@ enum HostCommand {
     SendEncrypted { target: String, payload: Value },
 }
 
+/// Bounds the RPCs phones may have running or waiting to run.
+#[derive(Debug, Clone)]
+struct RpcGate {
+    pending: Arc<Semaphore>,
+    running: Arc<Semaphore>,
+}
+
+impl RpcGate {
+    fn new(max_pending: usize, max_running: usize) -> Self {
+        Self {
+            pending: Arc::new(Semaphore::new(max_pending)),
+            running: Arc::new(Semaphore::new(max_running)),
+        }
+    }
+
+    fn admit(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.pending).try_acquire_owned().ok()
+    }
+
+    /// Runs `forward` once a slot is free. `still_paired` is asked at that
+    /// point, so a device revoked while queued gets `None`.
+    async fn run(
+        self,
+        _admitted: OwnedSemaphorePermit,
+        still_paired: impl Future<Output = bool> + Send,
+        forward: impl Future<Output = Value> + Send,
+    ) -> Option<Value> {
+        let _slot = self.running.acquire_owned().await.ok()?;
+        if !still_paired.await {
+            return None;
+        }
+        Some(forward.await)
+    }
+}
+
 #[derive(Debug)]
 struct RelayInner {
     store: MobileRelayStore,
@@ -71,7 +108,7 @@ pub struct MobileRelayManager {
     inner: Arc<RwLock<RelayInner>>,
     cmd_tx: mpsc::UnboundedSender<HostCommand>,
     cmd_rx: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<HostCommand>>>>,
-    rpc_permits: Arc<Semaphore>,
+    rpc_gate: RpcGate,
 }
 
 impl Default for MobileRelayManager {
@@ -110,7 +147,7 @@ impl MobileRelayManager {
             })),
             cmd_tx,
             cmd_rx: Arc::new(tokio::sync::Mutex::new(Some(cmd_rx))),
-            rpc_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_MOBILE_RPCS)),
+            rpc_gate: RpcGate::new(MAX_PENDING_MOBILE_RPCS, MAX_CONCURRENT_MOBILE_RPCS),
         }
     }
 
@@ -729,12 +766,12 @@ impl MobileRelayManager {
                 }
             }
             "hello" | "snapshot_req" => {
-                if let Some(device_id) = decrypted.get("device_id").and_then(Value::as_str) {
-                    if !device_id.is_empty() {
-                        let mut g = self.inner.write().await;
-                        if g.config.touch_device(device_id) {
-                            let _ = g.store.save(&g.config);
-                        }
+                if let Some(device_id) = decrypted.get("device_id").and_then(Value::as_str)
+                    && !device_id.is_empty()
+                {
+                    let mut g = self.inner.write().await;
+                    if g.config.touch_device(device_id) {
+                        let _ = g.store.save(&g.config);
                     }
                 }
                 if let Ok(snap) = self.build_encrypted_snapshot(bridge, &from).await {
@@ -747,6 +784,19 @@ impl MobileRelayManager {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
+                let Some(admitted) = self.rpc_gate.admit() else {
+                    warn!("rejected mobile RPC: too many requests pending");
+                    let reply = json!({
+                        "kind": "rpc_res",
+                        "id": req_id,
+                        "error": "The desktop is busy. Try again in a moment.",
+                    });
+                    return self
+                        .seal_for_target(&from, reply)
+                        .await
+                        .into_iter()
+                        .collect();
+                };
                 let method = decrypted
                     .get("method")
                     .and_then(Value::as_str)
@@ -765,22 +815,33 @@ impl MobileRelayManager {
                 // flowing; the reply is sealed by the loop to keep sequence numbers ordered.
                 let bridge = bridge.clone();
                 let cmd_tx = self.cmd_tx.clone();
-                let permits = Arc::clone(&self.rpc_permits);
+                let gate = self.rpc_gate.clone();
+                let inner = Arc::clone(&self.inner);
+                let frame = decrypted.clone();
                 tauri::async_runtime::spawn(async move {
-                    let Ok(_permit) = permits.acquire_owned().await else {
-                        return;
+                    let device = frame.clone();
+                    let still_paired = async move {
+                        is_frame_from_paired_device(&inner.read().await.config, &device)
                     };
-                    let res_payload = match bridge.forward_request(rpc_req).await {
-                        Ok(resp) => {
-                            if let Some(err) = resp.error {
-                                json!({ "kind": "rpc_res", "id": req_id, "error": err.message })
-                            } else {
-                                json!({ "kind": "rpc_res", "id": req_id, "result": resp.result })
+                    let forward = async move {
+                        match bridge.forward_request(rpc_req).await {
+                            Ok(resp) => {
+                                if let Some(err) = resp.error {
+                                    json!({ "kind": "rpc_res", "id": req_id, "error": err.message })
+                                } else {
+                                    json!({ "kind": "rpc_res", "id": req_id, "result": resp.result })
+                                }
+                            }
+                            Err(err) => {
+                                json!({ "kind": "rpc_res", "id": req_id, "error": err.to_string() })
                             }
                         }
-                        Err(err) => {
-                            json!({ "kind": "rpc_res", "id": req_id, "error": err.to_string() })
-                        }
+                    };
+                    let outcome = gate.run(admitted, still_paired, forward).await;
+                    let Some(res_payload) =
+                        outcome.or_else(|| unpaired_rpc_reply("rpc_req", &frame))
+                    else {
+                        return;
                     };
                     let _ = cmd_tx.send(HostCommand::SendEncrypted {
                         target: from,
@@ -956,9 +1017,43 @@ fn build_host_ws_url(relay_url: &str, relay_id: &str, host_hash: &str) -> Result
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use serde_json::json;
 
     use super::*;
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn mobile_rpcs_are_bounded_and_rechecked_when_their_turn_comes() {
+        let gate = RpcGate::new(2, 1);
+        let first = gate.admit().expect("first admission");
+        let second = gate.admit().expect("second admission");
+        assert!(gate.admit().is_none());
+
+        let slot = Arc::clone(&gate.running)
+            .acquire_owned()
+            .await
+            .expect("slot");
+        let paired = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&paired);
+        let queued = tokio::spawn(gate.clone().run(
+            first,
+            async move { flag.load(Ordering::SeqCst) },
+            async { json!("ran") },
+        ));
+        tokio::task::yield_now().await;
+        paired.store(false, Ordering::SeqCst);
+        drop(slot);
+        assert_eq!(queued.await.expect("queued rpc"), None);
+
+        let ran = gate
+            .clone()
+            .run(second, async { true }, async { json!("ran") })
+            .await;
+        assert_eq!(ran, Some(json!("ran")));
+        assert!(gate.admit().is_some());
+    }
 
     #[test]
     fn rejected_rpc_requests_get_an_error_reply() {

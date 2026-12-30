@@ -135,7 +135,6 @@ impl Tool for McpToolAdapter {
 pub struct McpManager {
     servers: BTreeMap<String, McpServerConfig>,
     credential_store: Option<CredentialStore>,
-    cli_headers: BTreeMap<String, String>,
     http: Client,
 }
 
@@ -146,11 +145,6 @@ impl McpManager {
 
     pub fn with_credential_store(mut self, store: CredentialStore) -> Self {
         self.credential_store = Some(store);
-        self
-    }
-
-    pub fn with_cli_headers(mut self, headers: BTreeMap<String, String>) -> Self {
-        self.cli_headers = headers;
         self
     }
 
@@ -190,9 +184,7 @@ impl McpManager {
             .cloned()
             .ok_or_else(|| ToolsError::McpNotFound(name.to_owned()))?;
         let oauth_provider = take_oauth_provider(&mut config.transport);
-        let mut client = McpClient::new(config)
-            .with_http_client(self.http.clone())
-            .with_cli_headers(self.cli_headers.clone());
+        let mut client = McpClient::new(config).with_http_client(self.http.clone());
         if let Some(ref store) = self.credential_store {
             client = client.with_credential_store(store.clone());
         }

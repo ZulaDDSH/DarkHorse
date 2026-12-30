@@ -385,12 +385,12 @@ impl CredentialStore {
         let mut existing_id: Option<String> = None;
         let mut existing_key: Option<String> = None;
         for candidate in Self::account_keys(&file, &key) {
-            if let Some(entries) = file.accounts.get(&candidate) {
-                if let Some(found) = entries.iter().find(|account| account.label == label_text) {
-                    existing_id = Some(found.id.clone());
-                    existing_key = Some(candidate.clone());
-                    break;
-                }
+            if let Some(entries) = file.accounts.get(&candidate)
+                && let Some(found) = entries.iter().find(|account| account.label == label_text)
+            {
+                existing_id = Some(found.id.clone());
+                existing_key = Some(candidate.clone());
+                break;
             }
         }
         let id = account_id
@@ -576,34 +576,34 @@ impl CredentialStore {
         }
         let mut active: Option<String> = None;
         for alias in Self::legacy_key_aliases(&key) {
-            if let Some(id) = file.active_accounts.get(&alias) {
-                if accounts.iter().any(|account| &account.id == id) {
-                    active = Some(id.clone());
-                    break;
-                }
+            if let Some(id) = file.active_accounts.get(&alias)
+                && accounts.iter().any(|account| &account.id == id)
+            {
+                active = Some(id.clone());
+                break;
             }
         }
-        if accounts.is_empty() {
-            if let Some(token) = Self::find_token(&file, &key) {
-                let label = token
-                    .account_label
-                    .clone()
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or_else(|| "default".to_owned());
-                accounts.push(StoredAccount {
-                    id: "default".to_owned(),
-                    label,
-                    token: token.clone(),
-                });
-                return Ok((accounts, Some("default".to_owned())));
-            }
+        if accounts.is_empty()
+            && let Some(token) = Self::find_token(&file, &key)
+        {
+            let label = token
+                .account_label
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "default".to_owned());
+            accounts.push(StoredAccount {
+                id: "default".to_owned(),
+                label,
+                token: token.clone(),
+            });
+            return Ok((accounts, Some("default".to_owned())));
         }
-        if active.is_none() && accounts.len() == 1 {
-            if let Some(token) = Self::find_token(&file, &key) {
-                if accounts[0].token.access_token == token.access_token {
-                    active = Some(accounts[0].id.clone());
-                }
-            }
+        if active.is_none()
+            && accounts.len() == 1
+            && let Some(token) = Self::find_token(&file, &key)
+            && accounts[0].token.access_token == token.access_token
+        {
+            active = Some(accounts[0].id.clone());
         }
         Ok((accounts, active))
     }

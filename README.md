@@ -33,7 +33,7 @@ the desktop app only. To get the `darkhorse` CLI, build from source.
 
 ### From source
 
-You need a current stable Rust toolchain and Node.js 20.19+ or 22.12+ (CI uses Node 24).
+You need Rust 1.92 or newer and Node.js 20.19+ or 22.12+ (CI uses Node 24).
 
 `scripts/install.sh` builds the frontend and both binaries, then installs `darkhorse` and
 `darkhorse-studio` into `${PREFIX:-$HOME/.local/bin}`:
@@ -145,7 +145,7 @@ See the [quickstart](docs/quickstart.md#desktop-app) for what differs between th
 darkhorse auth login anthropic --mode oauth \
   --client-id <client-id> --auth-url <authorize-url> --token-url <token-url>
 
-# API key or installed CLI
+# API key, or an installed CLI (the desktop app runs CLI connectors; the CLI refuses them)
 darkhorse auth login anthropic --mode api-key --api-key <key>
 darkhorse auth login anthropic --mode cli --cli-binary claude
 

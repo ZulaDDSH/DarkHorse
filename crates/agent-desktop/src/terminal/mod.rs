@@ -618,7 +618,7 @@ mod tests {
             );
 
         assert_eq!(
-            manager.evict_idle(Duration::from_secs(3600)),
+            manager.evict_idle(Duration::from_hours(1)),
             Vec::<String>::new()
         );
         let evicted = manager.evict_idle(Duration::ZERO);

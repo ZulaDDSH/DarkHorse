@@ -111,7 +111,7 @@
 
 - `crates/agent-core/src/session/checkpoint.rs:write_user_config`: git runs against a private git directory, so an `includeIf "gitdir:..."` in global or system config would not match there. The settings are resolved once against the real repository and written to a private stand-in for both scopes. `lfs.storage` is pointed at the repository's `lfs` directory first, because git-lfs would otherwise store captured objects in the private directory that is deleted after the run.
 - `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::capture_git_tree`: `omitted` is every tracked path that is on disk but not in the tree. Asking the ignore rules again could disagree with the rules the tree was staged under.
-- `crates/agent-core/src/session/checkpoint.rs:unstaged_edits`: a non-force rewind removes tracked files added since the capture only when the index still holds their exact bytes.
+- `crates/agent-core/src/session/checkpoint.rs:unstaged_edits`: a non-force rewind removes tracked files added since the capture only when the index still holds their exact bytes. An LFS file also counts when the staged blob is a pointer to those bytes and the repository's LFS store holds the object. Files are hashed in batches (`raw_hashes`) to avoid one git process each.
 - `crates/agent-core/src/session/confined.rs`: rewind deletes and writes resolve names against a parent directory that is held open (`openat` family on unix; on Windows a handle that denies delete sharing), so a parent swapped for a symlink or junction cannot redirect them. Replaced files keep their unix permission bits; identical files are not rewritten.
 - `crates/agent-core/src/session/checkpoint.rs:ignore_store`: the CLI and desktop keep the store under `<workspace>/.darkhorse/sessions`, and it holds copies of the repository, global and system config, which can carry tokens. A `*` `.gitignore` in the store keeps it out of every snapshot and listing. It also drops such entries from an already cached index. File-backup captures write it too, because their blobs are copies of workspace files, ignored ones included.
 - `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::from_sessions_dir`: an existing store is ignored as soon as it is opened, so one left by an older build is covered before the next capture.
@@ -124,6 +124,22 @@
 - `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::restore_file_backup`: PR 58's `ensure_restore_target_inside` is gone. `confined::write_confined` already keeps every write inside the workspace and also holds when a parent is swapped mid-rewind. The behaviour changes with it: a forced rewind replaces a symlink in the way with a real directory or file instead of refusing. PR 58's test for the refusal is replaced by `file_backup_rewind_does_not_write_through_symlinks`.
 - `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::restore_file_backup`: the parent check now runs with `force` too, so a manifest path that leaves the workspace fails before any file is removed.
 - `crates/agent-core/src/session/checkpoint.rs:verify_git_snapshot_objects`: runs through the rewind's private git directory, so it gets the same hook and config isolation as the other git calls.
+
+## Minor review findings (`fix/review-minor-findings`)
+
+- `crates/agent-harness/src/approval/mod.rs:ApprovalBroker::await_pending`: not an `async fn`, so the abandon guard exists before the first poll. A cancelled turn drops the future, which removes the pending approval and broadcasts its denial; `abandon_pending_approval` only journals it.
+- `crates/agent-harness/src/runtime/mod.rs:reserve_turn`: `turn/start` reserves the thread before replying, so a second start is refused in its reply. A goal turn waits for a user turn instead of failing the goal (`runtime/goal.rs:reserve_goal_turn`). `start_goal` calls `stop_goal` only when replacing a goal, because `stop_goal` cancels every turn on the thread.
+- `crates/agent-harness/src/hooks/mod.rs`: hook processes are held by `agent_tools::ProcessTreeGuard`, so shutdown signals kill their trees too.
+- `crates/agent-harness/src/policy/mod.rs:describe_env`: environment overrides are part of the approval summary, bounded and with control characters escaped.
+- `crates/agent-tools/src/git/mod.rs:run_inspection`: `git_status` and `git_diff` run without hooks, fsmonitor, optional locks, filter programs named by the repository's own config (stock `git lfs` ones excepted) or a dirtiness check inside submodules.
+- `crates/agent-tools/src/shell/backend/local.rs:build_local_command`: `NoDefaultCurrentDirectoryInExePath` stops `cmd` from preferring a program in the workspace over `PATH`. Scripts in the current directory need `.\name`.
+- `crates/agent-tools/src/mcp/client.rs:McpClient::send_stdio_request`: a new session is stored only after its handshake, so a cancelled caller kills it instead of leaving it half started.
+- `crates/agent-tools/src/mcp/client.rs:McpClient::renew_http_session`: a 404 for a request that carried a session id starts a new session and retries once. The old id stays stored until an initialize succeeds.
+- `crates/agent-control/src/worktree/mod.rs:clear_path`: a leftover worktree with uncommitted files is detached and moved to `<name>.kept-N` instead of being deleted.
+- `crates/agent-cli/src/main.rs`: the runtime is shut down with a time limit so a stuck blocking task cannot keep the process alive.
+- `crates/agent-core/src/auth/oauth.rs`: the loopback callback reads a bounded request line.
+- `crates/agent-core/src/session/mod.rs:repair_torn_tail`: a complete record missing its newline is terminated through the append itself.
+- `crates/agent-desktop/src/mobile_relay/client.rs:RpcGate`: phone RPCs running or waiting are capped, and pairing is checked again when a queued one starts.
 
 ## Context windows and cut-off replies (issues 59 and 60)
 
@@ -161,7 +177,7 @@
 
 ## Session control lifecycle (issue 9)
 
-- `crates/agent-control/src/control/mod.rs:MasterController::run`: A node persisted `Running` means the previous process died. It goes back to `Pending` and its worktree mapping is dropped; `WorktreeManager::create` then removes the stale worktree, so partial uncommitted edits of that node are discarded and it starts clean. Without `--use-worktrees` the stale worktree stays on disk, unmerged. Succeeded nodes are not re-run. Worktrees tracked by a session that did not complete are merged even when the resuming run omits `--use-worktrees`.
+- `crates/agent-control/src/control/mod.rs:MasterController::run`: A node persisted `Running` means the previous process died. It goes back to `Pending` and its worktree mapping is dropped; `WorktreeManager::create` then moves a dirty stale worktree aside (`clear_path`), so partial uncommitted edits of that node are kept out of the run and it starts clean. Without `--use-worktrees` the stale worktree stays on disk, unmerged. Succeeded nodes are not re-run. Worktrees tracked by a session that did not complete are merged even when the resuming run omits `--use-worktrees`.
 - `crates/agent-control/src/control/lifecycle.rs:MasterController::save_progress`: The session is written after each batch is marked and after each worker result. Every write re-reads the stored status first so a `control cancel` from another process is not overwritten. The read and write are not atomic.
 - `crates/agent-control/src/control/lifecycle.rs:cancel_stored_session`: Cancellation is cooperative. In-flight workers finish and are charged; no further batch, gate or merge is started. An explicit `control plan` revives a cancelled session.
 - `crates/agent-control/src/control/lifecycle.rs:MasterController::session_project`: A session only runs in its project's canonical root. `scoped_for_worktree` controllers are exempt because auto-kanban runs cards in their own worktrees.
@@ -171,9 +187,24 @@
 
 ## Control lifecycle review fixes
 
-- `crates/agent-control/src/control/run_lock.rs:RunLock`: One `run` per session, held in `run.lock` in the session directory. It is an OS lock (`flock` on Unix, a no-share open on Windows), so a dead process releases it and there is no pid or staleness guessing. `std::fs::File::try_lock` needs Rust 1.89, above the workspace MSRV. The file is never deleted, because unlinking a `flock` file lets two holders lock different inodes.
+- `crates/agent-control/src/control/run_lock.rs:RunLock`: One `run` per session, held in `run.lock` in the session directory. It is an OS lock (`flock` on Unix, a no-share open on Windows), so a dead process releases it and there is no pid or staleness guessing. It predates the 1.92 MSRV, when `std::fs::File::try_lock` (Rust 1.89) was not available. The file is never deleted, because unlinking a `flock` file lets two holders lock different inodes.
 - `crates/agent-control/src/control/mod.rs:MasterController::run`: Interrupted nodes are reset only under the lock, and a stored session newer than the caller's copy wins. Mappings are kept only for nodes of the current DAG that are not `Pending`, so a re-planned session never merges the discarded plan's branches. Their worktrees and branches stay on disk.
+- `crates/agent-control/src/lock/mod.rs:wait_exclusive` / `worktree/mod.rs:WorktreeManager::lock_repository`: One lock per checkout, `darkhorse-repo.lock` in its absolute git directory, so it is shared by runs that use different session stores, never shows in `git status`, and linked worktrees (own `HEAD`) do not block each other. `MasterController::run` holds it from before `begin_integration` until the fast-forward and branch cleanup are done; `WorktreeManager::create` holds it and refuses a `darkhorse/gate/*` `HEAD` (`ControlError::InterruptedRun`), so a worker never branches off unverified merges, whether their run is still integrating, died, or could not check the original branch out again. Waiters poll for up to `ControlConfig::repo_lock_wait` (30 minutes, above the default gate), then get `ControlError::RepositoryBusy`. A run that gives up on integration ends `Failed` and merges on rerun. The lock is not fair, and a cancel is only noticed once the wait ends.
+- `crates/agent-control/src/control/mod.rs:MasterController::execute_dag`: A task refused with `RepositoryBusy` or `InterruptedRun` stays `Pending` and nothing further is dispatched; workers already in that batch still finish. Only `Running` nodes are reset on rerun, so marking it `Failed` or `Skipped` would strand the session.
+- `crates/agent-control/src/worktree/mod.rs:WorktreeManager::create_for`: Planner task ids repeat across sessions (`implement`), so worker branches and directories also carry a digest of the session id. Without it one session's `create` removed another's live worktree.
+- `crates/agent-control/src/worktree/mod.rs:WorktreeManager::begin_integration`: Like `create`, refuses any `darkhorse/gate/*` checkout. Under the lock no live run can own it, so it is left over from a dead one and merging onto it would lose the work.
+- Known limits of the repository lock: it does not cover runs without worker worktrees (their workers and gate still use whatever is checked out) or board approve-and-merge in `agent-harness`.
 - `crates/agent-control/src/control/auto_queue.rs:execute_auto_card`: A cancelled run returns the card to `Pending` before any gate, commit or review submission.
+
+## End-to-end test (issue 8)
+
+- `crates/agent-cli/tests/cli/end_to_end.rs`: Wires the library crates the way the CLI and desktop do (`mcp add` config, `McpManager`, `HarnessRuntime`, deferred swarm tools, `MasterController`) against a scripted `MockProvider` and a loopback HTTP MCP server. It does not drive the `darkhorse` binary, because `--provider mock` cannot script tool calls.
+
+## Minimum Rust version
+
+- `Cargo.toml:workspace.package.rust-version`: 1.92, up from 1.85, which did not hold. Locked dependencies declare up to 1.92 (the Tauri 2.13 stack, `wry`, `tao`, the Linux gtk-rs 0.22 bindings, `rfd`), `rusqlite` 0.44 declares 1.89, and the workspace itself uses let chains (1.88). Keeping 1.85 would have meant rewriting those and pinning old dependencies.
+- `.github/workflows/ci.yml:msrv`: Checks the workspace with exactly the declared toolchain, on Linux only, so `cfg(windows)` code is not covered. A dependency update that needs a newer compiler fails here; raise `rust-version`, the job's `toolchain`, `AGENTS.md` and `README.md` together.
+- Clippy reads `rust-version`, so raising it turns on version-gated lints (`collapsible_if` over let chains, `duration_suboptimal_units`, `manual_is_multiple_of`). Expect source changes with the next bump.
 
 ## Desktop helper hooks (`fix/desktop-helper-hooks`)
 
@@ -203,3 +234,21 @@ This refines the reconnect bullets above.
 - Known gap: a `turn/start` accepted just before the flag rose may not yet be in `active_turns`, because the turn runs on a spawned task. The idle check can miss it for a few milliseconds. Closing this needs the harness to report admission.
 - Known gap (unchanged): auto-queue cards are not counted as busy, and `boot_embedded_harness_inner` still calls `stop_auto_queue`, so a reboot can cancel a card in progress.
 - `crates/agent-desktop/src/bridge/mod.rs:discover_mcp_tools`: connects enabled servers concurrently. Each server gets its own `ToolRegistry` and its own `MCP_SERVER_DISCOVERY_TIMEOUT` (8s), and the results are merged. A hung server no longer delays the others. Boot still waits for the slowest server, so the startup wait is at most about 8s. Each skipped server is logged by name. Tests cover stalled HTTP servers timing out in parallel, the reconnect queue, both gate sides, and active-goal tracking.
+
+## Connector credentials (`fix/connector-credentials`)
+
+- `crates/agent-cli/src/config/mod.rs:ensure_api_credential`: `build_provider` (used by the CLI runtime, swarm and the app-server path) refuses a credential whose auth mode is CLI, with a clear error. Before, the binary name was sent as the API key or bearer token.
+- `crates/agent-desktop/src/bridge/provider.rs:DynamicEmbeddedProvider` still spawns CLI connectors itself and is unchanged. Moving its CLI spawner (`stream_cli_command`, the stream parsers, the argument builders) into `agent-core` was not done: it depends on desktop routing helpers and cannot be compile-checked from this PC, so the CLI path fails clearly for now.
+- NEEDS NOMAD: CLI connectors still cannot run in the `darkhorse` CLI (`run`, `chat`, `swarm`, `serve`). Choose between moving the spawner into `agent-core` as a follow-up PR (CI compiles it) or keeping the desktop-only CLI path. Issue #2 stays "Part of" until then.
+- `crates/agent-tools/src/mcp/auth_header.rs:authorization_value`: every stored MCP credential (API key or OAuth) is sent as `Bearer <token>`. Tokens of type `Cli`, empty tokens and CLI placeholders (`cli`, `cli-authenticated`, `cli:*`) are never sent. `McpClient::build_http_headers` then omits Authorization and logs a warning. A bounded `gh auth token` lookup was not added.
+- `McpClient` and `McpManager::with_cli_headers` were removed. The only caller was a test, and the map let headers reach the wire from outside the server config.
+- Tests: unit tests in `auth_header.rs` and `agent-cli/src/config/mod.rs`; mock-server tests `mcp_api_key_credential_is_sent_as_bearer` and `mcp_cli_connector_credential_is_never_sent` in `crates/agent-tools/tests/integration.rs`.
+
+## Sub-agent context windows (issues 59 and 60)
+
+- `crates/agent-swarm/src/coordinator/context.rs:SwarmCoordinator::step_window`: a sub-agent step uses the lead thread's window (`with_context_window_provider`), else asks the provider each step, as the lead loop does.
+- `crates/agent-swarm/src/coordinator/context.rs:fit_step`: calls `agent_harness::runtime::compact_for_request`, the lead loop's own function, so thresholds, the reply reserve and the refusal above the whole window match. It keeps the 12 most recent messages, the desktop's lead setting.
+- `crates/agent-swarm/src/coordinator/context.rs:overflow_notice`: calls `context_overflowed` on each step's usage. The warning is a `SwarmProgress` message, not a `ContextCompacted` event, because that event would be recorded against the lead thread.
+- Every coordinator built in `crates/agent-desktop/src/bridge/mod.rs` (team, auto-queue, `swarm/run`) and `crates/agent-cli/src/commands/control.rs` passes `HarnessRuntime::context_window_override`, so Studio per-thread overrides and `--context-window` reach sub-agents. `crates/agent-cli/src/commands/swarm.rs` has no runtime, so it passes `--context-window` directly. Without the flag, the provider is asked.
+- `crates/agent-harness/src/runtime/mod.rs`: the three context helpers are re-exported so `agent-swarm` (which already depends on `agent-harness`) reuses them without a new crate edge.
+

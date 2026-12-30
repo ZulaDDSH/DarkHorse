@@ -7,7 +7,7 @@ use agent_core::{
     JsonlSessionStore, LlmProvider, MockProvider, OpenAiCompatibleProvider, OpenAiProvider,
     ProfileManager, StreamEvent, TokenUsage, default_darkhorse_dir,
 };
-use agent_protocol::{McpServerConfig, ProviderKind};
+use agent_protocol::{AuthMode, McpServerConfig, ProviderKind};
 use anyhow::{Context, Result, bail};
 use directories::ProjectDirs;
 
@@ -148,6 +148,17 @@ pub fn build_auth_resolver(flags: &ProviderFlags, paths: &CliPaths) -> AuthResol
     AuthResolver::new(paths.credential_store(), overrides)
 }
 
+// Only the desktop app spawns CLI connectors; here the binary name must never be sent as a key.
+fn ensure_api_credential(kind: &ProviderKind, auth_mode: AuthMode) -> Result<()> {
+    if auth_mode == AuthMode::Cli {
+        bail!(
+            "provider `{kind:?}` is signed in through a CLI connector, which this CLI cannot run yet; \
+             sign in with `darkhorse auth login` using --api-key or OAuth, or use the desktop app"
+        );
+    }
+    Ok(())
+}
+
 pub async fn build_provider(
     flags: &ProviderFlags,
     paths: &CliPaths,
@@ -181,6 +192,7 @@ pub async fn build_provider(
     let cred = resolver.resolve(&kind).await.with_context(|| {
         format!("failed to authenticate provider `{kind:?}`; run `darkhorse auth login` or pass --api-key")
     })?;
+    ensure_api_credential(&kind, cred.auth_mode)?;
 
     match flags.provider {
         ProviderArg::Anthropic => {
@@ -210,5 +222,26 @@ pub async fn build_provider(
             )))
         }
         ProviderArg::Mock => bail!("unreachable mock branch"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_protocol::{AuthMode, ProviderKind};
+
+    use super::ensure_api_credential;
+
+    #[test]
+    fn cli_connector_credential_fails_instead_of_sending_the_binary_name() {
+        assert!(
+            ensure_api_credential(&ProviderKind::Anthropic, AuthMode::Cli)
+                .is_err_and(|err| err.to_string().contains("CLI connector"))
+        );
+    }
+
+    #[test]
+    fn api_key_and_oauth_credentials_are_accepted() {
+        assert!(ensure_api_credential(&ProviderKind::Anthropic, AuthMode::ApiKey).is_ok());
+        assert!(ensure_api_credential(&ProviderKind::OpenAi, AuthMode::OAuth).is_ok());
     }
 }

@@ -120,13 +120,12 @@ pub async fn execute_headless<W: Write + Send + 'static>(
         loop {
             match rx.recv().await {
                 Ok(event) => {
-                    if stream_ndjson {
-                        if let Ok(line) = serde_json::to_string(&event) {
-                            if let Ok(mut guard) = stream_out.lock() {
-                                let _ = writeln!(guard, "{line}");
-                                let _ = guard.flush();
-                            }
-                        }
+                    if stream_ndjson
+                        && let Ok(line) = serde_json::to_string(&event)
+                        && let Ok(mut guard) = stream_out.lock()
+                    {
+                        let _ = writeln!(guard, "{line}");
+                        let _ = guard.flush();
                     }
                     match &event {
                         HarnessEvent::ApprovalRequested { request, .. } => {
@@ -162,10 +161,10 @@ pub async fn execute_headless<W: Write + Send + 'static>(
                             arguments,
                             ..
                         } if matches!(tool_name.as_str(), "write_file" | "edit_file") => {
-                            if let Some(path) = arguments.get("path").and_then(|v| v.as_str()) {
-                                if let Ok(mut f) = files_clone.lock() {
-                                    f.insert(path.to_owned());
-                                }
+                            if let Some(path) = arguments.get("path").and_then(|v| v.as_str())
+                                && let Ok(mut f) = files_clone.lock()
+                            {
+                                f.insert(path.to_owned());
                             }
                         }
                         HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. } => {
@@ -246,10 +245,10 @@ pub async fn execute_headless<W: Write + Send + 'static>(
 
     match opts.output_format {
         OutputFormatArg::Text => {
-            if let Ok(mut guard) = out.lock() {
-                if !response.is_empty() {
-                    writeln!(guard, "{response}")?;
-                }
+            if let Ok(mut guard) = out.lock()
+                && !response.is_empty()
+            {
+                writeln!(guard, "{response}")?;
             }
         }
         OutputFormatArg::Json => {

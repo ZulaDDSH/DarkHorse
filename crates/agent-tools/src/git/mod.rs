@@ -29,13 +29,33 @@ struct GitCommandOutput {
 /// In-memory capture per stream; larger output keeps its head and tail.
 const GIT_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Config overrides applied to every read-only git invocation so repository
-/// config cannot make status/diff execute programs (fsmonitor hooks).
-const GIT_SAFE_CONFIG: [&str; 2] = ["-c", "core.fsmonitor=false"];
+/// Overrides applied to every read-only git invocation so repository config
+/// cannot make status/diff execute programs (fsmonitor and index hooks).
+const GIT_SAFE_CONFIG: [&str; 5] = [
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+];
 
 /// Diff flags that stop repository config/attributes from running external
-/// diff drivers or textconv filters.
-const GIT_DIFF_SAFE_FLAGS: [&str; 2] = ["--no-ext-diff", "--no-textconv"];
+/// diff drivers or textconv filters, here or inside a submodule.
+const GIT_DIFF_SAFE_FLAGS: [&str; 4] = [
+    "--no-ext-diff",
+    "--no-textconv",
+    "--submodule=short",
+    GIT_IGNORE_DIRTY_SUBMODULES,
+];
+
+/// A dirtiness check runs git inside the submodule, under the submodule's own config.
+const GIT_IGNORE_DIRTY_SUBMODULES: &str = "--ignore-submodules=dirty";
+
+/// The only filter programs a repository's own config may keep: `git lfs install --local`.
+const STOCK_FILTERS: [(&str, &str); 2] = [
+    ("clean", "git-lfs clean -- %f"),
+    ("process", "git-lfs filter-process"),
+];
 
 fn git_command_args(args: &[String]) -> Vec<String> {
     GIT_SAFE_CONFIG
@@ -115,6 +135,71 @@ async fn run_git(
     })
 }
 
+/// `-c` overrides that disable the filter programs a repository's own config names.
+/// `listing` is `git config -z --show-scope` output: `scope\0key\nvalue\0`.
+fn filter_overrides(listing: &str) -> Result<Vec<String>, ToolsError> {
+    let mut fields = listing.split('\0');
+    let mut overrides = Vec::new();
+    while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+        if matches!(scope, "system" | "global" | "command") {
+            continue;
+        }
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        let Some((name, variable)) = key.rsplit_once('.') else {
+            continue;
+        };
+        if !matches!(variable, "clean" | "process") || STOCK_FILTERS.contains(&(variable, value)) {
+            continue;
+        }
+        // `-c` splits at the first `=`, so such a name cannot be overridden.
+        if name.contains('=') {
+            return Err(ToolsError::InvalidInput(format!(
+                "refusing to run git: repository filter `{name}` cannot be disabled"
+            )));
+        }
+        overrides.extend([
+            "-c".to_owned(),
+            format!("{key}="),
+            "-c".to_owned(),
+            format!("{name}.required=false"),
+        ]);
+    }
+    Ok(overrides)
+}
+
+/// Runs `status`/`diff` with the repository's filter programs disabled.
+async fn run_inspection(
+    cwd: &Path,
+    action: &str,
+    args: &[String],
+    max_duration: Duration,
+) -> Result<GitCommandOutput, ToolsError> {
+    let list = [
+        "config",
+        "--show-scope",
+        "--includes",
+        "-z",
+        "--get-regexp",
+        "^filter\\.",
+    ]
+    .map(str::to_owned);
+    let mut full = match run_git(cwd, "config", &list, max_duration).await {
+        Ok(listing) if listing.stdout.len() >= GIT_CAPTURE_BYTES => {
+            return Err(ToolsError::InvalidInput(
+                "refusing to run git: filter configuration is too large to inspect".to_owned(),
+            ));
+        }
+        Ok(listing) => filter_overrides(&listing.stdout)?,
+        // Exit code 1: no filter is configured.
+        Err(ToolsError::Git {
+            exit_code: Some(1), ..
+        }) => Vec::new(),
+        Err(err) => return Err(err),
+    };
+    full.extend_from_slice(args);
+    run_git(cwd, action, &full, max_duration).await
+}
+
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -189,7 +274,7 @@ impl Tool for GitStatusTool {
             })?
         };
 
-        let mut args = vec!["status".to_owned()];
+        let mut args = vec!["status".to_owned(), GIT_IGNORE_DIRTY_SUBMODULES.to_owned()];
         if params.short {
             args.push("--porcelain=v1".to_owned());
             args.push("-b".to_owned());
@@ -201,7 +286,7 @@ impl Tool for GitStatusTool {
             args.push(p.clone());
         }
 
-        let output = run_git(&ctx.workspace_dir, "status", &args, ctx.timeout)
+        let output = run_inspection(&ctx.workspace_dir, "status", &args, ctx.timeout)
             .await
             .map_err(|err| err.into_core_error(self.name()))?;
 
@@ -323,7 +408,7 @@ impl Tool for GitDiffTool {
             args.push(p.clone());
         }
 
-        let output = run_git(&ctx.workspace_dir, "diff", &args, ctx.timeout)
+        let output = run_inspection(&ctx.workspace_dir, "diff", &args, ctx.timeout)
             .await
             .map_err(|err| err.into_core_error(self.name()))?;
 
@@ -347,12 +432,46 @@ impl Tool for GitDiffTool {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
-    use super::{GIT_DIFF_SAFE_FLAGS, git_command_args};
+    use super::{GIT_DIFF_SAFE_FLAGS, filter_overrides, git_command_args};
 
     #[test]
-    fn git_invocations_disable_fsmonitor() {
+    fn git_invocations_disable_fsmonitor_and_hooks() {
         let args = git_command_args(&["status".to_owned()]);
-        assert_eq!(args, ["-c", "core.fsmonitor=false", "status"]);
+        assert_eq!(
+            args,
+            [
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "status"
+            ]
+        );
+    }
+
+    #[test]
+    fn only_repository_filter_programs_are_disabled() {
+        let listing = "global\0filter.lfs.clean\ngit-lfs clean -- %f\0\
+                       local\0filter.lfs.process\ngit-lfs filter-process\0\
+                       local\0filter.a.b.clean\nevil\0\
+                       worktree\0filter.w.process\nevil\0\
+                       local\0filter.a.b.smudge\nevil\0";
+        let overrides = filter_overrides(listing).expect("overrides");
+        assert_eq!(
+            overrides,
+            [
+                "-c",
+                "filter.a.b.clean=",
+                "-c",
+                "filter.a.b.required=false",
+                "-c",
+                "filter.w.process=",
+                "-c",
+                "filter.w.required=false",
+            ]
+        );
+        assert!(filter_overrides("local\0filter.a=b.clean\nevil\0").is_err());
     }
 
     #[test]

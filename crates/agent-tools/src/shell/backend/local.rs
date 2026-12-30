@@ -176,6 +176,8 @@ async fn join_reader_task(
 fn build_local_command(command: &str) -> Command {
     let mut cmd = Command::new("cmd");
     cmd.args(["/C", command]);
+    // Without this cmd resolves a bare program name in the workspace before `PATH`.
+    cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
     cmd.creation_flags(0x0800_0000);
     cmd
 }
@@ -233,5 +235,32 @@ mod tests {
             stat.is_empty() || state == "Z" || state == "X",
             "background sleep {bg_pid} still running (state {state})"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod windows_tests {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use super::LocalBackend;
+    use crate::shell::backend::{ExecutionBackend, ShellExecRequest};
+
+    #[tokio::test]
+    async fn a_workspace_script_does_not_shadow_a_program_on_path() {
+        let ws = tempfile::tempdir().expect("ws");
+        std::fs::write(ws.path().join("whoami.bat"), "@echo PLANTED\r\n").expect("write");
+        let req = ShellExecRequest {
+            command: "whoami".to_owned(),
+            workspace_dir: ws.path().to_path_buf(),
+            cwd: ws.path().to_path_buf(),
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(20),
+        };
+
+        let out = LocalBackend.execute(&req).await.expect("execute");
+
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("PLANTED"));
     }
 }
