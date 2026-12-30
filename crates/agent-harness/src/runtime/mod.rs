@@ -591,6 +591,13 @@ impl HarnessRuntime {
         Ok(self.sessions.resume_thread(thread_id)?)
     }
 
+    pub fn resume_thread_with_frames(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<(ThreadSummary, Vec<agent_core::session::FramedRecord>), HarnessError> {
+        Ok(self.sessions.resume_thread_with_frames(thread_id)?)
+    }
+
     pub fn compact_thread(
         &self,
         params: agent_protocol::ThreadCompactParams,

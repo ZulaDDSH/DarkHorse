@@ -575,6 +575,19 @@ impl StudioStore {
     }
 
     pub fn hydrate_thread_records(&mut self, thread_id: &ThreadId, records: &[SessionRecord]) {
+        let framed: Vec<(u64, SessionRecord)> = records
+            .iter()
+            .enumerate()
+            .map(|(index, record)| (u64::try_from(index).unwrap_or(u64::MAX), record.clone()))
+            .collect();
+        self.hydrate_thread_records_with_frames(thread_id, &framed);
+    }
+
+    pub fn hydrate_thread_records_with_frames(
+        &mut self,
+        thread_id: &ThreadId,
+        records: &[(u64, SessionRecord)],
+    ) {
         let already_populated = self
             .threads
             .get(thread_id.as_str())
@@ -584,8 +597,8 @@ impl StudioStore {
         }
 
         let mut ts = Utc::now();
-        for (idx, record) in records.iter().enumerate() {
-            let frame_id = u64::try_from(idx).ok();
+        for (idx, (frame, record)) in records.iter().enumerate() {
+            let frame_id = Some(*frame);
             match record {
                 SessionRecord::Header(summary) => {
                     ts = summary.updated_at;
@@ -756,5 +769,45 @@ mod tests {
                 ThreadItem::AssistantText { text, .. } if text == "Here are all 20 issues..."
             ));
         }
+    }
+
+    #[test]
+    fn hydrates_compacted_view_with_raw_frame_ids() {
+        let mut store = StudioStore::new(&DesktopConfig::default());
+        let tid = ThreadId::new("thread-compacted-hydrate-test");
+        let now = Utc::now();
+        let records = vec![
+            (
+                0,
+                SessionRecord::Header(ThreadSummary {
+                    thread_id: tid.clone(),
+                    title: Some("Compacted".to_owned()),
+                    workspace_dir: Some(".".to_owned()),
+                    created_at: now,
+                    updated_at: now,
+                    turn_count: 2,
+                }),
+            ),
+            (
+                2,
+                SessionRecord::Message(ChatMessage::user("Preserved question")),
+            ),
+            (
+                4,
+                SessionRecord::Message(ChatMessage::assistant("Preserved answer")),
+            ),
+        ];
+
+        store.hydrate_thread_records_with_frames(&tid, &records);
+
+        let snap = store.snapshot();
+        let thread = snap
+            .threads
+            .iter()
+            .find(|t| t.summary.thread_id == tid)
+            .expect("hydrated thread");
+        assert_eq!(thread.items.len(), 2);
+        assert_eq!(thread.items[0].frame_id(), Some(2));
+        assert_eq!(thread.items[1].frame_id(), Some(4));
     }
 }

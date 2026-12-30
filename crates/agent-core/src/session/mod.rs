@@ -23,7 +23,7 @@ pub use recovery::{
     InFlightToolRecord, IncompleteTurnKind, IncompleteTurnScan, PendingApprovalRecord,
     scan_records_for_incomplete_turn,
 };
-pub use replay::CompactionRecord;
+pub use replay::{CompactionRecord, FramedRecord};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
@@ -144,8 +144,21 @@ impl JsonlSessionStore {
 
     /// Returns the compacted view: records replaced by a compaction are not included.
     pub fn load(&self, thread_id: &ThreadId) -> Result<Vec<SessionRecord>, CoreError> {
-        self.load_full_history(thread_id)
-            .map(replay::replay_compacted_view)
+        self.load_with_frames(thread_id)
+            .map(|frames| frames.into_iter().map(|(_, record)| record).collect())
+    }
+
+    /// Returns the compacted view with each record's raw frame ordinal.
+    /// A preserved message keeps the frame of the record it came from; a synthetic
+    /// compaction summary is anchored at its compaction record's frame.
+    pub fn load_with_frames(&self, thread_id: &ThreadId) -> Result<Vec<FramedRecord>, CoreError> {
+        let path = self.thread_path(thread_id);
+        if !path.is_file() {
+            return Err(CoreError::SessionNotFound(thread_id.clone()));
+        }
+        Ok(replay::replay_compacted_frames(
+            Self::load_frames_from_path(&path)?,
+        ))
     }
 
     /// Returns every record on disk, including history replaced by compaction.
@@ -157,23 +170,28 @@ impl JsonlSessionStore {
         Self::load_from_path(&path)
     }
 
-    /// True when the log holds a compaction record, so frame ids no longer match raw line positions.
-    pub fn has_compaction(&self, thread_id: &ThreadId) -> Result<bool, CoreError> {
-        Ok(self
-            .load_full_history(thread_id)?
-            .iter()
-            .any(|rec| matches!(rec, SessionRecord::Compaction(_))))
-    }
-
     pub fn resume_thread(
         &self,
         thread_id: &ThreadId,
     ) -> Result<(ThreadSummary, Vec<SessionRecord>), CoreError> {
-        let records = self.load(thread_id)?;
-        let header = records
+        self.resume_thread_with_frames(thread_id)
+            .map(|(header, frames)| {
+                (
+                    header,
+                    frames.into_iter().map(|(_, record)| record).collect(),
+                )
+            })
+    }
+
+    pub fn resume_thread_with_frames(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<(ThreadSummary, Vec<FramedRecord>), CoreError> {
+        let frames = self.load_with_frames(thread_id)?;
+        let header = frames
             .iter()
             .rev()
-            .find_map(|rec| match rec {
+            .find_map(|(_, rec)| match rec {
                 SessionRecord::Header(summary) => Some(summary.clone()),
                 _ => None,
             })
@@ -182,7 +200,7 @@ impl JsonlSessionStore {
                 line: 1,
                 reason: "missing session header record".to_owned(),
             })?;
-        Ok((header, records))
+        Ok((header, frames))
     }
 
     pub fn list_threads(&self) -> Result<Vec<ThreadSummary>, CoreError> {
@@ -207,15 +225,43 @@ impl JsonlSessionStore {
     }
 
     /// Appends a compaction record; readers replay from the newest one, nothing is rewritten.
+    /// Each message that exists in the current view keeps its original raw frame;
+    /// synthetic messages are anchored at the new compaction record.
     pub fn append_compaction(
         &self,
         thread_id: &ThreadId,
         messages: &[ChatMessage],
         summary: Option<String>,
     ) -> Result<(), CoreError> {
+        let view = match self.load_with_frames(thread_id) {
+            Ok(view) => view,
+            Err(CoreError::SessionNotFound(_)) => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        let existing: Vec<(u64, &ChatMessage)> = view
+            .iter()
+            .filter_map(|(frame, record)| match record {
+                SessionRecord::Message(message) => Some((*frame, message)),
+                _ => None,
+            })
+            .collect();
+        let mut claimed = vec![false; existing.len()];
+        let mut source_frames = Vec::with_capacity(messages.len());
+        for message in messages {
+            let mut matched = None;
+            for (index, (frame, candidate)) in existing.iter().enumerate() {
+                if !claimed[index] && *candidate == message {
+                    claimed[index] = true;
+                    matched = Some(*frame);
+                    break;
+                }
+            }
+            source_frames.push(matched);
+        }
         let record = CompactionRecord {
             messages: messages.to_vec(),
             summary,
+            source_frames,
         };
         self.append(thread_id, &SessionRecord::Compaction(record))
     }
@@ -357,6 +403,13 @@ impl JsonlSessionStore {
     }
 
     fn load_from_path(path: &Path) -> Result<Vec<SessionRecord>, CoreError> {
+        Ok(Self::load_frames_from_path(path)?
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect())
+    }
+
+    fn load_frames_from_path(path: &Path) -> Result<Vec<FramedRecord>, CoreError> {
         let content = fs::read(path)?;
         let raw_lines: Vec<&[u8]> = content.split(|&b| b == b'\n').collect();
         let last_non_empty = raw_lines
@@ -367,10 +420,13 @@ impl JsonlSessionStore {
             .map(|(idx, _)| idx);
 
         let mut records = Vec::new();
+        let mut frame_index = 0u64;
         for (idx, line) in raw_lines.iter().enumerate() {
             if !line.iter().any(|b| !b.is_ascii_whitespace()) {
                 continue;
             }
+            let frame = frame_index;
+            frame_index = frame_index.saturating_add(1);
             let parsed = std::str::from_utf8(line)
                 .map_err(|err| err.to_string())
                 .and_then(|text| {
@@ -378,7 +434,7 @@ impl JsonlSessionStore {
                         .map_err(|err| err.to_string())
                 });
             match parsed {
-                Ok(record) => records.push(record),
+                Ok(record) => records.push((frame, record)),
                 Err(err) => {
                     if Some(idx) == last_non_empty {
                         warn!(

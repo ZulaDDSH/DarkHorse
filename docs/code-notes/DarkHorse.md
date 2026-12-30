@@ -215,18 +215,19 @@
 - `crates/agent-core/src/session/replay.rs:replay_compacted_view`: the view is the newest header, then the newest `compaction` record's messages, then later records. Compaction and headers before that point are dropped, as the old rewrite dropped them. A log without a compaction record is returned unchanged, so existing logs load as before.
 - `crates/agent-core/src/session/mod.rs:JsonlSessionStore::append_compaction`: appends one `compaction` record with the replacement messages and an optional summary. `load`, `resume_thread`, the recovery scan and `fork_thread` all read the compacted view. `load_full_history` returns every record on disk.
 - `crates/agent-core/src/session/mod.rs:JsonlSessionStore::rewrite_messages`: removed, along with the `.jsonl.bak` copy. Repeated compaction appends again and never overwrites earlier history.
-- `crates/agent-core/src/session/fork.rs:fork_thread`: a fork copies the full history, so its `turn_count` is taken from the compacted view, which keeps the old count.
+- `crates/agent-core/src/session/fork.rs:fork_thread`: a fork copies the full history, so its `turn_count` counts `TurnCompleted` records in the full raw history, not the compacted view.
 - Torn tails: a crash mid-append leaves a partial `compaction` line. It is dropped on load and before the next append, so the log stays at the state before compaction.
 - Costs: a log keeps everything, so it grows and a fork of a log over `MAX_FORK_BYTES` (64 MiB) now fails. Compaction only flushes, so after a power loss the newest compaction can be missing; the history is never lost.
 - Downgrade: an older binary reads a mid-file `compaction` record as corruption and refuses the log.
 - Not changed: `thread/compact` still uses `ContextCompactor::new(0, preserve)`, which caps the summary at 256 bytes.
 
-## Review fixes for append-only compaction (PR 82)
+## Frame ids on compacted logs (PR 82 review fixes)
 
-- `crates/agent-core/src/session/fork.rs:copy_jsonl_frames_byte_for_byte`: refuses a frame-id fork when the log holds a `compaction` record. Desktop frame ids are positions in the compacted view, but the copy cuts raw lines, so the cut could copy pre-compaction history. The hierarchy fork calls the same copy, so both paths refuse. A fork with no frame id still copies the whole raw log.
-- `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::rewind`: refuses a thread with a compaction record (`JsonlSessionStore::has_compaction`) before any workspace or log write. A rewind could otherwise restore another turn's snapshot and truncate the wrong region.
-- `crates/agent-core/src/session/fork.rs:drop_torn_tail`: a torn final line is dropped before the copy, as `repair_torn_tail` does on append. Before, the copy kept it, the next append landed after it, and the fork could not load.
-- Still open: `crates/agent-harness/src/runtime/checkpoint.rs:record_checkpoint_at_current_frame` records checkpoints at raw positions, and `crates/agent-desktop/src/state/threads.rs:hydrate_thread_records` numbers frames by position in the compacted view. Follow-up: replay with raw line indices (`(raw_index, record)` pairs), then lift both refusals and add the tests that compact, fork by frame and rewind.
+- `crates/agent-core/src/session/replay.rs:CompactionRecord::source_frames`: parallel to `messages`; a preserved message stores the raw frame of the record it came from, `None` for the synthetic summary. `JsonlSessionStore::append_compaction` fills it by matching each new message against the current view, so repeated compaction keeps the original raw frames. Old logs without the field anchor every message at the compaction record's frame.
+- `crates/agent-core/src/session/replay.rs:replay_compacted_frames` / `JsonlSessionStore::load_with_frames` / `resume_thread_with_frames`: replay keeps `(raw_frame, record)` pairs; records after the newest compaction keep their raw frames.
+- `crates/agent-core/src/session/fork.rs:copy_jsonl_frames_byte_for_byte`: frame-id forks work on compacted logs because the ids are raw line positions. A fork from a preserved message copies the raw log up to its original frame (no compaction record in the child unless the cutoff includes one); a fork from the summary or a later message keeps the compaction record. `drop_torn_tail` still drops a torn final line before the copy.
+- `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::rewind`: works on compacted logs. Rewinding to a preserved message's raw frame truncates the log before the compaction record, restoring pre-compaction history; rewinding to a frame after the compaction keeps it. Checkpoints are recorded at raw positions.
+- `crates/agent-desktop/src/state/threads.rs:hydrate_thread_records_with_frames` (fed by `HarnessRuntime::resume_thread_with_frames`): hydrated items use raw frame ids from the framed replay instead of compacted-view indices.
 - Size: the 64 MiB fork limit still applies to the raw log, and the error now says that replaced history counts toward it.
 
 ## Sub-agent context windows (issues 59 and 60)

@@ -174,6 +174,7 @@ fn torn_compaction_tail_is_dropped_and_history_survives() -> TestResult {
     let record = CompactionRecord {
         messages: vec![ChatMessage::user("cut short")],
         summary: None,
+        source_frames: Vec::new(),
     };
     let line = serde_json::to_string(&SessionRecord::Compaction(record))?;
     let path = store.thread_path(&thread_id);
@@ -212,6 +213,7 @@ fn complete_compaction_without_newline_is_kept_and_appends_cleanly() -> TestResu
     let record = CompactionRecord {
         messages: vec![ChatMessage::user("complete")],
         summary: None,
+        source_frames: Vec::new(),
     };
     let line = serde_json::to_string(&SessionRecord::Compaction(record))?;
     let mut file = OpenOptions::new()
@@ -252,7 +254,7 @@ fn resume_and_fork_see_the_compacted_view_with_full_history_on_disk() -> TestRes
 
     let child = ThreadId::new_v4();
     let fork = store.fork_thread(&parent, child.clone(), None, None)?;
-    assert_eq!(fork.summary.turn_count, 1);
+    assert_eq!(fork.summary.turn_count, 2);
 
     let child_view = store.load(&child)?;
     assert_eq!(texts(&child_view), ["summary"]);
@@ -263,44 +265,202 @@ fn resume_and_fork_see_the_compacted_view_with_full_history_on_disk() -> TestRes
 }
 
 #[test]
-fn fork_from_a_frame_is_refused_once_the_log_is_compacted() -> TestResult {
+fn fork_from_a_frame_uses_raw_frames_after_compaction() -> TestResult {
     let dir = tempdir()?;
     let store = JsonlSessionStore::new(dir.path().to_path_buf());
     let parent = ThreadId::new_v4();
     seed_thread(&store, &parent, 2)?;
-    store.append_compaction(&parent, &[ChatMessage::user("summary")], None)?;
+    let summary = ChatMessage::system("Summary of earlier turns");
+    let kept = ChatMessage::assistant("answer 1");
+    store.append_compaction(&parent, &[summary.clone(), kept.clone()], None)?;
+    let after = ChatMessage::user("after");
+    store.append(&parent, &SessionRecord::Message(after.clone()))?;
 
-    let child = ThreadId::new_v4();
-    let refused = store.fork_thread(&parent, child.clone(), Some("1"), None);
-    assert!(matches!(refused, Err(CoreError::InvalidConfig(_))));
-    assert!(!store.thread_path(&child).exists());
+    let framed = store.load_with_frames(&parent)?;
+    let frame_of = |wanted: &ChatMessage| {
+        framed
+            .iter()
+            .find(|(_, rec)| matches!(rec, SessionRecord::Message(msg) if msg == wanted))
+            .map(|(frame, _)| *frame)
+    };
+    let kept_frame = frame_of(&kept).expect("kept frame");
+    let summary_frame = frame_of(&summary).expect("summary frame");
+    let after_frame = frame_of(&after).expect("after frame");
+    assert_eq!(kept_frame, 4);
+    assert_eq!(summary_frame, 5);
+    assert_eq!(after_frame, 6);
+
+    let from_kept = ThreadId::new_v4();
+    let fork = store.fork_thread(
+        &parent,
+        from_kept.clone(),
+        Some(&kept_frame.to_string()),
+        None,
+    )?;
+    assert_eq!(fork.copied_frames, 5);
+    assert_eq!(
+        texts(&store.load(&from_kept)?),
+        ["question 0", "answer 0", "question 1", "answer 1"]
+    );
+
+    let from_summary = ThreadId::new_v4();
+    store.fork_thread(
+        &parent,
+        from_summary.clone(),
+        Some(&format!("frame-{summary_frame}")),
+        None,
+    )?;
+    assert_eq!(
+        texts(&store.load(&from_summary)?),
+        ["Summary of earlier turns", "answer 1"]
+    );
+
+    let from_after = ThreadId::new_v4();
+    store.fork_thread(
+        &parent,
+        from_after.clone(),
+        Some(&after_frame.to_string()),
+        None,
+    )?;
+    assert_eq!(
+        texts(&store.load(&from_after)?),
+        ["Summary of earlier turns", "answer 1", "after"]
+    );
 
     let whole = ThreadId::new_v4();
     store.fork_thread(&parent, whole.clone(), None, None)?;
-    let view = store.load(&whole)?;
-    assert_eq!(texts(&view), ["summary"]);
+    assert_eq!(
+        texts(&store.load(&whole)?),
+        ["Summary of earlier turns", "answer 1", "after"]
+    );
     Ok(())
 }
 
 #[test]
-fn rewind_is_refused_once_the_log_is_compacted_and_touches_nothing() -> TestResult {
+fn repeated_compaction_keeps_raw_source_frames() -> TestResult {
+    let dir = tempdir()?;
+    let store = JsonlSessionStore::new(dir.path().to_path_buf());
+    let thread_id = ThreadId::new_v4();
+    seed_thread(&store, &thread_id, 2)?;
+    let kept = ChatMessage::assistant("answer 1");
+    store.append_compaction(
+        &thread_id,
+        &[ChatMessage::system("First summary"), kept.clone()],
+        None,
+    )?;
+    let after = ChatMessage::user("after");
+    store.append(&thread_id, &SessionRecord::Message(after.clone()))?;
+    store.append_compaction(
+        &thread_id,
+        &[
+            ChatMessage::system("Second summary"),
+            kept.clone(),
+            after.clone(),
+        ],
+        None,
+    )?;
+
+    let framed = store.load_with_frames(&thread_id)?;
+    let frames: Vec<u64> = framed
+        .iter()
+        .filter_map(|(frame, rec)| match rec {
+            SessionRecord::Message(_) => Some(*frame),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(frames, [7, 4, 6]);
+    assert_eq!(
+        texts(&store.load(&thread_id)?),
+        ["Second summary", "answer 1", "after"]
+    );
+
+    let child = ThreadId::new_v4();
+    store.fork_thread(&thread_id, child.clone(), Some("4"), None)?;
+    assert_eq!(
+        texts(&store.load(&child)?),
+        ["question 0", "answer 0", "question 1", "answer 1"]
+    );
+    Ok(())
+}
+
+#[test]
+fn rewind_to_a_preserved_frame_restores_full_history() -> TestResult {
     let dir = tempdir()?;
     let store = JsonlSessionStore::new(dir.path().join("sessions"));
     let workspace = dir.path().join("workspace");
     fs::create_dir_all(&workspace)?;
-    fs::write(workspace.join("notes.txt"), "before")?;
+    fs::write(workspace.join("notes.txt"), "v4")?;
     let checkpoints = CheckpointStore::new(dir.path().join("checkpoints"));
     let thread_id = ThreadId::new_v4();
-    seed_thread(&store, &thread_id, 1)?;
-    checkpoints.record(&thread_id, 0, &workspace)?;
-    store.append_compaction(&thread_id, &[ChatMessage::user("summary")], None)?;
-    fs::write(workspace.join("notes.txt"), "after")?;
-    let history_before = store.load_full_history(&thread_id)?;
+    seed_thread(&store, &thread_id, 2)?;
+    checkpoints.record(&thread_id, 4, &workspace)?;
+    store.append_compaction(
+        &thread_id,
+        &[
+            ChatMessage::system("Summary of earlier turns"),
+            ChatMessage::assistant("answer 1"),
+        ],
+        None,
+    )?;
+    store.append(
+        &thread_id,
+        &SessionRecord::Message(ChatMessage::user("after")),
+    )?;
+    fs::write(workspace.join("notes.txt"), "v6")?;
+    checkpoints.record(&thread_id, 6, &workspace)?;
 
-    let refused = checkpoints.rewind(&store, &thread_id, 0, false);
-    assert!(matches!(refused, Err(CoreError::InvalidConfig(_))));
-    assert_eq!(fs::read_to_string(workspace.join("notes.txt"))?, "after");
-    assert_eq!(store.load_full_history(&thread_id)?, history_before);
+    let outcome = checkpoints.rewind(&store, &thread_id, 4, false)?;
+    assert_eq!(outcome.truncated_frames, 2);
+    assert_eq!(fs::read_to_string(workspace.join("notes.txt"))?, "v4");
+    let view = store.load(&thread_id)?;
+    assert_eq!(
+        texts(&view),
+        ["question 0", "answer 0", "question 1", "answer 1"]
+    );
+    assert!(
+        view.iter()
+            .all(|rec| !matches!(rec, SessionRecord::Compaction(_)))
+    );
+    Ok(())
+}
+
+#[test]
+fn rewind_to_a_post_compaction_frame_keeps_the_compaction() -> TestResult {
+    let dir = tempdir()?;
+    let store = JsonlSessionStore::new(dir.path().join("sessions"));
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let checkpoints = CheckpointStore::new(dir.path().join("checkpoints"));
+    let thread_id = ThreadId::new_v4();
+    seed_thread(&store, &thread_id, 2)?;
+    store.append_compaction(
+        &thread_id,
+        &[
+            ChatMessage::system("Summary of earlier turns"),
+            ChatMessage::assistant("answer 1"),
+        ],
+        None,
+    )?;
+    store.append(
+        &thread_id,
+        &SessionRecord::Message(ChatMessage::user("after")),
+    )?;
+    fs::write(workspace.join("notes.txt"), "v6")?;
+    checkpoints.record(&thread_id, 6, &workspace)?;
+    store.append(
+        &thread_id,
+        &SessionRecord::Message(ChatMessage::assistant("answer after")),
+    )?;
+    fs::write(workspace.join("notes.txt"), "v7")?;
+
+    let outcome = checkpoints.rewind(&store, &thread_id, 6, false)?;
+    assert_eq!(outcome.truncated_frames, 1);
+    assert_eq!(fs::read_to_string(workspace.join("notes.txt"))?, "v6");
+    let view = store.load(&thread_id)?;
+    assert_eq!(
+        texts(&view),
+        ["Summary of earlier turns", "answer 1", "after"]
+    );
     Ok(())
 }
 

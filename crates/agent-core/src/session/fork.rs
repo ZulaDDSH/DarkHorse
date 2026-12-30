@@ -42,11 +42,6 @@ pub fn copy_jsonl_frames_byte_for_byte(
     }
     let complete = drop_torn_tail(&raw);
     let raw_lines: Vec<&[u8]> = complete.split_inclusive(|&b| b == b'\n').collect();
-    if fork_from_frame_id.is_some() && log_has_compaction(&raw_lines) {
-        return Err(CoreError::InvalidConfig(
-            "forking from a message is not available on a compacted thread yet; fork the whole thread instead".to_owned(),
-        ));
-    }
 
     let cutoff_idx = match fork_from_frame_id {
         Some(target_id) => {
@@ -123,16 +118,6 @@ fn drop_torn_tail(raw: &[u8]) -> &[u8] {
     } else {
         &raw[..line_start]
     }
-}
-
-/// True when any line is a `compaction` record, whose replaced frames shift later positions.
-fn log_has_compaction(raw_lines: &[&[u8]]) -> bool {
-    raw_lines.iter().any(|line| {
-        std::str::from_utf8(line)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(text.trim()).ok())
-            .is_some_and(|val| val.get("record").and_then(Value::as_str) == Some("compaction"))
-    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -248,7 +233,7 @@ impl JsonlSessionStore {
             copy_jsonl_frames_byte_for_byte(&parent_path, &child_path, fork_from_frame_id)?;
 
         let child_turn_count = self
-            .load(&new_thread_id)
+            .load_full_history(&new_thread_id)
             .map_or(0, |records| count_completed_turns(&records));
         let now = Utc::now();
         let child_title =
