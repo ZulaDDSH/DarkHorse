@@ -52,7 +52,7 @@
 - `crates/agent-harness/src/hierarchy/mod.rs:run_session`: `control/run` returns an explicit error; the harness cannot run a DAG (that lives in `agent-control`), so it must not report success.
 - `crates/agent-control/src/control/mod.rs:run`: Worker branches merge onto a temporary `darkhorse/gate/<session>` branch, the gate runs there, and the real branch moves only with `--ff-only` after a pass. A failed gate leaves `HEAD`, the branch list, and the worktrees untouched. `verification/mod.rs:run` executes every check instead of stopping at the first failure.
 - `crates/agent-control/src/worktree/mod.rs:create` / `begin_integration`: Stale worktrees are removed and branches reset with `-B`; conflicted merges are rolled back with `merge --abort` so reruns do not fail on leftovers.
-- `crates/agent-harness/src/runtime/mod.rs:compact_thread`: The compacted message list is written back (`JsonlSessionStore::rewrite_messages`, old log kept as `.jsonl.bak`) so `thread/compact` has a lasting effect.
+- `crates/agent-harness/src/runtime/mod.rs:compact_thread`: The compacted message list is appended as a `compaction` record (`JsonlSessionStore::append_compaction`) so `thread/compact` has a lasting effect. The log is never rewritten; see "Append-only thread compaction".
 - `crates/agent-harness/src/runtime/recovery.rs:recover_sessions`: An interrupted LLM stream is marked `TurnInterrupted`; boot never calls the model again without a user action.
 - `crates/agent-harness/src/approval/mod.rs:approval_scope_key`: "Approve for session" remembers the exact command, path, URL, or MCP tool, not the whole approval kind.
 - `crates/agent-core/src/hierarchy/store.rs:create_thread` / `write_json_atomic` / `read_latest_header`: An existing log is never truncated (unique temp names for atomic JSON), and `thread/list` reads only the first and last 64 KiB chunk to find the newest header.
@@ -210,6 +210,26 @@
 
 - `crates/agent-desktop/src/bridge/mod.rs`: the three swarm coordinators (team mode, auto-queue, `swarm/run`) take `runtime.hook_gate()`, so Studio sub-agents share the lead's project-hook consent instead of asking again, as `commands/control.rs` already does. They already ran the hooks.
 
+## Append-only thread compaction (`fix/append-only-compaction`)
+
+- `crates/agent-core/src/session/replay.rs:replay_compacted_view`: the view is the newest header, then the newest `compaction` record's messages, then later records. Compaction and headers before that point are dropped, as the old rewrite dropped them. A log without a compaction record is returned unchanged, so existing logs load as before.
+- `crates/agent-core/src/session/mod.rs:JsonlSessionStore::append_compaction`: appends one `compaction` record with the replacement messages and an optional summary. `load`, `resume_thread`, the recovery scan and `fork_thread` all read the compacted view. `load_full_history` returns every record on disk.
+- `crates/agent-core/src/session/mod.rs:JsonlSessionStore::rewrite_messages`: removed, along with the `.jsonl.bak` copy. Repeated compaction appends again and never overwrites earlier history.
+- `crates/agent-core/src/session/fork.rs:fork_thread`: a fork copies the full history, so its `turn_count` counts `TurnCompleted` records in the full raw history, not the compacted view.
+- Torn tails: a crash mid-append leaves a partial `compaction` line. It is dropped on load and before the next append, so the log stays at the state before compaction.
+- Costs: a log keeps everything, so it grows and a fork of a log over `MAX_FORK_BYTES` (64 MiB) now fails. Compaction only flushes, so after a power loss the newest compaction can be missing; the history is never lost.
+- Downgrade: an older binary reads a mid-file `compaction` record as corruption and refuses the log.
+- Not changed: `thread/compact` still uses `ContextCompactor::new(0, preserve)`, which caps the summary at 256 bytes.
+
+## Frame ids on compacted logs (PR 82 review fixes)
+
+- `crates/agent-core/src/session/replay.rs:CompactionRecord::source_frames`: parallel to `messages`; a preserved message stores the raw frame of the record it came from, `None` for the synthetic summary. `JsonlSessionStore::append_compaction` fills it by matching each new message against the current view, so repeated compaction keeps the original raw frames. Old logs without the field anchor every message at the compaction record's frame.
+- `crates/agent-core/src/session/replay.rs:replay_compacted_frames` / `JsonlSessionStore::load_with_frames` / `resume_thread_with_frames`: replay keeps `(raw_frame, record)` pairs; records after the newest compaction keep their raw frames.
+- `crates/agent-core/src/session/fork.rs:copy_jsonl_frames_byte_for_byte`: frame-id forks work on compacted logs because the ids are raw line positions. A fork from a preserved message copies the raw log up to its original frame (no compaction record in the child unless the cutoff includes one); a fork from the summary or a later message keeps the compaction record. `drop_torn_tail` still drops a torn final line before the copy.
+- `crates/agent-core/src/session/checkpoint.rs:CheckpointStore::rewind`: works on compacted logs. Rewinding to a preserved message's raw frame truncates the log before the compaction record, restoring pre-compaction history; rewinding to a frame after the compaction keeps it. Checkpoints are recorded at raw positions.
+- `crates/agent-desktop/src/state/threads.rs:hydrate_thread_records_with_frames` (fed by `HarnessRuntime::resume_thread_with_frames`): hydrated items use raw frame ids from the framed replay instead of compacted-view indices.
+- Size: the 64 MiB fork limit still applies to the raw log, and the error now says that replaced history counts toward it.
+
 ## Desktop live swarm progress and MCP connection (`fix/desktop-live-progress`)
 
 - `crates/agent-desktop/src/bridge/mod.rs:DesktopApp` main event loop: `HarnessEvent::SwarmProgress` is routed to `apply_swarm_progress`, so team mode, auto-queue and `swarm/run` progress reach the Studio board. Other events still go to `apply_harness_event_direct`. Lagged receives log at `warn!`.
@@ -234,6 +254,7 @@ This refines the reconnect bullets above.
 - Known gap: a `turn/start` accepted just before the flag rose may not yet be in `active_turns`, because the turn runs on a spawned task. The idle check can miss it for a few milliseconds. Closing this needs the harness to report admission.
 - Known gap (unchanged): auto-queue cards are not counted as busy, and `boot_embedded_harness_inner` still calls `stop_auto_queue`, so a reboot can cancel a card in progress.
 - `crates/agent-desktop/src/bridge/mod.rs:discover_mcp_tools`: connects enabled servers concurrently. Each server gets its own `ToolRegistry` and its own `MCP_SERVER_DISCOVERY_TIMEOUT` (8s), and the results are merged. A hung server no longer delays the others. Boot still waits for the slowest server, so the startup wait is at most about 8s. Each skipped server is logged by name. Tests cover stalled HTTP servers timing out in parallel, the reconnect queue, both gate sides, and active-goal tracking.
+
 ## CLI gaps (`feat/cli-gaps`, issues 7 and 59)
 
 - `crates/agent-core/src/auth/oauth.rs:OAuthFlow::poll_device_token`: RFC 8628 polling. It sleeps the server's `interval` (default 5 s, floor 1 s) before each poll, adds 5 s on `slow_down`, keeps going on `authorization_pending`, and stops on the local `expires_in` deadline, `expired_token` or `access_denied`. `exchange_device_code` is gone; it made one request and treated pending as fatal.

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use agent_protocol::{ThreadId, ThreadSummary};
+use agent_protocol::{HarnessEvent, ThreadId, ThreadSummary};
 use chrono::Utc;
 use serde_json::Value;
 
@@ -36,11 +36,12 @@ pub fn copy_jsonl_frames_byte_for_byte(
     let raw = fs::read(parent_path)?;
     if raw.len() > MAX_FORK_BYTES {
         return Err(CoreError::InvalidConfig(format!(
-            "parent JSONL log exceeds maximum fork size of {MAX_FORK_BYTES} bytes"
+            "this thread's log is {} bytes, over the {MAX_FORK_BYTES}-byte fork limit; compaction keeps replaced history on disk, so it counts toward the limit",
+            raw.len()
         )));
     }
-
-    let raw_lines: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
+    let complete = drop_torn_tail(&raw);
+    let raw_lines: Vec<&[u8]> = complete.split_inclusive(|&b| b == b'\n').collect();
 
     let cutoff_idx = match fork_from_frame_id {
         Some(target_id) => {
@@ -82,7 +83,7 @@ pub fn copy_jsonl_frames_byte_for_byte(
         fs::create_dir_all(parent_dir)?;
     }
 
-    let mut out = Vec::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(complete.len());
     let mut copied_frames = 0usize;
 
     if !raw_lines.is_empty() {
@@ -99,6 +100,24 @@ pub fn copy_jsonl_frames_byte_for_byte(
 
     fs::write(child_path, out)?;
     Ok(copied_frames)
+}
+
+/// Drops a final line with no newline that is not a whole record, as `repair_torn_tail` does on append.
+fn drop_torn_tail(raw: &[u8]) -> &[u8] {
+    if raw.is_empty() || raw.ends_with(b"\n") {
+        return raw;
+    }
+    let line_start = raw
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |pos| pos.saturating_add(1));
+    let tail_is_record = std::str::from_utf8(&raw[line_start..])
+        .is_ok_and(|text| serde_json::from_str::<SessionRecord>(text.trim()).is_ok());
+    if tail_is_record {
+        raw
+    } else {
+        &raw[..line_start]
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,25 +198,17 @@ fn value_match_kind(val: &Value, target_id: &str) -> Option<FrameMatchKind> {
     matches_at(val, target_id, 0)
 }
 
-fn count_completed_turns_in_prefix(bytes: &[u8]) -> u64 {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return 0;
-    };
-    let mut count = 0u64;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let is_completed = val.get("type").and_then(Value::as_str) == Some("turn_completed");
-        if is_completed {
-            count = count.saturating_add(1);
-        }
-    }
-    count
+fn count_completed_turns(records: &[SessionRecord]) -> u64 {
+    let count = records
+        .iter()
+        .filter(|rec| {
+            matches!(
+                rec,
+                SessionRecord::Event(HarnessEvent::TurnCompleted { .. })
+            )
+        })
+        .count();
+    u64::try_from(count).unwrap_or(u64::MAX)
 }
 
 impl JsonlSessionStore {
@@ -221,8 +232,9 @@ impl JsonlSessionStore {
         let copied_frames =
             copy_jsonl_frames_byte_for_byte(&parent_path, &child_path, fork_from_frame_id)?;
 
-        let child_turn_count =
-            fs::read(&child_path).map_or(0, |bytes| count_completed_turns_in_prefix(&bytes));
+        let child_turn_count = self
+            .load_full_history(&new_thread_id)
+            .map_or(0, |records| count_completed_turns(&records));
         let now = Utc::now();
         let child_title =
             title.or_else(|| parent_header.title.as_ref().map(|t| format!("{t} (fork)")));

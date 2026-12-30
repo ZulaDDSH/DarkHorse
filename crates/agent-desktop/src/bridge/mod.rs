@@ -1316,11 +1316,11 @@ impl DesktopApp {
         }
         let mut hydrated_any = false;
         for tid in thread_ids {
-            if let Ok((_summary, records)) = runtime.resume_thread(&tid)
+            if let Ok((_summary, records)) = runtime.resume_thread_with_frames(&tid)
                 && !records.is_empty()
             {
                 let mut store = self.store.write().await;
-                store.hydrate_thread_records(&tid, &records);
+                store.hydrate_thread_records_with_frames(&tid, &records);
                 hydrated_any = true;
             }
         }

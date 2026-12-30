@@ -597,6 +597,13 @@ impl HarnessRuntime {
         Ok(self.sessions.resume_thread(thread_id)?)
     }
 
+    pub fn resume_thread_with_frames(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<(ThreadSummary, Vec<agent_core::session::FramedRecord>), HarnessError> {
+        Ok(self.sessions.resume_thread_with_frames(thread_id)?)
+    }
+
     pub fn compact_thread(
         &self,
         params: agent_protocol::ThreadCompactParams,
@@ -618,12 +625,11 @@ impl HarnessRuntime {
         let compactor = ContextCompactor::new(0, preserve);
         let result = compactor.compact(params.instructions.as_deref(), &messages);
         if result.compacted {
-            let header = self
-                .sessions
-                .resume_thread(&params.thread_id)
-                .map(|(h, _)| h)?;
-            self.sessions
-                .rewrite_messages(&params.thread_id, &header, &result.messages)?;
+            self.sessions.append_compaction(
+                &params.thread_id,
+                &result.messages,
+                result.summary.clone(),
+            )?;
             let event = HarnessEvent::ContextCompacted {
                 thread_id: params.thread_id.clone(),
                 turn_id: TurnId::new_v4(),

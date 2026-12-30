@@ -98,7 +98,7 @@ pub fn scan_records_for_incomplete_turn(
                 }
                 _ => {}
             },
-            SessionRecord::Header(_) => {}
+            SessionRecord::Header(_) | SessionRecord::Compaction(_) => {}
         }
     }
 
