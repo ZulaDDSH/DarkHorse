@@ -773,13 +773,13 @@ impl DesktopApp {
         .with_budget_store(Arc::clone(runtime.budgets()))
         .with_hook_gate(runtime.hook_gate())
         .with_access_mode_provider({
-            let rt_access = Arc::clone(&runtime);
+            let rt_access = Arc::clone(runtime);
             Arc::new(move || rt_access.access_mode())
         })
-        .with_limits_provider(runtime_limits_provider(&runtime))
+        .with_limits_provider(runtime_limits_provider(runtime))
         .with_shared_writer_locks(self.swarm_writer_locks.clone())
         .with_context_window_provider({
-            let rt_window = Arc::clone(&runtime);
+            let rt_window = Arc::clone(runtime);
             Arc::new(move |thread_id: &ThreadId| rt_window.context_window_override(thread_id))
         });
         if let Some(profile_budget) = runtime.profile_budget() {
