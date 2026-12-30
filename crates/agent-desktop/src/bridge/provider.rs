@@ -16,10 +16,10 @@ pub fn is_git_commit_user_only() -> bool {
     GIT_COMMIT_USER_ONLY.load(Ordering::Relaxed)
 }
 
+pub use agent_core::provider::cli::is_safe_cli_identifier;
 use agent_core::provider::cli::{
     CliProcessGuard, CliStreamFormat, OpenCodeSessionMap, TempFileGuard, build_claude_cli_args,
-    ensure_safe_cli_identifier, extract_cli_prompt, is_safe_cli_identifier, stream_cli_command,
-    write_temp_system_prompt,
+    ensure_safe_cli_identifier, extract_cli_prompt, stream_cli_command, write_temp_system_prompt,
 };
 use agent_core::{
     AnthropicProvider, AuthOverrides, AuthResolver, CompletionRequest, CoreError, CredentialStore,
@@ -810,6 +810,9 @@ pub(super) fn embedded_provider_with_shared_workspace(
 mod tests {
     use super::*;
     use agent_core::provider::cli::parse_claude_line;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const MAX_CLI_IDENTIFIER_LEN: usize = 256;
 
     #[test]
     fn cli_identifier_validator_accepts_model_and_session_ids() {

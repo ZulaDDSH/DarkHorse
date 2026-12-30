@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -203,7 +202,6 @@ pub fn extract_cli_prompt(request: &CompletionRequest) -> String {
             MessageRole::User => "User",
             MessageRole::Assistant => "Assistant",
             MessageRole::Tool => "Tool",
-            _ => "Message",
         };
         lines.push(format!("{role}: {body}"));
     }
@@ -878,6 +876,7 @@ impl LlmProvider for CliProvider {
         self.provider_kind.clone()
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn stream_completion(
         &self,
         request: CompletionRequest,
