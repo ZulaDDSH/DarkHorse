@@ -210,6 +210,51 @@
 
 - `crates/agent-desktop/src/bridge/mod.rs`: the three swarm coordinators (team mode, auto-queue, `swarm/run`) take `runtime.hook_gate()`, so Studio sub-agents share the lead's project-hook consent instead of asking again, as `commands/control.rs` already does. They already ran the hooks.
 
+## Desktop live swarm progress and MCP connection (`fix/desktop-live-progress`)
+
+- `crates/agent-desktop/src/bridge/mod.rs:DesktopApp` main event loop: `HarnessEvent::SwarmProgress` is routed to `apply_swarm_progress`, so team mode, auto-queue and `swarm/run` progress reach the Studio board. Other events still go to `apply_harness_event_direct`. Lagged receives log at `warn!`.
+- `crates/agent-desktop/src/bridge/mod.rs:handle_swarm_run`: no longer runs a per-run subscriber and `select!` loop. That loop duplicated progress already delivered by the main loop and dropped buffered trailing events when the run finished. It now only broadcasts the completed or failed notification.
+- `crates/agent-desktop/src/bridge/mod.rs:boot_embedded_harness_inner`: the embedded event receiver is subscribed before any coordinator starts, so early recovery events are not lost.
+- `crates/agent-desktop/src/bridge/mod.rs:DesktopApp::boot_embedded_harness_async`: replaces the sync boot. It holds `embedded_boot_lock`, sets `RebootGate.booting`, and runs MCP discovery first. `spawn_upstream_bridge` uses it; `rebind_embedded_profile` takes the same lock and gate directly so it can refuse a busy switch.
+- `crates/agent-desktop/src/bridge/mod.rs:load_mcp_server_configs` and `mcp_config_path`: read `mcp_servers.json` beside the embedded credential store. A missing or corrupt file loads no servers and logs a warning.
+- `crates/agent-desktop/src/bridge/mod.rs:discover_mcp_tools`: runs `McpManager::register_all_enabled` into a separate `ToolRegistry` under `MCP_SERVER_DISCOVERY_TIMEOUT` (8s per server). Discovered tools are merged into the main and worker registries. Failures and timeouts log and continue. Boot can wait up to about 8s for MCP discovery.
+- `crates/agent-desktop/src/bridge/mod.rs:is_mcp_mutation` and `schedule_embedded_mcp_reconnect`: a successful `mcp/add`, `mcp/remove` or `mcp/toggle` reboots the embedded harness in the background. `reconnect_embedded_mcp` waits for active work to finish and does not drop the change.
+- `crates/agent-desktop/src/state/events.rs` test `swarm_progress_outside_a_swarm_run_fills_the_board`: a SwarmProgress event with no swarm run fills the members and board.
+- Not addressed here: the MCP auth header scheme for `Cli` and `ApiKey` token types (`crates/agent-tools/src/mcp/client.rs`), SSE multi-line data parsing (`crates/agent-tools/src/mcp/client.rs`), and the `harness-default` placeholder model on swarm members (`crates/agent-desktop/src/state/tasks.rs`).
+
+## Desktop MCP reboot queueing (`fix/desktop-live-progress`, review round)
+
+This refines the reconnect bullets above.
+
+- `crates/agent-desktop/src/bridge/reboot_gate.rs:RebootGate`: `booting` refuses new `turn/start`, `goal/start` and `swarm/run` requests from the start of an embedded reboot until the new runtime is swapped in. Swarm runs also count in `swarm_runs` through `SwarmRunTicket`, because they never enter the runtime's active-turn map. `admit_swarm_run` bumps the count before it reads `booting`, and a reboot sets `booting` before it reads the count, so one side always sees the other.
+- `crates/agent-desktop/src/bridge/reboot_gate.rs:McpRebootQueue`: coalesces MCP roster changes so only one reconnect worker runs at a time; changes that arrive while it waits are consumed by the next boot instead of spawning parallel reboot loops.
+- `crates/agent-desktop/src/bridge/mod.rs:DesktopApp::reconnect_embedded_mcp`: waits for a quiet runtime and does not give up. After `EMBEDDED_RECONNECT_WAIT` it sets `StudioStore.last_error` to a pending-reload message, and the next successful boot clears it. A failed boot is logged once, keeps the pending change, and retries; `reboot_embedded_if_idle` checks idleness again under `embedded_boot_lock` before it boots.
+- `crates/agent-desktop/src/bridge/mod.rs:DesktopApp::embedded_busy`: counts active turns, active goals (`HarnessRuntime::has_active_goals`) and in-process swarm runs. `ensure_idle_for_profile_switch` and `rebind_embedded_profile` reject a switch while any of them or a boot is active, and `rebind_embedded_profile` holds `embedded_boot_lock` with the gate raised so a run cannot start between the check and the swap.
+- `crates/agent-desktop/src/bridge/mod.rs:DesktopApp::boot_embedded_harness_async`: sets the booting flag around `boot_embedded_unlocked`. Every boot path, including profile rebind, refuses run starts while it runs.
+- Known gap: a `turn/start` accepted just before the flag rose may not yet be in `active_turns`, because the turn runs on a spawned task. The idle check can miss it for a few milliseconds. Closing this needs the harness to report admission.
+- Known gap (unchanged): auto-queue cards are not counted as busy, and `boot_embedded_harness_inner` still calls `stop_auto_queue`, so a reboot can cancel a card in progress.
+- `crates/agent-desktop/src/bridge/mod.rs:discover_mcp_tools`: connects enabled servers concurrently. Each server gets its own `ToolRegistry` and its own `MCP_SERVER_DISCOVERY_TIMEOUT` (8s), and the results are merged. A hung server no longer delays the others. Boot still waits for the slowest server, so the startup wait is at most about 8s. Each skipped server is logged by name. Tests cover stalled HTTP servers timing out in parallel, the reconnect queue, both gate sides, and active-goal tracking.
+## CLI gaps (`feat/cli-gaps`, issues 7 and 59)
+
+- `crates/agent-core/src/auth/oauth.rs:OAuthFlow::poll_device_token`: RFC 8628 polling. It sleeps the server's `interval` (default 5 s, floor 1 s) before each poll, adds 5 s on `slow_down`, keeps going on `authorization_pending`, and stops on the local `expires_in` deadline, `expired_token` or `access_denied`. `exchange_device_code` is gone; it made one request and treated pending as fatal.
+- `crates/agent-cli/src/lib.rs:run_cli_with_exit_code`: with `--output-format json` or `stream-json`, any command error becomes one `{status, exit_code, error}` object on stdout (`commands/error_report.rs`). In those modes subcommand human output goes to stderr (`HumanOutput`), so prompts printed before a failure (device-code links) do not corrupt the JSON object. `serve --stdio` is excluded because stdout carries JSON-RPC. `--output-format` is now global, so it works after the subcommand too. Clap usage errors still exit 2 without the object.
+- `crates/agent-cli/src/commands/runtime.rs:OverflowWarning`: the context-overflow warning is emitted once per run from a single helper. Chat and `run` print it on their line stream; headless `-p` prints it to stderr in text mode and lists it in `warnings` in json mode.
+- `crates/agent-cli/src/commands/chat/session.rs:ChatSession::execute_command`: a failed `/resume` prints `error:` and keeps the session open, as a failed turn already does.
+- `crates/agent-cli/src/lib.rs` and `config/mod.rs:resolve_profile_flags`: the global `--profile` reaches `run`, `chat`, `serve` and `schedule run`; unresolved provider, model and base URL fall back to the profile config (`default_provider`, `default_model`, `custom_base_url`) before the Anthropic defaults. Explicit CLI flags win. A missing API key falls back to the profile's `.env` secret for the resolved provider, as headless already did. `swarm run` also applies the default profile's provider/model/base URL.
+- Not covered: exit codes for usage errors are unchanged.
+
+## Full-screen chat (issue 7)
+
+- `crates/agent-cli/src/commands/chat/mod.rs:execute_chat`: the full-screen UI runs only when stdin and stdout are terminals and `--no-tui` is not set. Otherwise the line REPL runs, so pipes and scripts behave as before.
+- `chat/session.rs:ChatSession`: shared by both front ends (runtime, thread, model). Slash commands go through `execute_command`, so `/threads`, `/resume`, `/status` and `/help` behave the same in both.
+- `chat/command.rs:parse_command`: unknown slash words still go to the model as prompts, as the line REPL already did.
+- `chat/tui/state.rs:ChatState`: a pure reducer with no terminal access. `handle_key` maps a key press to an `Action`; `apply_event` folds runtime events into the transcript. Its tests run without a terminal.
+- `chat/tui/mod.rs:TerminalGuard` and `restore_terminal_if_active`: the terminal is restored on normal exit, on error (Drop), in a panic hook, and in `shutdown` before `process::exit`.
+- `chat/tui/mod.rs:run`: the TUI owns the event receiver and answers approvals itself. `--auto-approve` answers each one with approve-for-session. Turns run on a spawned task, so drawing and keys keep working while a reply streams. `apply_event` filters every event, including approvals, by the current thread id so other threads never open the modal or enter the transcript. A successful `/resume` swaps the thread and clears the transcript, input and pending approval via `ChatState::switch_thread`. Bracket paste is ignored while an approval modal is open.
+- `commands/runtime.rs:progress_line`: tool and swarm progress text, shared by the line REPL and the TUI.
+- Dependencies: ratatui 0.29 and crossterm 0.28, chosen to match the workspace `rust-version`. `Cargo.lock` is not regenerated locally; CI resolves it.
+- Known limits: wrapping is by character, not by word. Scroll is counted from the bottom and does not hold its place when new output arrives. Enter is ignored while a turn runs. No input history and no mouse.
+
 ## Connector credentials (`fix/connector-credentials`)
 
 - `crates/agent-cli/src/config/mod.rs:ensure_api_credential`: `build_provider` (used by the CLI runtime, swarm and the app-server path) refuses a credential whose auth mode is CLI, with a clear error. Before, the binary name was sent as the API key or bearer token.
@@ -226,3 +271,4 @@
 - `crates/agent-swarm/src/coordinator/context.rs:overflow_notice`: calls `context_overflowed` on each step's usage. The warning is a `SwarmProgress` message, not a `ContextCompacted` event, because that event would be recorded against the lead thread.
 - Every coordinator built in `crates/agent-desktop/src/bridge/mod.rs` (team, auto-queue, `swarm/run`) and `crates/agent-cli/src/commands/control.rs` passes `HarnessRuntime::context_window_override`, so Studio per-thread overrides and `--context-window` reach sub-agents. `crates/agent-cli/src/commands/swarm.rs` has no runtime, so it passes `--context-window` directly. Without the flag, the provider is asked.
 - `crates/agent-harness/src/runtime/mod.rs`: the three context helpers are re-exported so `agent-swarm` (which already depends on `agent-harness`) reuses them without a new crate edge.
+

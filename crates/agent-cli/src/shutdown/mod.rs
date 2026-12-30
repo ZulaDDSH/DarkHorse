@@ -27,6 +27,7 @@ pub async fn exit_on_termination_signal() {
         _ = terminate.recv() => 143,
         () = received(hangup) => 129,
     };
+    crate::commands::chat::restore_terminal_if_active();
     agent_tools::kill_tracked_process_trees();
     std::process::exit(code);
 }
@@ -44,6 +45,7 @@ pub async fn exit_on_termination_signal() {
         _ = brk.recv() => 131,
         _ = close.recv() => 129,
     };
+    crate::commands::chat::restore_terminal_if_active();
     agent_tools::kill_tracked_process_trees();
     std::process::exit(code);
 }

@@ -53,8 +53,12 @@ darkhorse run "Hello" --provider openai-compatible \
 darkhorse chat --workspace .
 ```
 
+In a terminal, the chat opens full-screen: type at the bottom, use PageUp and PageDown to scroll,
+and answer approval prompts with `a` (once), `s` (for the session) or `d` (deny). Pipes, or
+`--no-tui`, get the plain line prompt instead.
+
 Inside the chat, `/threads` lists threads, `/resume <id>` switches, `/status` shows the model and
-workspace, and `/exit` leaves. Outside it:
+workspace, `/help` lists the commands, and `/exit` leaves. Outside it:
 
 ```bash
 darkhorse threads list
