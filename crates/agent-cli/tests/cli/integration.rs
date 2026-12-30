@@ -30,7 +30,7 @@ fn clap_parses_all_subcommands_including_oauth_and_cli_connector_flags() {
     match cli.command.unwrap() {
         Commands::Run(args) => {
             assert_eq!(args.prompt, "fix tests");
-            assert_eq!(args.common.provider, ProviderArg::Mock);
+            assert_eq!(args.common.provider, Some(ProviderArg::Mock));
             assert_eq!(args.common.auth_mode, Some(AuthModeArg::OAuth));
             assert!(args.common.allow_network);
             assert!(args.auto_approve);

@@ -75,7 +75,7 @@ pub async fn execute_headless<W: Write + Send + 'static>(
 
     let flags = ProviderFlags {
         workspace: opts.project.clone(),
-        provider: resolved_provider,
+        provider: Some(resolved_provider),
         model: opts.model.clone().or(profile_cfg.default_model),
         auth_mode: None,
         api_key: profile_api_key,

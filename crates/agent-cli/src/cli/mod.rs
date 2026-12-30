@@ -326,8 +326,8 @@ pub struct ProviderFlags {
     #[arg(long, default_value = ".")]
     pub workspace: PathBuf,
 
-    #[arg(long, value_enum, default_value_t = ProviderArg::Anthropic)]
-    pub provider: ProviderArg,
+    #[arg(long, value_enum)]
+    pub provider: Option<ProviderArg>,
 
     #[arg(long)]
     pub model: Option<String>,

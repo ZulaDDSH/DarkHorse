@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinHandle};
 
 use self::state::{Action, ChatState};
+use super::command::ChatCommand;
 use super::session::ChatSession;
 
 type Screen = Terminal<CrosstermBackend<Stdout>>;
@@ -148,10 +149,15 @@ fn apply_action(
             true
         }
         Action::Run(command) => {
-            for line in session.execute_command(&command) {
+            let resume = matches!(&command, ChatCommand::Resume(_));
+            let lines = session.execute_command(&command);
+            let failed = lines.iter().any(|line| line.starts_with("error: "));
+            if resume && !failed {
+                state.switch_thread(session.thread_id().clone());
+            }
+            for line in lines {
                 state.push_output(line);
             }
-            state.set_thread(session.thread_id().clone());
             true
         }
         Action::Decide { id, decision } => {

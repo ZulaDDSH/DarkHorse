@@ -14,7 +14,9 @@ use tokio::sync::broadcast;
 
 use crate::cli::{SwarmCommands, SwarmRunArgs, ThreadsCommands};
 use crate::commands::runtime::spawn_event_stream;
-use crate::config::{CliPaths, build_provider, default_model_for};
+use crate::config::{
+    CliPaths, build_provider, default_model_for, resolve_profile_flags, resolved_provider,
+};
 
 pub async fn execute_swarm<W: Write>(
     cmd: &SwarmCommands,
@@ -37,7 +39,12 @@ async fn execute_swarm_run<W: Write>(
         .canonicalize()
         .unwrap_or_else(|_| args.common.workspace.clone());
 
-    let provider = build_provider(&args.common, paths, 3).await?;
+    let profile_cfg = paths
+        .profile_manager()
+        .resolve_profile(None)?
+        .load_config()?;
+    let flags = resolve_profile_flags(&args.common, &profile_cfg);
+    let provider = build_provider(&flags, paths, 3).await?;
     let mut registry = ToolRegistry::new();
     register_builtin_tools(&mut registry);
 
@@ -47,11 +54,10 @@ async fn execute_swarm_run<W: Write>(
     let approvals = Arc::new(ApprovalBroker::default());
     let (event_tx, event_rx) = broadcast::channel(256);
 
-    let model = args
-        .common
+    let model = flags
         .model
         .clone()
-        .unwrap_or_else(|| default_model_for(args.common.provider).to_owned());
+        .unwrap_or_else(|| default_model_for(resolved_provider(&flags)).to_owned());
 
     let coordinator = SwarmCoordinator::new(
         provider,

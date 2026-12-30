@@ -87,8 +87,16 @@ impl ChatState {
         }
     }
 
-    pub(crate) fn set_thread(&mut self, thread_id: ThreadId) {
+    pub(crate) fn switch_thread(&mut self, thread_id: ThreadId) {
         self.thread_id = thread_id;
+        self.entries.clear();
+        self.input.clear();
+        self.busy = false;
+        self.streamed = false;
+        self.streaming_item = None;
+        self.approval = None;
+        self.overflow = OverflowWarning::default();
+        self.scroll_back = 0;
     }
 
     pub(crate) fn push_notice(&mut self, text: &str) {
@@ -129,6 +137,9 @@ impl ChatState {
 
     /// Pasted text goes in as one line; control characters become spaces.
     pub(crate) fn paste(&mut self, text: &str) {
+        if self.approval.is_some() {
+            return;
+        }
         let clean: String = text
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
@@ -143,6 +154,9 @@ impl ChatState {
         event: &HarnessEvent,
         auto_approve: bool,
     ) -> Option<ApprovalId> {
+        if event_thread(event).is_some_and(|thread| *thread != self.thread_id) {
+            return None;
+        }
         match event {
             HarnessEvent::ApprovalRequested { request, .. } => {
                 let text = format!("approval needed: {}", request.summary);
@@ -170,9 +184,6 @@ impl ChatState {
                 return None;
             }
             _ => {}
-        }
-        if event_thread(event).is_some_and(|thread| *thread != self.thread_id) {
-            return None;
         }
         if let Some(warning) = self.overflow.observe(event) {
             self.entries.push(Entry::new(Tone::Notice, warning));

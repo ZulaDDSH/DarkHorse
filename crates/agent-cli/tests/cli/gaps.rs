@@ -2,7 +2,7 @@ use std::process::{Command, Output, Stdio};
 
 use agent_cli::commands::{execute_profile, execute_run};
 use agent_cli::{Cli, CliPaths, Commands, ProfileCommands};
-use agent_core::ProfileManager;
+use agent_core::{ProfileConfig, ProfileManager};
 use clap::Parser;
 use tempfile::TempDir;
 
@@ -110,4 +110,50 @@ async fn profile_flag_sends_run_threads_to_the_named_profile() {
         saved > 0,
         "the run did not save a thread in the work profile"
     );
+}
+
+#[tokio::test]
+async fn profile_flag_applies_default_provider_and_model_to_run() {
+    let temp = TempDir::new().expect("tempdir");
+    let paths = CliPaths::resolve(Some(temp.path().join("config"))).expect("paths");
+    let workspace = temp.path().join("ws");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let workspace_arg = workspace.to_str().expect("utf-8 workspace path");
+    let mut out = Vec::new();
+    execute_profile(
+        &ProfileCommands::Create {
+            name: "work".to_owned(),
+        },
+        &paths,
+        &mut out,
+    )
+    .expect("create profile");
+
+    let mgr = ProfileManager::new(paths.config_dir().to_path_buf());
+    let work = mgr.resolve_profile(Some("work")).expect("work profile");
+    work.save_config(&ProfileConfig {
+        default_provider: Some("mock".to_owned()),
+        default_model: Some("profile-model".to_owned()),
+        ..ProfileConfig::default()
+    })
+    .expect("save profile config");
+
+    let cli = Cli::try_parse_from([
+        "darkhorse",
+        "--profile",
+        "work",
+        "run",
+        "profile defaults",
+        "--workspace",
+        workspace_arg,
+        "--auto-approve",
+    ])
+    .expect("parse run");
+    let Some(Commands::Run(run_args)) = cli.command else {
+        panic!("expected a run command");
+    };
+    let reply = execute_run(&run_args, &paths, cli.profile.as_deref(), &mut out)
+        .await
+        .expect("run in profile");
+    assert!(reply.contains("mock response"), "{reply}");
 }

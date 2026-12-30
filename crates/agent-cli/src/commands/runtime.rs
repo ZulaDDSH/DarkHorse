@@ -19,7 +19,10 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::warn;
 
 use crate::cli::{ProviderFlags, RunArgs, ServeArgs};
-use crate::config::{CliPaths, build_auth_resolver, build_provider, default_model_for};
+use crate::config::{
+    CliPaths, build_auth_resolver, build_provider, default_model_for, env_var_for_provider_arg,
+    resolve_profile_flags, resolved_provider,
+};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RuntimeProfileOptions<'a> {
@@ -49,8 +52,15 @@ pub(crate) async fn build_runtime_for_profile(
     let profile_mgr = paths.profile_manager();
     let profile_paths = profile_mgr.resolve_profile(opts.profile)?;
     let profile_cfg = profile_paths.load_config()?;
+    let mut flags = resolve_profile_flags(flags, &profile_cfg);
+    if flags.api_key.is_none() {
+        let secrets = profile_paths.load_env_secrets()?;
+        flags.api_key = secrets
+            .get(env_var_for_provider_arg(resolved_provider(&flags)))
+            .cloned();
+    }
 
-    let provider = build_provider(flags, paths, mock_turns).await?;
+    let provider = build_provider(&flags, paths, mock_turns).await?;
     let mut registry = ToolRegistry::new();
     let exec_backend = backend_from_config(&profile_cfg.execution_backend)?;
     register_builtin_tools_with_backend(&mut registry, Some(exec_backend));
@@ -91,7 +101,7 @@ pub(crate) async fn build_runtime_for_profile(
     let model = flags
         .model
         .clone()
-        .unwrap_or_else(|| default_model_for(flags.provider).to_owned());
+        .unwrap_or_else(|| default_model_for(resolved_provider(&flags)).to_owned());
     let mut config = HarnessConfig::new(workspace_dir, model);
     if let Some(max_steps) = opts.max_tool_steps {
         config.max_tool_steps = max_steps.max(1);
@@ -100,7 +110,7 @@ pub(crate) async fn build_runtime_for_profile(
         .context_window
         .or(profile_cfg.context_window)
         .filter(|window| *window > 0);
-    let auth_resolver = Arc::new(build_auth_resolver(flags, paths));
+    let auth_resolver = Arc::new(build_auth_resolver(&flags, paths));
 
     let runtime = HarnessRuntime::new(
         provider,

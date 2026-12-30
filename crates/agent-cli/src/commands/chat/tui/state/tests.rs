@@ -40,8 +40,12 @@ fn delta(thread: &str, item: &str, text: &str) -> HarnessEvent {
 }
 
 fn approval_event(id: &str) -> HarnessEvent {
+    approval_event_for("t1", id)
+}
+
+fn approval_event_for(thread: &str, id: &str) -> HarnessEvent {
     HarnessEvent::ApprovalRequested {
-        thread_id: ThreadId::new("t1"),
+        thread_id: ThreadId::new(thread),
         turn_id: TurnId::new_v4(),
         request: ApprovalRequest {
             id: ApprovalId::new(id),
@@ -282,4 +286,38 @@ fn keys_during_approval_do_not_edit_the_input() {
     state.apply_event(&approval_event("a1"), false);
     state.handle_key(key(KeyCode::Char('z')));
     assert_eq!(input_text(&state), "");
+}
+
+#[test]
+fn approvals_for_other_threads_are_ignored() {
+    let mut state = state();
+    assert!(
+        state
+            .apply_event(&approval_event_for("other", "a1"), false)
+            .is_none()
+    );
+    assert!(state.approval().is_none());
+    assert!(state.entries().is_empty());
+}
+
+#[test]
+fn paste_during_approval_does_not_edit_the_input() {
+    let mut state = state();
+    state.apply_event(&approval_event("a1"), false);
+    state.paste("pasted");
+    assert_eq!(input_text(&state), "");
+    assert!(state.approval().is_some());
+}
+
+#[test]
+fn switching_threads_clears_the_transcript_and_pending_approval() {
+    let mut state = state();
+    state.begin_turn("hi");
+    state.finish_turn(Ok("hello".to_owned()));
+    state.apply_event(&approval_event("a1"), false);
+    state.switch_thread(ThreadId::new("t2"));
+    assert_eq!(*state.thread_id(), ThreadId::new("t2"));
+    assert!(state.entries().is_empty());
+    assert!(state.approval().is_none());
+    assert_eq!(state.status_text(), "ready");
 }
