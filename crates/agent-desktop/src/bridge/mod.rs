@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use self::reboot_gate::RebootGate;
+use self::reboot_gate::{McpRebootQueue, RebootGate};
 use agent_control::{AutoQueueConfig, AutoQueueWorker, ControlConfig, MasterController};
 use agent_core::{
     BoardStore, ContextCompactor, CredentialStore, HierarchyStore, JsonlSessionStore, LlmProvider,
@@ -124,6 +124,7 @@ pub struct DesktopApp {
     auto_queue_cancel: Arc<std::sync::Mutex<Option<watch::Sender<bool>>>>,
     embedded_boot_lock: Arc<tokio::sync::Mutex<()>>,
     reboot_gate: Arc<RebootGate>,
+    mcp_reboot_queue: Arc<McpRebootQueue>,
 }
 
 impl DesktopApp {
@@ -149,6 +150,7 @@ impl DesktopApp {
             auto_queue_cancel: Arc::new(std::sync::Mutex::new(None)),
             embedded_boot_lock: Arc::new(tokio::sync::Mutex::new(())),
             reboot_gate: Arc::new(RebootGate::default()),
+            mcp_reboot_queue: Arc::new(McpRebootQueue::default()),
         }
     }
 
@@ -185,25 +187,28 @@ impl DesktopApp {
     }
 
     pub async fn ensure_idle_for_profile_switch(&self) -> Result<(), DesktopError> {
-        if let Some(rt) = self.embedded_runtime.read().await.as_ref()
-            && rt.has_active_turns()
-        {
-            return Err(DesktopError::Rpc {
-                method: "profile/use".to_owned(),
-                message: "cannot switch profile while turns are actively running; wait for or cancel active turns first".to_owned(),
-            });
+        if self.reboot_gate.is_booting() || self.embedded_busy().await {
+            return Err(profile_switch_busy_error());
         }
         Ok(())
     }
 
     pub async fn rebind_embedded_profile(&self) -> Result<(), DesktopError> {
-        self.ensure_idle_for_profile_switch().await?;
-        let is_embedded = self.embedded_runtime.read().await.is_some();
-        if !is_embedded {
-            return Ok(());
+        let _boot = self.embedded_boot_lock.lock().await;
+        self.reboot_gate.set_booting(true);
+        let outcome = async {
+            if self.embedded_busy().await {
+                return Err(profile_switch_busy_error());
+            }
+            if self.embedded_runtime.read().await.is_none() {
+                return Ok(());
+            }
+            let ws = self.embedded_workspace.read().await.clone();
+            self.boot_embedded_unlocked(ws.as_deref()).await
         }
-        let ws = self.embedded_workspace.read().await.clone();
-        self.boot_embedded_harness_async(ws.as_deref()).await
+        .await;
+        self.reboot_gate.set_booting(false);
+        outcome
     }
 
     pub fn subscribe_patches(&self) -> broadcast::Receiver<DesktopPatch> {
@@ -559,25 +564,47 @@ impl DesktopApp {
     }
 
     fn schedule_embedded_mcp_reconnect(&self) {
+        if !self.mcp_reboot_queue.request() {
+            return;
+        }
         let app = self.clone();
         tokio::spawn(async move {
-            if let Err(err) = app.reconnect_embedded_mcp().await {
-                warn!(error = %err, "embedded harness MCP reconnect failed");
-            }
+            app.run_embedded_mcp_reconnect_worker().await;
         });
     }
 
-    /// Waits for a quiet runtime instead of dropping the change; a long turn only delays the reboot.
-    async fn reconnect_embedded_mcp(&self) -> Result<(), DesktopError> {
-        let is_embedded = self.embedded_runtime.read().await.is_some();
-        if !is_embedded {
-            return Ok(());
+    async fn run_embedded_mcp_reconnect_worker(&self) {
+        loop {
+            if !self.mcp_reboot_queue.take() {
+                if self.mcp_reboot_queue.release() {
+                    continue;
+                }
+                return;
+            }
+            self.reconnect_embedded_mcp().await;
+        }
+    }
+
+    /// Waits for a quiet runtime and retries failed boots; a long turn only delays the reboot.
+    async fn reconnect_embedded_mcp(&self) {
+        if self.embedded_runtime.read().await.is_none() {
+            return;
         }
         let started = Instant::now();
         let mut pending_noted = false;
         loop {
-            if !self.embedded_busy().await && self.reboot_embedded_if_idle().await? {
-                return Ok(());
+            if !self.embedded_busy().await {
+                match self.reboot_embedded_if_idle().await {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(err) => {
+                        if !pending_noted {
+                            pending_noted = true;
+                            warn!(error = %err, "embedded harness MCP reconnect failed; retrying");
+                            self.note_mcp_reboot_pending().await;
+                        }
+                    }
+                }
             }
             if !pending_noted && started.elapsed() >= EMBEDDED_RECONNECT_WAIT {
                 pending_noted = true;
@@ -589,7 +616,14 @@ impl DesktopApp {
     }
 
     async fn embedded_busy(&self) -> bool {
-        self.reboot_gate.swarm_runs_active() || self.has_active_turns().await
+        if self.reboot_gate.swarm_runs_active() {
+            return true;
+        }
+        self.embedded_runtime
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|rt| rt.has_active_turns() || rt.has_active_goals())
     }
 
     /// Reboots only when nothing is running; `false` means work started first and the caller retries.
@@ -600,6 +634,7 @@ impl DesktopApp {
             self.reboot_gate.set_booting(false);
             return Ok(false);
         }
+        self.mcp_reboot_queue.take();
         let ws = self.embedded_workspace.read().await.clone();
         let outcome = self.boot_embedded_unlocked(ws.as_deref()).await;
         self.reboot_gate.set_booting(false);
@@ -1460,6 +1495,13 @@ impl DesktopApp {
     }
 }
 
+fn profile_switch_busy_error() -> DesktopError {
+    DesktopError::Rpc {
+        method: "profile/use".to_owned(),
+        message: "cannot switch profile while turns, goals, or swarm runs are active or the harness is reloading; wait for them to finish first".to_owned(),
+    }
+}
+
 fn is_mcp_mutation(method: &str) -> bool {
     method == names::MCP_ADD || method == names::MCP_REMOVE || method == names::MCP_TOGGLE
 }
@@ -1511,10 +1553,24 @@ fn load_mcp_server_configs(path: &std::path::Path) -> Vec<McpServerConfig> {
 
 /// Connects enabled MCP servers concurrently, each under its own timeout; a failing server is skipped.
 async fn discover_mcp_tools(servers: &[McpServerConfig], store: CredentialStore) -> ToolRegistry {
+    discover_mcp_tools_with_timeout(servers, store, MCP_SERVER_DISCOVERY_TIMEOUT).await
+}
+
+async fn discover_mcp_tools_with_timeout(
+    servers: &[McpServerConfig],
+    store: CredentialStore,
+    timeout: Duration,
+) -> ToolRegistry {
     let discoveries = servers
         .iter()
         .filter(|server| server.enabled)
-        .map(|server| Box::pin(discover_one_mcp_server(server.clone(), store.clone())));
+        .map(|server| {
+            Box::pin(discover_one_mcp_server(
+                server.clone(),
+                store.clone(),
+                timeout,
+            ))
+        });
     let mut registry = ToolRegistry::new();
     for found in futures_util::future::join_all(discoveries).await {
         for name in found.names() {
@@ -1526,16 +1582,16 @@ async fn discover_mcp_tools(servers: &[McpServerConfig], store: CredentialStore)
     registry
 }
 
-async fn discover_one_mcp_server(server: McpServerConfig, store: CredentialStore) -> ToolRegistry {
+async fn discover_one_mcp_server(
+    server: McpServerConfig,
+    store: CredentialStore,
+    timeout: Duration,
+) -> ToolRegistry {
     let name = server.name.clone();
     let mut manager = McpManager::new().with_credential_store(store);
     manager.add_server(server);
     let mut registry = ToolRegistry::new();
-    let outcome = tokio::time::timeout(
-        MCP_SERVER_DISCOVERY_TIMEOUT,
-        manager.register_all_enabled(&mut registry),
-    )
-    .await;
+    let outcome = tokio::time::timeout(timeout, manager.register_all_enabled(&mut registry)).await;
     match outcome {
         Ok(Ok(_)) => {}
         Ok(Err(err)) => warn!(server = %name, error = %err, "MCP server discovery failed; skipped"),
@@ -1568,13 +1624,15 @@ fn provider_matches_bridge(
 #[allow(clippy::expect_used)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
 
     use agent_core::CredentialStore;
     use agent_protocol::methods::names;
     use agent_protocol::{McpServerConfig, McpTransport};
 
     use super::{
-        discover_mcp_tools, is_mcp_mutation, is_run_start, load_mcp_server_configs, mcp_config_path,
+        discover_mcp_tools, discover_mcp_tools_with_timeout, is_mcp_mutation, is_run_start,
+        load_mcp_server_configs, mcp_config_path,
     };
 
     fn stdio_server(name: &str, enabled: bool) -> McpServerConfig {
@@ -1632,6 +1690,53 @@ mod tests {
         ];
         let registry = discover_mcp_tools(&servers, store).await;
         assert_eq!(registry.len(), 0);
+    }
+
+    async fn stalled_http_endpoint() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalled listener");
+        let addr = listener.local_addr().expect("listener address");
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        format!("http://{addr}/mcp")
+    }
+
+    #[tokio::test]
+    async fn hung_http_servers_time_out_in_parallel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CredentialStore::new(dir.path().join("credentials.json"));
+        let servers = vec![
+            McpServerConfig {
+                name: "first".to_owned(),
+                enabled: true,
+                transport: McpTransport::StreamableHttp {
+                    url: stalled_http_endpoint().await,
+                    headers: BTreeMap::new(),
+                },
+            },
+            McpServerConfig {
+                name: "second".to_owned(),
+                enabled: true,
+                transport: McpTransport::StreamableHttp {
+                    url: stalled_http_endpoint().await,
+                    headers: BTreeMap::new(),
+                },
+            },
+        ];
+        let started = Instant::now();
+        let registry =
+            discover_mcp_tools_with_timeout(&servers, store, Duration::from_millis(500)).await;
+        assert_eq!(registry.len(), 0);
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "servers were not timed out concurrently: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

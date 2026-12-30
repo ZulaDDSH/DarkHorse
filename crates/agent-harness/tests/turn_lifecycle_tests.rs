@@ -277,12 +277,14 @@ async fn goal_stop_lets_the_running_turn_finish_its_cleanup() -> TestResult {
     let HarnessEvent::ToolCallStarted { turn_id, .. } = started else {
         return Err("expected ToolCallStarted".into());
     };
+    assert!(rt.has_active_goals());
     assert!(rt.stop_goal(&thread.thread_id));
     wait_for_event(&mut events, |ev| {
         matches!(ev, HarnessEvent::GoalStopped { .. })
     })
     .await?;
 
+    assert!(!rt.has_active_goals());
     assert!(!rt.is_thread_running(&thread.thread_id));
     let (_, records) = rt.resume_thread(&thread.thread_id)?;
     assert!(records.iter().any(|rec| matches!(
