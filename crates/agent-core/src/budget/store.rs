@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::plugins::default_darkhorse_dir;
 
+static NEXT_BUDGET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct DailyProviderUsage {
     used_tokens: u64,
@@ -353,8 +355,7 @@ impl ProviderBudgetStore {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let seq = NEXT_BUDGET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .path
             .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
