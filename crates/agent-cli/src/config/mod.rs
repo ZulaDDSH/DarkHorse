@@ -298,7 +298,7 @@ mod tests {
             .await
             .expect("build cli provider");
         let request = CompletionRequest {
-            model: "claude-sonnet-4-6".to_owned(),
+            model: "claude-&bad".to_owned(),
             system: None,
             messages: Vec::new(),
             tools: Vec::new(),
@@ -312,8 +312,8 @@ mod tests {
             .stream_completion(request)
             .await
             .err()
-            .expect("missing cli binary must fail");
-        assert!(err.to_string().contains("claude"));
+            .expect("unsafe CLI model id must fail");
+        assert!(err.to_string().contains("CLI providers"));
     }
 
     #[test]

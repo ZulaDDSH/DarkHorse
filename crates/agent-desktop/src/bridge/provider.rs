@@ -24,9 +24,9 @@ use agent_core::provider::cli::{
 use agent_core::{
     AnthropicProvider, AuthOverrides, AuthResolver, CompletionRequest, CoreError, CredentialStore,
     LlmProvider, MessageRole, OpenAiCompatibleProvider, OpenAiProvider, ProviderEventStream,
-    StoredToken, StreamEvent,
+    StoredToken,
 };
-use agent_protocol::{AccessMode, AuthMode, ProviderKind};
+use agent_protocol::{AuthMode, ProviderKind};
 use async_trait::async_trait;
 
 struct DesktopCliGuard(agent_tools::ProcessTreeGuard);
@@ -810,6 +810,7 @@ pub(super) fn embedded_provider_with_shared_workspace(
 mod tests {
     use super::*;
     use agent_core::provider::cli::parse_claude_line;
+    use agent_protocol::AccessMode;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const MAX_CLI_IDENTIFIER_LEN: usize = 256;
