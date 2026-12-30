@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -17,38 +16,24 @@ pub fn is_git_commit_user_only() -> bool {
     GIT_COMMIT_USER_ONLY.load(Ordering::Relaxed)
 }
 
+use agent_core::provider::cli::{
+    CliProcessGuard, CliStreamFormat, OpenCodeSessionMap, TempFileGuard, build_claude_cli_args,
+    ensure_safe_cli_identifier, extract_cli_prompt, is_safe_cli_identifier, stream_cli_command,
+    write_temp_system_prompt,
+};
 use agent_core::{
     AnthropicProvider, AuthOverrides, AuthResolver, CompletionRequest, CoreError, CredentialStore,
     LlmProvider, MessageRole, OpenAiCompatibleProvider, OpenAiProvider, ProviderEventStream,
-    StoredToken, StreamEvent, TokenUsage,
+    StoredToken, StreamEvent,
 };
 use agent_protocol::{AccessMode, AuthMode, ProviderKind};
 use async_trait::async_trait;
-use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+struct DesktopCliGuard(agent_tools::ProcessTreeGuard);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CliStreamFormat {
-    PlainText,
-    OpenCodeJson,
-    ClaudeStreamJson,
-}
-
-type OpenCodeSessionMap = Arc<Mutex<HashMap<String, (String, usize)>>>;
-type OpenCodeSessionSlot = (OpenCodeSessionMap, String, usize);
-type ClaudeStepUsage = (u64, u64, u64, u64);
-
-struct TempFileGuard(Option<PathBuf>);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
-        }
+impl CliProcessGuard for DesktopCliGuard {
+    fn disarm(&mut self) {
+        self.0.disarm();
     }
 }
 
@@ -65,31 +50,6 @@ enum ModelRoute {
     Xai,
     Freebuff,
     GenericCompat,
-}
-
-const MAX_CLI_IDENTIFIER_LEN: usize = 256;
-
-/// Model and session ids are passed through `cmd /C` on Windows, so only a
-/// conservative charset without whitespace or cmd.exe metacharacters is accepted.
-pub(crate) fn is_safe_cli_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_CLI_IDENTIFIER_LEN
-        && !value.starts_with('-')
-        && value.chars().all(|ch| {
-            ch.is_ascii_alphanumeric()
-                || matches!(ch, '.' | '_' | ':' | '/' | '@' | '+' | '-' | '[' | ']')
-        })
-}
-
-fn ensure_safe_cli_identifier(kind: &str, value: &str) -> Result<(), CoreError> {
-    if is_safe_cli_identifier(value) {
-        Ok(())
-    } else {
-        Err(CoreError::InvalidConfig(format!(
-            "{kind} `{}` contains characters that are not allowed for CLI providers",
-            value.escape_debug()
-        )))
-    }
 }
 
 fn classify_model_route(model: &str, has_openrouter: bool) -> ModelRoute {
@@ -185,17 +145,6 @@ fn is_opencode_go_balance_error(err: &CoreError) -> bool {
         && (msg.contains("go subscription")
             || msg.contains("opencode go")
             || msg.contains("billed from your balance"))
-}
-
-fn map_claude_cli_effort(raw: Option<&str>) -> Option<&'static str> {
-    match raw?.trim().to_ascii_lowercase().as_str() {
-        "fast" | "low" => Some("low"),
-        "medium" => Some("medium"),
-        "high" => Some("high"),
-        "xhigh" => Some("xhigh"),
-        "max" | "ultracode" | "ultrathink" => Some("max"),
-        _ => None,
-    }
 }
 
 fn map_opencode_cli_variant(raw: Option<&str>) -> Option<&'static str> {
@@ -435,600 +384,6 @@ impl DynamicEmbeddedProvider {
         }
         None
     }
-
-    fn extract_cli_prompt(request: &CompletionRequest) -> String {
-        let user_msgs: Vec<_> = request
-            .messages
-            .iter()
-            .filter(|m| m.role == MessageRole::User && !m.content.trim().is_empty())
-            .collect();
-        let non_system_count = request
-            .messages
-            .iter()
-            .filter(|m| m.role != MessageRole::System && !m.content.trim().is_empty())
-            .count();
-        if non_system_count <= 1
-            && let Some(only) = user_msgs.last()
-        {
-            return only.content.trim().to_owned();
-        }
-        let mut lines = Vec::new();
-        for msg in &request.messages {
-            let body = msg.content.trim();
-            if body.is_empty() {
-                continue;
-            }
-            let role = match msg.role {
-                MessageRole::System => "System",
-                MessageRole::User => "User",
-                MessageRole::Assistant => "Assistant",
-                MessageRole::Tool => "Tool",
-                _ => "Message",
-            };
-            lines.push(format!("{role}: {body}"));
-        }
-        lines.join("\n\n")
-    }
-
-    fn build_cli_command(bin: &str, args: &[String], cwd: &Path) -> tokio::process::Command {
-        #[cfg(windows)]
-        let mut cmd = {
-            let mut c = tokio::process::Command::new("cmd");
-            c.arg("/C").arg(bin).args(args);
-            c.creation_flags(CREATE_NO_WINDOW);
-            c
-        };
-        #[cfg(not(windows))]
-        let mut cmd = {
-            let mut c = tokio::process::Command::new(bin);
-            c.args(args);
-            c
-        };
-        cmd.current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        cmd
-    }
-
-    fn usd_to_micro_usd(usd: f64) -> Option<u64> {
-        if !usd.is_finite() || usd < 0.0 {
-            return None;
-        }
-        let scaled = (usd * 1_000_000.0).round();
-        if scaled < 0.0 {
-            return Some(0);
-        }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        Some(scaled as u64)
-    }
-
-    fn parse_opencode_line(
-        line: &str,
-        captured_session_id: &mut Option<String>,
-    ) -> Vec<StreamEvent> {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return Vec::new();
-        };
-        if captured_session_id.is_none()
-            && let Some(sid) = value.get("sessionID").and_then(Value::as_str)
-            && !sid.trim().is_empty()
-        {
-            *captured_session_id = Some(sid.trim().to_owned());
-        }
-        let Some(kind) = value.get("type").and_then(Value::as_str) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        match kind {
-            "text" => {
-                if let Some(text) = value.pointer("/part/text").and_then(Value::as_str)
-                    && !text.is_empty()
-                {
-                    out.push(StreamEvent::TextDelta(text.to_owned()));
-                }
-            }
-            "step_finish" => {
-                if let Some(tokens) = value.pointer("/part/tokens") {
-                    let uncached_in = tokens.get("input").and_then(Value::as_u64).unwrap_or(0);
-                    let output = tokens.get("output").and_then(Value::as_u64).unwrap_or(0);
-                    let cache_read = tokens
-                        .pointer("/cache/read")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let cache_write = tokens
-                        .pointer("/cache/write")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let total_in = tokens
-                        .get("total")
-                        .and_then(Value::as_u64)
-                        .map_or_else(
-                            || {
-                                uncached_in
-                                    .saturating_add(cache_read)
-                                    .saturating_add(cache_write)
-                            },
-                            |t| t.saturating_sub(output),
-                        )
-                        .max(uncached_in)
-                        .max(cache_read);
-                    let total = tokens
-                        .get("total")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_else(|| total_in.saturating_add(output));
-                    let cost_micro_usd = value
-                        .pointer("/part/cost")
-                        .and_then(Value::as_f64)
-                        .and_then(Self::usd_to_micro_usd);
-                    out.push(StreamEvent::Usage(TokenUsage {
-                        input_tokens: total_in,
-                        output_tokens: output,
-                        total_tokens: total,
-                        cache_read_input_tokens: cache_read,
-                        cache_creation_input_tokens: cache_write,
-                        cost_micro_usd,
-                    }));
-                }
-            }
-            _ => {}
-        }
-        out
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn parse_claude_line(
-        line: &str,
-        saw_stream_deltas: &mut bool,
-        last_step_usage: &mut Option<ClaudeStepUsage>,
-    ) -> Vec<Result<StreamEvent, CoreError>> {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return Vec::new();
-        };
-        let Some(kind) = value.get("type").and_then(Value::as_str) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        match kind {
-            "stream_event" => {
-                if value.pointer("/event/type").and_then(Value::as_str)
-                    == Some("content_block_delta")
-                    && value.pointer("/event/delta/type").and_then(Value::as_str)
-                        == Some("text_delta")
-                    && let Some(text) = value.pointer("/event/delta/text").and_then(Value::as_str)
-                    && !text.is_empty()
-                {
-                    *saw_stream_deltas = true;
-                    out.push(Ok(StreamEvent::TextDelta(text.to_owned())));
-                }
-            }
-            "assistant" => {
-                let is_api_error = value
-                    .get("is_api_error_message")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    || value.get("error").is_some_and(|v| !v.is_null());
-                if let Some(usage) = value.pointer("/message/usage") {
-                    let uncached_in = usage
-                        .get("input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let output = usage
-                        .get("output_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let cache_read = usage
-                        .get("cache_read_input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let cache_create = usage
-                        .get("cache_creation_input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    if uncached_in > 0 || cache_read > 0 || cache_create > 0 || output > 0 {
-                        *last_step_usage = Some((uncached_in, output, cache_read, cache_create));
-                    }
-                }
-                if !is_api_error
-                    && !*saw_stream_deltas
-                    && let Some(blocks) =
-                        value.pointer("/message/content").and_then(Value::as_array)
-                {
-                    for block in blocks {
-                        if block.get("type").and_then(Value::as_str) == Some("text")
-                            && let Some(text) = block.get("text").and_then(Value::as_str)
-                            && !text.is_empty()
-                        {
-                            *saw_stream_deltas = true;
-                            out.push(Ok(StreamEvent::TextDelta(text.to_owned())));
-                        }
-                    }
-                }
-            }
-            "result" => {
-                let is_error = value
-                    .get("is_error")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if is_error {
-                    let status = value
-                        .get("api_error_status")
-                        .and_then(Value::as_u64)
-                        .and_then(|code| u16::try_from(code).ok())
-                        .unwrap_or(500);
-                    let message = value
-                        .get("result")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            let errors: Vec<&str> = value
-                                .get("errors")
-                                .and_then(Value::as_array)?
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            (!errors.is_empty()).then(|| errors.join("; "))
-                        })
-                        .unwrap_or_else(|| "Claude CLI returned an error".to_owned());
-                    out.push(Err(CoreError::ProviderApi {
-                        provider: "claude".to_owned(),
-                        status,
-                        message,
-                    }));
-                    return out;
-                }
-                if !*saw_stream_deltas
-                    && let Some(result_text) = value.get("result").and_then(Value::as_str)
-                    && !result_text.is_empty()
-                {
-                    out.push(Ok(StreamEvent::TextDelta(result_text.to_owned())));
-                }
-                let usage_tuple = (*last_step_usage).or_else(|| {
-                    value.get("usage").map(|usage| {
-                        (
-                            usage
-                                .get("input_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                            usage
-                                .get("output_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                            usage
-                                .get("cache_read_input_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                            usage
-                                .get("cache_creation_input_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                        )
-                    })
-                });
-                if let Some((uncached_in, output, cache_read, cache_create)) = usage_tuple {
-                    let total_in = uncached_in
-                        .saturating_add(cache_read)
-                        .saturating_add(cache_create);
-                    let cost_micro_usd = value
-                        .get("total_cost_usd")
-                        .and_then(Value::as_f64)
-                        .and_then(Self::usd_to_micro_usd);
-                    out.push(Ok(StreamEvent::Usage(TokenUsage {
-                        input_tokens: total_in,
-                        output_tokens: output,
-                        total_tokens: total_in.saturating_add(output),
-                        cache_read_input_tokens: cache_read,
-                        cache_creation_input_tokens: cache_create,
-                        cost_micro_usd,
-                    })));
-                }
-            }
-            _ => {}
-        }
-        out
-    }
-
-    fn private_temp_dir() -> Result<PathBuf, CoreError> {
-        let dir = directories::ProjectDirs::from("dev", "darkhorse", "DarkHorse")
-            .map_or_else(std::env::temp_dir, |dirs| dirs.cache_dir().join("tmp"));
-        std::fs::create_dir_all(&dir).map_err(|err| {
-            CoreError::InvalidConfig(format!(
-                "failed to create private temporary directory for Claude system prompt: {err}"
-            ))
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
-        Ok(dir)
-    }
-
-    fn write_temp_system_prompt(system: &str) -> Result<Option<TempFileGuard>, CoreError> {
-        use std::io::Write as _;
-
-        let trimmed = system.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        let dir = Self::private_temp_dir()?;
-        let path = dir.join(format!("darkhorse-claude-sys-{}.txt", uuid::Uuid::new_v4()));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&path).map_err(|err| {
-            CoreError::InvalidConfig(format!(
-                "failed to create temporary Claude system prompt file: {err}"
-            ))
-        })?;
-        let guard = TempFileGuard(Some(path));
-        file.write_all(trimmed.as_bytes()).map_err(|err| {
-            CoreError::InvalidConfig(format!(
-                "failed to write temporary Claude system prompt file: {err}"
-            ))
-        })?;
-        Ok(Some(guard))
-    }
-
-    fn build_claude_cli_args(
-        model: &str,
-        request: &CompletionRequest,
-        system_prompt_path: Option<&Path>,
-    ) -> Vec<String> {
-        let mut claude_args = vec![
-            "-p".to_owned(),
-            "--output-format".to_owned(),
-            "stream-json".to_owned(),
-            "--verbose".to_owned(),
-            "--include-partial-messages".to_owned(),
-            "--no-session-persistence".to_owned(),
-            "--model".to_owned(),
-            model.to_owned(),
-        ];
-        let is_read_only =
-            request.tools.is_empty() || matches!(request.access_mode, Some(AccessMode::ReadOnly));
-        if is_read_only {
-            claude_args.push("--tools".to_owned());
-            claude_args.push(String::new());
-            claude_args.push("--disallowedTools".to_owned());
-            claude_args.push("mcp__*".to_owned());
-        } else if matches!(
-            request.access_mode,
-            Some(AccessMode::WorkspaceWrite | AccessMode::FullAccess)
-        ) {
-            claude_args.push("--permission-mode".to_owned());
-            claude_args.push("bypassPermissions".to_owned());
-        }
-        if let Some(path) = system_prompt_path {
-            claude_args.push("--append-system-prompt-file".to_owned());
-            claude_args.push(path.display().to_string());
-        }
-        if let Some(effort) = map_claude_cli_effort(request.reasoning_effort.as_deref()) {
-            claude_args.push("--effort".to_owned());
-            claude_args.push(effort.to_owned());
-        }
-        claude_args
-    }
-
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-    fn stream_cli_command(
-        bin: &str,
-        args: &[String],
-        prompt_stdin: String,
-        cwd: &Path,
-        provider_label: &str,
-        format: CliStreamFormat,
-        opencode_session_slot: Option<OpenCodeSessionSlot>,
-        temp_file_guard: Option<TempFileGuard>,
-    ) -> Result<ProviderEventStream, CoreError> {
-        let mut cmd = Self::build_cli_command(bin, args, cwd);
-        let mut child = cmd.spawn().map_err(|err| {
-            CoreError::InvalidConfig(format!(
-                "failed to launch {provider_label} CLI (`{bin}`): {err}"
-            ))
-        })?;
-        let proc_guard = agent_tools::ProcessTreeGuard::new(child.id(), None);
-        let stdin_pipe = child.stdin.take();
-        let Some(mut stdout) = child.stdout.take() else {
-            return Err(CoreError::InvalidConfig(format!(
-                "{provider_label} CLI did not expose stdout"
-            )));
-        };
-        let stderr = child.stderr.take();
-        let (tx, rx) = mpsc::channel::<Result<StreamEvent, CoreError>>(64);
-        let provider_name = provider_label.to_owned();
-
-        tokio::spawn(async move {
-            let _temp_file_guard = temp_file_guard;
-            let mut proc_guard = proc_guard;
-            if let Some(mut stdin) = stdin_pipe {
-                tokio::spawn(async move {
-                    let _ = stdin.write_all(prompt_stdin.as_bytes()).await;
-                    let _ = stdin.write_all(b"\n").await;
-                    let _ = stdin.shutdown().await;
-                });
-            }
-            let stderr_task = tokio::spawn(async move {
-                let mut err_buf = Vec::new();
-                if let Some(err_pipe) = stderr {
-                    let mut limited = err_pipe.take(
-                        u64::try_from(agent_core::DEFAULT_RING_BUFFER_BYTES).unwrap_or(65_536),
-                    );
-                    let _ = limited.read_to_end(&mut err_buf).await;
-                }
-                String::from_utf8_lossy(&err_buf).trim().to_owned()
-            });
-
-            let mut emitted_any = false;
-            let mut emitted_error = false;
-            match format {
-                CliStreamFormat::PlainText => {
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        let read_res = tokio::select! {
-                            biased;
-                            () = tx.closed() => {
-                                let _ = child.kill().await;
-                                return;
-                            }
-                            res = stdout.read(&mut buf) => res,
-                        };
-                        match read_res {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
-                                if !chunk.is_empty() {
-                                    emitted_any = true;
-                                    if tx.send(Ok(StreamEvent::TextDelta(chunk))).await.is_err() {
-                                        let _ = child.kill().await;
-                                        return;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                let _ = tx
-                                    .send(Err(CoreError::InvalidConfig(format!(
-                                        "{provider_name} CLI read error: {err}"
-                                    ))))
-                                    .await;
-                                return;
-                            }
-                        }
-                    }
-                }
-                CliStreamFormat::OpenCodeJson | CliStreamFormat::ClaudeStreamJson => {
-                    let mut reader = BufReader::new(stdout);
-                    let mut line = String::new();
-                    let mut saw_stream_deltas = false;
-                    let mut last_step_usage: Option<ClaudeStepUsage> = None;
-                    let mut captured_session_id: Option<String> = None;
-                    loop {
-                        line.clear();
-                        let read_res = tokio::select! {
-                            biased;
-                            () = tx.closed() => {
-                                let _ = child.kill().await;
-                                return;
-                            }
-                            res = reader.read_line(&mut line) => res,
-                        };
-                        match read_res {
-                            Ok(0) => break,
-                            Ok(_) => {
-                                let trimmed = line.trim();
-                                if trimmed.is_empty() {
-                                    continue;
-                                }
-                                let events: Vec<Result<StreamEvent, CoreError>> = match format {
-                                    CliStreamFormat::OpenCodeJson => {
-                                        Self::parse_opencode_line(trimmed, &mut captured_session_id)
-                                            .into_iter()
-                                            .map(Ok)
-                                            .collect()
-                                    }
-                                    CliStreamFormat::ClaudeStreamJson => Self::parse_claude_line(
-                                        trimmed,
-                                        &mut saw_stream_deltas,
-                                        &mut last_step_usage,
-                                    ),
-                                    CliStreamFormat::PlainText => Vec::new(),
-                                };
-                                for ev in events {
-                                    match &ev {
-                                        Ok(StreamEvent::TextDelta(_)) => {
-                                            emitted_any = true;
-                                        }
-                                        Err(_) => {
-                                            emitted_error = true;
-                                        }
-                                        Ok(_) => {}
-                                    }
-                                    if tx.send(ev).await.is_err() {
-                                        let _ = child.kill().await;
-                                        return;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                let _ = tx
-                                    .send(Err(CoreError::InvalidConfig(format!(
-                                        "{provider_name} CLI read error: {err}"
-                                    ))))
-                                    .await;
-                                return;
-                            }
-                        }
-                    }
-                    if let (Some(sid), Some((map, key, msg_count))) =
-                        (captured_session_id, opencode_session_slot)
-                        && let Ok(mut guard) = map.lock()
-                    {
-                        guard.insert(key, (sid, msg_count));
-                    }
-                }
-            }
-
-            let status = child.wait().await;
-            proc_guard.disarm();
-            let stderr_text = stderr_task.await.unwrap_or_default();
-            if emitted_error {
-                return;
-            }
-            match status {
-                Ok(exit) if exit.success() => {
-                    let _ = tx
-                        .send(Ok(StreamEvent::Finished {
-                            stop_reason: Some("end_turn".to_owned()),
-                        }))
-                        .await;
-                }
-                Ok(exit) => {
-                    let code = u16::try_from(exit.code().unwrap_or(1).clamp(1, 65535)).unwrap_or(1);
-                    if emitted_any {
-                        let _ = tx
-                            .send(Ok(StreamEvent::Finished {
-                                stop_reason: Some("error".to_owned()),
-                            }))
-                            .await;
-                    } else {
-                        let msg = if stderr_text.is_empty() {
-                            format!("{provider_name} CLI exited with status {exit}")
-                        } else {
-                            stderr_text
-                        };
-                        let _ = tx
-                            .send(Err(CoreError::ProviderApi {
-                                provider: provider_name,
-                                status: code,
-                                message: msg,
-                            }))
-                            .await;
-                    }
-                }
-                Err(err) => {
-                    let _ = tx
-                        .send(Err(CoreError::InvalidConfig(format!(
-                            "{provider_name} CLI wait error: {err}"
-                        ))))
-                        .await;
-                }
-            }
-        });
-
-        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        });
-        Ok(Box::pin(stream))
-    }
 }
 
 #[async_trait]
@@ -1157,7 +512,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                                 "-m".to_owned(),
                                 model,
                             ],
-                            Self::extract_cli_prompt(&request),
+                            extract_cli_prompt(&request),
                         )
                     };
                 if let Some(variant) = map_opencode_cli_variant(request.reasoning_effort.as_deref())
@@ -1166,7 +521,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     args.push(variant.to_owned());
                 }
                 let cwd = self.resolve_request_cwd(&request);
-                return Self::stream_cli_command(
+                return stream_cli_command(
                     "opencode",
                     &args,
                     prompt,
@@ -1175,6 +530,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     CliStreamFormat::OpenCodeJson,
                     Some((Arc::clone(&self.opencode_sessions), session_key, msg_count)),
                     None,
+                    |pid| DesktopCliGuard(agent_tools::ProcessTreeGuard::new(Some(pid), None)),
                 );
             }
             ModelRoute::Anthropic => {
@@ -1201,17 +557,17 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 }
                 ensure_safe_cli_identifier("model id", &model)?;
                 let cwd = self.resolve_request_cwd(&request);
-                let prompt = Self::extract_cli_prompt(&request);
+                let prompt = extract_cli_prompt(&request);
                 let temp_sys_guard = match request.system.as_deref() {
-                    Some(sys) => Self::write_temp_system_prompt(sys)?,
+                    Some(sys) => write_temp_system_prompt(sys)?,
                     None => None,
                 };
-                let claude_args = Self::build_claude_cli_args(
+                let claude_args = build_claude_cli_args(
                     &model,
                     &request,
-                    temp_sys_guard.as_ref().and_then(|g| g.0.as_deref()),
+                    temp_sys_guard.as_ref().and_then(TempFileGuard::path),
                 );
-                return Self::stream_cli_command(
+                return stream_cli_command(
                     "claude",
                     &claude_args,
                     prompt,
@@ -1220,6 +576,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     CliStreamFormat::ClaudeStreamJson,
                     None,
                     temp_sys_guard,
+                    |pid| DesktopCliGuard(agent_tools::ProcessTreeGuard::new(Some(pid), None)),
                 );
             }
             ModelRoute::OpenAi => {
@@ -1233,13 +590,13 @@ impl LlmProvider for DynamicEmbeddedProvider {
                 }
                 ensure_safe_cli_identifier("model id", &model)?;
                 let cwd = self.resolve_request_cwd(&request);
-                let prompt = Self::extract_cli_prompt(&request);
+                let prompt = extract_cli_prompt(&request);
                 let mut codex_args = vec!["exec".to_owned(), "--model".to_owned(), model];
                 if let Some(effort) = map_codex_cli_effort(request.reasoning_effort.as_deref()) {
                     codex_args.push("-c".to_owned());
                     codex_args.push(format!("model_reasoning_effort=\"{effort}\""));
                 }
-                return Self::stream_cli_command(
+                return stream_cli_command(
                     "codex",
                     &codex_args,
                     prompt,
@@ -1248,6 +605,7 @@ impl LlmProvider for DynamicEmbeddedProvider {
                     CliStreamFormat::PlainText,
                     None,
                     None,
+                    |pid| DesktopCliGuard(agent_tools::ProcessTreeGuard::new(Some(pid), None)),
                 );
             }
             ModelRoute::Freebuff => {
@@ -1451,6 +809,7 @@ pub(super) fn embedded_provider_with_shared_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_core::provider::cli::parse_claude_line;
 
     #[test]
     fn cli_identifier_validator_accepts_model_and_session_ids() {
@@ -1689,14 +1048,12 @@ mod tests {
         let mut saw_deltas = false;
         let mut usage = None;
         let assistant_err = r#"{"type":"assistant","is_api_error_message":true,"error":"rate_limit","message":{"content":[{"type":"text","text":"You've hit your weekly limit"}]}}"#;
-        let evs =
-            DynamicEmbeddedProvider::parse_claude_line(assistant_err, &mut saw_deltas, &mut usage);
+        let evs = parse_claude_line(assistant_err, &mut saw_deltas, &mut usage);
         assert!(evs.is_empty());
         assert!(!saw_deltas);
 
         let result_err = r#"{"type":"result","is_error":true,"api_error_status":429,"result":"You've hit your weekly limit"}"#;
-        let evs =
-            DynamicEmbeddedProvider::parse_claude_line(result_err, &mut saw_deltas, &mut usage);
+        let evs = parse_claude_line(result_err, &mut saw_deltas, &mut usage);
         assert_eq!(evs.len(), 1);
         assert!(matches!(
             &evs[0],
@@ -1708,11 +1065,7 @@ mod tests {
         ));
 
         let errors_array_err = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["permission denied","tool failed"]}"#;
-        let evs = DynamicEmbeddedProvider::parse_claude_line(
-            errors_array_err,
-            &mut saw_deltas,
-            &mut usage,
-        );
+        let evs = parse_claude_line(errors_array_err, &mut saw_deltas, &mut usage);
         assert_eq!(evs.len(), 1);
         assert!(matches!(
             &evs[0],
@@ -1742,11 +1095,7 @@ mod tests {
             session_id: None,
             access_mode: Some(AccessMode::ReadOnly),
         };
-        let ro_args = DynamicEmbeddedProvider::build_claude_cli_args(
-            "claude-sonnet-4-6",
-            &read_only_req,
-            None,
-        );
+        let ro_args = build_claude_cli_args("claude-sonnet-4-6", &read_only_req, None);
         assert!(ro_args.iter().any(|a| a == "--tools"));
         assert!(ro_args.iter().any(|a| a == "mcp__*"));
         assert!(!ro_args.iter().any(|a| a == "bypassPermissions"));
@@ -1755,16 +1104,14 @@ mod tests {
             access_mode: Some(AccessMode::WorkspaceWrite),
             ..read_only_req.clone()
         };
-        let rw_args =
-            DynamicEmbeddedProvider::build_claude_cli_args("claude-sonnet-4-6", &write_req, None);
+        let rw_args = build_claude_cli_args("claude-sonnet-4-6", &write_req, None);
         assert!(rw_args.iter().any(|a| a == "bypassPermissions"));
 
         let unset_req = CompletionRequest {
             access_mode: None,
             ..read_only_req
         };
-        let unset_args =
-            DynamicEmbeddedProvider::build_claude_cli_args("claude-sonnet-4-6", &unset_req, None);
+        let unset_args = build_claude_cli_args("claude-sonnet-4-6", &unset_req, None);
         assert!(!unset_args.iter().any(|a| a == "bypassPermissions"));
     }
 

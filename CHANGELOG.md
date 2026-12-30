@@ -28,6 +28,7 @@ so `darkhorse --version` does not match them.
 
 ### Added
 
+- CLI connectors now work in the `darkhorse` CLI (`run`, `chat`, `serve`, `swarm run`, and `control run`) and share the desktop app's Claude, Codex, and OpenCode argument and stream handling (#2).
 - Quickstart, architecture, and OAuth and MCP setup guides.
 - End-to-end coverage for the harness, MCP, core replay and swarm paths (#76).
 
