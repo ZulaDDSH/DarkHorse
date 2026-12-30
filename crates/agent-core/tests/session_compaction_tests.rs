@@ -283,9 +283,9 @@ fn fork_from_a_frame_uses_raw_frames_after_compaction() -> TestResult {
             .find(|(_, rec)| matches!(rec, SessionRecord::Message(msg) if msg == wanted))
             .map(|(frame, _)| *frame)
     };
-    let kept_frame = frame_of(&kept).expect("kept frame");
-    let summary_frame = frame_of(&summary).expect("summary frame");
-    let after_frame = frame_of(&after).expect("after frame");
+    let kept_frame = frame_of(&kept).ok_or_else(|| std::io::Error::other("kept frame"))?;
+    let summary_frame = frame_of(&summary).ok_or_else(|| std::io::Error::other("summary frame"))?;
+    let after_frame = frame_of(&after).ok_or_else(|| std::io::Error::other("after frame"))?;
     assert_eq!(kept_frame, 4);
     assert_eq!(summary_frame, 5);
     assert_eq!(after_frame, 6);
@@ -361,14 +361,14 @@ fn repeated_compaction_keeps_raw_source_frames() -> TestResult {
     )?;
 
     let framed = store.load_with_frames(&thread_id)?;
-    let frames: Vec<u64> = framed
+    let message_frames: Vec<u64> = framed
         .iter()
         .filter_map(|(frame, rec)| match rec {
             SessionRecord::Message(_) => Some(*frame),
             _ => None,
         })
         .collect();
-    assert_eq!(frames, [7, 4, 6]);
+    assert_eq!(message_frames, [7, 4, 6]);
     assert_eq!(
         texts(&store.load(&thread_id)?),
         ["Second summary", "answer 1", "after"]
