@@ -30,7 +30,7 @@ fn clap_parses_all_subcommands_including_oauth_and_cli_connector_flags() {
     match cli.command.unwrap() {
         Commands::Run(args) => {
             assert_eq!(args.prompt, "fix tests");
-            assert_eq!(args.common.provider, ProviderArg::Mock);
+            assert_eq!(args.common.provider, Some(ProviderArg::Mock));
             assert_eq!(args.common.auth_mode, Some(AuthModeArg::OAuth));
             assert!(args.common.allow_network);
             assert!(args.auto_approve);
@@ -197,7 +197,9 @@ async fn end_to_end_run_mock_and_threads_list() {
     };
 
     let mut out = Vec::new();
-    let reply = execute_run(&run_args, &paths, &mut out).await.unwrap();
+    let reply = execute_run(&run_args, &paths, None, &mut out)
+        .await
+        .unwrap();
     assert!(reply.contains("mock response #1"));
     assert!(String::from_utf8(out).unwrap().contains("mock response #1"));
 

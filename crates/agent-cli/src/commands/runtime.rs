@@ -9,9 +9,7 @@ use agent_harness::{
     ApprovalBroker, HarnessConfig, HarnessRuntime, PolicyEngine, SandboxPolicy, StdioServer,
     WsServer,
 };
-use agent_protocol::{
-    ApprovalDecision, HarnessEvent, ThreadCreateParams, ThreadId, ThreadListParams, TurnId,
-};
+use agent_protocol::{ApprovalDecision, HarnessEvent, ThreadCreateParams, ThreadId, TurnId};
 use agent_tools::{
     McpManager, backend_from_config, register_board_tools, register_builtin_tools_with_backend,
 };
@@ -20,8 +18,11 @@ use tokio::io::BufReader;
 use tokio::sync::{broadcast, mpsc};
 use tracing::warn;
 
-use crate::cli::{ChatArgs, ProviderFlags, RunArgs, ServeArgs};
-use crate::config::{CliPaths, build_auth_resolver, build_provider, default_model_for};
+use crate::cli::{ProviderFlags, RunArgs, ServeArgs};
+use crate::config::{
+    CliPaths, build_auth_resolver, build_provider, default_model_for, env_var_for_provider_arg,
+    resolve_profile_flags, resolved_provider,
+};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RuntimeProfileOptions<'a> {
@@ -51,8 +52,15 @@ pub(crate) async fn build_runtime_for_profile(
     let profile_mgr = paths.profile_manager();
     let profile_paths = profile_mgr.resolve_profile(opts.profile)?;
     let profile_cfg = profile_paths.load_config()?;
+    let mut flags = resolve_profile_flags(flags, &profile_cfg);
+    if flags.api_key.is_none() {
+        let secrets = profile_paths.load_env_secrets()?;
+        flags.api_key = secrets
+            .get(env_var_for_provider_arg(resolved_provider(&flags)))
+            .cloned();
+    }
 
-    let provider = build_provider(flags, paths, mock_turns).await?;
+    let provider = build_provider(&flags, paths, mock_turns).await?;
     let mut registry = ToolRegistry::new();
     let exec_backend = backend_from_config(&profile_cfg.execution_backend)?;
     register_builtin_tools_with_backend(&mut registry, Some(exec_backend));
@@ -93,7 +101,7 @@ pub(crate) async fn build_runtime_for_profile(
     let model = flags
         .model
         .clone()
-        .unwrap_or_else(|| default_model_for(flags.provider).to_owned());
+        .unwrap_or_else(|| default_model_for(resolved_provider(&flags)).to_owned());
     let mut config = HarnessConfig::new(workspace_dir, model);
     if let Some(max_steps) = opts.max_tool_steps {
         config.max_tool_steps = max_steps.max(1);
@@ -102,7 +110,7 @@ pub(crate) async fn build_runtime_for_profile(
         .context_window
         .or(profile_cfg.context_window)
         .filter(|window| *window > 0);
-    let auth_resolver = Arc::new(build_auth_resolver(flags, paths));
+    let auth_resolver = Arc::new(build_auth_resolver(&flags, paths));
 
     let runtime = HarnessRuntime::new(
         provider,
@@ -140,6 +148,31 @@ pub(crate) fn spawn_event_listener(
     })
 }
 
+/// Turns the first overflowing usage event of a run into one warning, shared by chat, run and headless.
+#[derive(Debug, Default)]
+pub(crate) struct OverflowWarning {
+    reported: bool,
+}
+
+impl OverflowWarning {
+    pub(crate) fn observe(&mut self, event: &HarnessEvent) -> Option<String> {
+        let HarnessEvent::UsageUpdated {
+            context_window: Some(window),
+            context_overflowed: true,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        if std::mem::replace(&mut self.reported, true) {
+            return None;
+        }
+        Some(format!(
+            "warning: the server trimmed or shifted context to fit its {window}-token window"
+        ))
+    }
+}
+
 /// Answers approval requests and yields progress lines as the events arrive.
 pub(crate) fn spawn_event_stream(
     mut rx: broadcast::Receiver<HarnessEvent>,
@@ -148,58 +181,27 @@ pub(crate) fn spawn_event_stream(
 ) -> mpsc::Receiver<String> {
     let (line_tx, line_rx) = mpsc::channel(256);
     tokio::spawn(async move {
-        let mut overflow_reported = false;
+        let mut overflow = OverflowWarning::default();
         loop {
             let line = match rx.recv().await {
-                Ok(event) => match event {
-                    HarnessEvent::ApprovalRequested { request, .. } => {
-                        let decision = if auto_approve {
-                            ApprovalDecision::ApproveForSession
-                        } else {
-                            prompt_approval_interactive(&request.summary).await
-                        };
-                        let _ = approvals.resolve(&request.id, decision);
-                        None
+                Ok(event) => {
+                    let warning = overflow.observe(&event);
+                    match &event {
+                        HarnessEvent::ApprovalRequested { request, .. } => {
+                            let decision = if auto_approve {
+                                ApprovalDecision::ApproveForSession
+                            } else {
+                                prompt_approval_interactive(&request.summary).await
+                            };
+                            let _ = approvals.resolve(&request.id, decision);
+                            None
+                        }
+                        HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. } => {
+                            break;
+                        }
+                        _ => progress_line(&event).or(warning),
                     }
-                    HarnessEvent::ToolCallCompleted {
-                        tool_name,
-                        output,
-                        is_error,
-                        ..
-                    } => {
-                        let status = if is_error { "error" } else { "ok" };
-                        Some(format!(
-                            "[tool:{tool_name} {status} {}ms {}B]",
-                            output.duration_ms, output.total_bytes
-                        ))
-                    }
-                    HarnessEvent::SwarmProgress {
-                        role,
-                        status,
-                        message,
-                        ..
-                    } => {
-                        let msg = message.unwrap_or_default();
-                        Some(format!("[swarm:{role}] {status}: {msg}"))
-                    }
-                    HarnessEvent::UsageUpdated {
-                        context_window: Some(window),
-                        context_overflowed: true,
-                        ..
-                    } => {
-                        let first = !overflow_reported;
-                        overflow_reported = true;
-                        first.then(|| {
-                            format!(
-                                "warning: the server trimmed or shifted context to fit its {window}-token window"
-                            )
-                        })
-                    }
-                    HarnessEvent::TurnCompleted { .. } | HarnessEvent::TurnFailed { .. } => {
-                        break;
-                    }
-                    _ => None,
-                },
+                }
                 Err(broadcast::error::RecvError::Lagged(_)) => None,
                 Err(broadcast::error::RecvError::Closed) => break,
             };
@@ -211,6 +213,34 @@ pub(crate) fn spawn_event_stream(
         }
     });
     line_rx
+}
+
+/// One-line progress text for tool and sub-agent events, shared by `run` and the chat front ends.
+pub(crate) fn progress_line(event: &HarnessEvent) -> Option<String> {
+    match event {
+        HarnessEvent::ToolCallCompleted {
+            tool_name,
+            output,
+            is_error,
+            ..
+        } => {
+            let status = if *is_error { "error" } else { "ok" };
+            Some(format!(
+                "[tool:{tool_name} {status} {}ms {}B]",
+                output.duration_ms, output.total_bytes
+            ))
+        }
+        HarnessEvent::SwarmProgress {
+            role,
+            status,
+            message,
+            ..
+        } => {
+            let msg = message.as_deref().unwrap_or_default();
+            Some(format!("[swarm:{role}] {status}: {msg}"))
+        }
+        _ => None,
+    }
 }
 
 async fn prompt_approval_interactive(summary: &str) -> ApprovalDecision {
@@ -247,9 +277,19 @@ async fn prompt_approval_interactive(summary: &str) -> ApprovalDecision {
 pub async fn execute_run<W: Write>(
     args: &RunArgs,
     paths: &CliPaths,
+    profile: Option<&str>,
     out: &mut W,
 ) -> Result<String> {
-    let runtime = build_runtime(&args.common, paths, 1).await?;
+    let runtime = build_runtime_for_profile(
+        &args.common,
+        paths,
+        1,
+        RuntimeProfileOptions {
+            profile,
+            max_tool_steps: None,
+        },
+    )
+    .await?;
     let thread_id = if let Some(ref existing) = args.thread {
         let tid = ThreadId::new(existing.clone());
         let _ = runtime.resume_thread(&tid)?;
@@ -294,121 +334,21 @@ pub async fn execute_run<W: Write>(
     Ok(response)
 }
 
-#[allow(clippy::too_many_lines)]
-pub async fn execute_chat(args: &ChatArgs, paths: &CliPaths) -> Result<()> {
-    let runtime = build_runtime(&args.common, paths, 64).await?;
-    let mut current_thread = if let Some(ref existing) = args.thread {
-        let tid = ThreadId::new(existing.clone());
-        let _ = runtime.resume_thread(&tid)?;
-        tid
-    } else {
-        runtime
-            .create_thread(ThreadCreateParams {
-                title: Some("interactive chat".to_owned()),
-                workspace_dir: Some(
-                    runtime
-                        .config()
-                        .workspace_dir
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                model: args.common.model.clone(),
-                session_id: None,
-            })?
-            .thread_id
-    };
-
-    let mut stdout = io::stdout();
-    writeln!(
-        stdout,
-        "DarkHorse chat (thread: {current_thread}). Commands: /threads, /resume <id>, /status, /exit"
-    )?;
-
-    loop {
-        write!(stdout, "\ndarkhorse> ")?;
-        stdout.flush()?;
-
-        let read_result = tokio::task::spawn_blocking(|| {
-            let mut buf = String::new();
-            let bytes = io::stdin().read_line(&mut buf)?;
-            Ok::<(usize, String), io::Error>((bytes, buf))
-        })
-        .await??;
-
-        let (bytes, line) = read_result;
-        if bytes == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        if trimmed == "/exit" || trimmed == "/quit" {
-            break;
-        }
-        if trimmed == "/threads" {
-            let threads = runtime.list_threads(&ThreadListParams {
-                limit: Some(20),
-                cursor: None,
-            })?;
-            for t in threads {
-                writeln!(
-                    stdout,
-                    "  {}  {}  (turns: {})",
-                    t.thread_id,
-                    t.title.as_deref().unwrap_or("<untitled>"),
-                    t.turn_count
-                )?;
-            }
-            continue;
-        }
-        if let Some(id_str) = trimmed.strip_prefix("/resume ") {
-            let tid = ThreadId::new(id_str.trim().to_owned());
-            let (summary, _) = runtime.resume_thread(&tid)?;
-            current_thread = summary.thread_id;
-            writeln!(stdout, "Resumed thread {current_thread}")?;
-            continue;
-        }
-        if trimmed == "/status" {
-            writeln!(
-                stdout,
-                "thread={current_thread} model={} workspace={}",
-                runtime.config().default_model,
-                runtime.config().workspace_dir.display()
-            )?;
-            continue;
-        }
-
-        let listener = spawn_event_listener(
-            runtime.subscribe(),
-            Arc::clone(runtime.approvals()),
-            args.auto_approve,
-        );
-        let turn_id = TurnId::new_v4();
-        let result = runtime
-            .run_turn(
-                &current_thread,
-                &turn_id,
-                trimmed.to_owned(),
-                args.common.model.clone(),
-            )
-            .await;
-        let event_lines = listener.await.unwrap_or_default();
-        for ev in event_lines {
-            writeln!(stdout, "{ev}")?;
-        }
-        match result {
-            Ok(reply) => writeln!(stdout, "{reply}")?,
-            Err(err) => writeln!(stdout, "error: {err}")?,
-        }
-    }
-
-    Ok(())
-}
-
-pub async fn execute_serve(args: &ServeArgs, paths: &CliPaths) -> Result<()> {
-    let runtime = build_runtime(&args.common, paths, 128).await?;
+pub async fn execute_serve(
+    args: &ServeArgs,
+    paths: &CliPaths,
+    profile: Option<&str>,
+) -> Result<()> {
+    let runtime = build_runtime_for_profile(
+        &args.common,
+        paths,
+        128,
+        RuntimeProfileOptions {
+            profile,
+            max_tool_steps: None,
+        },
+    )
+    .await?;
     let (sched_cancel, sched_handle) = runtime.spawn_schedule_loop(30_000);
 
     let run_result = if args.stdio {
@@ -450,4 +390,39 @@ pub async fn execute_serve(args: &ServeArgs, paths: &CliPaths) -> Result<()> {
     let _ = sched_cancel.send(true);
     let _ = sched_handle.await;
     run_result
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_protocol::{HarnessEvent, ThreadId, TurnId};
+
+    use super::OverflowWarning;
+
+    fn usage(window: Option<u64>, overflowed: bool) -> HarnessEvent {
+        HarnessEvent::UsageUpdated {
+            thread_id: ThreadId::new("thread-1"),
+            turn_id: TurnId::new_v4(),
+            model: "mock-v1".to_owned(),
+            input_tokens: 12,
+            output_tokens: 8,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cost_micro_usd: None,
+            context_window: window,
+            context_overflowed: overflowed,
+        }
+    }
+
+    #[test]
+    fn overflow_warning_is_reported_once_per_run() {
+        let mut warning = OverflowWarning::default();
+        assert_eq!(warning.observe(&usage(Some(4096), false)), None);
+        assert_eq!(warning.observe(&usage(None, true)), None);
+        let first = warning.observe(&usage(Some(4096), true));
+        assert_eq!(
+            first.as_deref(),
+            Some("warning: the server trimmed or shifted context to fit its 4096-token window")
+        );
+        assert_eq!(warning.observe(&usage(Some(4096), true)), None);
+    }
 }
