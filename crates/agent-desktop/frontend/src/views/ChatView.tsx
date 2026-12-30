@@ -1074,8 +1074,14 @@ export function ChatView({
     () => threadToolCalls.filter((tc) => getToolStatus(tc) === "running").length,
     [threadToolCalls],
   );
+  const latestRunningTool = useMemo(
+    () => [...threadToolCalls].reverse().find((tc) => getToolStatus(tc) === "running") ?? null,
+    [threadToolCalls],
+  );
   const draftKey = activeThread?.summary.thread_id ?? selectedThreadId ?? "__default__";
   const isStreaming = Boolean(activeThread?.active_turn_id);
+  const awaitingAssistantText =
+    isStreaming && chatVisibleItems[chatVisibleItems.length - 1]?.kind === "user_message";
 
   const threadModel = (
     activeThread?.active_model ||
@@ -2832,17 +2838,31 @@ export function ChatView({
             onToggleFollowChat={toggleFollowChat}
             threadKey={activeThread.summary.thread_id}
           />
-          {isStreaming &&
-            activeThread.items[activeThread.items.length - 1]?.kind === "user_message" && (
-              <div className="mx-auto w-full max-w-4xl px-6 pb-3">
-                <div className="studio-card flex items-center gap-2.5 px-4 py-3 text-xs text-[#9AA2B1]">
-                  <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-indigo-400" />
-                  <span className="font-mono uppercase tracking-wider text-indigo-300">
-                    Thinking…
+          {awaitingAssistantText && (
+            <div className="mx-auto w-full max-w-4xl px-6 pb-3">
+              <div className="studio-card flex flex-wrap items-center gap-2.5 px-4 py-3 text-xs text-[#9AA2B1]">
+                <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-indigo-400" />
+                <span className="font-mono uppercase tracking-wider text-indigo-300">
+                  {latestRunningTool ? `Running ${latestRunningTool.tool_name}…` : "Thinking…"}
+                </span>
+                {threadToolCalls.length > 0 && (
+                  <span className="font-mono text-[11px] text-[#7D8596]">
+                    {runningToolCount > 0 ? `${runningToolCount} running · ` : ""}
+                    {threadToolCalls.length} tool{threadToolCalls.length === 1 ? "" : "s"}
                   </span>
-                </div>
+                )}
+                {threadToolCalls.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setChatSubtab("tools")}
+                    className="ml-auto rounded-md border border-[#2D313A] bg-[#191B1F] px-2.5 py-1 font-mono text-[11px] text-sky-300 transition hover:border-sky-500/40 hover:bg-sky-500/10"
+                  >
+                    View tools
+                  </button>
+                )}
               </div>
-            )}
+            </div>
+          )}
         </div>
       )}
 
