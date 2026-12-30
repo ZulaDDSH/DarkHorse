@@ -145,7 +145,7 @@ See the [quickstart](docs/quickstart.md#desktop-app) for what differs between th
 darkhorse auth login anthropic --mode oauth \
   --client-id <client-id> --auth-url <authorize-url> --token-url <token-url>
 
-# API key or installed CLI
+# API key, or an installed CLI (the desktop app runs CLI connectors; the CLI refuses them)
 darkhorse auth login anthropic --mode api-key --api-key <key>
 darkhorse auth login anthropic --mode cli --cli-binary claude
 
