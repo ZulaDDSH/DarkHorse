@@ -608,7 +608,7 @@ async fn mcp_http_requests_with_stored_token(
 
     server_task.abort();
     let requests = captured.lock().await.clone();
-    assert!(!requests.is_empty());
+    assert_ne!(requests.len(), 0, "expected captured MCP requests");
     requests
 }
 
