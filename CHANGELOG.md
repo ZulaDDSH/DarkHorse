@@ -29,18 +29,31 @@ so `darkhorse --version` does not match them.
 ### Added
 
 - Quickstart, architecture, and OAuth and MCP setup guides.
+- End-to-end coverage for the harness, MCP, core replay and swarm paths (#76).
 
 ### Changed
 
 - Workspace checkpoints are incremental and use the thread's workspace (#57).
 - Building from source now needs Rust 1.92 or newer; the declared minimum of 1.85 did not build.
+  CI checks the declared minimum toolchain (#78).
 - Frontend tests run on pull requests (#65).
+- Windows builds and tests run on pull requests (#73).
 - Dependency updates (#63, #64).
+- Concurrent worktree control runs in one repository serialize repository integration under a
+  shared lock (#75).
+- Sub-agent steps use the lead thread's context window and compaction rules (#72, #80).
+- Sub-agents share the lead's project-hook consent, write scopes and budgets; a verifier failure
+  now fails the swarm (#67, #77).
+- `control run` resumes interrupted nodes after a restart, enforces the project root, supports
+  cancellation and clips token budgets at dispatch (#66).
 
 ### Fixed
 
 - Checkpoints stay inside the workspace and off repository-run code, and rewind protects edits,
   permissions and private files (#57).
+- File-backup copies from checkpoints stay out of a later git repository (#69).
+- Stored CLI and API-key credentials are never sent as raw MCP authorization values (#79).
+- Minor review findings across control, CLI, desktop and documentation (#74).
 - `mcp add --oauth-provider` now selects the stored token instead of sending an unused header
   (#68).
 - `mcp toggle <name> --enabled true|false` parses, so servers can be disabled from the CLI (#68).

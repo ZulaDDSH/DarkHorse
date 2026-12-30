@@ -981,10 +981,12 @@ export function SwarmBoardView({
                                   {m.role}
                                 </span>
                               </div>
-                              <span className="shrink-0 font-mono text-[11.5px] text-slate-500">
-                                {m.model || "default"}
-                                {lastMsg ? ` · #${lastMsg.seq}` : ""}
-                              </span>
+                              {m.model && (
+                                <span className="shrink-0 font-mono text-[11.5px] text-slate-500">
+                                  {m.model}
+                                  {lastMsg ? ` · #${lastMsg.seq}` : ""}
+                                </span>
+                              )}
                             </div>
                             <p className="mt-1 line-clamp-2 text-[12.5px] text-slate-400">
                               {lastMsg?.text || m.current_action || "Idle"}

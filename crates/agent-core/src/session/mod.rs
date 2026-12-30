@@ -82,7 +82,7 @@ impl JsonlSessionStore {
         }
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
         file.write_all(line.as_bytes())?;
-        file.flush()?;
+        file.sync_all()?;
         Ok(())
     }
 
@@ -470,7 +470,7 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreErr
     let write_result = (|| -> Result<(), CoreError> {
         let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
         file.write_all(bytes)?;
-        file.flush()?;
+        file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)?;
         Ok(())

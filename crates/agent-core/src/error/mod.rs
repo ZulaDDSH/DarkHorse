@@ -49,6 +49,12 @@ pub enum CoreError {
     #[error("hierarchy session not found: {0}")]
     HierarchySessionNotFound(SessionId),
 
+    #[error("session `{0}` is already being run")]
+    HierarchySessionBusy(SessionId),
+
+    #[error("session `{0}` was cancelled")]
+    HierarchySessionCancelled(SessionId),
+
     #[error("thread not found: {0}")]
     ThreadNotFound(ThreadId),
 

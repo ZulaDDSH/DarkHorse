@@ -40,10 +40,13 @@ async fn execute_swarm_run<W: Write>(
         .canonicalize()
         .unwrap_or_else(|_| args.common.workspace.clone());
 
-    let profile_cfg = paths
-        .profile_manager()
-        .resolve_profile(None)?
-        .load_config()?;
+    let profile_paths = paths.profile_manager().resolve_profile(None)?;
+    let profile_cfg = profile_paths.load_config()?;
+    let profile_budget = Arc::new(agent_core::ProfileBudgetStore::new(
+        profile_paths.budget_db(),
+        profile_cfg.daily_max_tokens,
+        profile_cfg.daily_max_usd,
+    ));
     let flags = resolve_profile_flags(&args.common, &profile_cfg);
     let provider = build_provider(&flags, paths, 3).await?;
     let mut registry = ToolRegistry::new();
@@ -69,6 +72,7 @@ async fn execute_swarm_run<W: Write>(
         model,
     )
     .with_budget_store(Arc::new(agent_core::ProviderBudgetStore::default_home()))
+    .with_profile_budget_store(profile_budget)
     .with_hook_gate(HookGate::new(
         paths.config_dir().to_path_buf(),
         Arc::clone(&approvals),

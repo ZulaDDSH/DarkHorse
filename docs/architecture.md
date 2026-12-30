@@ -90,6 +90,6 @@ Before mutating turns and tool calls the runtime records a workspace checkpoint,
 be rewound (`thread/rewind`). Git workspaces use private git plumbing that leaves your index and
 `HEAD` alone; other directories use bounded file backups.
 
-Recovery applies to threads. Do not rely on resuming an interrupted `control run`.
+Recovery applies to threads and controlled runs. Rerunning `control run <session-id>` re-dispatches nodes that were interrupted while they were running and does not rerun nodes that already succeeded. A cancelled session stays cancelled.
 
 Design notes for individual modules are in [code-notes/DarkHorse.md](code-notes/DarkHorse.md).

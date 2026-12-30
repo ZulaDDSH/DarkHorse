@@ -85,6 +85,7 @@ impl HierarchyService {
             ));
         }
         let mut status = self.session_status(&params.session_id)?;
+        let _plan_lock = agent_core::lock_session_for_planning(&self.store, &status.session)?;
         let max_tasks = params.max_tasks.unwrap_or(3).clamp(1, 6);
         let short_goal: String = prompt.chars().take(120).collect();
 

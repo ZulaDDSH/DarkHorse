@@ -140,6 +140,7 @@ struct SpawnTeamInput {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum SwarmHandle {
     Ready(Box<SwarmCoordinator>),
     Deferred(Arc<OnceLock<SwarmCoordinator>>),

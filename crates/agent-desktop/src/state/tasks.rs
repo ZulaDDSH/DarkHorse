@@ -160,13 +160,13 @@ impl StudioStore {
                 name: name.to_owned(),
                 role: role.to_owned(),
                 thread_id: thread_id.map(str::to_owned),
-                model: "harness-default".to_owned(),
+                model: String::new(),
                 state: state.to_owned(),
                 current_action: current_action.to_owned(),
                 steps_used: 1,
-                steps_budget: 50,
+                steps_budget: 0,
                 tokens_used: 0,
-                tokens_budget: 200_000,
+                tokens_budget: 0,
             });
     }
 }

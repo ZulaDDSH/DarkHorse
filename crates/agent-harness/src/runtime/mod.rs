@@ -179,6 +179,7 @@ impl HarnessRuntime {
                 max_concurrency: 4,
                 max_steps_per_agent: 32,
                 max_total_tokens: 400_000,
+                max_tokens_per_agent: None,
                 timeout_ms: 600_000,
                 auto_submodels: true,
             }),
@@ -221,6 +222,10 @@ impl HarnessRuntime {
     pub fn with_profile_budget_store(mut self, budget: Arc<ProfileBudgetStore>) -> Self {
         self.budget = Some(budget);
         self
+    }
+
+    pub fn profile_budget(&self) -> Option<&Arc<ProfileBudgetStore>> {
+        self.budget.as_ref()
     }
 
     pub fn has_active_turns(&self) -> bool {
@@ -285,6 +290,7 @@ impl HarnessRuntime {
                 max_concurrency: 4,
                 max_steps_per_agent: 32,
                 max_total_tokens: 400_000,
+                max_tokens_per_agent: None,
                 timeout_ms: 600_000,
                 auto_submodels: true,
             },
@@ -305,6 +311,9 @@ impl HarnessRuntime {
             }
             if let Some(v) = params.max_total_tokens {
                 guard.max_total_tokens = v.clamp(50_000, 2_000_000);
+            }
+            if let Some(v) = params.max_tokens_per_agent {
+                guard.max_tokens_per_agent = Some(v.clamp(1_000, 2_000_000));
             }
             if let Some(v) = params.timeout_ms {
                 guard.timeout_ms = v.clamp(60_000, 1_800_000);

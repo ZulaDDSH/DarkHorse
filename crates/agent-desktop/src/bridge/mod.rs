@@ -27,8 +27,8 @@ use agent_protocol::{
     ThreadRewindResult, ThreadSetModelResult, TurnId,
 };
 use agent_swarm::{
-    AgentRole, AgentScope, SubAgentTask, SwarmBudget, SwarmCoordinator, SwarmPlan,
-    register_deferred_swarm_tools,
+    AgentRole, AgentScope, SubAgentTask, SwarmBudget, SwarmCoordinator, SwarmLimits, SwarmPlan,
+    WriterLocks, register_deferred_swarm_tools,
 };
 use agent_tools::{
     DynamicBackend, ExecutionBackend, LocalBackend, McpManager, register_board_tools,
@@ -64,6 +64,19 @@ const EMBEDDED_RECONNECT_WAIT: Duration = Duration::from_secs(300);
 const REBOOT_IN_PROGRESS_MESSAGE: &str =
     "The embedded harness is reloading MCP servers; retry in a moment.";
 
+fn runtime_limits_provider(
+    runtime: &Arc<HarnessRuntime>,
+) -> Arc<dyn Fn() -> SwarmLimits + Send + Sync> {
+    let runtime = Arc::clone(runtime);
+    Arc::new(move || {
+        let config = runtime.swarm_config();
+        SwarmLimits {
+            max_tokens_per_agent: config.max_tokens_per_agent,
+            ..SwarmLimits::default()
+        }
+    })
+}
+
 type PendingMap = HashMap<String, oneshot::Sender<JsonRpcResponse>>;
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -92,6 +105,7 @@ pub fn embedded_provider() -> Arc<dyn LlmProvider> {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum DesktopPatch {
     AppendDelta {
         thread_id: String,
@@ -118,6 +132,7 @@ pub struct DesktopApp {
     pending: Arc<RwLock<PendingMap>>,
     embedded_runtime: Arc<RwLock<Option<Arc<HarnessRuntime>>>>,
     embedded_workspace: Arc<RwLock<Option<PathBuf>>>,
+    swarm_writer_locks: WriterLocks,
     shell_backend: Arc<DynamicBackend>,
     schedule_cancel: Arc<RwLock<Option<watch::Sender<bool>>>>,
     event_loop_cancel: Arc<RwLock<Option<watch::Sender<bool>>>>,
@@ -144,6 +159,7 @@ impl DesktopApp {
             pending: Arc::new(RwLock::new(HashMap::new())),
             embedded_runtime: Arc::new(RwLock::new(None)),
             embedded_workspace: Arc::new(RwLock::new(None)),
+            swarm_writer_locks: WriterLocks::default(),
             shell_backend: Arc::new(DynamicBackend::new(Arc::new(LocalBackend))),
             schedule_cancel: Arc::new(RwLock::new(None)),
             event_loop_cancel: Arc::new(RwLock::new(None)),
@@ -348,7 +364,7 @@ impl DesktopApp {
             )
             .with_memory_store(memory)
             .with_schedule_store(schedules)
-            .with_profile_budget_store(budget)
+            .with_profile_budget_store(Arc::clone(&budget))
             .with_board_store(Arc::clone(&board_store))
             .with_hierarchy_store(hierarchy_store.clone())
             .with_mcp_servers(mcp_servers)
@@ -367,6 +383,7 @@ impl DesktopApp {
             auto_model.clone(),
         )
         .with_budget_store(Arc::clone(runtime.budgets()))
+        .with_profile_budget_store(Arc::clone(&budget))
         .with_hook_gate(runtime.hook_gate())
         .with_access_mode_provider({
             let rt_access = Arc::clone(&runtime);
@@ -384,6 +401,8 @@ impl DesktopApp {
                 }
             })
         })
+        .with_limits_provider(runtime_limits_provider(&runtime))
+        .with_shared_writer_locks(self.swarm_writer_locks.clone())
         .with_context_window_provider({
             let rt_window = Arc::clone(&runtime);
             Arc::new(move |thread_id: &ThreadId| rt_window.context_window_override(thread_id))
@@ -409,11 +428,26 @@ impl DesktopApp {
             auto_model.clone(),
         )
         .with_budget_store(Arc::clone(runtime.budgets()))
+        .with_profile_budget_store(Arc::clone(&budget))
         .with_hook_gate(runtime.hook_gate())
         .with_access_mode_provider({
             let rt_access = Arc::clone(&runtime);
             Arc::new(move || rt_access.access_mode())
         })
+        .with_budget_provider({
+            let rt_budget = Arc::clone(&runtime);
+            Arc::new(move || {
+                let cfg = rt_budget.swarm_config();
+                SwarmBudget {
+                    max_concurrency: cfg.max_concurrency,
+                    max_steps_per_agent: cfg.max_steps_per_agent,
+                    max_total_tokens: cfg.max_total_tokens,
+                    timeout_ms: cfg.timeout_ms,
+                }
+            })
+        })
+        .with_limits_provider(runtime_limits_provider(&runtime))
+        .with_shared_writer_locks(self.swarm_writer_locks.clone())
         .with_context_window_provider({
             let rt_window = Arc::clone(&runtime);
             Arc::new(move |thread_id: &ThreadId| rt_window.context_window_override(thread_id))
@@ -728,7 +762,7 @@ impl DesktopApp {
             explorer_tasks.push(task);
         }
 
-        let base_coordinator = SwarmCoordinator::new(
+        let mut base_coordinator = SwarmCoordinator::new(
             Arc::clone(runtime.provider()),
             Arc::clone(runtime.tools()),
             Arc::clone(runtime.policy()),
@@ -742,10 +776,16 @@ impl DesktopApp {
             let rt_access = Arc::clone(runtime);
             Arc::new(move || rt_access.access_mode())
         })
+        .with_limits_provider(runtime_limits_provider(runtime))
+        .with_shared_writer_locks(self.swarm_writer_locks.clone())
         .with_context_window_provider({
             let rt_window = Arc::clone(runtime);
             Arc::new(move |thread_id: &ThreadId| rt_window.context_window_override(thread_id))
         });
+        if let Some(profile_budget) = runtime.profile_budget() {
+            base_coordinator =
+                base_coordinator.with_profile_budget_store(Arc::clone(profile_budget));
+        }
         let coordinator = base_coordinator
             .with_workspace_root(workspace_dir.clone())
             .unwrap_or(base_coordinator);

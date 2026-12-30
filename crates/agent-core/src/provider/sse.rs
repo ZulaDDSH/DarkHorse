@@ -5,6 +5,29 @@ use serde_json::{Value, json};
 use crate::error::CoreError;
 use crate::provider::{StreamEvent, TokenUsage, ToolCallRequest, is_truncated_stop};
 
+const MAX_SSE_BLOCK_BYTES: usize = 8 * 1024 * 1024;
+
+fn oversized_sse_error() -> CoreError {
+    CoreError::StreamParse(format!(
+        "SSE event exceeded the {MAX_SSE_BLOCK_BYTES}-byte buffer limit"
+    ))
+}
+
+fn drain_block(buffer: &mut String) -> Result<Option<String>, CoreError> {
+    let Some(pos) = buffer.find("\n\n") else {
+        if buffer.len() > MAX_SSE_BLOCK_BYTES {
+            return Err(oversized_sse_error());
+        }
+        return Ok(None);
+    };
+    if pos > MAX_SSE_BLOCK_BYTES {
+        return Err(oversized_sse_error());
+    }
+    let block = buffer[..pos].to_owned();
+    buffer.drain(..pos + 2);
+    Ok(Some(block))
+}
+
 /// Appends `chunk` to `buffer` with CRLF normalized to LF. A trailing `\r` is
 /// held back in `pending_cr` so a `\r\n` split across two chunks still
 /// normalizes.
@@ -90,9 +113,7 @@ impl AnthropicSseParser {
         push_normalized(&mut self.buffer, &mut self.pending_cr, chunk);
         let mut out = Vec::new();
 
-        while let Some(pos) = self.buffer.find("\n\n") {
-            let block = self.buffer[..pos].to_owned();
-            self.buffer.drain(..pos + 2);
+        while let Some(block) = drain_block(&mut self.buffer)? {
             self.parse_block(&block, &mut out)?;
         }
 
@@ -103,6 +124,9 @@ impl AnthropicSseParser {
         let mut out = Vec::new();
         if std::mem::take(&mut self.pending_cr) {
             self.buffer.push('\r');
+        }
+        if self.buffer.len() > MAX_SSE_BLOCK_BYTES {
+            return Err(oversized_sse_error());
         }
         if !self.buffer.trim().is_empty() {
             let block = std::mem::take(&mut self.buffer);
@@ -313,9 +337,7 @@ impl OpenAiSseParser {
         push_normalized(&mut self.buffer, &mut self.pending_cr, chunk);
         let mut out = Vec::new();
 
-        while let Some(pos) = self.buffer.find("\n\n") {
-            let block = self.buffer[..pos].to_owned();
-            self.buffer.drain(..pos + 2);
+        while let Some(block) = drain_block(&mut self.buffer)? {
             self.parse_block(&block, &mut out)?;
         }
 
@@ -326,6 +348,9 @@ impl OpenAiSseParser {
         let mut out = Vec::new();
         if std::mem::take(&mut self.pending_cr) {
             self.buffer.push('\r');
+        }
+        if self.buffer.len() > MAX_SSE_BLOCK_BYTES {
+            return Err(oversized_sse_error());
         }
         if !self.buffer.trim().is_empty() {
             let block = std::mem::take(&mut self.buffer);
@@ -730,5 +755,17 @@ mod tests {
                 .is_ok()
         );
         assert!(is_stream_error(&parser.finish(), "before a stop reason"));
+    }
+
+    #[test]
+    fn oversized_sse_events_are_rejected() {
+        let huge = format!("data: {}", "x".repeat(MAX_SSE_BLOCK_BYTES + 1));
+        let mut anthropic = AnthropicSseParser::new();
+        assert!(is_stream_error(
+            &anthropic.push_chunk(&huge),
+            "buffer limit"
+        ));
+        let mut openai = OpenAiSseParser::new();
+        assert!(is_stream_error(&openai.push_chunk(&huge), "buffer limit"));
     }
 }

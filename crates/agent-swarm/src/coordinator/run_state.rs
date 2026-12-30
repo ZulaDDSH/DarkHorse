@@ -43,7 +43,7 @@ type RootLock = Arc<tokio::sync::Mutex<()>>;
 
 /// One writer at a time per workspace root.
 #[derive(Debug, Clone, Default)]
-pub(super) struct WriterLocks(Arc<Mutex<HashMap<PathBuf, RootLock>>>);
+pub struct WriterLocks(Arc<Mutex<HashMap<PathBuf, RootLock>>>);
 
 impl WriterLocks {
     pub(super) async fn acquire(&self, root: &Path) -> OwnedMutexGuard<()> {

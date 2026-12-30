@@ -10,6 +10,7 @@ const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum RelayCryptoError {
     #[error("invalid base64url key: {0}")]
     InvalidKeyEncoding(String),
