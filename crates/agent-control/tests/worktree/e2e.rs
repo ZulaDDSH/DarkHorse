@@ -629,7 +629,8 @@ async fn interrupted_coder_node_is_redispatched_over_its_stale_worktree() {
         .create_for(&session.id, &node_id)
         .await
         .expect("stale worktree");
-    fs::write(PathBuf::from(&mapping.path).join("partial.txt"), "half\n").expect("partial");
+    let worker_path = PathBuf::from(&mapping.path);
+    fs::write(worker_path.join("partial.txt"), "half\n").expect("partial");
     session.add_worker_mapping(mapping).expect("mapping");
     controller
         .store()
@@ -645,7 +646,7 @@ async fn interrupted_coder_node_is_redispatched_over_its_stale_worktree() {
     let reloaded = controller.find_session(&session.id).expect("reload");
     assert_eq!(reloaded.worktrees.len(), 1, "no duplicate mapping");
     assert_eq!(worktree_count(&repo), 2, "partial work is set aside");
-    let kept = manager.path_for(&node_id).with_extension("kept-1");
+    let kept = worker_path.with_extension("kept-1");
     assert!(kept.join("partial.txt").exists());
     assert!(!repo.join("partial.txt").exists());
 }

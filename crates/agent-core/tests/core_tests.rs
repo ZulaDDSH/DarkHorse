@@ -65,7 +65,8 @@ async fn oauth_loopback_drops_an_oversized_request_line() -> TestResult {
         OAuthFlow::listen_loopback_callback(state.clone(), Duration::from_secs(30)).await?;
 
     let mut flood = tokio::net::TcpStream::connect(("127.0.0.1", cb_port)).await?;
-    let _ = flood.write_all(&[b'a'; 64 * 1024]).await;
+    let payload = vec![b'a'; 64 * 1024];
+    let _ = flood.write_all(&payload).await;
     let mut reply = Vec::new();
     let closed = tokio::time::timeout(Duration::from_secs(3), flood.read_to_end(&mut reply)).await;
     assert!(
