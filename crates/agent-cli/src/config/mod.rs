@@ -5,7 +5,7 @@ use std::sync::Arc;
 use agent_core::{
     AnthropicProvider, AuthOverrides, AuthResolver, CredentialStore, HierarchyStore,
     JsonlSessionStore, LlmProvider, MockProvider, OpenAiCompatibleProvider, OpenAiProvider,
-    ProfileManager, StreamEvent, TokenUsage, default_darkhorse_dir,
+    ProfileConfig, ProfileManager, StreamEvent, TokenUsage, default_darkhorse_dir,
 };
 use agent_protocol::{AuthMode, McpServerConfig, ProviderKind};
 use anyhow::{Context, Result, bail};
@@ -135,6 +135,30 @@ pub const fn default_model_for(arg: ProviderArg) -> &'static str {
     }
 }
 
+pub fn resolved_provider(flags: &ProviderFlags) -> ProviderArg {
+    flags.provider.unwrap_or(ProviderArg::Anthropic)
+}
+
+pub fn resolve_profile_flags(flags: &ProviderFlags, profile_cfg: &ProfileConfig) -> ProviderFlags {
+    let mut resolved = flags.clone();
+    if resolved.provider.is_none() {
+        resolved.provider = profile_cfg
+            .default_provider
+            .as_deref()
+            .and_then(parse_provider_arg);
+    }
+    if resolved.provider.is_none() {
+        resolved.provider = Some(ProviderArg::Anthropic);
+    }
+    if resolved.model.is_none() {
+        resolved.model.clone_from(&profile_cfg.default_model);
+    }
+    if resolved.base_url.is_none() {
+        resolved.base_url.clone_from(&profile_cfg.custom_base_url);
+    }
+    resolved
+}
+
 pub fn build_auth_resolver(flags: &ProviderFlags, paths: &CliPaths) -> AuthResolver {
     let overrides = AuthOverrides {
         auth_mode: flags.auth_mode.map(Into::into),
@@ -164,7 +188,8 @@ pub async fn build_provider(
     paths: &CliPaths,
     mock_turns: usize,
 ) -> Result<Arc<dyn LlmProvider>> {
-    if flags.provider == ProviderArg::Mock {
+    let provider = resolved_provider(flags);
+    if provider == ProviderArg::Mock {
         let turns = (0..mock_turns.max(1))
             .map(|idx| {
                 vec![
@@ -188,13 +213,13 @@ pub async fn build_provider(
     }
 
     let resolver = build_auth_resolver(flags, paths);
-    let kind = provider_arg_to_kind(flags.provider);
+    let kind = provider_arg_to_kind(provider);
     let cred = resolver.resolve(&kind).await.with_context(|| {
         format!("failed to authenticate provider `{kind:?}`; run `darkhorse auth login` or pass --api-key")
     })?;
     ensure_api_credential(&kind, cred.auth_mode)?;
 
-    match flags.provider {
+    match provider {
         ProviderArg::Anthropic => {
             let mut p = AnthropicProvider::new(cred.secret, cred.auth_mode);
             if let Some(url) = cred.base_url {
@@ -227,9 +252,26 @@ pub async fn build_provider(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use agent_core::ProfileConfig;
     use agent_protocol::{AuthMode, ProviderKind};
 
-    use super::ensure_api_credential;
+    use super::{ensure_api_credential, resolve_profile_flags, resolved_provider};
+    use crate::cli::{ProviderArg, ProviderFlags};
+
+    fn flags() -> ProviderFlags {
+        ProviderFlags {
+            workspace: PathBuf::from("."),
+            provider: None,
+            model: None,
+            auth_mode: None,
+            api_key: None,
+            base_url: None,
+            allow_network: false,
+            context_window: None,
+        }
+    }
 
     #[test]
     fn cli_connector_credential_fails_instead_of_sending_the_binary_name() {
@@ -243,5 +285,47 @@ mod tests {
     fn api_key_and_oauth_credentials_are_accepted() {
         assert!(ensure_api_credential(&ProviderKind::Anthropic, AuthMode::ApiKey).is_ok());
         assert!(ensure_api_credential(&ProviderKind::OpenAi, AuthMode::OAuth).is_ok());
+    }
+
+    #[test]
+    fn profile_defaults_fill_missing_provider_model_and_base_url() {
+        let cfg = ProfileConfig {
+            default_provider: Some("mock".to_owned()),
+            default_model: Some("profile-model".to_owned()),
+            custom_base_url: Some("https://profile.example/v1".to_owned()),
+            ..ProfileConfig::default()
+        };
+        let resolved = resolve_profile_flags(&flags(), &cfg);
+        assert_eq!(resolved.provider, Some(ProviderArg::Mock));
+        assert_eq!(resolved.model.as_deref(), Some("profile-model"));
+        assert_eq!(
+            resolved.base_url.as_deref(),
+            Some("https://profile.example/v1")
+        );
+    }
+
+    #[test]
+    fn explicit_cli_flags_win_over_profile_defaults() {
+        let cfg = ProfileConfig {
+            default_provider: Some("mock".to_owned()),
+            default_model: Some("profile-model".to_owned()),
+            custom_base_url: Some("https://profile.example/v1".to_owned()),
+            ..ProfileConfig::default()
+        };
+        let mut flags = flags();
+        flags.provider = Some(ProviderArg::OpenAi);
+        flags.model = Some("cli-model".to_owned());
+        flags.base_url = Some("https://cli.example/v1".to_owned());
+        let resolved = resolve_profile_flags(&flags, &cfg);
+        assert_eq!(resolved.provider, Some(ProviderArg::OpenAi));
+        assert_eq!(resolved.model.as_deref(), Some("cli-model"));
+        assert_eq!(resolved.base_url.as_deref(), Some("https://cli.example/v1"));
+    }
+
+    #[test]
+    fn missing_profile_provider_falls_back_to_anthropic() {
+        let resolved = resolve_profile_flags(&flags(), &ProfileConfig::default());
+        assert_eq!(resolved.provider, Some(ProviderArg::Anthropic));
+        assert_eq!(resolved_provider(&resolved), ProviderArg::Anthropic);
     }
 }

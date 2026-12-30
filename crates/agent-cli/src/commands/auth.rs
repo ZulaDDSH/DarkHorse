@@ -91,10 +91,6 @@ async fn execute_auth_login<W: Write>(
                 .client_id
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("--client-id is required for OAuth login"))?;
-            let auth_url = args
-                .auth_url
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("--auth-url is required for OAuth login"))?;
             let token_url = args
                 .token_url
                 .clone()
@@ -103,7 +99,8 @@ async fn execute_auth_login<W: Write>(
             if args.device_code {
                 let cfg = OAuthConfig {
                     client_id,
-                    auth_url,
+                    // The device flow never opens the authorize URL, so it is optional here.
+                    auth_url: args.auth_url.clone().unwrap_or_default(),
                     token_url,
                     device_auth_url: args.device_auth_url.clone(),
                     redirect_uri: "http://127.0.0.1/callback".to_owned(),
@@ -117,11 +114,21 @@ async fn execute_auth_login<W: Write>(
                     "Open {} and enter code: {}",
                     device.verification_uri, device.user_code
                 )?;
-                let mut token = flow.exchange_device_code(&device.device_code).await?;
+                writeln!(
+                    out,
+                    "Waiting for approval; the code expires in {} seconds.",
+                    device.expires_in
+                )?;
+                out.flush()?;
+                let mut token = flow.poll_device_token(&device).await?;
                 token.account_label.clone_from(&args.account_label);
                 store.set_oauth_login(&kind, token, flow.config())?;
                 writeln!(out, "OAuth device login complete for `{}`.", args.provider)?;
             } else {
+                let auth_url = args
+                    .auth_url
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("--auth-url is required for OAuth login"))?;
                 let pkce = OAuthFlow::generate_pkce();
                 let state = OAuthFlow::generate_state();
                 let (port, callback_handle) =

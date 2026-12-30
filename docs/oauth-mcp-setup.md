@@ -24,20 +24,19 @@ any port. Endpoints must use HTTPS unless they are on loopback.
 
 ### Device code
 
-All four of `--client-id`, `--auth-url`, `--token-url` and `--device-auth-url` are required.
-`--auth-url` is checked even though the device flow does not call it.
+`--client-id`, `--token-url` and `--device-auth-url` are required. `--auth-url` is optional here,
+because the device flow never opens it.
 
 ```bash
 darkhorse auth login openai --mode oauth --device-code \
   --client-id <client-id> \
-  --auth-url <authorize-url> \
   --token-url <token-url> \
   --device-auth-url <device-authorization-url>
 ```
 
-Known limitation: after printing the code, the CLI requests the token once and does not poll. A
-server that answers `authorization_pending` until you approve will therefore fail the login. Use
-browser login instead.
+After the code is printed, the CLI polls the token endpoint at the server's `interval` (5 seconds
+when it is absent). It backs off by 5 seconds on `slow_down`, and stops when the code expires or
+you deny the request.
 
 ### API key
 
