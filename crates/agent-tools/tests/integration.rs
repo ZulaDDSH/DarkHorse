@@ -695,6 +695,70 @@ async fn mcp_oauth_provider_header_selects_the_token_and_is_not_sent() {
     server_task.abort();
 }
 
+async fn mcp_http_requests_with_stored_token(
+    token_type: &str,
+    access_token: &str,
+) -> Vec<BTreeMap<String, String>> {
+    let tmp = TempDir::new().unwrap();
+    let cred_store = CredentialStore::new(tmp.path().join("credentials.json"));
+    cred_store
+        .set(
+            &ProviderKind::OpenAi,
+            StoredToken {
+                access_token: access_token.to_owned(),
+                refresh_token: None,
+                expires_at: None,
+                token_type: token_type.to_owned(),
+                scope: None,
+                account_label: None,
+                model: None,
+            },
+        )
+        .unwrap();
+    let captured: Arc<Mutex<Vec<BTreeMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let (addr, server_task) = spawn_mock_mcp_http_server(Arc::clone(&captured)).await;
+
+    let mut manager = McpManager::new().with_credential_store(cred_store);
+    manager.add_server(McpServerConfig {
+        name: "linear".to_owned(),
+        enabled: true,
+        transport: McpTransport::StreamableHttp {
+            url: format!("http://{addr}/mcp"),
+            headers: BTreeMap::from([(
+                "x-darkhorse-oauth-provider".to_owned(),
+                "openai".to_owned(),
+            )]),
+        },
+    });
+    let client = manager.client_for("linear").unwrap();
+    client.initialize().await.unwrap();
+
+    server_task.abort();
+    let requests = captured.lock().await.clone();
+    assert_ne!(requests.len(), 0, "expected captured MCP requests");
+    requests
+}
+
+#[tokio::test]
+async fn mcp_api_key_credential_is_sent_as_bearer() {
+    let requests = mcp_http_requests_with_stored_token("ApiKey", "fixture-key-42").await;
+    for headers in &requests {
+        assert_eq!(
+            headers.get("authorization"),
+            Some(&"Bearer fixture-key-42".to_owned())
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_cli_connector_credential_is_never_sent() {
+    let requests = mcp_http_requests_with_stored_token("Cli", "claude").await;
+    for headers in &requests {
+        assert!(!headers.contains_key("authorization"));
+        assert!(headers.values().all(|value| !value.contains("claude")));
+    }
+}
+
 #[tokio::test]
 async fn mcp_http_mock_server_verifies_oauth_bearer_header_and_tool_registry() {
     let tmp = TempDir::new().unwrap();
@@ -719,12 +783,7 @@ async fn mcp_http_mock_server_verifies_oauth_bearer_header_and_tool_registry() {
         Arc::new(Mutex::new(Vec::new()));
     let (addr, server_task) = spawn_mock_mcp_http_server(Arc::clone(&captured_headers)).await;
 
-    let mut cli_headers = BTreeMap::new();
-    cli_headers.insert("X-DarkHorse-Cli".to_owned(), "enabled".to_owned());
-
-    let mut manager = McpManager::new()
-        .with_credential_store(cred_store)
-        .with_cli_headers(cli_headers);
+    let mut manager = McpManager::new().with_credential_store(cred_store);
 
     manager.add_server(McpServerConfig {
         name: "demo".to_owned(),
@@ -774,10 +833,6 @@ async fn mcp_http_mock_server_verifies_oauth_bearer_header_and_tool_registry() {
         assert_eq!(
             hdrs.get("authorization").map(String::as_str),
             Some(expected_auth_header.as_str())
-        );
-        assert_eq!(
-            hdrs.get("x-darkhorse-cli").map(String::as_str),
-            Some("enabled")
         );
     }
 }
