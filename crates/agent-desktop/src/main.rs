@@ -298,7 +298,7 @@ fn main() -> anyhow::Result<()> {
             let reaper_app = app_handle.clone();
             let reaper_browser = setup_browser.clone();
             tauri::async_runtime::spawn(async move {
-                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+                let mut ticker = tokio::time::interval(std::time::Duration::from_mins(1));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 ticker.tick().await;
                 loop {

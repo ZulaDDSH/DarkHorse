@@ -52,7 +52,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::error::HarnessError;
-use crate::runtime::{HarnessRuntime, access_mode_rank};
+use crate::runtime::{HarnessRuntime, access_mode_rank, busy_thread_message};
 
 #[allow(clippy::too_many_lines)]
 pub async fn dispatch_request_async(
@@ -297,54 +297,7 @@ pub fn dispatch_request(runtime: &Arc<HarnessRuntime>, req: JsonRpcRequest) -> J
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::TURN_START => match parse_params::<TurnStartParams>(params_val) {
-            Ok(params) if runtime.is_thread_running(&params.thread_id) => JsonRpcResponse::err(
-                Some(id),
-                JsonRpcError::invalid_params(format!(
-                    "a turn is already running on thread `{}`; cancel it or wait for it to finish",
-                    params.thread_id
-                )),
-            ),
-            Ok(params) => {
-                if let Some(enabled) = params.team_mode {
-                    runtime.set_thread_team_mode(&params.thread_id, enabled);
-                }
-                if let Some(models) = params.available_models {
-                    runtime.set_thread_available_models(&params.thread_id, models);
-                }
-                if let Some(window) = params.context_window {
-                    runtime.set_thread_context_window(&params.thread_id, Some(window));
-                }
-                let turn_id = TurnId::new_v4();
-                let rt = Arc::clone(runtime);
-                let tid = params.thread_id.clone();
-                let turn_clone = turn_id.clone();
-                let access_mode = params
-                    .access_mode
-                    .map(|requested| restrict_access_mode(runtime.access_mode(), Some(requested)));
-                tokio::spawn(async move {
-                    if let Err(err) = rt
-                        .run_turn_with_reasoning(
-                            &tid,
-                            &turn_clone,
-                            params.input,
-                            params.model,
-                            params.compact_at_tokens,
-                            access_mode,
-                            params.reasoning_effort,
-                        )
-                        .await
-                    {
-                        warn!(error = %err, "background turn failed");
-                    }
-                });
-                ok_response(
-                    id,
-                    &TurnStartResult {
-                        thread_id: params.thread_id,
-                        turn_id,
-                    },
-                )
-            }
+            Ok(params) => start_turn(runtime, id, params),
             Err(err) => JsonRpcResponse::err(Some(id), err),
         },
         names::TURN_CANCEL => match parse_params::<TurnCancelParams>(params_val) {
@@ -953,6 +906,66 @@ fn plugin_error_response(id: agent_protocol::RequestId, err: &HarnessError) -> J
         ) => JsonRpcResponse::err(Some(id), JsonRpcError::invalid_params(err.to_string())),
         _ => JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string())),
     }
+}
+
+/// Claims the thread before replying, so the returned turn id always reaches a terminal event.
+fn start_turn(
+    runtime: &Arc<HarnessRuntime>,
+    id: agent_protocol::RequestId,
+    params: TurnStartParams,
+) -> JsonRpcResponse {
+    let turn_id = TurnId::new_v4();
+    let cancel_rx = match runtime.reserve_turn(&params.thread_id, &turn_id) {
+        Ok(Some(cancel_rx)) => cancel_rx,
+        Ok(None) => {
+            return JsonRpcResponse::err(
+                Some(id),
+                JsonRpcError::invalid_params(busy_thread_message(&params.thread_id)),
+            );
+        }
+        Err(err) => {
+            return JsonRpcResponse::err(Some(id), JsonRpcError::internal_error(err.to_string()));
+        }
+    };
+    if let Some(enabled) = params.team_mode {
+        runtime.set_thread_team_mode(&params.thread_id, enabled);
+    }
+    if let Some(models) = params.available_models {
+        runtime.set_thread_available_models(&params.thread_id, models);
+    }
+    if let Some(window) = params.context_window {
+        runtime.set_thread_context_window(&params.thread_id, Some(window));
+    }
+    let rt = Arc::clone(runtime);
+    let tid = params.thread_id.clone();
+    let turn_clone = turn_id.clone();
+    let access_mode = params
+        .access_mode
+        .map(|requested| restrict_access_mode(runtime.access_mode(), Some(requested)));
+    tokio::spawn(async move {
+        if let Err(err) = rt
+            .run_reserved_turn(
+                &tid,
+                &turn_clone,
+                Some(params.input),
+                params.model,
+                params.compact_at_tokens,
+                access_mode,
+                params.reasoning_effort,
+                cancel_rx,
+            )
+            .await
+        {
+            warn!(error = %err, "background turn failed");
+        }
+    });
+    ok_response(
+        id,
+        &TurnStartResult {
+            thread_id: params.thread_id,
+            turn_id,
+        },
+    )
 }
 
 fn parse_params<T: DeserializeOwned>(value: Value) -> Result<T, JsonRpcError> {

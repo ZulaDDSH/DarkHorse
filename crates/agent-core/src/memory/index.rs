@@ -534,7 +534,7 @@ fn index_needs_rebuild(err: &MemoryError) -> bool {
 
 fn try_open_and_migrate(db_path: &Path) -> Result<Connection, MemoryError> {
     let conn = Connection::open(db_path)?;
-    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;\
          PRAGMA synchronous = NORMAL;\

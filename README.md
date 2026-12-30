@@ -33,7 +33,7 @@ the desktop app only. To get the `darkhorse` CLI, build from source.
 
 ### From source
 
-You need a current stable Rust toolchain and Node.js 20.19+ or 22.12+ (CI uses Node 24).
+You need Rust 1.92 or newer and Node.js 20.19+ or 22.12+ (CI uses Node 24).
 
 `scripts/install.sh` builds the frontend and both binaries, then installs `darkhorse` and
 `darkhorse-studio` into `${PREFIX:-$HOME/.local/bin}`:

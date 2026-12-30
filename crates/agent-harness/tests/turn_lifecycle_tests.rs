@@ -47,7 +47,7 @@ impl Tool for SlowTool {
         _input: Value,
         _ctx: &ToolContext,
     ) -> Result<ToolOutputEnvelope, CoreError> {
-        tokio::time::sleep(Duration::from_secs(120)).await;
+        tokio::time::sleep(Duration::from_mins(2)).await;
         Ok(ToolOutputEnvelope::from_output(
             Some(0),
             0,
@@ -451,5 +451,83 @@ async fn unanswered_rehydrated_approval_is_not_rehydrated_again() -> TestResult 
 
     let third = make_runtime(dir.path(), Vec::new())?;
     assert_eq!(third.recover_incomplete_turns()?.rehydrated_approvals, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn back_to_back_turn_starts_reserve_the_thread() -> TestResult {
+    let dir = tempdir()?;
+    let rt = make_runtime(
+        dir.path(),
+        vec![tool_call("call_s", "slow_tool", json!({}))],
+    )?;
+    let thread = rt.create_thread(ThreadCreateParams::default())?;
+    let start = |request: &str| {
+        agent_harness::dispatch_request(
+            &rt,
+            agent_protocol::JsonRpcRequest::new(
+                agent_protocol::RequestId::new(request),
+                agent_protocol::methods::names::TURN_START,
+                Some(json!({ "thread_id": thread.thread_id, "input": "go" })),
+            ),
+        )
+    };
+
+    assert!(!start("t1").is_error());
+    assert!(start("t2").is_error());
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_waits_for_a_user_turn_instead_of_failing() -> TestResult {
+    let dir = tempdir()?;
+    let rt = make_runtime(
+        dir.path(),
+        vec![
+            tool_call("call_s", "slow_tool", json!({})),
+            tool_call("call_g", "slow_tool", json!({})),
+        ],
+    )?;
+    let thread = rt.create_thread(ThreadCreateParams::default())?;
+    let mut events = rt.subscribe();
+    let user_turn = TurnId::new_v4();
+    let handle = spawn_turn(&rt, &thread.thread_id, &user_turn, "sleep");
+    wait_for_event(&mut events, |ev| {
+        matches!(ev, HarnessEvent::ToolCallStarted { .. })
+    })
+    .await?;
+
+    rt.start_goal(GoalStartParams {
+        thread_id: thread.thread_id.clone(),
+        goal: "sleep a while".to_owned(),
+        model: None,
+        compact_at_tokens: None,
+        access_mode: None,
+        max_iterations: Some(1),
+        team_mode: None,
+        context_window: None,
+    })?;
+    let early = tokio::time::timeout(
+        Duration::from_millis(400),
+        wait_for_event(&mut events, |ev| {
+            matches!(ev, HarnessEvent::GoalStopped { .. })
+        }),
+    )
+    .await;
+    assert!(early.is_err(), "goal stopped while the thread was busy");
+
+    assert!(rt.cancel_turn(&user_turn));
+    let result = tokio::time::timeout(Duration::from_secs(5), handle).await??;
+    assert!(matches!(result, Err(HarnessError::TurnCancelled { .. })));
+    wait_for_event(
+        &mut events,
+        |ev| matches!(ev, HarnessEvent::TurnStarted { turn_id, .. } if *turn_id != user_turn),
+    )
+    .await?;
+    assert!(rt.stop_goal(&thread.thread_id));
+    wait_for_event(&mut events, |ev| {
+        matches!(ev, HarnessEvent::GoalStopped { .. })
+    })
+    .await?;
     Ok(())
 }

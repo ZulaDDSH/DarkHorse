@@ -33,7 +33,7 @@ pub const PIPER_NORTHERN_MALE_URL: &str = "https://github.com/k2-fsa/sherpa-onnx
 
 const KOKORO_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LOCAL_WAV_BYTES: usize = 16 * 1024 * 1024;
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalVoicePackStatus {
@@ -837,7 +837,7 @@ async fn extract_archive(archive: &Path, dest: &Path) -> Result<(), VoiceError> 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+    let out = tokio::time::timeout(Duration::from_mins(2), cmd.output())
         .await
         .map_err(|_| VoiceError::Playback("archive extraction timed out".to_owned()))??;
     if !out.status.success() {

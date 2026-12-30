@@ -10,6 +10,7 @@ use agent_core::matches_hook;
 use agent_protocol::{
     HookDefinition, HookEvent, HookExecutionRecord, HookFailurePolicy, HookVerdictKind,
 };
+use agent_tools::ProcessTreeGuard;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -81,12 +82,12 @@ pub async fn run_lifecycle_hooks(
             outcome.terminal_error = Some(err);
             break;
         }
-        if let Some(m) = msg {
-            if !m.trim().is_empty() {
-                outcome.messages.push(m.clone());
-                if is_denied && outcome.denied_reason.is_none() {
-                    outcome.denied_reason = Some(m);
-                }
+        if let Some(m) = msg
+            && !m.trim().is_empty()
+        {
+            outcome.messages.push(m.clone());
+            if is_denied && outcome.denied_reason.is_none() {
+                outcome.denied_reason = Some(m);
             }
         }
         if is_denied {
@@ -130,77 +131,6 @@ async fn read_bounded_stream<R: AsyncRead + Unpin>(
     Ok((kept, truncated))
 }
 
-#[cfg(windows)]
-fn kill_hook_process_tree(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let pid_str = pid.to_string();
-    let _ = std::process::Command::new("taskkill")
-        .args(["/F", "/T", "/PID", &pid_str])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
-}
-
-#[cfg(not(windows))]
-fn kill_hook_process_tree(pid: u32) {
-    let group_target = format!("-{pid}");
-    let pid_str = pid.to_string();
-    let _ = std::process::Command::new("kill")
-        .args(["-TERM", &group_target])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = std::process::Command::new("kill")
-        .args(["-TERM", &pid_str])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    std::thread::sleep(Duration::from_millis(100));
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", &group_target])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", &pid_str])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
-struct HookProcessGuard {
-    pid: Option<u32>,
-}
-
-impl HookProcessGuard {
-    fn new(pid: Option<u32>) -> Self {
-        Self { pid }
-    }
-
-    fn disarm(&mut self) {
-        self.pid = None;
-    }
-
-    fn kill_now(&mut self) {
-        if let Some(pid) = self.pid.take() {
-            kill_hook_process_tree(pid);
-        }
-    }
-}
-
-impl Drop for HookProcessGuard {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
-
 #[allow(clippy::too_many_lines)]
 async fn execute_single_hook(
     hook: &HookDefinition,
@@ -237,7 +167,7 @@ async fn execute_single_hook(
         }
     };
 
-    let mut proc_guard = HookProcessGuard::new(child.id());
+    let mut proc_guard = ProcessTreeGuard::new(child.id(), None);
 
     let mut stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
@@ -271,7 +201,7 @@ async fn execute_single_hook(
                 tuple
             }
             Ok(Err(err)) => {
-                proc_guard.kill_now();
+                drop(proc_guard);
                 let _ = timeout(Duration::from_secs(2), child.wait()).await;
                 return handle_hook_failure(
                     hook,
@@ -284,7 +214,7 @@ async fn execute_single_hook(
                 );
             }
             Err(_) => {
-                proc_guard.kill_now();
+                drop(proc_guard);
                 let _ = timeout(Duration::from_secs(2), child.wait()).await;
                 let msg = format!("hook `{}` timed out after {timeout_ms}ms", hook.name);
                 return match hook.on_failure {
@@ -364,38 +294,38 @@ async fn execute_single_hook(
         );
     }
 
-    if let Ok(parsed) = serde_json::from_str::<HookVerdictPayload>(stdout_str.trim()) {
-        if let Some(verdict_str) = parsed.verdict.as_deref() {
-            let verdict = match verdict_str.trim().to_ascii_lowercase().as_str() {
-                "allow" => HookVerdictKind::Allow,
-                "deny" | "block" => HookVerdictKind::Deny,
-                "message" | "warn" => HookVerdictKind::Message,
-                other => {
-                    return handle_hook_failure(
-                        hook,
-                        event,
-                        tool_name,
-                        started,
-                        exit_code,
-                        false,
-                        format!("hook returned unknown verdict `{other}`"),
-                    );
-                }
-            };
-            return SingleHookOutcome {
-                record: HookExecutionRecord {
-                    hook_name: hook.name.clone(),
+    if let Ok(parsed) = serde_json::from_str::<HookVerdictPayload>(stdout_str.trim())
+        && let Some(verdict_str) = parsed.verdict.as_deref()
+    {
+        let verdict = match verdict_str.trim().to_ascii_lowercase().as_str() {
+            "allow" => HookVerdictKind::Allow,
+            "deny" | "block" => HookVerdictKind::Deny,
+            "message" | "warn" => HookVerdictKind::Message,
+            other => {
+                return handle_hook_failure(
+                    hook,
                     event,
-                    tool_name: tool_name.to_owned(),
-                    verdict,
-                    message: parsed.message,
-                    duration_ms,
+                    tool_name,
+                    started,
                     exit_code,
-                    timed_out: false,
-                },
-                fatal_error: None,
-            };
-        }
+                    false,
+                    format!("hook returned unknown verdict `{other}`"),
+                );
+            }
+        };
+        return SingleHookOutcome {
+            record: HookExecutionRecord {
+                hook_name: hook.name.clone(),
+                event,
+                tool_name: tool_name.to_owned(),
+                verdict,
+                message: parsed.message,
+                duration_ms,
+                exit_code,
+                timed_out: false,
+            },
+            fatal_error: None,
+        };
     }
 
     if status.success() {

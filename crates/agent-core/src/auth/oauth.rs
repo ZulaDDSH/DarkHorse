@@ -8,7 +8,7 @@ use rand::Rng as _;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use url::Url;
@@ -276,6 +276,8 @@ const LOOPBACK_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// preconnects) are served concurrently so they cannot stall the callback.
 const LOOPBACK_MAX_PENDING: usize = 16;
 
+const LOOPBACK_MAX_REQUEST_LINE: u64 = 8 * 1024;
+
 /// Handles one loopback connection. Returns `Ok(Some(code))` for a valid
 /// callback, `Ok(None)` for unrelated or malformed requests (the listener
 /// keeps waiting), and `Err` when the provider reported a failure.
@@ -284,11 +286,10 @@ async fn handle_loopback_connection(
     port: u16,
     expected_state: &str,
 ) -> Result<Option<String>, CoreError> {
-    let mut reader = BufReader::new(&mut *stream);
+    let mut reader = BufReader::new((&mut *stream).take(LOOPBACK_MAX_REQUEST_LINE));
     let mut request_line = String::new();
-    match reader.read_line(&mut request_line).await {
-        Ok(0) | Err(_) => return Ok(None),
-        Ok(_) => {}
+    if reader.read_line(&mut request_line).await.is_err() || !request_line.ends_with('\n') {
+        return Ok(None);
     }
 
     let Some(target) = request_line.split_whitespace().nth(1) else {

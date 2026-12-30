@@ -77,7 +77,9 @@ impl JsonlSessionStore {
         let mut line = serde_json::to_string(record)?;
         line.push('\n');
 
-        Self::repair_torn_tail(&path)?;
+        if Self::repair_torn_tail(&path)? {
+            line.insert(0, '\n');
+        }
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
         file.write_all(line.as_bytes())?;
         file.flush()?;
@@ -86,25 +88,25 @@ impl JsonlSessionStore {
 
     /// A crash mid-append can leave a final line without its trailing newline.
     /// Appending after it would glue the next record onto the torn bytes and
-    /// make the file unloadable, so drop the torn tail first (or terminate it
-    /// if it is actually a complete record).
-    fn repair_torn_tail(path: &Path) -> Result<(), CoreError> {
+    /// make the file unloadable, so drop the torn tail first. Returns `true`
+    /// if the tail is a complete record that the next append must terminate.
+    fn repair_torn_tail(path: &Path) -> Result<bool, CoreError> {
         const BLOCK: u64 = 64 * 1024;
         // Not an append handle: Windows denies `set_len` without FILE_WRITE_DATA.
         let mut file = match OpenOptions::new().read(true).write(true).open(path) {
             Ok(file) => file,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err.into()),
         };
         let len = file.metadata()?.len();
         if len == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let mut last = [0u8; 1];
         file.seek(SeekFrom::Start(len - 1))?;
         file.read_exact(&mut last)?;
         if last[0] == b'\n' {
-            return Ok(());
+            return Ok(false);
         }
 
         let mut tail: Vec<u8> = Vec::new();
@@ -129,10 +131,7 @@ impl JsonlSessionStore {
 
         let complete = std::str::from_utf8(&tail)
             .is_ok_and(|text| serde_json::from_str::<SessionRecord>(text.trim()).is_ok());
-        if complete {
-            file.seek(SeekFrom::End(0))?;
-            file.write_all(b"\n")?;
-        } else {
+        if !complete {
             warn!(
                 path = %path.display(),
                 bytes = tail.len(),
@@ -140,7 +139,7 @@ impl JsonlSessionStore {
             );
             file.set_len(line_start)?;
         }
-        Ok(())
+        Ok(complete)
     }
 
     /// Returns the compacted view: records replaced by a compaction are not included.

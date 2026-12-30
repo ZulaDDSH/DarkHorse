@@ -14,6 +14,7 @@ use super::HarnessRuntime;
 
 const DEFAULT_GOAL_MAX_ITERATIONS: u32 = 12;
 const MAX_GOAL_ITERATIONS: u32 = 50;
+const BUSY_THREAD_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GoalReviewDecision {
@@ -130,7 +131,14 @@ impl HarnessRuntime {
         let goal_id = format!("goal-{}", uuid::Uuid::new_v4());
         let (stop_tx, stop_rx) = watch::channel(false);
 
-        let _ = self.stop_goal(&params.thread_id);
+        // Only replace a running goal: stop_goal also cancels the thread's turns.
+        let replacing = self
+            .active_goals
+            .lock()
+            .is_ok_and(|guard| guard.contains_key(&params.thread_id));
+        if replacing {
+            let _ = self.stop_goal(&params.thread_id);
+        }
         {
             let mut guard = self
                 .active_goals
@@ -195,6 +203,27 @@ impl HarnessRuntime {
         stopped
     }
 
+    /// Waits out a user turn on the thread; `None` means the goal was stopped first.
+    async fn reserve_goal_turn(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        stop_rx: &mut watch::Receiver<bool>,
+    ) -> Result<Option<watch::Receiver<bool>>, HarnessError> {
+        loop {
+            if *stop_rx.borrow() {
+                return Ok(None);
+            }
+            if let Some(cancel_rx) = self.reserve_turn(thread_id, turn_id)? {
+                return Ok(Some(cancel_rx));
+            }
+            tokio::select! {
+                () = wait_for_stop(stop_rx) => return Ok(None),
+                () = tokio::time::sleep(BUSY_THREAD_POLL) => {}
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn run_goal_loop(
         &self,
@@ -234,13 +263,30 @@ impl HarnessRuntime {
             }
 
             let turn_id = TurnId::new_v4();
-            let turn = self.run_turn_with_access_mode(
+            let cancel_rx = match self
+                .reserve_goal_turn(&thread_id, &turn_id, &mut stop_rx)
+                .await
+            {
+                Ok(Some(cancel_rx)) => cancel_rx,
+                not_reserved => {
+                    let reason = match not_reserved {
+                        Err(err) => format!("Turn failed: {err}"),
+                        Ok(_) => "Stopped by user".to_owned(),
+                    };
+                    self.emit_goal_stopped(&thread_id, &goal_id, completed_iterations, reason);
+                    self.cleanup_goal_handle(&thread_id, &goal_id);
+                    return;
+                }
+            };
+            let turn = self.run_reserved_turn(
                 &thread_id,
                 &turn_id,
-                next_prompt,
+                Some(next_prompt),
                 model_override.clone(),
                 compact_at_tokens,
                 access_mode,
+                None,
+                cancel_rx,
             );
             tokio::pin!(turn);
             let turn_result = tokio::select! {

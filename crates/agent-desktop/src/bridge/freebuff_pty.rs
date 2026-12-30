@@ -18,8 +18,8 @@ const STARTUP_QUIET_SETTLE: Duration = Duration::from_millis(500);
 const RESPONSE_IDLE_SETTLE: Duration = Duration::from_secs(12);
 const RESPONSE_DONE_SETTLE: Duration = Duration::from_millis(2_200);
 const RESPONSE_FOLLOWUPS_SETTLE: Duration = Duration::from_millis(350);
-const RESPONSE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
-const RESPONSE_BUSY_STALL_TIMEOUT: Duration = Duration::from_secs(300);
+const RESPONSE_STALL_TIMEOUT: Duration = Duration::from_mins(1);
+const RESPONSE_BUSY_STALL_TIMEOUT: Duration = Duration::from_mins(5);
 const MAX_PTY_PROMPT_CHARS: usize = 6_000;
 
 pub(super) fn is_freebuff_model(model: &str) -> bool {

@@ -20,7 +20,7 @@ impl HarnessRuntime {
         }
     }
 
-    pub(super) fn context_window_override(&self, thread_id: &ThreadId) -> Option<u64> {
+    pub fn context_window_override(&self, thread_id: &ThreadId) -> Option<u64> {
         self.thread_context_windows
             .lock()
             .ok()
@@ -38,7 +38,7 @@ impl HarnessRuntime {
     }
 }
 
-pub(super) fn tool_spec_tokens(specs: &[ToolSpec]) -> u64 {
+pub fn tool_spec_tokens(specs: &[ToolSpec]) -> u64 {
     serde_json::to_string(specs).map_or(0, |json| {
         u64::try_from(ContextCompactor::estimate_tokens(&json)).unwrap_or(u64::MAX)
     })
@@ -46,7 +46,7 @@ pub(super) fn tool_spec_tokens(specs: &[ToolSpec]) -> u64 {
 
 /// Compacts history for one request. A window reported by the server or set by
 /// the user is enforced; a window guessed from the model name is not.
-pub(super) fn compact_for_request(
+pub fn compact_for_request(
     model: &str,
     window: Option<u64>,
     requested: Option<u64>,
@@ -105,7 +105,7 @@ pub(super) fn compact_for_request(
 }
 
 /// Infers that the server dropped or shifted context, which `/v1` never reports.
-pub(super) fn context_overflowed(
+pub fn context_overflowed(
     window: Option<u64>,
     input: u64,
     output: u64,
