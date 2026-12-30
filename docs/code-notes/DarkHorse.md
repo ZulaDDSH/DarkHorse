@@ -230,6 +230,15 @@
 - `crates/agent-desktop/src/state/threads.rs:hydrate_thread_records_with_frames` (fed by `HarnessRuntime::resume_thread_with_frames`): hydrated items use raw frame ids from the framed replay instead of compacted-view indices.
 - Size: the 64 MiB fork limit still applies to the raw log, and the error now says that replaced history counts toward it.
 
+## Connector credentials (`fix/connector-credentials`)
+
+- `crates/agent-cli/src/config/mod.rs:ensure_api_credential`: `build_provider` (used by the CLI runtime, swarm and the app-server path) refuses a credential whose auth mode is CLI, with a clear error. Before, the binary name was sent as the API key or bearer token.
+- `crates/agent-desktop/src/bridge/provider.rs:DynamicEmbeddedProvider` still spawns CLI connectors itself and is unchanged. Moving its CLI spawner (`stream_cli_command`, the stream parsers, the argument builders) into `agent-core` was not done: it depends on desktop routing helpers and cannot be compile-checked from this PC, so the CLI path fails clearly for now.
+- NEEDS NOMAD: CLI connectors still cannot run in the `darkhorse` CLI (`run`, `chat`, `swarm`, `serve`). Choose between moving the spawner into `agent-core` as a follow-up PR (CI compiles it) or keeping the desktop-only CLI path. Issue #2 stays "Part of" until then.
+- `crates/agent-tools/src/mcp/auth_header.rs:authorization_value`: every stored MCP credential (API key or OAuth) is sent as `Bearer <token>`. Tokens of type `Cli`, empty tokens and CLI placeholders (`cli`, `cli-authenticated`, `cli:*`) are never sent. `McpClient::build_http_headers` then omits Authorization and logs a warning. A bounded `gh auth token` lookup was not added.
+- `McpClient` and `McpManager::with_cli_headers` were removed. The only caller was a test, and the map let headers reach the wire from outside the server config.
+- Tests: unit tests in `auth_header.rs` and `agent-cli/src/config/mod.rs`; mock-server tests `mcp_api_key_credential_is_sent_as_bearer` and `mcp_cli_connector_credential_is_never_sent` in `crates/agent-tools/tests/integration.rs`.
+
 ## Sub-agent context windows (issues 59 and 60)
 
 - `crates/agent-swarm/src/coordinator/context.rs:SwarmCoordinator::step_window`: a sub-agent step uses the lead thread's window (`with_context_window_provider`), else asks the provider each step, as the lead loop does.
