@@ -409,7 +409,7 @@ fn rewind_to_a_preserved_frame_restores_full_history() -> TestResult {
     fs::write(workspace.join("notes.txt"), "v6")?;
     checkpoints.record(&thread_id, 6, &workspace)?;
 
-    let outcome = checkpoints.rewind(&store, &thread_id, 4, false)?;
+    let outcome = checkpoints.rewind(&store, &thread_id, 4, true)?;
     assert_eq!(outcome.truncated_frames, 2);
     assert_eq!(fs::read_to_string(workspace.join("notes.txt"))?, "v4");
     let view = store.load(&thread_id)?;
@@ -453,7 +453,7 @@ fn rewind_to_a_post_compaction_frame_keeps_the_compaction() -> TestResult {
     )?;
     fs::write(workspace.join("notes.txt"), "v7")?;
 
-    let outcome = checkpoints.rewind(&store, &thread_id, 6, false)?;
+    let outcome = checkpoints.rewind(&store, &thread_id, 6, true)?;
     assert_eq!(outcome.truncated_frames, 1);
     assert_eq!(fs::read_to_string(workspace.join("notes.txt"))?, "v6");
     let view = store.load(&thread_id)?;
