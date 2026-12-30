@@ -229,6 +229,12 @@ impl HarnessRuntime {
             .is_ok_and(|guard| !guard.is_empty())
     }
 
+    pub fn has_active_goals(&self) -> bool {
+        self.active_goals
+            .lock()
+            .is_ok_and(|guard| !guard.is_empty())
+    }
+
     pub fn is_thread_team_mode(&self, thread_id: &ThreadId) -> bool {
         self.thread_team_modes
             .lock()
