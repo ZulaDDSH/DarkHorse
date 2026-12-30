@@ -50,9 +50,10 @@ darkhorse auth login anthropic --mode api-key --api-key <key>
 darkhorse auth login anthropic --mode cli --cli-binary claude
 ```
 
-This records the binary's name. `darkhorse run`, `chat` and `serve` call the provider's HTTP API
-and do not launch that binary, so use an OAuth or API key credential for them. The desktop app's
-embedded harness can run the installed `claude`, `codex` or `opencode` CLI for matching models.
+This records the binary's name. `darkhorse run`, `chat`, `serve`, `swarm run`, `control run`, and
+the desktop app run that installed CLI for models it can route (`claude*`, GPT/Codex models, or
+`opencode/` models). Use an OAuth or API key credential when you want direct HTTP API calls
+instead.
 
 ### Status and logout
 

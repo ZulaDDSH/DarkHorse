@@ -278,9 +278,8 @@ This refines the reconnect bullets above.
 
 ## Connector credentials (`fix/connector-credentials`)
 
-- `crates/agent-cli/src/config/mod.rs:ensure_api_credential`: `build_provider` (used by the CLI runtime, swarm and the app-server path) refuses a credential whose auth mode is CLI, with a clear error. Before, the binary name was sent as the API key or bearer token.
-- `crates/agent-desktop/src/bridge/provider.rs:DynamicEmbeddedProvider` still spawns CLI connectors itself and is unchanged. Moving its CLI spawner (`stream_cli_command`, the stream parsers, the argument builders) into `agent-core` was not done: it depends on desktop routing helpers and cannot be compile-checked from this PC, so the CLI path fails clearly for now.
-- NEEDS NOMAD: CLI connectors still cannot run in the `darkhorse` CLI (`run`, `chat`, `swarm`, `serve`). Choose between moving the spawner into `agent-core` as a follow-up PR (CI compiles it) or keeping the desktop-only CLI path. Issue #2 stays "Part of" until then.
+- `crates/agent-cli/src/config/mod.rs:ensure_api_credential` (historical): first refused CLI-mode credentials with a clear error so the binary name was never sent as an API key. CLI-mode credentials now build `agent_core::provider::cli::CliProvider` (see "CLI connectors (`feat/cli-connector`)" below).
+- `crates/agent-desktop/src/bridge/provider.rs:DynamicEmbeddedProvider` no longer owns the CLI spawner; it uses the shared `agent_core::provider::cli` implementation for OpenCode, Claude, and Codex CLI paths while keeping its desktop routing and `ProcessTreeGuard` cleanup via `CliProcessGuard`.
 - `crates/agent-tools/src/mcp/auth_header.rs:authorization_value`: every stored MCP credential (API key or OAuth) is sent as `Bearer <token>`. Tokens of type `Cli`, empty tokens and CLI placeholders (`cli`, `cli-authenticated`, `cli:*`) are never sent. `McpClient::build_http_headers` then omits Authorization and logs a warning. A bounded `gh auth token` lookup was not added.
 - `McpClient` and `McpManager::with_cli_headers` were removed. The only caller was a test, and the map let headers reach the wire from outside the server config.
 - Tests: unit tests in `auth_header.rs` and `agent-cli/src/config/mod.rs`; mock-server tests `mcp_api_key_credential_is_sent_as_bearer` and `mcp_cli_connector_credential_is_never_sent` in `crates/agent-tools/tests/integration.rs`.
@@ -306,5 +305,16 @@ This refines the reconnect bullets above.
 - `crates/agent-core/src/session/mod.rs`: session appends and atomic metadata writes call `sync_all` instead of `flush`, so a power loss after return does not drop the write. Each append pays the fsync cost.
 - `crates/agent-desktop/src/state/tasks.rs` and `SwarmBoardView.tsx`: unknown swarm members no longer show the fake `harness-default` model or invented step/token budgets; the member model row renders only when the report has a model.
 - Public enums outside `agent-protocol` (`SwarmHandle`, desktop `DesktopPatch`, `ComputerInputAction`, `UpdateChannel`, `GeminiLiveIncomingEvent`, `RelayCryptoError`) are `#[non_exhaustive]`. CLI binary enums are intentionally left open to exhaustive matching inside the binary.
-- Still open: CLI connectors remain desktop-only (see "Connector credentials" above).
+- Resolved by `feat/cli-connector`: CLI connectors are shared by the CLI and desktop (see below).
+
+## CLI connectors (`feat/cli-connector`)
+
+- `crates/agent-core/src/provider/cli.rs:CliProvider`: executes the stored CLI binary using the same Claude/Codex/OpenCode argument builders and stream parsers that previously lived in `crates/agent-desktop/src/bridge/provider.rs`. `is_safe_cli_identifier` still rejects model/session ids with cmd.exe metacharacters before spawning.
+- `crates/agent-cli/src/config/mod.rs:build_provider`: when `AuthMode::Cli` is resolved, returns `CliProvider` with the resolver's binary and the configured workspace; other auth modes still build direct HTTP providers.
+- `crates/agent-desktop/src/bridge/provider.rs`: delegates CLI arg building, parsing, temp prompt files, and process streaming to `agent_core::provider::cli`; `DesktopCliGuard` adapts `agent_tools::ProcessTreeGuard` to the shared `CliProcessGuard` trait so the desktop keeps process-tree cleanup.
+- Tests: `crates/agent-core/tests/provider_cli_tests.rs` covers Claude argument hardening, OpenCode JSON parsing, and a fake CLI binary that streams text, usage, and completion. `crates/agent-core/src/provider/cli.rs` uses a minimal `CliTreeGuard` to kill a spawned process tree if the stream future is dropped before completion.
+
+## Budget store transient Windows errors
+
+- `crates/agent-core/src/budget/store.rs:retry_permission_denied`: `ProviderBudgetStore::open` and `persist_locked` retry `PermissionDenied` up to 8 times with short backoff. On Windows, a concurrent rename of `budget.json` can make `read_to_string` or the replacing rename fail transiently; `concurrent_writers_do_not_corrupt_budget_file` hit `Access is denied` during a PR run.
 

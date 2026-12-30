@@ -14,6 +14,24 @@ use crate::error::CoreError;
 use crate::plugins::default_darkhorse_dir;
 
 static NEXT_BUDGET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const BUDGET_IO_ATTEMPTS: u64 = 8;
+
+fn retry_permission_denied<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt < BUDGET_IO_ATTEMPTS =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2 * attempt));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct DailyProviderUsage {
@@ -63,7 +81,7 @@ impl BudgetCallReservation {
 impl ProviderBudgetStore {
     pub fn open(path: PathBuf) -> Result<Self, CoreError> {
         let state = if path.is_file() {
-            let raw = fs::read_to_string(&path)?;
+            let raw = retry_permission_denied(|| fs::read_to_string(&path))?;
             serde_json::from_str::<PersistedBudgetState>(&raw)?
         } else {
             PersistedBudgetState::default()
@@ -361,7 +379,7 @@ impl ProviderBudgetStore {
             .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
         let bytes = serde_json::to_vec_pretty(state)?;
         fs::write(&tmp, bytes)?;
-        if let Err(err) = fs::rename(&tmp, &self.path) {
+        if let Err(err) = retry_permission_denied(|| fs::rename(&tmp, &self.path)) {
             let _ = fs::remove_file(&tmp);
             return Err(err.into());
         }

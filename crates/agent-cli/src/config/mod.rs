@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_core::{
-    AnthropicProvider, AuthOverrides, AuthResolver, CredentialStore, HierarchyStore,
+    AnthropicProvider, AuthOverrides, AuthResolver, CliProvider, CredentialStore, HierarchyStore,
     JsonlSessionStore, LlmProvider, MockProvider, OpenAiCompatibleProvider, OpenAiProvider,
     ProfileConfig, ProfileManager, StreamEvent, TokenUsage, default_darkhorse_dir,
 };
@@ -172,17 +172,6 @@ pub fn build_auth_resolver(flags: &ProviderFlags, paths: &CliPaths) -> AuthResol
     AuthResolver::new(paths.credential_store(), overrides)
 }
 
-// Only the desktop app spawns CLI connectors; here the binary name must never be sent as a key.
-fn ensure_api_credential(kind: &ProviderKind, auth_mode: AuthMode) -> Result<()> {
-    if auth_mode == AuthMode::Cli {
-        bail!(
-            "provider `{kind:?}` is signed in through a CLI connector, which this CLI cannot run yet; \
-             sign in with `darkhorse auth login` using --api-key or OAuth, or use the desktop app"
-        );
-    }
-    Ok(())
-}
-
 pub async fn build_provider(
     flags: &ProviderFlags,
     paths: &CliPaths,
@@ -217,7 +206,13 @@ pub async fn build_provider(
     let cred = resolver.resolve(&kind).await.with_context(|| {
         format!("failed to authenticate provider `{kind:?}`; run `darkhorse auth login` or pass --api-key")
     })?;
-    ensure_api_credential(&kind, cred.auth_mode)?;
+    if cred.auth_mode == AuthMode::Cli {
+        return Ok(Arc::new(CliProvider::new(
+            kind,
+            cred.secret,
+            flags.workspace.clone(),
+        )?));
+    }
 
     match provider {
         ProviderArg::Anthropic => {
@@ -254,10 +249,10 @@ pub async fn build_provider(
 mod tests {
     use std::path::PathBuf;
 
-    use agent_core::ProfileConfig;
-    use agent_protocol::{AuthMode, ProviderKind};
+    use agent_core::{CompletionRequest, ProfileConfig, StoredToken};
+    use agent_protocol::ProviderKind;
 
-    use super::{ensure_api_credential, resolve_profile_flags, resolved_provider};
+    use super::{CliPaths, build_provider, resolve_profile_flags, resolved_provider};
     use crate::cli::{ProviderArg, ProviderFlags};
 
     fn flags() -> ProviderFlags {
@@ -273,18 +268,52 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cli_connector_credential_fails_instead_of_sending_the_binary_name() {
-        assert!(
-            ensure_api_credential(&ProviderKind::Anthropic, AuthMode::Cli)
-                .is_err_and(|err| err.to_string().contains("CLI connector"))
-        );
-    }
-
-    #[test]
-    fn api_key_and_oauth_credentials_are_accepted() {
-        assert!(ensure_api_credential(&ProviderKind::Anthropic, AuthMode::ApiKey).is_ok());
-        assert!(ensure_api_credential(&ProviderKind::OpenAi, AuthMode::OAuth).is_ok());
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn cli_connector_credential_builds_cli_provider() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = CliPaths {
+            config_dir: dir.path().to_path_buf(),
+            profile_root: dir.path().to_path_buf(),
+        };
+        paths
+            .credential_store()
+            .set(
+                &ProviderKind::Anthropic,
+                StoredToken {
+                    access_token: "definitely-missing-darkhorse-cli".to_owned(),
+                    refresh_token: None,
+                    expires_at: None,
+                    token_type: "Cli".to_owned(),
+                    scope: None,
+                    account_label: None,
+                    model: None,
+                },
+            )
+            .expect("store cli credential");
+        let mut cli_flags = flags();
+        cli_flags.workspace = dir.path().to_path_buf();
+        cli_flags.provider = Some(ProviderArg::Anthropic);
+        let provider = build_provider(&cli_flags, &paths, 1)
+            .await
+            .expect("build cli provider");
+        let request = CompletionRequest {
+            model: "claude-&bad".to_owned(),
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            reasoning_effort: None,
+            session_id: None,
+            access_mode: None,
+        };
+        let err = provider
+            .stream_completion(request)
+            .await
+            .err()
+            .expect("unsafe CLI model id must fail");
+        assert!(err.to_string().contains("CLI providers"));
     }
 
     #[test]

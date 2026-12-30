@@ -1,3 +1,4 @@
+pub mod cli;
 mod clients;
 mod ollama;
 mod sse;
@@ -15,6 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::error::CoreError;
 
+pub use cli::{CliProvider, CliStreamFormat};
 pub use clients::{AnthropicProvider, OpenAiCompatibleProvider, OpenAiProvider};
 pub use sse::{AnthropicSseParser, OpenAiSseParser};
 

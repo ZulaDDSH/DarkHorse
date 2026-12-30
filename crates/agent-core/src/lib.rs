@@ -57,9 +57,9 @@ pub use profile::{
     validate_profile_name,
 };
 pub use provider::{
-    AnthropicProvider, ChatMessage, CompletionRequest, LlmProvider, MessageRole, MockProvider,
-    OpenAiCompatibleProvider, OpenAiProvider, ProviderEventStream, StreamEvent, TokenUsage,
-    ToolCallRequest, ToolSpec, is_truncated_stop,
+    AnthropicProvider, ChatMessage, CliProvider, CompletionRequest, LlmProvider, MessageRole,
+    MockProvider, OpenAiCompatibleProvider, OpenAiProvider, ProviderEventStream, StreamEvent,
+    TokenUsage, ToolCallRequest, ToolSpec, is_truncated_stop,
 };
 pub use scheduler::{CronSchedule, ScheduleStore};
 pub use session::{CheckpointStore, JsonlSessionStore, RewindOutcome, SessionRecord};
