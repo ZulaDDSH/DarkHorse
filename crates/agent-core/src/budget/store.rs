@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_protocol::{
     BudgetEnforcementMode, DEFAULT_BUDGET_WARN_PCT, ProviderBudgetLimit, ProviderQuotaSnapshot,
@@ -352,10 +353,17 @@ impl ProviderBudgetStore {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = self.path.with_extension("json.tmp");
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .path
+            .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
         let bytes = serde_json::to_vec_pretty(state)?;
         fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, &self.path)?;
+        if let Err(err) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 }
@@ -578,5 +586,38 @@ mod tests {
 
         store.reset_today(Some("mock")).expect("reset");
         assert!(!store.is_dispatch_paused(Some("mock")));
+    }
+
+    #[test]
+    fn concurrent_writers_do_not_corrupt_budget_file() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("budget.json");
+        let seed = ProviderBudgetStore::open(path.clone()).expect("open seed");
+        seed.set_limit(ProviderBudgetLimit::new("seed"))
+            .expect("seed limit");
+
+        let mut handles = Vec::new();
+        for worker in 0..8 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for step in 0..25 {
+                    let store = ProviderBudgetStore::open(path.clone()).expect("open");
+                    let provider = format!("p{worker}-{step}");
+                    store
+                        .set_limit(ProviderBudgetLimit::new(&provider))
+                        .expect("set limit");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("join");
+        }
+
+        let reopened = ProviderBudgetStore::open(path).expect("valid budget file");
+        assert!(
+            reopened
+                .set_limit(ProviderBudgetLimit::new("final"))
+                .is_ok()
+        );
     }
 }
