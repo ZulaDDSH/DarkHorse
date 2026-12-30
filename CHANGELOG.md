@@ -56,6 +56,8 @@ so `darkhorse --version` does not match them.
 - Stored CLI and API-key credentials are never sent as raw MCP authorization values (#79).
 - Concurrent budget updates retry transient Windows permission errors while reading or replacing
   the budget file.
+- The chat view shows the running tool and tool count while the first reply is still pending, with
+  a shortcut to the Tools tab.
 - Minor review findings across control, CLI, desktop and documentation (#74).
 - `mcp add --oauth-provider` now selects the stored token instead of sending an unused header
   (#68).
