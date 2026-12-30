@@ -58,6 +58,7 @@ pub struct ComputerScreenshotResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ComputerInputAction {
     Click {
         x: i32,

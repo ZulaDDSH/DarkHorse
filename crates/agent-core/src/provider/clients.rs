@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use agent_protocol::{AuthMode, ProviderKind};
 use async_trait::async_trait;
@@ -10,6 +11,17 @@ use crate::error::CoreError;
 use crate::provider::ollama::probe_context_window;
 use crate::provider::sse::{AnthropicSseParser, OpenAiSseParser, Utf8ChunkDecoder};
 use crate::provider::{CompletionRequest, LlmProvider, MessageRole, ProviderEventStream};
+
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn provider_http_client() -> Client {
+    Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
 
 #[derive(Debug, Clone)]
 pub struct AnthropicProvider {
@@ -26,7 +38,7 @@ impl AnthropicProvider {
             base_url: "https://api.anthropic.com".to_owned(),
             secret: secret.into(),
             auth_mode,
-            http: Client::new(),
+            http: provider_http_client(),
             extra_headers: Vec::new(),
         }
     }
@@ -329,7 +341,7 @@ impl OpenAiProvider {
             base_url: "https://api.openai.com".to_owned(),
             secret: secret.into(),
             kind: ProviderKind::OpenAi,
-            http: Client::new(),
+            http: provider_http_client(),
             extra_headers: Vec::new(),
         }
     }

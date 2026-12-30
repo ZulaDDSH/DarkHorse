@@ -359,6 +359,8 @@ pub struct SwarmSetConfigParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens_per_agent: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_submodels: Option<bool>,
@@ -369,6 +371,7 @@ pub struct SwarmSetConfigResult {
     pub max_concurrency: usize,
     pub max_steps_per_agent: usize,
     pub max_total_tokens: u64,
+    pub max_tokens_per_agent: Option<u64>,
     pub timeout_ms: u64,
     pub auto_submodels: bool,
 }

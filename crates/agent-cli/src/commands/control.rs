@@ -173,6 +173,7 @@ pub async fn execute_control<W: Write>(
         ControlCommands::Plan(ControlPlanArgs { session_id, prompt }) => {
             let store = paths.hierarchy_store();
             let mut session = find_session(paths, &SessionId::new(session_id.clone()))?;
+            let _plan_lock = agent_core::lock_session_for_planning(&store, &session)?;
             let dag = HeuristicPlanner::new().plan(prompt, DEFAULT_MAX_TASKS);
             session.apply_plan(dag.clone())?;
             store.create_session(&session)?;
@@ -280,6 +281,11 @@ fn controller_from(
         let rt_window = Arc::clone(runtime);
         Arc::new(move |thread_id: &ThreadId| rt_window.context_window_override(thread_id))
     });
+    let coordinator = if let Some(profile_budget) = runtime.profile_budget() {
+        coordinator.with_profile_budget_store(Arc::clone(profile_budget))
+    } else {
+        coordinator
+    };
 
     let mut config = ControlConfig::new(model, &workspace);
     if args.skip_gate {

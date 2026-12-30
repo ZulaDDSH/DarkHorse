@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agent_core::{
-    ChatMessage, CompletionRequest, ContextCompactor, CoreError, LlmProvider, ProviderBudgetStore,
-    StreamEvent, ToolCallRequest, ToolRegistry, default_darkhorse_dir,
+    ChatMessage, CompletionRequest, ContextCompactor, CoreError, LlmProvider, ProfileBudgetStore,
+    ProviderBudgetStore, StreamEvent, ToolCallRequest, ToolRegistry, default_darkhorse_dir,
     estimate_model_cost_micro_usd, infer_provider_budget_key, is_truncated_stop,
     truncate_head_tail,
 };
@@ -29,13 +29,14 @@ use tokio::sync::{OwnedMutexGuard, Semaphore, broadcast};
 use tokio::task::JoinSet;
 
 use crate::coordinator::policy::{narrow_to_baseline, synthesize_explorer_findings};
-use crate::coordinator::run_state::{RunCounters, TurnLedger, WriterLocks};
+use crate::coordinator::run_state::{RunCounters, TurnLedger};
 use crate::error::SwarmError;
 use crate::types::{
     AgentRole, SubAgentResult, SubAgentTask, SwarmBudget, SwarmLimits, SwarmPlan, SwarmReport,
 };
 
 pub use policy::derive_child_policy;
+pub use run_state::WriterLocks;
 
 /// A cut-off or empty reply fails the step before any of its tools run.
 fn incomplete_reply(
@@ -70,6 +71,7 @@ fn is_recoverable_tool_error(err: &SwarmError) -> bool {
 type AccessModeProvider = Arc<dyn Fn() -> AccessMode + Send + Sync>;
 type BudgetProvider = Arc<dyn Fn() -> SwarmBudget + Send + Sync>;
 type ContextWindowProvider = Arc<dyn Fn(&ThreadId) -> Option<u64> + Send + Sync>;
+type LimitsProvider = Arc<dyn Fn() -> SwarmLimits + Send + Sync>;
 
 #[derive(Clone)]
 pub struct SwarmCoordinator {
@@ -79,6 +81,7 @@ pub struct SwarmCoordinator {
     approvals: Arc<ApprovalBroker>,
     event_tx: broadcast::Sender<HarnessEvent>,
     budgets: Option<Arc<ProviderBudgetStore>>,
+    profile_budget: Option<Arc<ProfileBudgetStore>>,
     access_mode_provider: Option<AccessModeProvider>,
     budget_provider: Option<BudgetProvider>,
     context_windows: Option<ContextWindowProvider>,
@@ -89,6 +92,7 @@ pub struct SwarmCoordinator {
     hooks_root: Option<PathBuf>,
     hook_load: Arc<tokio::sync::Mutex<()>>,
     limits: SwarmLimits,
+    limits_provider: Option<LimitsProvider>,
     ledger: TurnLedger,
     writers: WriterLocks,
 }
@@ -123,6 +127,7 @@ impl SwarmCoordinator {
             approvals,
             event_tx,
             budgets: None,
+            profile_budget: None,
             access_mode_provider: None,
             budget_provider: None,
             context_windows: None,
@@ -133,6 +138,7 @@ impl SwarmCoordinator {
             hooks_root: None,
             hook_load: Arc::default(),
             limits: SwarmLimits::default(),
+            limits_provider: None,
             ledger: TurnLedger::default(),
             writers: WriterLocks::default(),
         }
@@ -155,8 +161,27 @@ impl SwarmCoordinator {
         self
     }
 
+    pub fn with_limits_provider(mut self, provider: LimitsProvider) -> Self {
+        self.limits_provider = Some(provider);
+        self
+    }
+
+    pub fn effective_limits(&self) -> SwarmLimits {
+        self.limits_provider.as_ref().map_or(self.limits, |f| f())
+    }
+
+    pub fn with_shared_writer_locks(mut self, writers: WriterLocks) -> Self {
+        self.writers = writers;
+        self
+    }
+
     pub fn with_budget_store(mut self, budgets: Arc<ProviderBudgetStore>) -> Self {
         self.budgets = Some(budgets);
+        self
+    }
+
+    pub fn with_profile_budget_store(mut self, budget: Arc<ProfileBudgetStore>) -> Self {
+        self.profile_budget = Some(budget);
         self
     }
 
@@ -221,7 +246,7 @@ impl SwarmCoordinator {
         budget: SwarmBudget,
     ) -> Result<SubAgentResult, SwarmError> {
         budget.validate()?;
-        self.limits.validate()?;
+        self.effective_limits().validate()?;
         let timeout_ms = budget.timeout_ms;
         let counters = self.ledger.counters(thread_id, turn_id);
         tokio::time::timeout(
@@ -241,7 +266,7 @@ impl SwarmCoordinator {
         budget: SwarmBudget,
     ) -> Result<Vec<SubAgentResult>, SwarmError> {
         budget.validate()?;
-        self.limits.validate()?;
+        self.effective_limits().validate()?;
         if tasks.is_empty() {
             return Ok(Vec::new());
         }
@@ -316,7 +341,7 @@ impl SwarmCoordinator {
         total_tokens: Arc<AtomicU64>,
     ) -> Result<SwarmReport, SwarmError> {
         plan.budget.validate()?;
-        self.limits.validate()?;
+        self.effective_limits().validate()?;
         let timeout_ms = plan.budget.timeout_ms;
 
         tokio::time::timeout(
@@ -521,6 +546,7 @@ impl SwarmCoordinator {
         budget: SwarmBudget,
         counters: RunCounters,
     ) -> Result<SubAgentResult, SwarmError> {
+        let limits = self.effective_limits();
         let child_policy_cfg =
             derive_child_policy(self.parent_policy.policy(), task.role, &task.scope)?;
         let child_policy = PolicyEngine::new(child_policy_cfg)?;
@@ -573,7 +599,7 @@ impl SwarmCoordinator {
                 ));
             }
             let taken = counters.steps.fetch_add(1, Ordering::Relaxed);
-            if let Some(cap) = self.limits.max_total_steps
+            if let Some(cap) = limits.max_total_steps
                 && taken >= cap
             {
                 return Err(self.budget_exceeded(
@@ -586,6 +612,9 @@ impl SwarmCoordinator {
                 ));
             }
             steps_used += 1;
+            if let Some(profile_budget) = &self.profile_budget {
+                profile_budget.check_budget()?;
+            }
 
             let window = self.step_window(thread_id, &model).await;
             match context::fit_step(&model, window, &system_prompt, tool_tokens, &mut messages) {
@@ -670,6 +699,9 @@ impl SwarmCoordinator {
                             })
                             .unwrap_or(0);
                         let total = usage.input_tokens.saturating_add(usage.output_tokens);
+                        if let Some(profile_budget) = &self.profile_budget {
+                            let _ = profile_budget.record_usage(total, resolved_cost);
+                        }
                         let outcome = if let Some((store, res)) = budget_reservation.take() {
                             store.commit_reservation(res, total, resolved_cost).ok()
                         } else if let Some(budgets) = &self.budgets {
@@ -731,7 +763,7 @@ impl SwarmCoordinator {
                     new_total,
                 ));
             }
-            if let Some(cap) = self.limits.max_tokens_per_agent
+            if let Some(cap) = limits.max_tokens_per_agent
                 && agent_tokens > cap
             {
                 return Err(self.budget_exceeded(

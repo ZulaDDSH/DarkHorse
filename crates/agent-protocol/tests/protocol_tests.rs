@@ -97,6 +97,12 @@ fn jsonrpc_messages_round_trip() -> TestResult {
     assert!(!ok_resp.is_error());
     round_trip(&RpcMessage::Response(ok_resp))?;
 
+    let null_resp = JsonRpcResponse::ok(req_id.clone(), serde_json::Value::Null);
+    let encoded = serde_json::to_string(&null_resp)?;
+    assert!(encoded.contains("\"result\":null"));
+    let decoded: JsonRpcResponse = serde_json::from_str(&encoded)?;
+    assert_eq!(decoded, null_resp);
+
     let err_resp = JsonRpcResponse::err(
         Some(req_id),
         JsonRpcError::with_data(

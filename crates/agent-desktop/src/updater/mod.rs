@@ -20,6 +20,7 @@ const STABLE_LATEST_JSON_URL: &str =
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum UpdateChannel {
     #[default]
     Stable,

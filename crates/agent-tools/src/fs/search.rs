@@ -17,6 +17,15 @@ use crate::fs::{
     resolve_workspace_path,
 };
 
+const MAX_GREP_MATCHES: usize = 10_000;
+const MAX_GREP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_GREP_LINES: usize = 100_000;
+const MAX_GREP_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn bounded_limit(requested: usize, cap: usize) -> usize {
+    requested.clamp(1, cap)
+}
+
 #[derive(Debug, Clone)]
 pub struct GlobFilesTool {
     max_results: usize,
@@ -280,9 +289,12 @@ impl Tool for GrepSearchTool {
                 .unwrap_or_else(|_| ctx.workspace_dir.clone()),
         };
 
-        let max_matches = params.max_matches.unwrap_or(self.match_limit).max(1);
-        let max_bytes = params.max_bytes.unwrap_or(self.byte_limit).max(1);
-        let max_lines = params.max_lines.unwrap_or(self.line_limit).max(1);
+        let max_matches = bounded_limit(
+            params.max_matches.unwrap_or(self.match_limit),
+            MAX_GREP_MATCHES,
+        );
+        let max_bytes = bounded_limit(params.max_bytes.unwrap_or(self.byte_limit), MAX_GREP_BYTES);
+        let max_lines = bounded_limit(params.max_lines.unwrap_or(self.line_limit), MAX_GREP_LINES);
 
         let (lines, hit_cap) = task::spawn_blocking(move || {
             let mut results = Vec::new();
@@ -311,6 +323,12 @@ impl Tool for GrepSearchTool {
                     continue;
                 }
 
+                let Ok(meta) = std::fs::metadata(path) else {
+                    continue;
+                };
+                if meta.len() > MAX_GREP_FILE_BYTES {
+                    continue;
+                }
                 let Ok(bytes) = std::fs::read(path) else {
                     continue;
                 };
@@ -353,5 +371,21 @@ impl Tool for GrepSearchTool {
             stdout: truncated.content,
             stderr: String::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::{MAX_GREP_BYTES, MAX_GREP_LINES, MAX_GREP_MATCHES, bounded_limit};
+
+    #[test]
+    fn clamps_caller_limits() {
+        assert_eq!(bounded_limit(0, MAX_GREP_MATCHES), 1);
+        assert_eq!(
+            bounded_limit(usize::MAX, MAX_GREP_MATCHES),
+            MAX_GREP_MATCHES
+        );
+        assert_eq!(bounded_limit(usize::MAX, MAX_GREP_BYTES), MAX_GREP_BYTES);
+        assert_eq!(bounded_limit(usize::MAX, MAX_GREP_LINES), MAX_GREP_LINES);
     }
 }

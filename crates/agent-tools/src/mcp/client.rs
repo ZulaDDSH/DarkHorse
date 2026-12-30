@@ -430,7 +430,7 @@ impl McpClient {
         }
 
         let (status, content_type, body) = reply;
-        self.parse_http_response(status, &content_type, &body)
+        self.parse_http_response(status, &content_type, &body, &request.id)
     }
 
     /// Replaces the session the server no longer knows. `stale` stays stored
@@ -454,7 +454,7 @@ impl McpClient {
         let (status, content_type, body) = self
             .post_http(url, transport_headers, &init, &init.method)
             .await?;
-        let response = self.parse_http_response(status, &content_type, &body)?;
+        let response = self.parse_http_response(status, &content_type, &body, &init.id)?;
         if let Some(err) = response.error {
             return Err(ToolsError::Mcp {
                 server: self.config.name.clone(),
@@ -484,6 +484,7 @@ impl McpClient {
         status: reqwest::StatusCode,
         content_type: &str,
         body: &str,
+        expected_id: &RequestId,
     ) -> Result<JsonRpcResponse, ToolsError> {
         if !status.is_success() {
             return Err(ToolsError::Mcp {
@@ -493,7 +494,7 @@ impl McpClient {
         }
 
         if content_type.contains("text/event-stream") {
-            return parse_sse_jsonrpc(&self.config.name, body);
+            return parse_sse_jsonrpc(&self.config.name, body, expected_id);
         }
 
         let parsed: JsonRpcResponse =
@@ -653,26 +654,80 @@ impl McpClient {
     }
 }
 
-fn parse_sse_jsonrpc(server: &str, body: &str) -> Result<JsonRpcResponse, ToolsError> {
-    let mut last_data: Option<String> = None;
+fn parse_sse_jsonrpc(
+    server: &str,
+    body: &str,
+    expected_id: &RequestId,
+) -> Result<JsonRpcResponse, ToolsError> {
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut last_response: Option<JsonRpcResponse> = None;
     for line in body.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if let Some(payload) = line.strip_prefix("data:") {
-            let trimmed = payload.trim();
-            if !trimmed.is_empty() && trimmed != "[DONE]" {
-                last_data = Some(trimmed.to_owned());
+            let payload = payload.strip_prefix(' ').unwrap_or(payload);
+            if payload.trim() != "[DONE]" {
+                data_lines.push(payload.to_owned());
             }
+        } else if line.is_empty()
+            && let Some(response) = parse_sse_event(server, &mut data_lines)?
+        {
+            if response.id.as_ref() == Some(expected_id) {
+                return Ok(response);
+            }
+            last_response = Some(response);
         }
     }
+    if let Some(response) = parse_sse_event(server, &mut data_lines)? {
+        if response.id.as_ref() == Some(expected_id) {
+            return Ok(response);
+        }
+        last_response = Some(response);
+    }
 
-    let raw = last_data.ok_or_else(|| ToolsError::Mcp {
+    last_response.ok_or_else(|| ToolsError::Mcp {
         server: server.to_owned(),
         message: "empty SSE stream from MCP server".to_owned(),
-    })?;
-
-    serde_json::from_str(&raw).map_err(|err| ToolsError::Mcp {
-        server: server.to_owned(),
-        message: format!("invalid SSE JSON-RPC frame: {err}"),
     })
+}
+
+fn parse_sse_event(
+    server: &str,
+    event: &mut Vec<String>,
+) -> Result<Option<JsonRpcResponse>, ToolsError> {
+    if event.is_empty() {
+        return Ok(None);
+    }
+    let raw = event.join("\n");
+    event.clear();
+    if raw.trim().is_empty() || raw.trim() == "[DONE]" {
+        return Ok(None);
+    }
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|err| ToolsError::Mcp {
+            server: server.to_owned(),
+            message: format!("invalid SSE JSON-RPC frame: {err}"),
+        })
+}
+
+#[cfg(test)]
+mod sse_tests {
+    use agent_protocol::RequestId;
+
+    use super::parse_sse_jsonrpc;
+
+    #[test]
+    fn joins_multiline_data_and_matches_request_id() -> Result<(), crate::error::ToolsError> {
+        let body = "data: {\"jsonrpc\":\"2.0\",\"id\":\"other\",\ndata: \"result\":{}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\ndata: \"result\":{\"ok\":true}}\n\n";
+        let response = parse_sse_jsonrpc("srv", body, &RequestId::new("1"))?;
+        assert_eq!(
+            response
+                .result
+                .and_then(|value| value.get("ok").and_then(|value| value.as_bool())),
+            Some(true)
+        );
+        Ok(())
+    }
 }
 
 #[cfg(all(test, unix))]

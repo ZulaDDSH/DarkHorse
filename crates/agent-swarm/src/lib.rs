@@ -5,7 +5,7 @@ pub mod error;
 pub mod tools;
 pub mod types;
 
-pub use coordinator::{SwarmCoordinator, derive_child_policy};
+pub use coordinator::{SwarmCoordinator, WriterLocks, derive_child_policy};
 pub use error::SwarmError;
 pub use tools::{
     SpawnSubagentTool, SpawnTeamTool, SwarmHandle, register_deferred_swarm_tools,

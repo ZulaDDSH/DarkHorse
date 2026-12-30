@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_core::{
-    CoreError, MockProvider, StreamEvent, TokenUsage, Tool, ToolCallRequest, ToolContext,
-    ToolRegistry, save_hooks_toml,
+    CoreError, MockProvider, ProfileBudgetStore, StreamEvent, TokenUsage, Tool, ToolCallRequest,
+    ToolContext, ToolRegistry, save_hooks_toml,
 };
 use agent_harness::{ApprovalBroker, HookGate, PolicyEngine, SandboxPolicy};
 use agent_protocol::{
@@ -337,6 +337,92 @@ async fn per_agent_token_cap_stops_the_agent() -> TestResult {
     .await;
 
     assert_eq!(exceeded_kind(result).as_deref(), Some("tokens_per_agent"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn limits_provider_is_read_for_each_spawn() -> TestResult {
+    let dir = tempdir()?;
+    let provider = Arc::new(MockProvider::new(vec![
+        reply("under", 100),
+        reply("over", 300),
+    ]));
+    let (coordinator, _rx) = coordinator(dir.path(), provider)?;
+    let cap = Arc::new(std::sync::atomic::AtomicU64::new(200));
+    let coordinator = coordinator.with_limits_provider({
+        let cap = Arc::clone(&cap);
+        Arc::new(move || SwarmLimits {
+            max_tokens_per_agent: Some(cap.load(std::sync::atomic::Ordering::Relaxed)),
+            max_total_steps: None,
+        })
+    });
+
+    spawn(
+        &coordinator,
+        &TurnId::new_v4(),
+        explorer(),
+        SwarmBudget::default(),
+    )
+    .await?;
+    cap.store(50, std::sync::atomic::Ordering::Relaxed);
+    let second = spawn(
+        &coordinator,
+        &TurnId::new_v4(),
+        explorer(),
+        SwarmBudget::default(),
+    )
+    .await;
+
+    assert_eq!(exceeded_kind(second).as_deref(), Some("tokens_per_agent"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn sub_agent_usage_counts_against_the_profile_budget() -> TestResult {
+    let dir = tempdir()?;
+    let usage = || {
+        vec![
+            Ok(StreamEvent::TextDelta("answer".to_owned())),
+            Ok(StreamEvent::Usage(TokenUsage {
+                input_tokens: 60,
+                output_tokens: 50,
+                total_tokens: 110,
+                ..TokenUsage::default()
+            })),
+            Ok(StreamEvent::Finished {
+                stop_reason: Some("stop".to_owned()),
+            }),
+        ]
+    };
+    let provider = Arc::new(MockProvider::new(vec![usage(), usage()]));
+    let (coordinator, _rx) = coordinator(dir.path(), provider)?;
+    let store = Arc::new(ProfileBudgetStore::new(
+        dir.path().join("budget.db"),
+        Some(100),
+        None,
+    ));
+    let coordinator = coordinator.with_profile_budget_store(Arc::clone(&store));
+
+    spawn(
+        &coordinator,
+        &TurnId::new_v4(),
+        explorer(),
+        SwarmBudget::default(),
+    )
+    .await?;
+    assert_eq!(store.today_usage()?.0, 110);
+    let second = spawn(
+        &coordinator,
+        &TurnId::new_v4(),
+        explorer(),
+        SwarmBudget::default(),
+    )
+    .await;
+
+    assert!(matches!(
+        second,
+        Err(SwarmError::Core(CoreError::QuotaExceeded(_)))
+    ));
     Ok(())
 }
 

@@ -34,7 +34,9 @@ pub use compaction::{
     default_compact_tokens, model_max_context_tokens,
 };
 pub use error::CoreError;
-pub use hierarchy::{HierarchyStore, MAX_LIST_LIMIT, ThreadRecord};
+pub use hierarchy::{
+    HierarchyStore, MAX_LIST_LIMIT, SessionRunLock, ThreadRecord, lock_session_for_planning,
+};
 pub use hooks::{
     HooksConfigFile, load_effective_hooks, load_hooks_toml, matches_hook, parse_hooks_toml_str,
     save_hooks_toml,
