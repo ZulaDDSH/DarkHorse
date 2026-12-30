@@ -28,6 +28,7 @@ pub async fn execute_swarm<W: Write>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn execute_swarm_run<W: Write>(
     args: &SwarmRunArgs,
     paths: &CliPaths,

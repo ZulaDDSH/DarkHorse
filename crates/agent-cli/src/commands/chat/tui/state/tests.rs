@@ -297,7 +297,7 @@ fn approvals_for_other_threads_are_ignored() {
             .is_none()
     );
     assert!(state.approval().is_none());
-    assert!(state.entries().is_empty());
+    assert_eq!(state.entries().len(), 0);
 }
 
 #[test]
@@ -317,7 +317,7 @@ fn switching_threads_clears_the_transcript_and_pending_approval() {
     state.apply_event(&approval_event("a1"), false);
     state.switch_thread(ThreadId::new("t2"));
     assert_eq!(*state.thread_id(), ThreadId::new("t2"));
-    assert!(state.entries().is_empty());
+    assert_eq!(state.entries().len(), 0);
     assert!(state.approval().is_none());
     assert_eq!(state.status_text(), "ready");
 }
