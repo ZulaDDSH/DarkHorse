@@ -95,6 +95,7 @@ pub struct McpClient {
     oauth_provider: ProviderKind,
     stdio_session: Mutex<Option<StdioSession>>,
     http_session_id: Mutex<Option<String>>,
+    http_renewal: Mutex<()>,
 }
 
 impl McpClient {
@@ -109,6 +110,7 @@ impl McpClient {
             oauth_provider,
             stdio_session: Mutex::new(None),
             http_session_id: Mutex::new(None),
+            http_renewal: Mutex::new(()),
         }
     }
 
@@ -311,13 +313,21 @@ impl McpClient {
         request: &JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ToolsError> {
         let mut guard = self.stdio_session.lock().await;
-        let fresh = guard.is_none();
         let result = async {
+            if guard.is_none() {
+                // Published only once initialized: a cancelled caller drops it.
+                let mut starting = None;
+                let session = self.ensure_stdio_session(command, args, env, &mut starting)?;
+                if request.method == "initialize" {
+                    let response = self.stdio_exchange(session, request).await?;
+                    *guard = starting;
+                    return Ok(response);
+                }
+                self.stdio_handshake(session).await?;
+                *guard = starting;
+            }
             let session = self.ensure_stdio_session(command, args, env, &mut guard)?;
             session.last_used_at = Instant::now();
-            if fresh && request.method != "initialize" {
-                self.stdio_handshake(session).await?;
-            }
             self.stdio_exchange(session, request).await
         }
         .await;
@@ -404,10 +414,77 @@ impl McpClient {
         transport_headers: &BTreeMap<String, String>,
         request: &JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ToolsError> {
-        let (status, content_type, body) = self
+        let session = self.http_session_id.lock().await.clone();
+        let mut reply = self
             .post_http(url, transport_headers, request, &request.method)
             .await?;
+        if reply.0 == reqwest::StatusCode::NOT_FOUND
+            && request.method != "initialize"
+            && let Some(stale) = session
+        {
+            self.renew_http_session(url, transport_headers, &stale)
+                .await?;
+            reply = self
+                .post_http(url, transport_headers, request, &request.method)
+                .await?;
+        }
 
+        let (status, content_type, body) = reply;
+        self.parse_http_response(status, &content_type, &body)
+    }
+
+    /// Replaces the session the server no longer knows. `stale` stays stored
+    /// until an initialize succeeds, so a failed renewal is retried.
+    async fn renew_http_session(
+        &self,
+        url: &str,
+        transport_headers: &BTreeMap<String, String>,
+        stale: &str,
+    ) -> Result<(), ToolsError> {
+        let _renewal = self.http_renewal.lock().await;
+        if self.http_session_id.lock().await.as_deref() != Some(stale) {
+            return Ok(());
+        }
+
+        let init = JsonRpcRequest::new(
+            RequestId::new_v4(),
+            "initialize",
+            Some(Self::initialize_params()),
+        );
+        let (status, content_type, body) = self
+            .post_http(url, transport_headers, &init, &init.method)
+            .await?;
+        let response = self.parse_http_response(status, &content_type, &body)?;
+        if let Some(err) = response.error {
+            return Err(ToolsError::Mcp {
+                server: self.config.name.clone(),
+                message: format!(
+                    "JSON-RPC error {} during re-initialize: {}",
+                    err.code, err.message
+                ),
+            });
+        }
+
+        let notif = JsonRpcNotification::new("notifications/initialized", Some(json!({})));
+        if let Err(err) = self
+            .send_http_notification(url, transport_headers, &notif)
+            .await
+        {
+            tracing::warn!(
+                server = %self.config.name,
+                error = %err,
+                "MCP server rejected notifications/initialized"
+            );
+        }
+        Ok(())
+    }
+
+    fn parse_http_response(
+        &self,
+        status: reqwest::StatusCode,
+        content_type: &str,
+        body: &str,
+    ) -> Result<JsonRpcResponse, ToolsError> {
         if !status.is_success() {
             return Err(ToolsError::Mcp {
                 server: self.config.name.clone(),
@@ -416,11 +493,11 @@ impl McpClient {
         }
 
         if content_type.contains("text/event-stream") {
-            return parse_sse_jsonrpc(&self.config.name, &body);
+            return parse_sse_jsonrpc(&self.config.name, body);
         }
 
         let parsed: JsonRpcResponse =
-            serde_json::from_str(&body).map_err(|err| ToolsError::Mcp {
+            serde_json::from_str(body).map_err(|err| ToolsError::Mcp {
                 server: self.config.name.clone(),
                 message: format!("failed to parse JSON-RPC response: {err}"),
             })?;
@@ -459,6 +536,10 @@ impl McpClient {
             && let Ok(value) = HeaderValue::from_str(&session_id)
         {
             header_map.insert(MCP_SESSION_ID_HEADER, value);
+        }
+        // A new session is requested without the previous id.
+        if method == "initialize" {
+            header_map.remove(MCP_SESSION_ID_HEADER);
         }
 
         let exchange = async {
@@ -502,15 +583,8 @@ impl McpClient {
                 timeout_ms: u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
             })??;
 
-        {
-            let mut stored = self.http_session_id.lock().await;
-            if let Some(id) = session_id {
-                *stored = Some(id);
-            } else if status == reqwest::StatusCode::NOT_FOUND && stored.is_some() {
-                // The server dropped our session; forget it so a later
-                // initialize starts a fresh one.
-                *stored = None;
-            }
+        if session_id.is_some() || (method == "initialize" && status.is_success()) {
+            *self.http_session_id.lock().await = session_id;
         }
 
         Ok((
@@ -616,6 +690,11 @@ pub(crate) mod stdio_tests {
     // line before every response, and exits without answering `die`.
     pub(crate) const MOCK_SERVER: &str = r#"
 inited=0
+stall_once() {
+  [ -n "$MOCK_STALL_ONCE" ] && [ ! -e "$MOCK_STALL_ONCE" ] || return 0
+  : > "$MOCK_STALL_ONCE"
+  sleep 30
+}
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
@@ -626,6 +705,7 @@ while IFS= read -r line; do
   echo "log: handling $method"
   case "$method" in
     initialize)
+      stall_once
       printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":"2024-11-05","capabilities":{}}}\n' "$id" ;;
     tools/list)
       printf '{"jsonrpc":"2.0","id":"%s","result":{"tools":[{"name":"echo","description":"","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
@@ -643,13 +723,17 @@ done
 "#;
 
     fn client() -> McpClient {
+        client_with_env(BTreeMap::new())
+    }
+
+    fn client_with_env(env: BTreeMap<String, String>) -> McpClient {
         McpClient::new(McpServerConfig {
             name: "mock".to_owned(),
             enabled: true,
             transport: McpTransport::Stdio {
                 command: "sh".to_owned(),
                 args: vec!["-c".to_owned(), MOCK_SERVER.to_owned()],
-                env: BTreeMap::new(),
+                env,
             },
         })
         .with_timeout(Duration::from_secs(10))
@@ -672,6 +756,32 @@ done
             .call_tool("echo", json!({}))
             .await
             .expect("call after respawn");
+        assert_eq!(after.render_text(), "ok");
+    }
+
+    #[tokio::test]
+    async fn cancelled_stdio_handshake_drops_the_half_started_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("stalled");
+        let client = client_with_env(BTreeMap::from([(
+            "MOCK_STALL_ONCE".to_owned(),
+            marker.display().to_string(),
+        )]));
+
+        let stalled = async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = client.call_tool("echo", json!({})) => panic!("handshake finished: {result:?}"),
+            () = stalled => {}
+        }
+
+        let after = client
+            .call_tool("echo", json!({}))
+            .await
+            .expect("call after cancelled handshake");
         assert_eq!(after.render_text(), "ok");
     }
 }

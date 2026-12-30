@@ -72,6 +72,10 @@ async fn execute_swarm_run<W: Write>(
         max_total_steps: args
             .max_total_steps
             .or(SwarmLimits::default().max_total_steps),
+    })
+    .with_context_window_provider({
+        let window = args.common.context_window;
+        Arc::new(move |_: &ThreadId| window)
     });
     drop(event_tx);
 
