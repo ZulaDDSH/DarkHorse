@@ -252,6 +252,7 @@ impl Tool for GrepSearchTool {
         None
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn execute(
         &self,
         input: Value,

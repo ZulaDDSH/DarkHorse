@@ -723,7 +723,7 @@ mod sse_tests {
         assert_eq!(
             response
                 .result
-                .and_then(|value| value.get("ok").and_then(|value| value.as_bool())),
+                .and_then(|value| value.get("ok").and_then(serde_json::Value::as_bool)),
             Some(true)
         );
         Ok(())
