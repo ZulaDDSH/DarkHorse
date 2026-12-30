@@ -75,6 +75,37 @@ fn value_digest(value: Option<&Value>) -> String {
         })
 }
 
+struct AbandonedApproval<'a> {
+    broker: &'a ApprovalBroker,
+    thread_id: &'a ThreadId,
+    turn_id: &'a TurnId,
+    approval_id: Option<ApprovalId>,
+    event_tx: &'a broadcast::Sender<HarnessEvent>,
+}
+
+impl AbandonedApproval<'_> {
+    fn disarm(&mut self) {
+        self.approval_id = None;
+    }
+}
+
+impl Drop for AbandonedApproval<'_> {
+    fn drop(&mut self) {
+        let Some(approval_id) = self.approval_id.take() else {
+            return;
+        };
+        self.broker.cancel_pending(&approval_id);
+        let _ = self.event_tx.send(HarnessEvent::ApprovalResolved {
+            thread_id: self.thread_id.clone(),
+            turn_id: self.turn_id.clone(),
+            approval_id,
+            decision: ApprovalDecision::Deny {
+                reason: Some("turn cancelled".to_owned()),
+            },
+        });
+    }
+}
+
 impl Default for ApprovalBroker {
     fn default() -> Self {
         Self::new(Duration::from_mins(2))
@@ -246,47 +277,66 @@ impl ApprovalBroker {
         Ok(rx)
     }
 
-    pub async fn await_pending(
-        &self,
-        thread_id: &ThreadId,
-        turn_id: &TurnId,
+    /// Dropping the returned future before a decision removes the approval and reports it denied.
+    pub fn await_pending<'a>(
+        &'a self,
+        thread_id: &'a ThreadId,
+        turn_id: &'a TurnId,
         request: ApprovalRequest,
         rx: oneshot::Receiver<ApprovalDecision>,
-        event_tx: &broadcast::Sender<HarnessEvent>,
-    ) -> Result<ApprovalDecision, HarnessError> {
-        let approval_id = request.id.clone();
-        let scope = approval_scope_key(request.kind, &request.details);
-
-        let decision = match tokio::time::timeout(self.default_timeout, rx).await {
-            Ok(Ok(decision)) => decision,
-            Ok(Err(_)) => {
-                if let Ok(mut guard) = self.pending.lock() {
-                    guard.remove(&approval_id);
-                }
-                return Err(HarnessError::ApprovalChannelClosed { approval_id });
-            }
-            Err(_) => {
-                if let Ok(mut guard) = self.pending.lock() {
-                    guard.remove(&approval_id);
-                }
-                return Err(HarnessError::ApprovalTimedOut { approval_id });
-            }
+        event_tx: &'a broadcast::Sender<HarnessEvent>,
+    ) -> impl Future<Output = Result<ApprovalDecision, HarnessError>> {
+        let ApprovalRequest {
+            id: approval_id,
+            kind,
+            details,
+            ..
+        } = request;
+        let scope = approval_scope_key(kind, &details);
+        // Built before the first poll: a biased select can drop the future unpolled.
+        let mut abandoned = AbandonedApproval {
+            broker: self,
+            thread_id,
+            turn_id,
+            approval_id: Some(approval_id.clone()),
+            event_tx,
         };
 
-        if matches!(decision, ApprovalDecision::ApproveForSession)
-            && let Ok(mut guard) = self.session_approved.lock()
-        {
-            guard.insert(scope);
+        async move {
+            let waited = tokio::time::timeout(self.default_timeout, rx).await;
+            abandoned.disarm();
+
+            let decision = match waited {
+                Ok(Ok(decision)) => decision,
+                Ok(Err(_)) => {
+                    if let Ok(mut guard) = self.pending.lock() {
+                        guard.remove(&approval_id);
+                    }
+                    return Err(HarnessError::ApprovalChannelClosed { approval_id });
+                }
+                Err(_) => {
+                    if let Ok(mut guard) = self.pending.lock() {
+                        guard.remove(&approval_id);
+                    }
+                    return Err(HarnessError::ApprovalTimedOut { approval_id });
+                }
+            };
+
+            if matches!(decision, ApprovalDecision::ApproveForSession)
+                && let Ok(mut guard) = self.session_approved.lock()
+            {
+                guard.insert(scope);
+            }
+
+            let _ = event_tx.send(HarnessEvent::ApprovalResolved {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                approval_id,
+                decision: decision.clone(),
+            });
+
+            Ok(decision)
         }
-
-        let _ = event_tx.send(HarnessEvent::ApprovalResolved {
-            thread_id: thread_id.clone(),
-            turn_id: turn_id.clone(),
-            approval_id,
-            decision: decision.clone(),
-        });
-
-        Ok(decision)
     }
 
     pub async fn request_approval(
@@ -349,7 +399,7 @@ impl ApprovalBroker {
 
 #[cfg(test)]
 mod tests {
-    use agent_protocol::ApprovalKind;
+    use agent_protocol::{ApprovalDecision, ApprovalKind, HarnessEvent, ThreadId, TurnId};
     use serde_json::json;
 
     use super::approval_scope_key;
@@ -386,6 +436,45 @@ mod tests {
         assert!(!pending.contains(&tool.0.id));
         assert!(pending.contains(&hooks.0.id));
         assert!(pending.contains(&explorer.0.id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_the_waiter_removes_and_resolves_the_approval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let broker = super::ApprovalBroker::default();
+        let (events, mut received) = tokio::sync::broadcast::channel(8);
+        let thread_id = ThreadId::new("thread");
+        let turn_id = TurnId::new("turn");
+
+        {
+            let waiter = broker.request_approval(
+                &thread_id,
+                &turn_id,
+                ApprovalKind::ShellCommand,
+                "Run shell command: ls".to_owned(),
+                json!({"command": "ls"}),
+                &events,
+            );
+            tokio::select! {
+                biased;
+                _ = waiter => return Err("approval resolved without a decision".into()),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+
+        assert_eq!(broker.pending_ids().len(), 0);
+        assert!(matches!(
+            received.try_recv()?,
+            HarnessEvent::ApprovalRequested { .. }
+        ));
+        assert!(matches!(
+            received.try_recv()?,
+            HarnessEvent::ApprovalResolved {
+                decision: ApprovalDecision::Deny { .. },
+                ..
+            }
+        ));
         Ok(())
     }
 

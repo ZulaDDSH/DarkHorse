@@ -14,6 +14,7 @@ mod scheduler;
 mod skills;
 
 pub use coalescer::{DEFAULT_COALESCE_INTERVAL, DEFAULT_COALESCE_MAX_BYTES, DeltaCoalescer};
+pub use context::{compact_for_request, context_overflowed, tool_spec_tokens};
 pub use fork_model::ThreadModelState;
 pub use memory::SttConfig;
 
@@ -1019,13 +1020,13 @@ impl HarnessRuntime {
         Ok(envelope)
     }
 
+    /// Journals the denial; dropping the approval waiter already removed and broadcast it.
     fn abandon_pending_approval(
         &self,
         thread_id: &ThreadId,
         turn_id: &TurnId,
         request: &agent_protocol::ApprovalRequest,
     ) {
-        self.approvals.cancel_pending(&request.id);
         let resolved_event = HarnessEvent::ApprovalResolved {
             thread_id: thread_id.clone(),
             turn_id: turn_id.clone(),
@@ -1034,7 +1035,6 @@ impl HarnessRuntime {
                 reason: Some("turn cancelled".to_owned()),
             },
         };
-        let _ = self.event_tx.send(resolved_event.clone());
         let _ = self
             .sessions
             .append(thread_id, &SessionRecord::Event(resolved_event));
@@ -1253,20 +1253,53 @@ impl HarnessRuntime {
         access_mode_override: Option<AccessMode>,
         reasoning_effort: Option<String>,
     ) -> Result<String, HarnessError> {
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        {
-            let mut guard = self
-                .active_turns
-                .lock()
-                .map_err(|_| HarnessError::InvalidState("active_turns lock poisoned".to_owned()))?;
-            if guard.values().any(|(tid, _)| tid == thread_id) {
-                return Err(HarnessError::InvalidState(format!(
-                    "a turn is already running on thread `{thread_id}`; cancel it or wait for it to finish"
-                )));
-            }
-            guard.insert(turn_id.clone(), (thread_id.clone(), cancel_tx));
-        }
+        let Some(cancel_rx) = self.reserve_turn(thread_id, turn_id)? else {
+            return Err(HarnessError::InvalidState(busy_thread_message(thread_id)));
+        };
+        self.run_reserved_turn(
+            thread_id,
+            turn_id,
+            input,
+            model_override,
+            compact_at_tokens,
+            access_mode_override,
+            reasoning_effort,
+            cancel_rx,
+        )
+        .await
+    }
 
+    /// Claims the thread for `turn_id` before any await; `None` if a turn already holds it.
+    pub(crate) fn reserve_turn(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<Option<watch::Receiver<bool>>, HarnessError> {
+        let mut guard = self
+            .active_turns
+            .lock()
+            .map_err(|_| HarnessError::InvalidState("active_turns lock poisoned".to_owned()))?;
+        if guard.values().any(|(tid, _)| tid == thread_id) {
+            return Ok(None);
+        }
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        guard.insert(turn_id.clone(), (thread_id.clone(), cancel_tx));
+        Ok(Some(cancel_rx))
+    }
+
+    /// Runs a turn claimed with [`Self::reserve_turn`] and releases the claim.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_reserved_turn(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        input: Option<String>,
+        model_override: Option<String>,
+        compact_at_tokens: Option<u64>,
+        access_mode_override: Option<AccessMode>,
+        reasoning_effort: Option<String>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<String, HarnessError> {
         let result = self
             .run_turn_inner(
                 thread_id,
@@ -1935,6 +1968,10 @@ fn unanswered_tool_calls(messages: &[ChatMessage]) -> Vec<ToolCallRequest> {
         .filter(|call| !answered.contains(call.id.as_str()))
         .cloned()
         .collect()
+}
+
+pub(crate) fn busy_thread_message(thread_id: &ThreadId) -> String {
+    format!("a turn is already running on thread `{thread_id}`; cancel it or wait for it to finish")
 }
 
 pub(crate) fn access_mode_rank(mode: AccessMode) -> u8 {

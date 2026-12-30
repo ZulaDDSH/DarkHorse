@@ -2,6 +2,7 @@
 
 use std::io;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use agent_cli::{Cli, run_cli_with_exit_code};
 use clap::Parser;
@@ -31,7 +32,10 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     #[cfg(any(unix, windows))]
     runtime.spawn(agent_cli::exit_on_termination_signal());
-    match runtime.block_on(run_cli_with_exit_code(cli)) {
+    let result = runtime.block_on(run_cli_with_exit_code(cli));
+    // Bounded: a Windows pipe read held open by a background grandchild never returns.
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    match result {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(err) => {
             eprintln!("error: {err:#}");

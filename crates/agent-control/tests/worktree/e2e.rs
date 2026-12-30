@@ -446,6 +446,29 @@ async fn remove_keeps_worktree_with_uncommitted_changes() {
 }
 
 #[tokio::test]
+async fn create_sets_a_dirty_worktree_aside_before_reusing_its_path() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let manager = WorktreeManager::new(repo.clone(), repo.join(".darkhorse").join("worktrees"));
+    let task = TaskNodeId::new("card-retry");
+    let first = manager.create(&task).await.expect("create worktree");
+    let root = PathBuf::from(&first.path);
+    fs::write(root.join("pending.txt"), "not committed\n").expect("write");
+
+    let second = manager.create(&task).await.expect("recreate worktree");
+
+    assert_eq!(second.path, first.path);
+    assert!(!root.join("pending.txt").exists());
+    let kept = root.with_extension("kept-1").join("pending.txt");
+    assert_eq!(
+        fs::read_to_string(kept).expect("kept output"),
+        "not committed\n"
+    );
+    assert_eq!(worktree_count(&repo), 3);
+}
+
+#[tokio::test]
 async fn worktree_scoped_controller_runs_workers_in_the_worktree() {
     let temp = TempDir::new().expect("tempdir");
     let main = temp.path().join("main");
@@ -606,7 +629,8 @@ async fn interrupted_coder_node_is_redispatched_over_its_stale_worktree() {
         .create_for(&session.id, &node_id)
         .await
         .expect("stale worktree");
-    fs::write(PathBuf::from(&mapping.path).join("partial.txt"), "half\n").expect("partial");
+    let worker_path = PathBuf::from(&mapping.path);
+    fs::write(worker_path.join("partial.txt"), "half\n").expect("partial");
     session.add_worker_mapping(mapping).expect("mapping");
     controller
         .store()
@@ -621,7 +645,9 @@ async fn interrupted_coder_node_is_redispatched_over_its_stale_worktree() {
     assert_eq!(outcome.status, SessionStatus::Completed);
     let reloaded = controller.find_session(&session.id).expect("reload");
     assert_eq!(reloaded.worktrees.len(), 1, "no duplicate mapping");
-    assert_eq!(worktree_count(&repo), 1);
+    assert_eq!(worktree_count(&repo), 2, "partial work is set aside");
+    let kept = worker_path.with_extension("kept-1");
+    assert!(kept.join("partial.txt").exists());
     assert!(!repo.join("partial.txt").exists());
 }
 
