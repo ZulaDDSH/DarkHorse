@@ -801,11 +801,13 @@ mod tests {
         store.hydrate_thread_records_with_frames(&tid, &records);
 
         let snap = store.snapshot();
-        let thread = snap
+        let threads: Vec<_> = snap
             .threads
             .iter()
-            .find(|t| t.summary.thread_id == tid)
-            .expect("hydrated thread");
+            .filter(|t| t.summary.thread_id == tid)
+            .collect();
+        assert_eq!(threads.len(), 1, "hydrated thread");
+        let thread = threads[0];
         assert_eq!(thread.items.len(), 2);
         assert_eq!(thread.items[0].frame_id(), Some(2));
         assert_eq!(thread.items[1].frame_id(), Some(4));
