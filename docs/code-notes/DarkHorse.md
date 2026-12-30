@@ -314,3 +314,7 @@ This refines the reconnect bullets above.
 - `crates/agent-desktop/src/bridge/provider.rs`: delegates CLI arg building, parsing, temp prompt files, and process streaming to `agent_core::provider::cli`; `DesktopCliGuard` adapts `agent_tools::ProcessTreeGuard` to the shared `CliProcessGuard` trait so the desktop keeps process-tree cleanup.
 - Tests: `crates/agent-core/tests/provider_cli_tests.rs` covers Claude argument hardening, OpenCode JSON parsing, and a fake CLI binary that streams text, usage, and completion. `crates/agent-core/src/provider/cli.rs` uses a minimal `CliTreeGuard` to kill a spawned process tree if the stream future is dropped before completion.
 
+## Budget store transient Windows errors
+
+- `crates/agent-core/src/budget/store.rs:retry_permission_denied`: `ProviderBudgetStore::open` and `persist_locked` retry `PermissionDenied` up to 8 times with short backoff. On Windows, a concurrent rename of `budget.json` can make `read_to_string` or the replacing rename fail transiently; `concurrent_writers_do_not_corrupt_budget_file` hit `Access is denied` during a PR run.
+

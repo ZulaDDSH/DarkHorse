@@ -54,6 +54,8 @@ so `darkhorse --version` does not match them.
   permissions and private files (#57).
 - File-backup copies from checkpoints stay out of a later git repository (#69).
 - Stored CLI and API-key credentials are never sent as raw MCP authorization values (#79).
+- Concurrent budget updates retry transient Windows permission errors while reading or replacing
+  the budget file.
 - Minor review findings across control, CLI, desktop and documentation (#74).
 - `mcp add --oauth-provider` now selects the stored token instead of sending an unused header
   (#68).
