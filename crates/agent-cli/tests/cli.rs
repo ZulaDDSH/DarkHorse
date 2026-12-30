@@ -4,6 +4,8 @@
 mod chat;
 #[path = "cli/end_to_end.rs"]
 mod end_to_end;
+#[path = "cli/gaps.rs"]
+mod gaps;
 #[path = "cli/hierarchy.rs"]
 mod hierarchy;
 #[path = "cli/integration.rs"]

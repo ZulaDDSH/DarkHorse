@@ -12,7 +12,7 @@ use tempfile::TempDir;
 fn provider_flags(workspace: std::path::PathBuf) -> ProviderFlags {
     ProviderFlags {
         workspace,
-        provider: ProviderArg::Mock,
+        provider: Some(ProviderArg::Mock),
         model: None,
         auth_mode: None,
         api_key: None,
